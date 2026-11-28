@@ -49,6 +49,9 @@ function fakeCicero(overrides: Partial<CiceroClient> = {}) {
       if (overrides.publish) return overrides.publish(input);
       return { outcome: "accepted", status: "published", providerPostId: "page_1_post_1", draft: false };
     },
+    async history() {
+      return { items: [], thisWeek: 0 };
+    },
   };
   return { client, calls };
 }

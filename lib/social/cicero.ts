@@ -73,10 +73,7 @@ export type SocialHistoryItem = {
 };
 
 export type CiceroClient = {
-  render(input: {
-    artifact: SocialArtifactPayload;
-    artDirection: string;
-  }): Promise<RenderOutcome>;
+  render(input: { artifact: SocialArtifactPayload }): Promise<RenderOutcome>;
   publish(input: {
     renderId: string;
     idempotencyKey: string;
@@ -137,11 +134,10 @@ export function createCiceroClient(options: {
   }
 
   return {
-    async render({ artifact, artDirection }) {
-      const { status, payload } = await request("/v1/social/renders", {
-        artifact,
-        art_direction: artDirection,
-      });
+    async render({ artifact }) {
+      // The designer decides the page. A caller that names a layout is describing
+      // a photograph it has not looked at.
+      const { status, payload } = await request("/v1/social/renders", { artifact });
       if (status === 200) {
         return {
           outcome: "rendered",

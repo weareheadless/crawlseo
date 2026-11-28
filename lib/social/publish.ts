@@ -65,7 +65,6 @@ export type PublishInput = {
   locale?: string;
   channel?: SocialChannel;
   draft?: boolean;
-  artDirection?: string;
   /** The receipt this opportunity already has, if any. */
   existing?: SocialReceipt | null;
   representation?: SiteRepresentation;
@@ -143,7 +142,7 @@ export async function publishSocialPost(input: PublishInput): Promise<PublishRes
     assets: input.assets,
   });
 
-  const rendered = await input.cicero.render({ artifact, artDirection: input.artDirection ?? "" });
+  const rendered = await input.cicero.render({ artifact });
   if (rendered.outcome === "refused") {
     return rendered;
   }
@@ -223,7 +222,6 @@ export type PublishOpportunityInput = {
   locale?: string;
   channel?: SocialChannel;
   draft?: boolean;
-  artDirection?: string;
   client?: CiceroClient;
 };
 
@@ -273,7 +271,6 @@ export async function publishOpportunity(input: PublishOpportunityInput): Promis
     locale: input.locale,
     channel: input.channel,
     draft: input.draft,
-    artDirection: input.artDirection,
     existing: existing ? asReceipt(existing) : null,
     representation: profile?.representation,
     cicero: input.client ?? createCiceroClient({ siteId: input.siteId }),
