@@ -1,28 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# The social cycle, as the worker runs everything else: from a pinned release, with
-# the environment the rest of the backend reads. No tenant is named here — the
-# cycle reads the brand folders and decides which sites are due.
+# The social cycle, as the worker runs everything else: from a pinned checkout,
+# with the environment the rest of the backend reads. No tenant is named here —
+# the cycle reads the brand folders and decides which sites are due.
 cd "$(dirname "$0")/.."
 
-for env_file in .env.local .env; do
-  if [ -f "$env_file" ]; then
+# The backend's own environment: the database, the editorial token, the
+# deployment secret shared with Cicero.
+for env_file in /SEO/.env.local /SEO/.env; do
+  if [ -r "$env_file" ]; then
     set -a
     # shellcheck disable=SC1090
     source "$env_file"
     set +a
-    break
   fi
 done
 
-# Cicero's own environment, for the model key the design call uses when the cycle
-# renders through the API rather than locally.
-if [ -f /etc/cicero/cicero.env ]; then
+# The model key the planner uses. Cicero already holds it; it is the same account.
+if [ -r /CICERO/.env ]; then
   set -a
-  # shellcheck disable=SC1091
-  source /etc/cicero/cicero.env
+  # shellcheck disable=SC1090
+  source /CICERO/.env
   set +a
 fi
+
+# The cycle's own overrides, applied last: the fleet-scoped editorial token lives
+# here because the worker's copy serves one tenant.
+if [ -r /etc/cicero/social.env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source /etc/cicero/social.env
+  set +a
+fi
+
+export PLANNER_API_KEY="${PLANNER_API_KEY:-${OPENROUTER_API:-}}"
 
 exec node_modules/.bin/tsx scripts/social-cycle.ts "$@"

@@ -571,8 +571,10 @@ export async function planPost(
   messages.push({
     role: "user",
     content:
-      "You have read enough. Answer now with the JSON object from the brief and nothing else: " +
-      "post, reason, subject, page_url, angle, claims, image_url or image, image_note.",
+      "You have read enough. Answer now with one JSON object and nothing else, exactly this shape:\n" +
+      '{"post": true, "reason": "one sentence", "subject": "...", "page_url": "...", "angle": "...", ' +
+      '"claims": [{"text": "...", "source_url": "..."}], "image_url": "https://...", "image_note": "..."}\n' +
+      'or {"post": false, "reason": "one sentence"}. Include the "post" field; it is required.', 
   });
   const forced = await complete(call, apiKey, {
     model,
