@@ -14,9 +14,19 @@ export type SocialBriefInput = {
   locale: string;
   voice?: string;
   subject: string;
+  /** The page this post promotes: a cover line may only come from it. */
+  page_url: string;
   angle: string;
-  copy: { kicker: string; headline: string; subline: string; caption: string };
-  image: { name: string; alt?: string; provenance?: "own_photo" | "generic_location" | "none" };
+  copy: {
+    kicker: string;
+    headline: string;
+    subline: string;
+    caption: string;
+    /** Short statements the cover may set, each with the page it came from. */
+    facts?: Array<{ text: string; source_url: string }>;
+  };
+  /** One to three images, each a source the caller can credit. */
+  images: Array<{ name: string; alt?: string; provenance?: "own_photo" | "generic_location" | "none" }>;
   representation?: "represented" | "own_service" | "commentary" | "unrepresented";
   claims: Array<{ text: string; source_url: string }>;
   idempotencyKey: string;
@@ -35,11 +45,90 @@ export type EditorialSocialArtifact = {
     headline: string;
     subline: string;
     caption: string;
-    image: { asset_id: string; provenance: string; alt: string; credit: string };
+    facts: Array<{ text: string; source_url: string }>;
+    images: Array<{ asset_id: string; provenance: string; alt: string; credit: string }>;
     representation: string;
     subject: string;
   };
 };
+
+export type SocialCopyInput = {
+  tenant: string;
+  locale: string;
+  subject: string;
+  angle: string;
+  voice?: { tone?: string[]; sample?: string; banned?: string[] };
+  brand?: {
+    name?: string;
+    persona?: {
+      positioning?: string;
+      audience?: string;
+      promise?: string;
+      avoids?: string[];
+    };
+  };
+  evidence?: Array<{ text: string; source_url: string }>;
+  /** The page the post promotes: context for the caption, never a source. */
+  page?: { url: string; title?: string; description?: string };
+  /** The last captions this brand published, so the new one is not a clone. */
+  recentCaptions?: string[];
+  /** The surface the caption's shape is held to. */
+  channel?: "facebook_page" | "instagram";
+};
+
+export type SocialCopy = {
+  kicker: string;
+  headline: string;
+  subline: string;
+  caption: string;
+  facts: Array<{ text: string; source_url: string }>;
+};
+
+export type SocialCopyOutcome =
+  | { outcome: "written"; copy: SocialCopy; writer: string; model: string }
+  | { outcome: "failed"; detail: string };
+
+/**
+ * The words for one post, written by the desk that owns the voice.
+ *
+ * The planner decides what to post and which source vouches for each specific;
+ * it no longer writes the copy. This is a separate call so the copy can be
+ * refused on its own terms — a writer that returns nothing usable is not a
+ * reason to fall back to a model that was never asked to sound like the brand.
+ */
+export async function writeSocialCopy(input: SocialCopyInput): Promise<SocialCopyOutcome> {
+  const response = await request("/v1/social/copy", {
+    method: "POST",
+    body: JSON.stringify({
+      tenant: input.tenant,
+      locale: input.locale,
+      subject: input.subject,
+      angle: input.angle,
+      voice: input.voice ?? {},
+      brand: input.brand ?? {},
+      evidence: input.evidence ?? [],
+      page: input.page ?? {},
+      recent_captions: input.recentCaptions ?? [],
+      channel: input.channel ?? "facebook_page",
+    }),
+  });
+  if (response.status !== 200) {
+    return {
+      outcome: "failed",
+      detail: `Editorial could not write the copy (${response.status}): ${JSON.stringify(response.body).slice(0, 400)}`,
+    };
+  }
+  const copy = response.body?.copy as SocialCopy | undefined;
+  if (!copy?.headline || !copy?.caption) {
+    return { outcome: "failed", detail: "Editorial returned no usable copy" };
+  }
+  return {
+    outcome: "written",
+    copy,
+    writer: String(response.body?.writer ?? ""),
+    model: String(response.body?.model ?? ""),
+  };
+}
 
 export type SocialVerification =
   | { state: "verified"; postId: string; artifact: EditorialSocialArtifact }
@@ -65,16 +154,18 @@ export function socialBrief(input: SocialBriefInput): Record<string, unknown> {
           headline: input.copy.headline,
           subline: input.copy.subline,
           caption: input.copy.caption,
+          facts: input.copy.facts ?? [],
         },
       },
-      image: {
-        asset_id: input.image.name,
-        provenance: input.image.provenance ?? "own_photo",
-        alt: input.image.alt ?? "",
+      images: input.images.map((image) => ({
+        asset_id: image.name,
+        provenance: image.provenance ?? "own_photo",
+        alt: image.alt ?? "",
         credit: "",
-      },
+      })),
       representation: input.representation ?? "represented",
       subject: input.subject,
+      page_url: input.page_url,
       // The planner has already dropped any claim whose source the bundle did
       // not contain, so what arrives here is what a source vouches for.
       claims: input.claims.map((claim) => ({

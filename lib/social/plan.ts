@@ -33,7 +33,14 @@ export type PlannerBrand = {
   };
 };
 
-export type PlannerPost = { subject: string; headline: string; publishedAt: string | null };
+export type PlannerPost = {
+  subject: string;
+  headline: string;
+  publishedAt: string | null;
+  /** The page it promoted and the photograph it used: the pair not to repeat. */
+  pageUrl?: string;
+  image?: string;
+};
 
 export type PlannerOpportunity = {
   title: string;
@@ -71,13 +78,15 @@ export type PlannedPost = {
   reason: string;
   subject: string;
   angle: string;
-  copy: { kicker: string; headline: string; subline: string; caption: string };
+  /** The page this post promotes; its own words are what the cover may state. */
+  pageUrl: string;
+  /** A hint at most: editorial writes the copy the post carries. */
+  copy?: { kicker: string; headline: string; subline: string; caption: string };
   claims: Array<{ text: string; source_url: string }>;
   /** A URL the tools returned, or a catalogue file name. */
   imageUrl: string;
   image: string;
   imageNote: string;
-  artDirection: string;
 };
 
 export type PlannedNone = { post: false; reason: string };
@@ -89,7 +98,10 @@ export type PlanResult = {
 };
 
 const SYSTEM = `You are the social editor for a real-estate brand. You decide what, if
-anything, the brand posts today, you write the copy, and you choose the photograph.
+anything, the brand posts today, and you choose the photograph. The copy is written
+by the desk that owns the brand's voice, from your decision and its evidence, so
+your job is to make the decision stand up: a subject the brand may promote, one
+angle, and the sources that support it.
 
 You have tools. Use them, in this order:
 1. find_page — search the site's own pages. Use the place name from your subject,
@@ -102,11 +114,14 @@ You have tools. Use them, in this order:
    handful of generic shots and usually not of the subject.
 
 A photograph has to be of the thing the post is about: the building, the beach,
-the street the headline names. Not a pool, not an interior, not a skyline, never a
-logo. If you choose from the brand's catalogue or from stock, "image_note" must
-say why that picture is still of this subject and where it came from — if you
-cannot say it, choose something else. Do not skip read_page because a catalogue is
-quicker.
+the street the headline names. Not a pool, not an interior, not a skyline, and
+never a picture of a logo or a sign. If you choose from the brand's catalogue or
+from stock, "image_note" must say why that picture is still of this subject and
+where it came from — if you cannot say it, choose something else. Do not skip
+read_page because a catalogue is quicker.
+
+The brand's mark always sits on the cover. Art direction is about the photograph
+and the words; it does not need to place the logo and must not forbid it.
 
 Answer, when you are done, with a single JSON object and nothing else. Either:
 
@@ -115,20 +130,33 @@ Answer, when you are done, with a single JSON object and nothing else. Either:
 or
 
 {"post": true,
- "reason": "why this, why today",
+ "reason": "one sentence on why this, why today",
  "subject": "the place or project this is about",
+ "page_url": "the page this post promotes, from the bundle",
  "angle": "the one idea the post carries",
- "copy": {"kicker": "2-5 words", "headline": "short, concrete", "subline": "one line", "caption": "2-4 sentences in the brand voice"},
- "claims": [{"text": "a specific the post asserts", "source_url": "URL from the bundle or from a page you read"}],
+ "claims": [{"text": "something the promoted page itself states", "source_url": "the page_url"}],
  "image_url": "https://... the photograph you chose, from read_page or search_photos",
  "image": "or a file name from list_brand_photos, if that is the better picture",
  "image_note": "why this picture, and where it came from"}
 
 Rules checked in code:
 - subject must be one of "represented".
+- page_url must be a page from the bundle: the post promotes a page, and the
+  facts a cover may state have to come from that page.
+- the cover's design is not yours: you choose what to post and which photograph,
+  and the art director composes the page from the picture. Do not describe a
+  layout.
+- every claim must come from page_url. The desk holds a cover line whose source is
+  any other page, so a claim from a page you are not promoting is wasted: pick a
+  page that states your angle, or pick an angle the page states.
 - image_url must be a URL a tool returned; image must be a catalogue file. One of them is required.
 - claims must cite a URL from the bundle or a page you read.
-- Do not repeat a subject or headline from "posts".
+- Do not repeat a headline from "posts".
+- Do not promote a page or use a photograph from "posts": those are the last
+  covers this brand published, and a run of posts on one page with one picture
+  is one post, not a feed. The page and the picture both have to be new.
+- The same place can carry a new story on a different page. The same story
+  cannot. That is why a subject may return and a page may not.
 - {"post": false} is a correct answer on a quiet day.`;
 
 function compact(input: PlannerInput) {
@@ -163,6 +191,12 @@ function bundleSources(input: PlannerInput): Set<string> {
  */
 export type AllowedImages = { urls: Set<string>; files: Set<string> };
 
+export function siteUrls(input: PlannerInput, discovered: Iterable<string> = []): Set<string> {
+  const urls = bundleSources(input);
+  for (const url of discovered) urls.add(url.trim());
+  return urls;
+}
+
 export function allowedImages(input: PlannerInput, discovered?: Iterable<string>): AllowedImages {
   return {
     urls: new Set(discovered ?? []),
@@ -174,6 +208,7 @@ export function parsePlan(
   raw: unknown,
   input: PlannerInput,
   allowed: AllowedImages = allowedImages(input),
+  pages: Set<string> = siteUrls(input),
 ): PlanResult | { error: string } {
   if (!raw || typeof raw !== "object") return { error: "the planner returned no object" };
   const value = raw as Record<string, unknown>;
@@ -187,7 +222,11 @@ export function parsePlan(
 
   const copy = (value.copy ?? {}) as Record<string, unknown>;
   const headline = typeof copy.headline === "string" ? copy.headline.trim() : "";
-  if (!headline) return { error: "the planned post has no headline" };
+
+  const pageUrl = typeof value.page_url === "string" ? value.page_url.trim() : "";
+  if (!pageUrl || !pages.has(pageUrl)) {
+    return { error: "the post must promote a page from the site" };
+  }
 
   const subject = typeof value.subject === "string" ? value.subject.trim() : "";
   const represented = input.represented.map(normaliseName);
@@ -204,7 +243,27 @@ export function parsePlan(
     return { error: `the editor chose a photo the brand does not have: ${image || "(none)"}` };
   }
 
-  const sources = bundleSources(input);
+  // The editor is the one that decides; what it cannot decide is to repeat the
+  // last cover. History is a mechanical check because taste has no memory.
+  const lastPages = new Set(
+    input.posts.map((post) => post.pageUrl?.trim()).filter((url): url is string => Boolean(url)),
+  );
+  if (lastPages.has(pageUrl)) {
+    return {
+      error: `that page promoted one of the last covers: choose a different page, or say post: false`,
+    };
+  }
+  const chosenImage = imageUrl || image;
+  const lastImages = new Set(
+    input.posts.map((post) => post.image?.trim()).filter((name): name is string => Boolean(name)),
+  );
+  if (lastImages.has(chosenImage)) {
+    return {
+      error: `that photograph appeared on one of the last covers: choose a different picture`,
+    };
+  }
+
+  const sources = pages;
   const droppedClaims: string[] = [];
   const claims: Array<{ text: string; source_url: string }> = [];
   for (const item of Array.isArray(value.claims) ? value.claims : []) {
@@ -227,19 +286,22 @@ export function parsePlan(
       post: true,
       reason: typeof value.reason === "string" ? value.reason.trim() : "",
       subject,
+      pageUrl,
       angle: typeof value.angle === "string" ? value.angle.trim() : "",
-      copy: {
-        kicker: string("kicker"),
-        headline,
-        subline: string("subline"),
-        caption: string("caption"),
-      },
+      ...(headline
+        ? {
+            copy: {
+              kicker: string("kicker"),
+              headline,
+              subline: string("subline"),
+              caption: string("caption"),
+            },
+          }
+        : {}),
       claims,
       imageUrl,
       image,
       imageNote: typeof value.image_note === "string" ? value.image_note.trim() : "",
-      artDirection:
-        typeof value.art_direction === "string" ? value.art_direction.trim() : "",
     },
     droppedClaims,
   };
@@ -262,6 +324,24 @@ export function plannerConfig(): { apiKey: string; model: string } | null {
 }
 
 type ChatMessage = Record<string, unknown>;
+
+/**
+ * A tool that fails is an answer the editor can work with, not the end of the
+ * run: a page that times out is one page it cannot use, and it still has to
+ * decide. The failure is shown to it as `{error}`, in the same shape as a
+ * refusal, so the next step is the model's choice rather than a crash.
+ */
+async function callTool(
+  name: string,
+  args: Record<string, unknown>,
+  tools: SocialTools,
+): Promise<unknown> {
+  try {
+    return await runTool(name, args, tools);
+  } catch (error) {
+    return { error: `the tool failed: ${(error as Error).message}` };
+  }
+}
 
 async function complete(
   call: typeof fetch,
@@ -340,6 +420,14 @@ function safeParse(text: string): unknown {
   }
 }
 
+/** Page URLs a tool returned, so the promoted page can be checked. */
+export function pagesIn(result: unknown, into: Set<string>): void {
+  if (!result || typeof result !== "object") return;
+  const seen = result as { url?: string; pages?: Array<{ url?: string }> };
+  if (typeof seen.url === "string") into.add(seen.url);
+  for (const page of seen.pages ?? []) if (page?.url) into.add(String(page.url));
+}
+
 /** URLs an image-bearing tool returned, so a choice can be checked. */
 export function imagesIn(result: unknown, into: Set<string>): void {
   if (!result || typeof result !== "object") return;
@@ -379,12 +467,13 @@ export async function planPost(
     { role: "user", content: JSON.stringify(compact(input)) },
   ];
   const discovered = new Set<string>();
+  const discoveredPages = new Set<string>();
 
   for (let step = 0; step < (options.maxSteps ?? 8); step += 1) {
     const { message, error } = await complete(call, apiKey, {
       model,
       messages,
-      max_tokens: 6000,
+      max_tokens: 8000,
       ...(tools ? { tools: toolDefinitions({ stock: Boolean(tools.searchPhotos) }) } : {}),
       ...(!tools || step > 0 ? { response_format: { type: "json_object" } } : {}),
     });
@@ -404,8 +493,9 @@ export async function planPost(
         } catch {
           args = {};
         }
-        const result = await runTool(call_.function.name, args, tools);
+        const result = await callTool(call_.function.name, args, tools);
         imagesIn(result, discovered);
+        pagesIn(result, discoveredPages);
         const summary = result as { count?: number; images?: unknown[]; photos?: unknown[]; error?: string };
         console.error(
           `[editor] ${call_.function.name}(${JSON.stringify(args).slice(0, 80)}) -> ` +
@@ -433,8 +523,9 @@ export async function planPost(
     if (tools && embedded.length > 0) {
       messages.push({ role: "assistant", content });
       for (const call of embedded) {
-        const result = await runTool(call.name, call.args, tools);
+        const result = await callTool(call.name, call.args, tools);
         imagesIn(result, discovered);
+        pagesIn(result, discoveredPages);
         messages.push({
           role: "user",
           content: `TOOL RESULT ${call.name}: ${JSON.stringify(result).slice(0, 60_000)}`,
@@ -449,9 +540,16 @@ export async function planPost(
     } catch {
       parsed = null;
     }
+    // A cut-off answer is not a wrong one: the answer ran past the token budget,
+    // so it is asked again shorter rather than corrected as if it had refused.
     const checked = parsed === null
-      ? { error: `that was not JSON: ${content.slice(0, 200)}` }
-      : parsePlan(parsed, input, allowedImages(input, discovered));
+      ? {
+          error:
+            message.finish_reason === "length"
+              ? "the answer was cut off before the JSON closed: answer again, with reason in one sentence"
+              : `that was not JSON: ${content.slice(0, 200)}`,
+        }
+      : parsePlan(parsed, input, allowedImages(input, discovered), siteUrls(input, discoveredPages));
     if ("error" in checked) {
       // One correction, naming what was wrong. An editor that answers in prose
       // after its tools is a formatting miss, not a refusal to decide.
@@ -467,5 +565,34 @@ export async function planPost(
     }
     return checked;
   }
-  return { error: "the editor kept calling tools and never answered" };
+
+  // It read instead of deciding. An editor that will not stop reading is asked
+  // once, with no tools, for the decision it has already earned.
+  messages.push({
+    role: "user",
+    content:
+      "You have read enough. Answer now with one JSON object and nothing else, exactly this shape:\n" +
+      '{"post": true, "reason": "one sentence", "subject": "...", "page_url": "...", "angle": "...", ' +
+      '"claims": [{"text": "...", "source_url": "..."}], "image_url": "https://...", "image_note": "..."}\n' +
+      'or {"post": false, "reason": "one sentence"}. Include the "post" field; it is required.', 
+  });
+  const forced = await complete(call, apiKey, {
+    model,
+    messages,
+    max_tokens: 4000,
+    response_format: { type: "json_object" },
+  });
+  if (forced.error) return { error: forced.error };
+  const content = String(forced.message.content ?? "").trim();
+  if (!content) return { error: "the editor kept calling tools and never answered" };
+  try {
+    return parsePlan(
+      JSON.parse(content),
+      input,
+      allowedImages(input, discovered),
+      siteUrls(input, discoveredPages),
+    );
+  } catch {
+    return { error: `the editor did not answer with a plan: ${content.slice(0, 200)}` };
+  }
 }
