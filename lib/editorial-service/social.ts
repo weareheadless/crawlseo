@@ -72,6 +72,8 @@ export type SocialCopyInput = {
   page?: { url: string; title?: string; description?: string };
   /** The last captions this brand published, so the new one is not a clone. */
   recentCaptions?: string[];
+  /** The surface the caption's shape is held to. */
+  channel?: "facebook_page" | "instagram";
 };
 
 export type SocialCopy = {
@@ -107,6 +109,7 @@ export async function writeSocialCopy(input: SocialCopyInput): Promise<SocialCop
       evidence: input.evidence ?? [],
       page: input.page ?? {},
       recent_captions: input.recentCaptions ?? [],
+      channel: input.channel ?? "facebook_page",
     }),
   });
   if (response.status !== 200) {
