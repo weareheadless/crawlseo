@@ -130,7 +130,7 @@ Answer, when you are done, with a single JSON object and nothing else. Either:
 or
 
 {"post": true,
- "reason": "why this, why today",
+ "reason": "one sentence on why this, why today",
  "subject": "the place or project this is about",
  "page_url": "the page this post promotes, from the bundle",
  "angle": "the one idea the post carries",
@@ -473,7 +473,7 @@ export async function planPost(
     const { message, error } = await complete(call, apiKey, {
       model,
       messages,
-      max_tokens: 6000,
+      max_tokens: 8000,
       ...(tools ? { tools: toolDefinitions({ stock: Boolean(tools.searchPhotos) }) } : {}),
       ...(!tools || step > 0 ? { response_format: { type: "json_object" } } : {}),
     });
@@ -540,8 +540,15 @@ export async function planPost(
     } catch {
       parsed = null;
     }
+    // A cut-off answer is not a wrong one: the answer ran past the token budget,
+    // so it is asked again shorter rather than corrected as if it had refused.
     const checked = parsed === null
-      ? { error: `that was not JSON: ${content.slice(0, 200)}` }
+      ? {
+          error:
+            message.finish_reason === "length"
+              ? "the answer was cut off before the JSON closed: answer again, with reason in one sentence"
+              : `that was not JSON: ${content.slice(0, 200)}`,
+        }
       : parsePlan(parsed, input, allowedImages(input, discovered), siteUrls(input, discoveredPages));
     if ("error" in checked) {
       // One correction, naming what was wrong. An editor that answers in prose
