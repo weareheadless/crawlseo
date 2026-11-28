@@ -85,8 +85,8 @@ export type CiceroClient = {
     /** ISO 8601 with an offset: schedule instead of publishing now. */
     scheduledAt?: string;
   }): Promise<PublishOutcome>;
-  /** Recent renders, newest first: the pages and photographs already used. */
-  history(limit?: number): Promise<SocialHistoryItem[]>;
+  /** Recent renders, newest first, and how many posts this brand put out this week. */
+  history(limit?: number): Promise<{ items: SocialHistoryItem[]; thisWeek: number }>;
 };
 
 /** What a status code means for the caller. A 5xx may be retried; a 409 may not. */
@@ -190,7 +190,7 @@ export function createCiceroClient(options: {
 
     async history(limit = 8) {
       const config = ciceroConfig();
-      if (!config) return [];
+      if (!config) return { items: [], thisWeek: 0 };
       const query = new URLSearchParams({ limit: String(limit) });
       const response = await call(`${config.url}/v1/social/renders?${query.toString()}`, {
         method: "GET",
@@ -204,7 +204,7 @@ export function createCiceroClient(options: {
         throw new Error(`Cicero history failed: ${response.status}`);
       }
       const payload: any = await response.json();
-      return (Array.isArray(payload?.items) ? payload.items : []).map((item: any) => ({
+      const items = (Array.isArray(payload?.items) ? payload.items : []).map((item: any) => ({
         renderId: String(item?.render_id ?? ""),
         createdAt: String(item?.created_at ?? ""),
         pageUrl: String(item?.page_url ?? ""),
@@ -214,6 +214,7 @@ export function createCiceroClient(options: {
         facts: Array.isArray(item?.facts) ? item.facts.map(String) : [],
         caption: String(item?.caption ?? ""),
       }));
+      return { items, thisWeek: Number(payload?.this_week ?? 0) };
     },
   };
 }

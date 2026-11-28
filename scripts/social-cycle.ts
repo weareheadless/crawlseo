@@ -15,6 +15,8 @@ import { PrismaClient } from "@prisma/client";
 import { spawn } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 
+import { createCiceroClient } from "@/lib/social/cicero";
+
 function arg(name: string, fallback = ""): string {
   const index = process.argv.indexOf(`--${name}`);
   return index >= 0 ? (process.argv[index + 1] ?? fallback) : fallback;
@@ -42,13 +44,6 @@ function brands(): Array<{ tenant: string; siteId: string; photos: string }> {
     found.push({ tenant: name, siteId, photos: `${root}/${name}/content` });
   }
   return found;
-}
-
-/** Monday 00:00 local, as the start of "this week". */
-function weekStart(): Date {
-  const now = new Date();
-  const day = (now.getDay() + 6) % 7;
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - day);
 }
 
 async function runOne(tenant: string, siteId: string, photos: string): Promise<number> {
@@ -79,7 +74,6 @@ function nextSlot(): string {
 
 async function main() {
   const db = new PrismaClient();
-  const from = weekStart();
   for (const brand of brands()) {
     const site = await db.site.findUnique({
       where: { id: brand.siteId },
@@ -89,13 +83,19 @@ async function main() {
       process.stdout.write(`${brand.tenant}: no project, skipped\n`);
       continue;
     }
-    const posted = await db.socialPost.count({
-      where: {
-        projectId: site.projectId,
-        createdAt: { gte: from },
-        status: { in: ["published", "scheduled", "unknown"] },
-      },
-    });
+    // What reached the Page, from the service that put it there. The receipt is
+    // the record: a scheduled post is one slot spent, and a render is not a post.
+    let posted: number;
+    try {
+      posted = (await createCiceroClient({ siteId: brand.siteId }).history(1)).thisWeek;
+    } catch (error) {
+      // Not knowing the count is not permission to post. A blind run is how a
+      // week ends up with six posts on one page.
+      process.stdout.write(
+        `${brand.tenant}: cannot count this week's posts (${(error as Error).message}), skipped\n`,
+      );
+      continue;
+    }
     if (posted >= slots) {
       process.stdout.write(`${brand.tenant}: ${posted}/${slots} this week, not due\n`);
       continue;

@@ -128,10 +128,10 @@ async function bundle(): Promise<PlannerInput & { recentCaptions: string[] }> {
   // that a human rejected still used that page and that picture.
   const history = await createCiceroClient({ siteId })
     .history(8)
-    .catch(() => []);
+    .catch(() => ({ items: [], thisWeek: 0 }));
 
   return {
-    recentCaptions: history.map((item) => item.caption).filter(Boolean),
+    recentCaptions: history.items.map((item) => item.caption).filter(Boolean),
     brand: {
       name: brand?.name ?? tenant,
       voiceSample: brand?.voice?.sample ?? "",
@@ -142,7 +142,7 @@ async function bundle(): Promise<PlannerInput & { recentCaptions: string[] }> {
     },
     represented: names(representation),
     posts: [
-      ...history.map((item) => ({
+      ...history.items.map((item) => ({
         subject: item.subject,
         headline: item.onImage[1] ?? item.onImage[0] ?? "",
         publishedAt: item.createdAt || null,
