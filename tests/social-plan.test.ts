@@ -77,6 +77,10 @@ describe("parsePlan", () => {
 
     const silent = parsePlan({ post: false }, INPUT);
     expect(silent).toHaveProperty("error");
+
+    // A placeholder is the model filling a field, not a decision.
+    const placeholder = parsePlan({ post: false, reason: "placeholder" }, INPUT);
+    expect(placeholder).toHaveProperty("error");
   });
 
   it("drops a claim whose source never arrived, and says so", () => {

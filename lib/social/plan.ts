@@ -226,6 +226,10 @@ export function allowedImages(input: PlannerInput, discovered?: Iterable<string>
   };
 }
 
+/** Reasons that are the model filling a field rather than deciding anything. */
+const PLACEHOLDER_REASONS =
+  /^(placeholder|none|n\/a|tbd|todo|test|unknown|lorem ipsum|\.\.\.|-+)$/i;
+
 export function parsePlan(
   raw: unknown,
   input: PlannerInput,
@@ -238,6 +242,16 @@ export function parsePlan(
   if (value.post === false) {
     const reason = typeof value.reason === "string" ? value.reason.trim() : "";
     if (!reason) return { error: "a decision to post nothing must say why" };
+    // A refusal has to name something about this business. "placeholder", "none"
+    // and "n/a" are the model filling a required field, not a decision, and a run
+    // that silently posts nothing because of one looks identical to a quiet day.
+    if (PLACEHOLDER_REASONS.test(reason) || reason.length < 20) {
+      return {
+        error:
+          "post: false needs a real reason — what you looked at today and why none of it " +
+          "earns a post. A placeholder is not a decision.",
+      };
+    }
     return { plan: { post: false, reason }, droppedClaims: [] };
   }
   if (value.post !== true) return { error: "the planner did not answer post: true or false" };
