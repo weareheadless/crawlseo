@@ -59,6 +59,7 @@ function fakeCicero(overrides: Partial<CiceroClient> = {}) {
         video: "social/renders/render_1/post.mp4",
         seconds: 12,
         argument: "an argument",
+        angle: "an angle",
         beats: [],
         allLanded: true,
       };

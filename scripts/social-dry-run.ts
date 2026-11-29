@@ -200,7 +200,9 @@ async function main() {
         renderId: reel.renderId,
         idempotencyKey: `plan:${siteId}:${reel.renderId}`,
         draft: publishMode === "draft",
-        caption: artifact.social.caption,
+        // No caption: the video's own receipt carries one written from its
+        // narration, with the page at the foot. The desk's paragraph describes a
+        // cover, not a video.
         ...(publishMode === "schedule" ? { scheduledAt } : {}),
       });
       console.log(JSON.stringify({ stage: "publish", mode: publishMode, published }, null, 2));

@@ -79,6 +79,7 @@ export type ReelOutcome =
       video: string;
       seconds: number;
       argument: string;
+      angle: string;
       beats: Array<{ index: number; screen: string[]; claim: string; seconds: number }>;
       allLanded: boolean;
     }
@@ -123,6 +124,7 @@ function toReel(payload: any): ReelOutcome {
     video: String(payload?.video ?? ""),
     seconds: Number(payload?.seconds ?? 0),
     argument: String(payload?.argument ?? ""),
+    angle: String(payload?.angle ?? ""),
     allLanded: Boolean(payload?.all_landed),
     beats: (Array.isArray(payload?.beats) ? payload.beats : []).map((beat: any) => ({
       index: Number(beat?.index ?? 0),
