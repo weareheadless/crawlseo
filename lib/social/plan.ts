@@ -57,6 +57,8 @@ export type PlannerFinding = {
   summary: string;
   confidence: number;
   sourceUrl: string;
+  /** Every source behind this finding, with the passage it contributes. */
+  evidence?: Array<{ url: string; title: string; excerpt: string }>;
 };
 
 export type PlannerInput = {
@@ -158,6 +160,11 @@ Rules checked in code:
 - The same place can carry a new story on a different page. The same story
   cannot. That is why a subject may return and a page may not.
 - {"post": false} is a correct answer on a quiet day.`;
+
+/** The brief exactly as the model receives it, for an operator to read. */
+export function plannerBrief(input: PlannerInput): { system: string; user: string } {
+  return { system: SYSTEM, user: JSON.stringify(compact(input), null, 2) };
+}
 
 function compact(input: PlannerInput) {
   return {

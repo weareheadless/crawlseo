@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { db } from "@/lib/db";
 import { opportunityOrder } from "@/lib/funnel/opportunity-order";
 import { createCiceroClient } from "@/lib/social/cicero";
+import { bundle } from "@/lib/social/bundle-for-prompt";
 import { parseSiteBrand, parseSiteRepresentation, readSiteBrand } from "@/lib/site/brand";
 import { planPost, type PlannerInput } from "@/lib/social/plan";
 import { verifySocialPost, writeSocialCopy } from "@/lib/editorial-service/social";
@@ -55,135 +56,13 @@ function names(representation: ReturnType<typeof parseSiteRepresentation>): stri
  * blind — which is how a rooftop pool ended up illustrating a story about a
  * residential street. A photo with no description is not offered.
  */
-function photosCatalog(dir: string): Array<{ file: string; description: string }> {
-  const path = `${dir}/photos.json`;
-  let entries: Array<{ file: string; description: string; usable?: boolean }> = [];
-  try {
-    entries = (JSON.parse(readFileSync(path, "utf8")) as { photos?: typeof entries }).photos ?? [];
-  } catch {
-    throw new Error(`no photo catalogue at ${path}; every photo needs a description before a planner can choose one`);
-  }
-  return entries
-    .filter((entry) => entry.usable !== false && entry.description.trim())
-    .map((entry) => ({ file: entry.file, description: entry.description }));
-}
-
-async function bundle(): Promise<PlannerInput & { recentCaptions: string[] }> {
-  const profile = await readSiteBrand(db, siteId);
-  const brand = parseSiteBrand((await db.siteProfile.findUnique({ where: { siteId }, select: { brand: true } }))?.brand);
-  const representation = profile?.representation ?? parseSiteRepresentation({ entries: [], serviceArea: {} });
-  const site = await db.site.findUnique({ where: { id: siteId }, select: { projectId: true, domain: true } });
-  if (!site?.projectId) throw new Error(`site ${siteId} has no project`);
-
-  const since = new Date(Date.now() - 28 * 86400_000);
-  const pages = await db.page.groupBy({
-    by: ["url"],
-    where: { siteId, date: { gte: since } },
-    _sum: { clicks: true, impressions: true },
-    _avg: { position: true },
-    orderBy: { _sum: { impressions: "desc" } },
-    take: 40,
-  });
-  const crawl = pages.map((row) => ({
-    url: row.url,
-    clicks: row._sum.clicks ?? 0,
-    impressions: row._sum.impressions ?? 0,
-    position: Number((row._avg.position ?? 0).toFixed(1)),
-  }));
-
-  const opportunities = await db.opportunity.findMany({
-    where: { projectId: site.projectId, status: { in: ["detected", "accepted", "in_progress", "delivered"] } },
-    orderBy: opportunityOrder(),
-    take: 14,
-    select: { title: true, summary: true, type: true, status: true, scoreValue: true },
-  });
-
-  const findings = await db.researchFinding.findMany({
-    where: { run: { projectId: site.projectId } },
-    orderBy: { createdAt: "desc" },
-    take: 10,
-    select: { id: true, runId: true, theme: true, summary: true, confidence: true },
-  });
-  // One citable source per finding: the newest source its run collected. That is
-  // what the planner is allowed to cite, and editorial will hold a claim whose
-  // source never existed.
-  const runIds = [...new Set(findings.map((row) => row.runId))];
-  const citeable = await db.researchSource.findMany({
-    where: { runId: { in: runIds } },
-    orderBy: { retrievedAt: "desc" },
-    select: { runId: true, url: true },
-  });
-  const firstSource = new Map<string, string>();
-  for (const source of citeable) if (!firstSource.has(source.runId)) firstSource.set(source.runId, source.url);
-
-  const posts = await db.socialPost.findMany({
-    where: { projectId: site.projectId },
-    orderBy: { createdAt: "desc" },
-    take: 10,
-    select: { caption: true, publishedAt: true, status: true, opportunityId: true },
-  });
-
-  // The pages and photographs the last covers used. Cicero rendered them, so it
-  // is the record: the database row only knows what was published, and a draft
-  // that a human rejected still used that page and that picture.
-  const history = await createCiceroClient({ siteId })
-    .history(8)
-    .catch(() => ({ items: [], thisWeek: 0 }));
-
-  return {
-    recentCaptions: history.items.map((item) => item.caption).filter(Boolean),
-    brand: {
-      name: brand?.name ?? tenant,
-      voiceSample: brand?.voice?.sample ?? "",
-      tone: brand?.voice?.tone ?? [],
-      services: [],
-      topics: [],
-      persona: brand?.persona,
-    },
-    represented: names(representation),
-    posts: [
-      ...history.items.map((item) => ({
-        subject: item.subject,
-        headline: item.onImage[1] ?? item.onImage[0] ?? "",
-        publishedAt: item.createdAt || null,
-        pageUrl: item.pageUrl,
-        // A catalogue photo is recorded as content/<name>; the planner names it
-        // by its bare file name, so the two have to compare equal.
-        image: (item.assets[0] ?? "").replace(/^content\//, ""),
-      })),
-      ...posts.map((post) => ({
-        subject: "",
-        headline: post.caption.slice(0, 120),
-        publishedAt: post.publishedAt?.toISOString() ?? null,
-      })),
-    ],
-    opportunities: opportunities.map((row) => ({
-      title: row.title,
-      summary: row.summary,
-      type: String(row.type),
-      status: String(row.status),
-      score: row.scoreValue,
-    })),
-    crawl,
-    research: findings.map((row) => ({
-      theme: row.theme,
-      summary: row.summary,
-      confidence: row.confidence,
-      sourceUrl: firstSource.get(row.runId) ?? "",
-    })),
-    photos: photosCatalog(photoDir),
-    locales: ["en", "es"],
-    today: new Date().toISOString().slice(0, 10),
-  };
-}
-
 async function main() {
   if (!siteId || !tenant || !photoDir) {
     console.error("usage: social-dry-run --site <siteId> --tenant <name> --photos <dir>");
     process.exit(2);
   }
 
-  const input = await bundle();
+  const input = await bundle(db, siteId, tenant, photoDir);
   console.error(`bundle: ${input.opportunities.length} opportunities, ${input.crawl.length} pages, ` +
     `${input.research.length} findings, ${input.photos.length} photos, ${input.represented.length} represented names`);
 
