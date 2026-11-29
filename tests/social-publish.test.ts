@@ -52,6 +52,17 @@ function fakeCicero(overrides: Partial<CiceroClient> = {}) {
     async history() {
       return { items: [], thisWeek: 0 };
     },
+    async reel() {
+      return {
+        outcome: "rendered" as const,
+        renderId: "render_1",
+        video: "social/renders/render_1/post.mp4",
+        seconds: 12,
+        argument: "an argument",
+        beats: [],
+        allLanded: true,
+      };
+    },
   };
   return { client, calls };
 }

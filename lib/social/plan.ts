@@ -153,6 +153,12 @@ Rules checked in code:
   page that states your angle, or pick an angle the page states.
 - image_url must be a URL a tool returned; image must be a catalogue file. One of them is required.
 - claims must cite a URL from the bundle or a page you read.
+- The subject is not just "what is new": it is what matters to the reader in
+  "brand.persona". A story that a cautious buyer protecting capital would ignore is
+  not worth posting today, however interesting it is.
+- Research findings are ordered by how much evidence a claim could cite from them
+  and how close they are to that reader. Read from the top; a finding near the
+  bottom is there because it is thin.
 - Do not repeat a headline from "posts".
 - Do not promote a page or use a photograph from "posts": those are the last
   covers this brand published, and a run of posts on one page with one picture

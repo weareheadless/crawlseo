@@ -98,6 +98,37 @@ async function passageFor(source: {
   }
 }
 
+/**
+ * The words a finding has to contain to be about this brand's reader.
+ *
+ * This is not a scoring model: it is the persona's own vocabulary, so a finding
+ * that talks about title, zoning, fees, resale or paperwork ranks above one about
+ * a beach club. It cannot rescue a finding with no evidence, and it does not
+ * decide the subject — it only orders what the planner reads first.
+ */
+function audienceKeywords(persona: { positioning?: string; audience?: string; promise?: string } | undefined): string[] {
+  const text = [persona?.positioning, persona?.audience, persona?.promise].filter(Boolean).join(" ");
+  const stop = new Set(
+    ("the a an and or of to in for on with that this those these their they it is are was were be been " +
+      "not no as at by from into over under about more most than then so if but what which who whose " +
+      "can could may might will would should must do does did have has had").split(" "),
+  );
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z\s-]/g, " ")
+    .split(/\s+/)
+    .filter((word) => word.length > 4 && !stop.has(word));
+  return [...new Set(words)].slice(0, 40);
+}
+
+function audienceMatch(text: string, terms: string[]): number {
+  if (terms.length === 0) return 0;
+  const haystack = text.toLowerCase();
+  const hits = terms.filter((term) => haystack.includes(term)).length;
+  // Capped: relevance orders the list, it does not outrank having no evidence.
+  return Math.min(hits, 3);
+}
+
 /** Providers ordered by how much a passage from them is worth as evidence. */
 const PROVIDER_RANK: Array<[RegExp, number]> = [
   [/^dataforseo_labs$/, 3],
@@ -208,6 +239,11 @@ export async function bundle(
     select: { id: true, url: true, title: true, excerpt: true },
   });
   const byId = new Map(sources.map((source) => [source.id, source]));
+
+  // What this brand is for, as keywords. Research is ranked partly on whether it
+  // is about the reader's problem at all: a finding about a trending restaurant is
+  // not a story for someone protecting capital in a second home.
+  const audienceTerms = audienceKeywords(brand?.persona);
   // One fetch per distinct source, done together: a bundle built from twelve
   // sources should not be twelve round trips in series.
   const passages = new Map(
@@ -280,7 +316,7 @@ export async function bundle(
         // and an absent field arrives as 0 or 1 — see evidenceStrength for the
         // ranking that is actually used.
         confidence: row.confidence,
-        evidenceStrength: strength(cited, row.summary),
+        evidenceStrength: strength(cited, row.summary) + audienceMatch(row.summary + " " + row.theme, audienceTerms),
         // The first source is the one a claim defaults to; `evidence` carries all
         // of them with the text, so the planner can cite something a claim can be
         // checked against and editorial can verify it.

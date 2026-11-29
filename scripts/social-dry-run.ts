@@ -33,6 +33,13 @@ const voice = arg("voice", "default");
 // none: stop at the image. draft: upload it unpublished, the human publishes on
 // the Page. live: publish now, which is the one step that is public.
 const publishMode = arg("publish", "none");
+// still: one cover. video: the same approved artifact as a narrated animation.
+const format = arg("format", "still");
+if (!["still", "video"].includes(format)) {
+  console.error("--format must be still or video");
+  process.exit(2);
+}
+const beats = Number(arg("beats", "3"));
 if (!["none", "draft", "live", "schedule"].includes(publishMode)) {
   console.error("--publish must be none, draft, live or schedule");
   process.exit(2);
@@ -151,6 +158,52 @@ async function main() {
 
   const artifact = verification.artifact;
   const cicero = createCiceroClient({ siteId });
+
+  // The research the planner read, with the passage behind each finding. The video
+  // writer chooses its angle from this; nothing here decides it for them.
+  const research = input.research.map((finding) => ({
+    theme: finding.theme,
+    summary: finding.summary,
+    passages: (finding.evidence ?? []).map((item) => item.excerpt).filter(Boolean),
+  }));
+  const payload = {
+    id: artifact.id,
+    channel: "facebook_page" as const,
+    locale,
+    page_url: plan.pageUrl,
+    subject: plan.subject,
+    copy: {
+      kicker: artifact.social.kicker,
+      headline: artifact.social.headline,
+      subline: artifact.social.subline,
+      caption: artifact.social.caption,
+      facts: artifact.social.facts,
+    },
+    assets: [
+      asset.path
+        ? { path: asset.path, alt: asset.alt, credit: asset.credit }
+        : { url: asset.url, alt: asset.alt, credit: asset.credit },
+    ],
+    content_hash: artifact.contentHash,
+  };
+
+  if (format === "video") {
+    const reel = await cicero.reel({ artifact: payload, beats, research });
+    console.log(JSON.stringify({ stage: "video", reel }, null, 2));
+    if (reel.outcome === "rendered" && publishMode !== "none") {
+      const published = await cicero.publish({
+        renderId: reel.renderId,
+        idempotencyKey: `plan:${siteId}:${reel.renderId}`,
+        draft: publishMode === "draft",
+        caption: artifact.social.caption,
+        ...(publishMode === "schedule" ? { scheduledAt } : {}),
+      });
+      console.log(JSON.stringify({ stage: "publish", mode: publishMode, published }, null, 2));
+    }
+    await db.$disconnect();
+    return;
+  }
+
   const rendered = await cicero.render({
     artifact: {
       id: artifact.id,

@@ -72,8 +72,26 @@ export type SocialHistoryItem = {
   caption: string;
 };
 
+export type ReelOutcome =
+  | {
+      outcome: "rendered";
+      renderId: string;
+      video: string;
+      seconds: number;
+      argument: string;
+      beats: Array<{ index: number; screen: string[]; claim: string; seconds: number }>;
+      allLanded: boolean;
+    }
+  | { outcome: "refused"; code: string; detail: string; retryable: boolean };
+
 export type CiceroClient = {
   render(input: { artifact: SocialArtifactPayload }): Promise<RenderOutcome>;
+  /** A narrated video. The angle is the writer's; the research is the material. */
+  reel(input: {
+    artifact: SocialArtifactPayload;
+    beats?: number;
+    research?: Array<{ theme: string; summary: string; passages?: string[] }>;
+  }): Promise<ReelOutcome>;
   publish(input: {
     renderId: string;
     idempotencyKey: string;
@@ -102,14 +120,20 @@ export function createCiceroClient(options: {
 }): CiceroClient {
   const call = options.fetchImpl ?? fetch;
 
-  async function request(path: string, body: unknown): Promise<{ status: number; payload: any }> {
+  async function request(
+    path: string,
+    body: unknown,
+    // A still is one design call. A video is a storyboard, one design call and one
+    // narration and one judge per beat, then an encode: minutes, not seconds.
+    timeoutMs = 120_000,
+  ): Promise<{ status: number; payload: any }> {
     const config = ciceroConfig();
     if (!config) throw new Error("Cicero is not configured");
     let response: Response;
     try {
       response = await call(`${config.url}${path}`, {
         method: "POST",
-        signal: AbortSignal.timeout(120_000),
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${config.token}`,
@@ -146,6 +170,33 @@ export function createCiceroClient(options: {
           caption: String(payload.caption ?? artifact.copy.caption ?? ""),
           image: String(payload.image ?? ""),
           brandRevision: String(payload.brand_revision ?? ""),
+        };
+      }
+      const detail = payload?.detail;
+      const text = typeof detail === "string" ? detail : JSON.stringify(detail ?? `Cicero returned ${status}`);
+      return { outcome: "refused", ...refusalFor(status, text) };
+    },
+
+    async reel({ artifact, beats = 3, research = [] }) {
+      const { status, payload } = await request(
+        "/v1/social/reels",
+        { artifact, beats, research },
+        15 * 60_000,
+      );
+      if (status === 200) {
+        return {
+          outcome: "rendered",
+          renderId: String(payload.render_id ?? ""),
+          video: String(payload.video ?? ""),
+          seconds: Number(payload.seconds ?? 0),
+          argument: String(payload.argument ?? ""),
+          allLanded: Boolean(payload.all_landed),
+          beats: (Array.isArray(payload.beats) ? payload.beats : []).map((beat: any) => ({
+            index: Number(beat?.index ?? 0),
+            screen: Array.isArray(beat?.screen) ? beat.screen.map(String) : [],
+            claim: String(beat?.claim ?? ""),
+            seconds: Number(beat?.seconds ?? 0),
+          })),
         };
       }
       const detail = payload?.detail;
