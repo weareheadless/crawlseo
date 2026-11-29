@@ -113,6 +113,16 @@ need different posts, and the same posting habit will look wrong for one of them
 Decide what this business should say to the people it serves, and what would make
 them stop and read it.
 
+Choose the question before you choose the page. The thing worth posting is a
+question this audience is already asking — and the strongest evidence of that is not
+a page existing, it is an opportunity or a research finding that names it. Read the
+opportunities and the research first and pick the question there; then find the page
+that answers it, and send people to that page.
+
+A page that merely lists or catalogues — a roundup, a "14 developments", an index —
+is not a subject. It is a place to send someone. A subject is something that is true,
+that a buyer would not assume, and that changes what they would do.
+
 You have tools. Use them, in this order:
 1. find_page — search the site's own pages. Use the place name from your subject,
    then list_site_pages if the search is empty.
@@ -150,6 +160,8 @@ or
  "image_note": "why this picture, and where it came from"}
 
 Rules checked in code:
+- the subject must come with a question the post answers. If the only thing you can
+  say about the page is what is on it, choose something else or post nothing.
 - subject must be one of "represented" when that list is not empty. It may be a
   place, a service or a subject the brand covers.
 - page_url must be a page from the bundle: the post promotes a page, and the
@@ -245,7 +257,11 @@ export function parsePlan(
     // A refusal has to name something about this business. "placeholder", "none"
     // and "n/a" are the model filling a required field, not a decision, and a run
     // that silently posts nothing because of one looks identical to a quiet day.
-    if (PLACEHOLDER_REASONS.test(reason) || reason.length < 20) {
+    // A refusal has to conclude something. "Reading candidate pages before
+    // deciding" and "placeholder" are the model describing itself, not judging the
+    // material, and both leave a run looking like a quiet day.
+    const concludes = /nothing|none|no\s|not\s|never|already|repeat|thin|weak|insufficient|lack|without|empty|off-topic|too\s|can't|cannot|doesn't|isn't|wouldn't|nothing new/i;
+    if (PLACEHOLDER_REASONS.test(reason) || reason.length < 20 || !concludes.test(reason)) {
       return {
         error:
           "post: false needs a real reason — what you looked at today and why none of it " +
@@ -507,13 +523,19 @@ export async function planPost(
   const discovered = new Set<string>();
   const discoveredPages = new Set<string>();
 
+  // The tools are withdrawn before the budget runs out. Offered on every step, an
+  // editor reads until there is no step left and never answers, which is what made
+  // roughly a third of runs end with no decision at all.
+  const readRounds = Math.max(2, (options.maxSteps ?? 8) - 3);
+
   for (let step = 0; step < (options.maxSteps ?? 8); step += 1) {
+    const toolsOpen = Boolean(tools) && step < readRounds;
     const { message, error } = await complete(call, apiKey, {
       model,
       messages,
       max_tokens: 8000,
-      ...(tools ? { tools: toolDefinitions({ stock: Boolean(tools.searchPhotos) }) } : {}),
-      ...(!tools || step > 0 ? { response_format: { type: "json_object" } } : {}),
+      ...(toolsOpen ? { tools: toolDefinitions({ stock: Boolean(tools!.searchPhotos) }) } : {}),
+      ...(toolsOpen ? {} : { response_format: { type: "json_object" } }),
     });
     if (error) return { error };
 
@@ -557,8 +579,10 @@ export async function planPost(
     if (!content.trim()) {
       return { error: `the editor returned no answer (finish=${message.finish_reason ?? "?"})` };
     }
+    // Once the tools are withdrawn, embedded calls are the model stalling: the
+    // answer is due, so that text is treated as a bad answer and corrected.
     const embedded = embeddedCalls(content);
-    if (tools && embedded.length > 0) {
+    if (toolsOpen && tools && embedded.length > 0) {
       messages.push({ role: "assistant", content });
       for (const call of embedded) {
         const result = await callTool(call.name, call.args, tools);
@@ -614,23 +638,45 @@ export async function planPost(
       '"claims": [{"text": "...", "source_url": "..."}], "image_url": "https://...", "image_note": "..."}\n' +
       'or {"post": false, "reason": "one sentence"}. Include the "post" field; it is required.', 
   });
-  const forced = await complete(call, apiKey, {
-    model,
-    messages,
-    max_tokens: 4000,
-    response_format: { type: "json_object" },
-  });
-  if (forced.error) return { error: forced.error };
-  const content = String(forced.message.content ?? "").trim();
-  if (!content) return { error: "the editor kept calling tools and never answered" };
-  try {
-    return parsePlan(
-      JSON.parse(content),
-      input,
-      allowedImages(input, discovered),
-      siteUrls(input, discoveredPages),
-    );
-  } catch {
-    return { error: `the editor did not answer with a plan: ${content.slice(0, 200)}` };
+  // It is asked twice: an answer that is valid JSON but missing the decision is a
+  // formatting miss, and a decision is now worth more than another tool round.
+  let lastError = "the editor did not answer with a plan";
+  let content = "";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const forced = await complete(call, apiKey, {
+      model,
+      messages,
+      max_tokens: 4000,
+      temperature: 0.2,
+      response_format: { type: "json_object" },
+    });
+    if (forced.error) return { error: forced.error };
+    content = String(forced.message.content ?? "").trim();
+    if (!content) {
+      lastError = "the editor kept calling tools and never answered";
+      continue;
+    }
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      lastError = `that was not JSON: ${content.slice(0, 160)}`;
+    }
+    if (parsed !== null) {
+      const checked = parsePlan(
+        parsed,
+        input,
+        allowedImages(input, discovered),
+        siteUrls(input, discoveredPages),
+      );
+      if (!("error" in checked)) return checked;
+      lastError = checked.error;
+    }
+    messages.push({ role: "assistant", content });
+    messages.push({
+      role: "user",
+      content: `Rejected: ${lastError}. Answer again with the JSON object, and include "post": true or false.`,
+    });
   }
+  return { error: `${lastError} (last answer: ${content.slice(0, 120)})` };
 }

@@ -39,7 +39,7 @@ if (!["still", "video"].includes(format)) {
   console.error("--format must be still or video");
   process.exit(2);
 }
-const beats = Number(arg("beats", "3"));
+const beats = Number(arg("beats", "5"));
 if (!["none", "draft", "live", "schedule"].includes(publishMode)) {
   console.error("--publish must be none, draft, live or schedule");
   process.exit(2);
@@ -87,7 +87,7 @@ async function main() {
   };
   const planned = await planPost(input, {
     tools,
-    maxSteps: 10,
+    maxSteps: 8,
   });
   if ("error" in planned) {
     console.log(JSON.stringify({ stage: "plan", error: planned.error }, null, 2));
