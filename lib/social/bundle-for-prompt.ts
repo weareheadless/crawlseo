@@ -36,6 +36,113 @@ function photosCatalog(dir: string): Array<{ file: string; description: string }
     .map((entry) => ({ file: entry.file, description: entry.description }));
 }
 
+/**
+ * The passage that makes a source quotable, fetched when the stored one is thin.
+ *
+ * Most sources arrive as a news-RSS summary — a headline and a sentence, median
+ * 107 characters — which is not something a claim can be checked against. The
+ * article itself is a normal fetch away. This is not research: it reads the page
+ * the research already found, and it is skipped for the links that do not resolve
+ * to an article (Google News redirects answer 400 to a plain client).
+ */
+/**
+ * The paragraph on a page that reads like prose, not a menu.
+ *
+ * Splitting on block tags and keeping the longest sentence-bearing block beats a
+ * character offset: a fixed slice of a real-estate page is whatever navigation
+ * the designer put near the top.
+ */
+export function bestPassage(html: string, fallback = ""): string {
+  const cleaned = html
+    .replace(/<(script|style|nav|footer|header|form|select)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<\/(p|div|section|article|li|h[1-6]|blockquote)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/[ \t]+/g, " ");
+
+  const blocks = cleaned
+    .split("\n")
+    .map((block) => block.trim().replace(/\s+/g, " "))
+    .filter((block) => block.length >= 120 && /[.!?]/.test(block));
+
+  // Words, not characters: a nav bar is long and has almost no spaces.
+  const score = (block: string) => {
+    const sentences = (block.match(/[.!?](\s|$)/g) ?? []).length;
+    const words = block.split(" ").length;
+    return sentences * 40 + Math.min(words, 160);
+  };
+  const best = blocks.sort((a, b) => score(b) - score(a))[0] ?? "";
+  return best.length > fallback.length ? best.slice(0, 1_200) : fallback;
+}
+
+async function passageFor(source: {
+  url: string;
+  excerpt: string | null;
+}): Promise<string> {
+  const stored = (source.excerpt ?? "").trim();
+  if (stored.length >= 400) return stored.slice(0, 1_200);
+  if (!/^https?:\/\//.test(source.url)) return stored;
+  try {
+    const response = await fetch(source.url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(8_000),
+      headers: { "user-agent": "Mozilla/5.0 (compatible; Cicero/1.0)", accept: "text/html" },
+    });
+    if (!response.ok) return stored;
+    const html = (await response.text()).slice(0, 400_000);
+    return bestPassage(html, stored);
+  } catch {
+    return stored;
+  }
+}
+
+/** Providers ordered by how much a passage from them is worth as evidence. */
+const PROVIDER_RANK: Array<[RegExp, number]> = [
+  [/^dataforseo_labs$/, 3],
+  [/^dataforseo_serp$/, 2],
+  [/google_news_rss/, 1],
+  [/reddit/, 0],
+];
+
+function providerWeight(url: string): number {
+  if (url.includes("news.google.com")) return 1;
+  if (url.includes("reddit.com")) return 0;
+  return 2;
+}
+
+/**
+ * How much a finding is worth to a planner that has to cite the promoted page.
+ *
+ * The synthesizer's own confidence is not used: it is absent on most findings and
+ * arrives as 0 or 1, which looks like a judgement and is not one. This counts
+ * what is checkable instead — whether the exercise has real prose to quote, how
+ * many independent sources wrote it, whether any passage carries a figure, and
+ * whether the source is a publication rather than a forum.
+ */
+function strength(
+  sources: Array<{ url: string; excerpt: string | null }>,
+  summary: string,
+): number {
+  let score = 0;
+  const usable = sources.filter((source) => (source.excerpt ?? "").trim().length >= 120);
+  if (usable.length > 0) score += 2;
+  if (usable.length > 1) score += 1;
+  if (usable.length > 2) score += 1;
+  const withFigures = usable.filter((source) => /\d/.test(source.excerpt ?? ""));
+  if (withFigures.length > 0) score += 2;
+  const best = usable.reduce((top, source) => Math.max(top, providerWeight(source.url)), 0);
+  score += best;
+  if (/\d/.test(summary)) score += 1;
+  return score;
+}
+
+/** Best evidence first: the planner reads the top of the list most carefully. */
+function rankFindings<T extends { evidenceStrength: number }>(findings: T[]): T[] {
+  return [...findings].sort((a, b) => b.evidenceStrength - a.evidenceStrength);
+}
+
 export async function bundle(
   db: Db,
   siteId: string,
@@ -101,6 +208,13 @@ export async function bundle(
     select: { id: true, url: true, title: true, excerpt: true },
   });
   const byId = new Map(sources.map((source) => [source.id, source]));
+  // One fetch per distinct source, done together: a bundle built from twelve
+  // sources should not be twelve round trips in series.
+  const passages = new Map(
+    await Promise.all(
+      sources.map(async (source) => [source.id, await passageFor(source)] as const),
+    ),
+  );
 
   const posts = await db.socialPost.findMany({
     where: { projectId: site.projectId },
@@ -151,7 +265,7 @@ export async function bundle(
       score: row.scoreValue,
     })),
     crawl,
-    research: findings.map((row) => {
+    research: rankFindings(findings.map((row) => {
       const ids = Array.isArray(row.evidenceSourceIds) ? row.evidenceSourceIds.map(String) : [];
       const cited = ids.map((id) => byId.get(id)).filter(Boolean) as Array<{
         id: string;
@@ -162,7 +276,11 @@ export async function bundle(
       return {
         theme: row.theme,
         summary: row.summary,
+        // What the synthesizer reported, kept for reference. It is often absent,
+        // and an absent field arrives as 0 or 1 — see evidenceStrength for the
+        // ranking that is actually used.
         confidence: row.confidence,
+        evidenceStrength: strength(cited, row.summary),
         // The first source is the one a claim defaults to; `evidence` carries all
         // of them with the text, so the planner can cite something a claim can be
         // checked against and editorial can verify it.
@@ -170,10 +288,10 @@ export async function bundle(
         evidence: cited.map((source) => ({
           url: source.url,
           title: source.title ?? "",
-          excerpt: (source.excerpt ?? "").slice(0, 600),
+          excerpt: (passages.get(source.id) ?? source.excerpt ?? "").slice(0, 900),
         })),
       };
-    }),
+    })),
     photos: photosCatalog(photoDir),
     locales: ["en", "es"],
     today: new Date().toISOString().slice(0, 10),
