@@ -74,6 +74,9 @@ export type SocialCopyInput = {
   recentCaptions?: string[];
   /** The surface the caption's shape is held to. */
   channel?: "facebook_page" | "instagram";
+  /** What the research turned up, with a passage per finding. The angle is chosen
+   *  from this as much as from the page. */
+  research?: Array<{ theme: string; summary: string; passages?: string[] }>;
 };
 
 export type SocialCopy = {
@@ -109,6 +112,7 @@ export async function writeSocialCopy(input: SocialCopyInput): Promise<SocialCop
       evidence: input.evidence ?? [],
       page: input.page ?? {},
       recent_captions: input.recentCaptions ?? [],
+      research: input.research ?? [],
       channel: input.channel ?? "facebook_page",
     }),
   });
@@ -183,7 +187,7 @@ async function request(path: string, init: RequestInit): Promise<{ status: numbe
   if (!config) throw new Error("The editorial service is not configured");
   const response = await fetch(`${config.url}${path}`, {
     ...init,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(180_000),
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${config.token}`,

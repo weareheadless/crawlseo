@@ -113,6 +113,11 @@ async function main() {
     voice: { tone: brand?.voice.tone, sample: brand?.voice.sample },
     brand: { name: brand?.name, persona: brand?.persona },
     evidence: plan.claims,
+    research: input.research.map((finding) => ({
+      theme: finding.theme,
+      summary: finding.summary,
+      passages: (finding.evidence ?? []).map((item) => item.excerpt).filter(Boolean),
+    })),
     page: {
       url: plan.pageUrl,
       title: promoted?.title ?? "",

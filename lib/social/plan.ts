@@ -24,6 +24,8 @@ export type PlannerBrand = {
   tone: string[];
   services: string[];
   topics: string[];
+  /** What the business sells, when it has no persona of its own. */
+  audience?: string;
   /** What the brand is for, who it serves, what it must not become. */
   persona?: {
     positioning: string;
@@ -99,11 +101,17 @@ export type PlanResult = {
   droppedClaims: string[];
 };
 
-const SYSTEM = `You are the social editor for a real-estate brand. You decide what, if
-anything, the brand posts today, and you choose the photograph. The copy is written
-by the desk that owns the brand's voice, from your decision and its evidence, so
-your job is to make the decision stand up: a subject the brand may promote, one
-angle, and the sources that support it.
+const SYSTEM = `You are the social editor for one business. You decide what, if anything,
+it posts today, and you choose the photograph. The copy is written by the desk that
+owns the brand's voice, from your decision and its evidence, so your job is to make
+the decision stand up: a subject the business may speak about, one angle, and the
+sources that support it.
+
+The business is not necessarily real estate. Read what it is from its profile, its
+services, its topics, its pages and its search data — a dive school and a brokerage
+need different posts, and the same posting habit will look wrong for one of them.
+Decide what this business should say to the people it serves, and what would make
+them stop and read it.
 
 You have tools. Use them, in this order:
 1. find_page — search the site's own pages. Use the place name from your subject,
@@ -142,7 +150,8 @@ or
  "image_note": "why this picture, and where it came from"}
 
 Rules checked in code:
-- subject must be one of "represented".
+- subject must be one of "represented" when that list is not empty. It may be a
+  place, a service or a subject the brand covers.
 - page_url must be a page from the bundle: the post promotes a page, and the
   facts a cover may state have to come from that page.
 - the cover's design is not yours: you choose what to post and which photograph,
@@ -242,8 +251,10 @@ export function parsePlan(
   }
 
   const subject = typeof value.subject === "string" ? value.subject.trim() : "";
+  // A brand that has a representation list may only speak about what is on it. A
+  // brand with no list — a service business, a school — is not fenced by one.
   const represented = input.represented.map(normaliseName);
-  if (subject && !represented.some((name) => name === normaliseName(subject))) {
+  if (subject && represented.length > 0 && !represented.some((name) => name === normaliseName(subject))) {
     return { error: `the brand does not represent ${subject}` };
   }
 

@@ -17,6 +17,23 @@ type Db = typeof defaultDb;
 
 export type PlannerBundle = PlannerInput & { recentCaptions: string[] };
 
+function describeAudience(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (Array.isArray(value)) return value.map((item) => String(item).trim()).filter(Boolean).join(", ");
+  if (value && typeof value === "object") {
+    return Object.values(value as Record<string, unknown>)
+      .map((item) => String(item).trim())
+      .filter(Boolean)
+      .join(", ");
+  }
+  return "";
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => String(item).trim()).filter(Boolean);
+}
+
 function names(representation: ReturnType<typeof parseSiteRepresentation>): string[] {
   const places = representation.serviceArea.places;
   const entries = representation.entries.flatMap((entry) => [entry.name, ...entry.aliases]);
@@ -181,6 +198,12 @@ export async function bundle(
   photoDir: string,
 ): Promise<PlannerBundle> {
   const profile = await readSiteBrand(db, siteId);
+  // The raw profile row: for a business with no brand record this is the only
+  // description of what it sells.
+  const profileRecord = (await db.siteProfile.findUnique({
+    where: { siteId },
+    select: { brandVoice: true, services: true, topics: true, audience: true },
+  })) as Record<string, unknown> | null;
   const brand = parseSiteBrand((await db.siteProfile.findUnique({ where: { siteId }, select: { brand: true } }))?.brand);
   const representation = profile?.representation ?? parseSiteRepresentation({ entries: [], serviceArea: {} });
   const site = await db.site.findUnique({ where: { id: siteId }, select: { projectId: true, domain: true } });
@@ -270,13 +293,19 @@ export async function bundle(
     recentCaptions: history.items.map((item) => item.caption).filter(Boolean),
     brand: {
       name: brand?.name ?? tenant,
-      voiceSample: brand?.voice?.sample ?? "",
+      voiceSample: brand?.voice?.sample ?? (profileRecord?.brandVoice as string | undefined) ?? "",
       tone: brand?.voice?.tone ?? [],
-      services: [],
-      topics: [],
+      // A service business often has no brand record but does have services and
+      // topics on its profile. Those are the subject matter.
+      services: stringList(profileRecord?.services),
+      topics: stringList(profileRecord?.topics),
+      // Who the business says it serves, when it has no brand persona.
+      audience: brand?.persona?.audience ?? describeAudience(profileRecord?.audience),
       persona: brand?.persona,
     },
-    represented: names(representation),
+    represented: names(representation).length
+      ? names(representation)
+      : stringList(profileRecord?.topics),
     posts: [
       ...history.items.map((item) => ({
         subject: item.subject,
