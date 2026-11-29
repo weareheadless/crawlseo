@@ -114,6 +114,25 @@ function refusalFor(status: number, detail: string): { code: string; detail: str
   return { code: "CICERO_UNAVAILABLE", detail, retryable: status >= 500 };
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function toReel(payload: any): ReelOutcome {
+  return {
+    outcome: "rendered",
+    renderId: String(payload?.render_id ?? ""),
+    video: String(payload?.video ?? ""),
+    seconds: Number(payload?.seconds ?? 0),
+    argument: String(payload?.argument ?? ""),
+    allLanded: Boolean(payload?.all_landed),
+    beats: (Array.isArray(payload?.beats) ? payload.beats : []).map((beat: any) => ({
+      index: Number(beat?.index ?? 0),
+      screen: Array.isArray(beat?.screen) ? beat.screen.map(String) : [],
+      claim: String(beat?.claim ?? ""),
+      seconds: Number(beat?.seconds ?? 0),
+    })),
+  };
+}
+
 export function createCiceroClient(options: {
   siteId: string;
   fetchImpl?: typeof fetch;
@@ -123,23 +142,23 @@ export function createCiceroClient(options: {
   async function request(
     path: string,
     body: unknown,
-    // A still is one design call. A video is a storyboard, one design call and one
-    // narration and one judge per beat, then an encode: minutes, not seconds.
+    // A still is one design call; everything here is measured in seconds.
     timeoutMs = 120_000,
+    method: "GET" | "POST" = "POST",
   ): Promise<{ status: number; payload: any }> {
     const config = ciceroConfig();
     if (!config) throw new Error("Cicero is not configured");
     let response: Response;
     try {
       response = await call(`${config.url}${path}`, {
-        method: "POST",
+        method,
         signal: AbortSignal.timeout(timeoutMs),
         headers: {
           "content-type": "application/json",
           authorization: `Bearer ${config.token}`,
           "x-crawlseo-site-id": options.siteId,
         },
-        body: JSON.stringify(body),
+        ...(method === "GET" ? {} : { body: JSON.stringify(body) }),
       });
     } catch (error) {
       // A transport failure on a POST may have reached Cicero; the publication
@@ -178,30 +197,46 @@ export function createCiceroClient(options: {
     },
 
     async reel({ artifact, beats = 3, research = [] }) {
-      const { status, payload } = await request(
-        "/v1/social/reels",
-        { artifact, beats, research },
-        15 * 60_000,
-      );
-      if (status === 200) {
-        return {
-          outcome: "rendered",
-          renderId: String(payload.render_id ?? ""),
-          video: String(payload.video ?? ""),
-          seconds: Number(payload.seconds ?? 0),
-          argument: String(payload.argument ?? ""),
-          allLanded: Boolean(payload.all_landed),
-          beats: (Array.isArray(payload.beats) ? payload.beats : []).map((beat: any) => ({
-            index: Number(beat?.index ?? 0),
-            screen: Array.isArray(beat?.screen) ? beat.screen.map(String) : [],
-            claim: String(beat?.claim ?? ""),
-            seconds: Number(beat?.seconds ?? 0),
-          })),
-        };
+      // The video is a job: a request that waited for it would be cut at five
+      // minutes by the client, so it is started and then polled.
+      const started = await request("/v1/social/reels", { artifact, beats, research }, 60_000);
+      if (started.status === 200) {
+        return toReel(started.payload);
       }
-      const detail = payload?.detail;
-      const text = typeof detail === "string" ? detail : JSON.stringify(detail ?? `Cicero returned ${status}`);
-      return { outcome: "refused", ...refusalFor(status, text) };
+      if (started.status !== 202) {
+        const detail = started.payload?.detail;
+        const text =
+          typeof detail === "string"
+            ? detail
+            : JSON.stringify(detail ?? `Cicero returned ${started.status}`);
+        return { outcome: "refused", ...refusalFor(started.status, text) };
+      }
+      const renderId = String(started.payload?.render_id ?? "");
+      if (!renderId) {
+        return { outcome: "refused", code: "CICERO_REFUSED", detail: "no render id", retryable: true };
+      }
+      const deadline = Date.now() + 25 * 60_000;
+      while (Date.now() < deadline) {
+        await sleep(5_000);
+        const polled = await request(`/v1/social/reels/${renderId}`, undefined, 60_000, "GET");
+        const state = String(polled.payload?.status ?? "");
+        if (state === "working") continue;
+        if (state === "failed") {
+          return {
+            outcome: "refused",
+            code: "CICERO_REFUSED",
+            detail: String(polled.payload?.detail ?? "the video could not be made"),
+            retryable: true,
+          };
+        }
+        return toReel(polled.payload);
+      }
+      return {
+        outcome: "refused",
+        code: "CICERO_UNAVAILABLE",
+        detail: "the video was still being made after 25 minutes",
+        retryable: true,
+      };
     },
 
     async publish({ renderId, idempotencyKey, draft, caption, scheduledAt }) {
