@@ -33,10 +33,12 @@ const voice = arg("voice", "default");
 // none: stop at the image. draft: upload it unpublished, the human publishes on
 // the Page. live: publish now, which is the one step that is public.
 const publishMode = arg("publish", "none");
-// still: one cover. video: the same approved artifact as a narrated animation.
-const format = arg("format", "still");
-if (!["still", "video"].includes(format)) {
-  console.error("--format must be still or video");
+// auto: Cicero picks the shape from the material and this account's recent feed.
+// still, video and carousel force one lane, which is for testing a lane, not for
+// running the account.
+const format = arg("format", "auto");
+if (!["auto", "still", "video", "carousel"].includes(format)) {
+  console.error("--format must be auto, still, video or carousel");
   process.exit(2);
 }
 const beats = Number(arg("beats", "5"));
@@ -191,6 +193,42 @@ async function main() {
     ],
     content_hash: artifact.contentHash,
   };
+
+  if (format === "auto") {
+    // The lane names the material and Cicero decides what to make of it. No shape
+    // is chosen here, or a tenant's feed would be shaped by this script.
+    const post = await cicero.post({ artifact: payload, beats, research });
+    console.log(JSON.stringify({ stage: "post", post }, null, 2));
+    if (post.outcome === "rendered" && publishMode !== "none") {
+      const published = await cicero.publish({
+        renderId: post.renderId,
+        idempotencyKey: `plan:${siteId}:${post.renderId}`,
+        draft: publishMode === "draft",
+        // No caption: every shape's receipt carries its own text, with the page
+        // at the foot, and publishing must not overwrite it.
+        ...(publishMode === "schedule" ? { scheduledAt } : {}),
+      });
+      console.log(JSON.stringify({ stage: "publish", mode: publishMode, published }, null, 2));
+    }
+    await db.$disconnect();
+    return;
+  }
+
+  if (format === "carousel") {
+    const carousel = await cicero.carousel({ artifact: payload, frames: beats, research });
+    console.log(JSON.stringify({ stage: "carousel", carousel }, null, 2));
+    if (carousel.outcome === "rendered" && publishMode !== "none") {
+      const published = await cicero.publish({
+        renderId: carousel.renderId,
+        idempotencyKey: `plan:${siteId}:${carousel.renderId}`,
+        draft: publishMode === "draft",
+        ...(publishMode === "schedule" ? { scheduledAt } : {}),
+      });
+      console.log(JSON.stringify({ stage: "publish", mode: publishMode, published }, null, 2));
+    }
+    await db.$disconnect();
+    return;
+  }
 
   if (format === "video") {
     const reel = await cicero.reel({ artifact: payload, beats, research });

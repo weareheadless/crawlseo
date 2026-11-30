@@ -52,6 +52,26 @@ function fakeCicero(overrides: Partial<CiceroClient> = {}) {
     async history() {
       return { items: [], thisWeek: 0 };
     },
+    async post() {
+      return {
+        outcome: "rendered" as const,
+        renderId: "render_1",
+        kind: "still" as const,
+        shape: "photo_led",
+        shapeWhy: "the page carries a photograph of the building",
+        caption: COPY.caption ?? "",
+        image: "social/renders/render_1/post.png",
+        video: "",
+        seconds: 0,
+        angle: "an angle",
+        argument: "",
+        beats: [],
+        allLanded: true,
+      };
+    },
+    async carousel() {
+      return this.post({} as never);
+    },
     async reel() {
       return {
         outcome: "rendered" as const,
