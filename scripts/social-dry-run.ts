@@ -136,10 +136,17 @@ async function main() {
     caption: `${written.copy.caption.trim()}\n\n${plan.pageUrl}`,
   };
 
-  const asset = plan.imageUrl
-    ? { url: plan.imageUrl, alt: copy.headline, credit: "" }
-    : { path: `content/${plan.image}`, alt: copy.headline, credit: "" };
-  console.log(JSON.stringify({ stage: "image", chosen: plan.imageUrl || plan.image, note: plan.imageNote }, null, 2));
+  // Every candidate the editor found, not one guess: Cicero looks at them and
+  // keeps the one that actually shows the subject.
+  const candidates = plan.imageUrls?.length
+    ? plan.imageUrls
+    : plan.imageUrl
+      ? [plan.imageUrl]
+      : [];
+  const assets = candidates.length
+    ? candidates.map((url) => ({ url, alt: "", credit: "" }))
+    : [{ path: `content/${plan.image}`, alt: copy.headline, credit: "" }];
+  console.log(JSON.stringify({ stage: "image", chosen: candidates.length ? candidates : plan.image, note: plan.imageNote }, null, 2));
 
   const verification = await verifySocialPost({
     tenant,
@@ -149,13 +156,13 @@ async function main() {
     page_url: plan.pageUrl,
     angle: plan.angle,
     copy,
-    images: [
-      {
-        name: plan.imageUrl || plan.image,
-        alt: asset.alt,
-        provenance: "own_photo",
-      },
-    ],
+    images: (candidates.length ? candidates : [plan.image]).map((name) => ({
+      name,
+      alt: "",
+      // A page's own picture and a stock picture are both ours to use here, but
+      // they are not the same claim: provenance says where it came from.
+      provenance: "own_photo" as const,
+    })),
     representation: "represented",
     claims: plan.claims,
     idempotencyKey: `plan:${siteId}:${input.today}:${plan.imageUrl || plan.image}:${copy.headline.slice(0, 40)}`,
@@ -186,11 +193,7 @@ async function main() {
       caption: artifact.social.caption,
       facts: artifact.social.facts,
     },
-    assets: [
-      asset.path
-        ? { path: asset.path, alt: asset.alt, credit: asset.credit }
-        : { url: asset.url, alt: asset.alt, credit: asset.credit },
-    ],
+    assets,
     content_hash: artifact.contentHash,
   };
 
@@ -249,28 +252,7 @@ async function main() {
     return;
   }
 
-  const rendered = await cicero.render({
-    artifact: {
-      id: artifact.id,
-      channel: "facebook_page",
-      locale,
-      page_url: plan.pageUrl,
-      subject: plan.subject,
-      copy: {
-        kicker: artifact.social.kicker,
-        headline: artifact.social.headline,
-        subline: artifact.social.subline,
-        caption: artifact.social.caption,
-        facts: artifact.social.facts,
-      },
-      assets: [
-        asset.path
-          ? { path: asset.path, alt: asset.alt, credit: asset.credit }
-          : { url: asset.url, alt: asset.alt, credit: asset.credit },
-      ],
-      content_hash: artifact.contentHash,
-    },
-  });
+  const rendered = await cicero.render({ artifact: payload });
   console.log(JSON.stringify({ stage: "render", rendered }, null, 2));
 
   if (publishMode !== "none" && rendered.outcome === "rendered") {

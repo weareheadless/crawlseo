@@ -87,8 +87,9 @@ export type PlannedPost = {
   /** A hint at most: editorial writes the copy the post carries. */
   copy?: { kicker: string; headline: string; subline: string; caption: string };
   claims: Array<{ text: string; source_url: string }>;
-  /** A URL the tools returned, or a catalogue file name. */
+  /** URLs the tools returned, best first, or a catalogue file name. */
   imageUrl: string;
+  imageUrls: string[];
   image: string;
   imageNote: string;
 };
@@ -140,6 +141,11 @@ from stock, "image_note" must say why that picture is still of this subject and
 where it came from — if you cannot say it, choose something else. Do not skip
 read_page because a catalogue is quicker.
 
+Alt text is a claim, not a fact: a page can label a picture of a shopping parade
+"street-level Playa del Carmen". So give two or three candidate photographs when
+the page shows several, best first. Someone looks at them and keeps the one that
+actually shows the subject; alt text alone cannot settle it.
+
 The brand's mark always sits on the cover. Art direction is about the photograph
 and the words; it does not need to place the logo and must not forbid it.
 
@@ -155,7 +161,7 @@ or
  "page_url": "the page this post promotes, from the bundle",
  "angle": "the one idea the post carries",
  "claims": [{"text": "something the promoted page itself states", "source_url": "the page_url"}],
- "image_url": "https://... the photograph you chose, from read_page or search_photos",
+ "image_urls": ["two or three URLs from read_page or search_photos that could show the subject, best first"],
  "image": "or a file name from list_brand_photos, if that is the better picture",
  "image_note": "why this picture, and where it came from"}
 
@@ -172,7 +178,7 @@ Rules checked in code:
 - every claim must come from page_url. The desk holds a cover line whose source is
   any other page, so a claim from a page you are not promoting is wasted: pick a
   page that states your angle, or pick an angle the page states.
-- image_url must be a URL a tool returned; image must be a catalogue file. One of them is required.
+- image_urls must be URLs a tool returned; image must be a catalogue file. At least one of them is required.
 - claims must cite a URL from the bundle or a page you read.
 - The subject is not just "what is new": it is what matters to the reader in
   "brand.persona". A story that a cautious buyer protecting capital would ignore is
@@ -288,12 +294,24 @@ export function parsePlan(
     return { error: `the brand does not represent ${subject}` };
   }
 
-  const imageUrl = typeof value.image_url === "string" ? value.image_url.trim() : "";
+  // Candidates, not a single guess: alt text on a page often describes the layout
+  // rather than what the camera saw, so the picture is chosen by looking at it.
+  // This only checks that every candidate is a picture a tool actually returned.
+  const rawUrls = Array.isArray(value.image_urls)
+    ? value.image_urls
+    : typeof value.image_url === "string"
+      ? [value.image_url]
+      : [];
+  const imageUrls = rawUrls
+    .map((url) => (typeof url === "string" ? url.trim() : ""))
+    .filter((url) => url.length > 0)
+    .slice(0, 3);
   const image = typeof value.image === "string" ? value.image.trim() : "";
-  if (imageUrl && !allowed.urls.has(imageUrl)) {
-    return { error: `the editor chose an image no tool returned: ${imageUrl}` };
+  const returned = imageUrls.find((url) => !allowed.urls.has(url));
+  if (returned) {
+    return { error: `the editor chose an image no tool returned: ${returned}` };
   }
-  if (!imageUrl && !allowed.files.has(image)) {
+  if (imageUrls.length === 0 && !allowed.files.has(image)) {
     return { error: `the editor chose a photo the brand does not have: ${image || "(none)"}` };
   }
 
@@ -307,15 +325,16 @@ export function parsePlan(
       error: `that page promoted one of the last covers: choose a different page, or say post: false`,
     };
   }
-  const chosenImage = imageUrl || image;
   const lastImages = new Set(
     input.posts.map((post) => post.image?.trim()).filter((name): name is string => Boolean(name)),
   );
-  if (lastImages.has(chosenImage)) {
+  const freshUrls = imageUrls.filter((url) => !lastImages.has(url));
+  if (imageUrls.length > 0 && freshUrls.length === 0) {
     return {
-      error: `that photograph appeared on one of the last covers: choose a different picture`,
+      error: `those photographs appeared on one of the last covers: choose different pictures`,
     };
   }
+  const imageUrl = freshUrls[0] ?? "";
 
   const sources = pages;
   const droppedClaims: string[] = [];
@@ -354,6 +373,7 @@ export function parsePlan(
         : {}),
       claims,
       imageUrl,
+      imageUrls: freshUrls,
       image,
       imageNote: typeof value.image_note === "string" ? value.image_note.trim() : "",
     },
