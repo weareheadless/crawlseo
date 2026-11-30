@@ -9,7 +9,7 @@
 import { db } from "@/lib/db";
 import { bundle } from "@/lib/social/bundle-for-prompt";
 import { managerBrief, parseDecision, type ManagerInput } from "@/lib/social/manager";
-import { extractFacts } from "@/lib/social/facts";
+import { extractFacts, extractProcedure } from "@/lib/social/facts";
 import { ciceroConfig } from "@/lib/social/cicero";
 import { plannerConfig } from "@/lib/social/plan";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -55,9 +55,11 @@ async function main() {
 
   // The crawler's own text, not a fresh fetch: it is what was crawled, scored and
   // stored, and it is the same bundle a production run gets.
-  const facts = input.crawl.flatMap((page: any) =>
-    extractFacts([page.title, page.description, page.text].filter(Boolean).join(". "), page.url),
-  );
+  const facts = input.crawl.flatMap((page: any) => {
+    const text = [page.title, page.description, page.text].filter(Boolean).join(". ");
+    // Numbers, and the steps and rules a service business writes in prose instead.
+    return [...extractFacts(text, page.url), ...extractProcedure(text, page.url)];
+  });
   // The crawler's own pictures, described by their alt text.
   const photographs: Array<{ url: string; shows: string; pageUrl: string }> = input.crawl.flatMap(
     (page: any) => (page.images ?? []).map((image: any) => ({ url: image.url, shows: image.alt, pageUrl: page.url })),

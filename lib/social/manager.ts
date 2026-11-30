@@ -163,7 +163,13 @@ export function managerBrief(input: ManagerInput): string {
   const facts = byPage.size
     ? [...byPage.entries()]
         .slice(0, 12)
-        .map(([url, list]) => `- ${url}\n` + list.map((f) => `   · ${f.text}${f.asOf ? ` (${f.asOf.slice(0, 4)})` : ""}`).join("\n"))
+        .map(
+          ([url, list]) =>
+            `- ${url}\n` +
+            list
+              .map((f) => `   · ${f.kind === "measure" ? "" : `[${f.kind}] `}${f.text}${f.asOf ? ` (${f.asOf.slice(0, 4)})` : ""}`)
+              .join("\n"),
+        )
         .join("\n")
     : "- none found";
 
@@ -196,7 +202,9 @@ export function managerBrief(input: ManagerInput): string {
     `Propose ${input.slots ?? 3} posts — a week of them, and reach for this mix of shapes
 where the material allows: ${(input.targets ?? ["reel", "carousel", "photo_led"]).join(", ")}. Each shape must be one the
 material can carry: a figure needs a dated number, a carousel three distinct points,
-a reel two facts that move, a photo_led a picture of the subject. If a good post needs
+a reel two facts that move or a sequence of steps and rules, a photo_led a picture of
+the subject. A technique, a process or a set of rules is a video: it is the only
+motion many businesses have, and it is not a lesser post. If a good post needs
 material that does not exist yet, say so in "needs" rather than inventing it. Link
 only to a page listed above, or to a source a finding cites. Hold only if the feed
 needs silence.`,
