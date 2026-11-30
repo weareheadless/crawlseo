@@ -10,6 +10,7 @@ const input: ManagerInput = {
     audience: "Buyers",
     findings: [{ theme: "Prices", summary: "Down 48%", confidence: 0.8 }],
     pages: [{ url: "https://x.com/a", title: "A" }],
+    facts: [],
   },
 };
 
@@ -42,6 +43,18 @@ describe("the feed's decision", () => {
     expect(dropped).toHaveLength(2);
     expect(dropped[0]).toContain("no such page");
     expect(dropped[1]).toContain("no link and no reason");
+  });
+
+  it("downgrades a shape the material cannot carry, and says why", () => {
+    const { result, dropped } = parseDecision(
+      { hold: false, decisions: [
+        { subject: "Zones", reason: "six markets", shape: "figure", link: "page", page_url: "https://x.com/a", when: "2026-12-04", from: "A" },
+      ] },
+      input,
+    );
+    if (result.hold) throw new Error("unreachable");
+    expect(result.decisions[0].shape).toBe("let_the_maker_decide");
+    expect(dropped[0]).toContain("needs at least one number");
   });
 
   it("accepts a hold, because a thin week is a decision", () => {

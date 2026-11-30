@@ -38,6 +38,8 @@ export type ManagerMaterial = {
 };
 
 export type ManagerInput = {
+  /** Numbers the material can actually state, from crawled pages. */
+  facts?: import("./facts").Fact[];
   feed: FeedPost[];
   queued: QueuedPost[];
   material: ManagerMaterial;
@@ -105,6 +107,8 @@ Return one JSON object and nothing else:
     "from": "the finding or page this comes from, copied exactly"}]}
 
 or {"hold": true, "reason": "one sentence, and what would change it"}.`;
+
+import { canCarry } from "./facts";
 
 const SHAPES = new Set(["reel", "carousel", "photo_led", "figure", "let_the_maker_decide"]);
 const LINKS = new Set(["page", "source", "none"]);
@@ -196,10 +200,21 @@ export function parseDecision(
       dropped.push(`${subject}: no time or order`);
       continue;
     }
+    // A shape is a promise the material has to keep. When it cannot, the post is
+    // not dropped — the maker decides what can be made — but the manager is told
+    // why, because "figure" chosen over prose is exactly the mistake this prevents.
+    let chosenShape = shape as Decision["shape"];
+    if (chosenShape !== "let_the_maker_decide") {
+      const verdict = canCarry(chosenShape, input.facts ?? []);
+      if (!verdict.ok) {
+        dropped.push(`${subject}: ${verdict.reason}`);
+        chosenShape = "let_the_maker_decide";
+      }
+    }
     decisions.push({
       subject,
       reason: String(row.reason ?? "").trim(),
-      shape: shape as Decision["shape"],
+      shape: chosenShape,
       link: link as Decision["link"],
       pageUrl: link === "page" ? pageUrl : "",
       noLinkReason,
