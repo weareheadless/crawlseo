@@ -64,7 +64,7 @@ export type Decision = {
 };
 
 export type ManagerResult =
-  | { hold: false; decisions: Decision[] }
+  | { hold: false; decisions: Decision[]; needs: string[] }
   | { hold: true; reason: string };
 
 export const SYSTEM = `You run the social account for one business. You are given what it
@@ -159,6 +159,7 @@ export function parseDecision(
   input: ManagerInput,
 ): { result: ManagerResult; dropped: string[] } {
   const dropped: string[] = [];
+  const needs: string[] = [];
   const body = (value ?? {}) as Record<string, unknown>;
   if (body.hold === true) {
     return { result: { hold: true, reason: String(body.reason ?? "").trim() }, dropped };
@@ -215,6 +216,10 @@ export function parseDecision(
       if (fallback) {
         dropped.push(`${subject}: ${chosenShape} not buildable (${verdict.reason}); using ${fallback}`);
         chosenShape = fallback;
+      } else {
+        // Nothing can carry it yet. The post is not dropped: it is the brief for
+        // what has to exist before this week can be posted.
+        needs.push(`${subject}: ${verdict.reason}`);
       }
     }
     decisions.push({
@@ -229,8 +234,11 @@ export function parseDecision(
     });
     if (decisions.length >= (input.slots ?? 3)) break;
   }
+  if (decisions.length < (input.slots ?? 3) && needs.length === 0) {
+    dropped.push(`only ${decisions.length} of ${input.slots ?? 3} posts could be planned`);
+  }
   if (decisions.length === 0) {
     throw new Error("the manager proposed no usable post and did not hold");
   }
-  return { result: { hold: false, decisions }, dropped };
+  return { result: { hold: false, decisions, needs }, dropped };
 }
