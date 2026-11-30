@@ -14,6 +14,8 @@
 export type FeedPost = {
   subject: string;
   shape: string;
+  /** The idea it carried, so a town with five posts is not five identical lines. */
+  angle?: string;
   pageUrl: string;
   publishedAt: string | null;
 };
@@ -51,6 +53,10 @@ export type Decision = {
   shape: "reel" | "carousel" | "photo_led" | "figure" | "let_the_maker_decide";
   link: "page" | "source" | "none";
   pageUrl: string;
+  /** Why this post sends nobody anywhere. Required when link is none. */
+  noLinkReason: string;
+  /** When it should run: a date, or the slot it belongs behind. */
+  when: string;
   /** The finding or page this comes from, copied exactly. */
   from: string;
 };
@@ -75,7 +81,12 @@ suits this business beats a format that is fashionable.
 
 A post does not have to link anywhere. Link to a page when one answers the question,
 to the source when the value is the finding itself, to nothing when the post stands
-alone. Never invent a page or a source.
+alone. Never invent a page or a source. A post with no link sends nobody to the site,
+so it has to say why that is right this time — "no_link_reason" is required and is
+checked.
+
+Say when each post should run: a date, or the post it belongs behind. A set of
+decisions with no order is a list of ideas.
 
 Hold when the feed needs silence or when what you would post is thinner than what is
 already there. Holding is a decision, not a failure; say what would make the next
@@ -89,6 +100,8 @@ Return one JSON object and nothing else:
     "shape": "reel|carousel|photo_led|figure|let_the_maker_decide",
     "link": "page|source|none",
     "page_url": "the page it sends people to, or empty",
+    "no_link_reason": "required when link is none: why this post sends nobody to the site",
+    "when": "YYYY-MM-DD, or the post it should follow",
     "from": "the finding or page this comes from, copied exactly"}]}
 
 or {"hold": true, "reason": "one sentence, and what would change it"}.`;
@@ -100,7 +113,7 @@ const LINKS = new Set(["page", "source", "none"]);
 export function managerBrief(input: ManagerInput): string {
   const feed = input.feed.length
     ? input.feed
-        .map((post) => `- ${post.publishedAt ?? ""} ${post.shape || "unknown"}: ${post.subject}${post.pageUrl ? ` (${post.pageUrl})` : ""}`)
+        .map((post) => `- ${post.publishedAt ?? ""} ${post.shape || "unknown"}: ${post.subject}${post.angle ? ` — ${post.angle}` : ""}${post.pageUrl ? ` (${post.pageUrl})` : ""}`)
         .join("\n")
     : "- nothing yet";
   const queued = input.queued.length
@@ -157,6 +170,8 @@ export function parseDecision(
     const shape = String(row.shape ?? "").trim();
     const link = String(row.link ?? "").trim();
     const pageUrl = String(row.page_url ?? "").trim();
+    const noLinkReason = String(row.no_link_reason ?? "").trim();
+    const when = String(row.when ?? "").trim();
     if (!subject) continue;
     if (!SHAPES.has(shape)) {
       dropped.push(`${subject}: unknown shape ${shape}`);
@@ -172,12 +187,23 @@ export function parseDecision(
       dropped.push(`${subject}: no such page ${pageUrl}`);
       continue;
     }
+    // A post that sends nobody to the site has to say why, or "no link" is free.
+    if (link === "none" && noLinkReason.length < 20) {
+      dropped.push(`${subject}: no link and no reason for it`);
+      continue;
+    }
+    if (!when) {
+      dropped.push(`${subject}: no time or order`);
+      continue;
+    }
     decisions.push({
       subject,
       reason: String(row.reason ?? "").trim(),
       shape: shape as Decision["shape"],
       link: link as Decision["link"],
       pageUrl: link === "page" ? pageUrl : "",
+      noLinkReason,
+      when,
       from: String(row.from ?? "").trim(),
     });
     if (decisions.length >= (input.slots ?? 3)) break;

@@ -35,6 +35,7 @@ async function main() {
   const feed = (history.items ?? []).map((item: any) => ({
     subject: String(item.subject ?? ""),
     shape: String(item.shape ?? ""),
+    angle: String(item.angle ?? ""),
     pageUrl: String(item.page_url ?? ""),
     publishedAt: item.created_at ? String(item.created_at).slice(0, 10) : null,
   }));
@@ -64,7 +65,7 @@ async function main() {
         summary: finding.summary,
         confidence: finding.confidence,
       })),
-      pages: input.crawl.map((page) => ({ url: page.url, title: page.title })),
+      pages: input.crawl.map((page: any) => ({ url: page.url, title: page.title ?? page.url })),
     },
   };
 

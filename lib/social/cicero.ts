@@ -68,6 +68,8 @@ export type SocialHistoryItem = {
   subject: string;
   /** What it was: a video, a set of frames, one still. */
   shape: string;
+  /** The one idea it carried, so five posts about a town stay distinct. */
+  angle: string;
   onImage: string[];
   assets: string[];
   facts: string[];
@@ -377,6 +379,7 @@ export function createCiceroClient(options: {
         pageUrl: String(item?.page_url ?? ""),
         subject: String(item?.subject ?? ""),
         shape: String(item?.shape ?? ""),
+        angle: String(item?.angle ?? ""),
         onImage: Array.isArray(item?.on_image) ? item.on_image.map(String) : [],
         assets: Array.isArray(item?.assets) ? item.assets.map(String) : [],
         facts: Array.isArray(item?.facts) ? item.facts.map(String) : [],

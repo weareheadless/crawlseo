@@ -27,9 +27,10 @@ describe("the feed's decision", () => {
       {
         hold: false,
         decisions: [
-          { subject: "Fees", reason: "nobody covered fees", shape: "photo_led", link: "page", page_url: "https://x.com/a", from: "A" },
-          { subject: "Ghost", reason: "x", shape: "reel", link: "page", page_url: "https://x.com/missing", from: "A" },
-          { subject: "News", reason: "fresh", shape: "carousel", link: "source", page_url: "", from: "Prices" },
+          { subject: "Fees", reason: "nobody covered fees", shape: "photo_led", link: "page", page_url: "https://x.com/a", when: "2026-12-01", from: "A" },
+          { subject: "Ghost", reason: "x", shape: "reel", link: "page", page_url: "https://x.com/missing", when: "2026-12-02", from: "A" },
+          { subject: "News", reason: "fresh", shape: "carousel", link: "source", page_url: "", when: "after Fees", from: "Prices" },
+          { subject: "Free", reason: "nice", shape: "figure", link: "none", page_url: "", when: "2026-12-03", from: "Prices" },
         ],
       },
       input,
@@ -38,8 +39,9 @@ describe("the feed's decision", () => {
     if (result.hold) throw new Error("unreachable");
     expect(result.decisions.map((d) => d.subject)).toEqual(["Fees", "News"]);
     expect(result.decisions[1].link).toBe("source");
-    expect(dropped).toHaveLength(1);
+    expect(dropped).toHaveLength(2);
     expect(dropped[0]).toContain("no such page");
+    expect(dropped[1]).toContain("no link and no reason");
   });
 
   it("accepts a hold, because a thin week is a decision", () => {
