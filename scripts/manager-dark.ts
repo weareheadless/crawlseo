@@ -12,7 +12,7 @@ import { managerBrief, parseDecision, type ManagerInput } from "@/lib/social/man
 import { extractFacts } from "@/lib/social/facts";
 import { ciceroConfig } from "@/lib/social/cicero";
 import { plannerConfig } from "@/lib/social/plan";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 
 function arg(name: string, fallback = ""): string {
   const index = process.argv.indexOf(`--${name}`);
@@ -25,7 +25,7 @@ const photoDir = arg("photos");
 const slots = Number(arg("slots", "3"));
 
 async function main() {
-  const input = await bundle(db, siteId, tenant, photoDir);
+  const input = await bundle(db, siteId, tenant, photoDir || `/CICERO/brands/${tenant}/content`);
   const config = ciceroConfig();
   if (!config) throw new Error("Cicero is not configured");
 
@@ -43,7 +43,7 @@ async function main() {
 
   // What the Page already holds for a time: a queued post is not a free slot.
   const publications = `/CICERO/brands/${tenant}/social/publications`;
-  const queued = readdirSync(publications)
+  const queued = (existsSync(publications) ? readdirSync(publications) : [])
     .filter((name) => name.endsWith(".json"))
     .map((name) => JSON.parse(readFileSync(`${publications}/${name}`, "utf8")))
     .filter((receipt) => receipt.status === "scheduled")
@@ -72,6 +72,14 @@ async function main() {
     material: {
       brand: `${input.brand.name ?? tenant} — ${input.brand.persona?.positioning ?? ""}`,
       audience: input.brand.persona?.audience ?? "",
+      // What it can say one at a time. A service business has no numbers but it has
+      // services, and a carousel of three services is a carousel.
+      points: [
+        ...(input.brand.services ?? []),
+        ...(input.brand.topics ?? []),
+        ...input.crawl.map((page: any) => page.title).filter(Boolean).slice(0, 20),
+        ...input.opportunities.map((item) => item.title).slice(0, 10),
+      ],
       findings: input.research.map((finding) => ({
         theme: finding.theme,
         summary: finding.summary,

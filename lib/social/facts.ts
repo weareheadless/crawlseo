@@ -68,15 +68,29 @@ export const SHAPE_NEEDS: Record<string, { points: number; dated: number; photos
 };
 
 /** Whether the material can carry this shape, and what it is short of. */
-export function canCarry(shape: string, facts: Fact[], photos = 0): { ok: boolean; reason: string } {
+/**
+ * Whether the material can carry this shape.
+ *
+ * `points` are things the post can say one at a time — a service, a step, a rule, a
+ * number. A carousel needs three of those, and they are not necessarily numbers: an
+ * atelier's three services are three frames, and demanding prices of it was making
+ * every service business a photo post.
+ */
+export function canCarry(
+  shape: string,
+  facts: Fact[],
+  photos = 0,
+  points: string[] = [],
+): { ok: boolean; reason: string } {
   const need = SHAPE_NEEDS[shape];
   if (!need) return { ok: false, reason: `unknown shape ${shape}` };
   // Distinct points, not repetitions: one sentence quoting three prices is one
   // point, and a carousel of it would show the same thing three times.
-  const points = new Set(facts.map((fact) => fact.text)).size;
+  const said = new Set([...facts.map((fact) => fact.text), ...points.map((point) => point.trim().toLowerCase())].filter(Boolean));
+  const points_ = said.size;
   const dated = new Set(facts.filter((fact) => fact.asOf).map((fact) => fact.text)).size;
   const short: string[] = [];
-  if (points < need.points) short.push(`${need.points} point(s), has ${points}`);
+  if (points_ < need.points) short.push(`${need.points} point(s), has ${points_}`);
   if (dated < need.dated) short.push(`${need.dated} dated fact(s), has ${dated}`);
   // A picture-led post needs a picture of the subject; the material said so or it
   // did not, and a page's own images are the only ones anyone has checked.

@@ -82,7 +82,10 @@ function photosCatalog(dir: string): Array<{ file: string; description: string }
   try {
     entries = (JSON.parse(readFileSync(path, "utf8")) as { photos?: typeof entries }).photos ?? [];
   } catch {
-    throw new Error(`no photo catalogue at ${path}; every photo needs a description before a planner can choose one`);
+    // A tenant with no owned photographs is not a broken tenant: its pictures come
+    // from its own crawled pages. An owned photo still needs a description to be
+    // chosen, which is what this catalogue is for.
+    return [];
   }
   return entries
     .filter((entry) => entry.usable !== false && entry.description.trim())
@@ -254,6 +257,10 @@ export async function bundle(
     orderBy: { _sum: { impressions: "desc" } },
     take: 40,
   });
+  // Search data ranks the pages when there is any. A business with little traffic —
+  // a new site, a school, an atelier — has search data for one page and a crawl of
+  // hundreds, and a feed cannot be planned from a site that appears to have one
+  // page. The crawl fills what analytics does not cover.
   // The site's own text, from the crawler's stored copy. It already extracts and
   // keeps body text; reading pages again over HTTP is slower, costs the site a
   // request per page, and sees whatever the renderer outputs rather than what was
@@ -272,21 +279,36 @@ export async function bundle(
     : [];
   const byUrl = new Map(audit.map((row) => [row.url.replace(/\/$/, ""), row]));
 
-  const crawl = pages.map((row) => {
-    const page = byUrl.get(row.url.replace(/\/$/, ""));
-    return {
-      url: row.url,
-      clicks: row._sum.clicks ?? 0,
-      impressions: row._sum.impressions ?? 0,
-      position: Number((row._avg.position ?? 0).toFixed(1)),
-      title: page?.title ?? "",
-      description: page?.description ?? "",
-      text: (page?.contentText ?? "").slice(0, 4000),
-      // The pictures this page shows, described by their alt text. Crawler output,
-      // so it is the same for every tenant.
-      images: imagesOn(page?.images),
-    };
-  });
+  // Ranked pages first, then the crawl's other pages: a page nobody searches for
+  // is still a page this business can talk about.
+  const ranked = pages.map((row) => row.url.replace(/\/$/, ""));
+  const extra = audit
+    .map((row) => row.url.replace(/\/$/, ""))
+    .filter((url) => !ranked.includes(url))
+    // Prefer pages with words, then pages with pictures: furniture-only pages are
+    // a contact form, a menu or a thank-you.
+    .sort((a, b) => (byUrl.get(b)?.contentText?.length ?? 0) - (byUrl.get(a)?.contentText?.length ?? 0));
+
+  const seen = new Set<string>();
+  const crawl = [...ranked, ...extra]
+    .filter((url) => (seen.has(url) ? false : (seen.add(url), true)))
+    .slice(0, 60)
+    .map((url) => {
+      const page = byUrl.get(url);
+      const measured = pages.find((row) => row.url.replace(/\/$/, "") === url);
+      return {
+        url,
+        clicks: measured?._sum.clicks ?? 0,
+        impressions: measured?._sum.impressions ?? 0,
+        position: Number((measured?._avg.position ?? 0).toFixed(1)),
+        title: page?.title ?? "",
+        description: page?.description ?? "",
+        text: (page?.contentText ?? "").slice(0, 4000),
+        // The pictures this page shows, described by their alt text. Crawler output,
+        // so it is the same for every tenant.
+        images: imagesOn(page?.images),
+      };
+    });
 
   const opportunities = await db.opportunity.findMany({
     where: { projectId: site.projectId, status: { in: ["detected", "accepted", "in_progress", "delivered"] } },

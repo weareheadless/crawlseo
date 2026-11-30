@@ -35,6 +35,8 @@ export type ManagerMaterial = {
   /** What the business is, from its own profile. */
   brand: string;
   audience: string;
+  /** Things it can say one at a time: services, topics, rules. Not only numbers. */
+  points?: string[];
   /**
    * Photographs the site actually holds, with what each shows. Without these the
    * manager can only choose shapes that text fills, which is why every week came
@@ -188,6 +190,9 @@ export function managerBrief(input: ManagerInput): string {
     `Photographs the site holds, and what each shows:`,
     photographs,
     ``,
+    `Things this business can say one at a time (services, topics, rules):`,
+    (input.material.points ?? []).length ? (input.material.points ?? []).slice(0, 20).map((point) => `- ${point}`).join("\n") : "- none listed",
+    ``,
     `Propose ${input.slots ?? 3} posts — a week of them, and reach for this mix of shapes
 where the material allows: ${(input.targets ?? ["reel", "carousel", "photo_led"]).join(", ")}. Each shape must be one the
 material can carry: a figure needs a dated number, a carousel three distinct points,
@@ -256,15 +261,15 @@ export function parseDecision(
     let chosenShape = shape as Decision["shape"];
     if (
       chosenShape === "let_the_maker_decide" ||
-      !canCarry(chosenShape, input.facts ?? [], (input.material.photographs ?? []).length).ok
+      !canCarry(chosenShape, input.facts ?? [], (input.material.photographs ?? []).length, input.material.points ?? []).ok
     ) {
       // A decision without a shape is not a decision a lane can act on. Where the
       // ideal shape cannot be built, take the best one that can, and record what
       // was given up — an open shape is how a thin week hides.
       const photos = (input.material.photographs ?? []).length;
-      const verdict = canCarry(chosenShape, input.facts ?? [], photos);
-      const fallback = (["photo_led", "carousel", "figure", "reel"] as const).find(
-        (candidate) => canCarry(candidate, input.facts ?? [], photos).ok,
+      const verdict = canCarry(chosenShape, input.facts ?? [], photos, input.material.points ?? []);
+      const fallback = (["carousel", "photo_led", "figure", "reel"] as const).find(
+        (candidate) => canCarry(candidate, input.facts ?? [], photos, input.material.points ?? []).ok,
       );
       if (fallback) {
         dropped.push(`${subject}: ${chosenShape} not buildable (${verdict.reason}); using ${fallback}`);
