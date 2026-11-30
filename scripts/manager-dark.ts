@@ -9,6 +9,7 @@
 import { db } from "@/lib/db";
 import { bundle } from "@/lib/social/bundle-for-prompt";
 import { managerBrief, parseDecision, type ManagerInput } from "@/lib/social/manager";
+import { extractFacts } from "@/lib/social/facts";
 import { ciceroConfig } from "@/lib/social/cicero";
 import { plannerConfig } from "@/lib/social/plan";
 import { readdirSync, readFileSync } from "node:fs";
@@ -68,6 +69,14 @@ async function main() {
       pages: input.crawl.map((page: any) => ({ url: page.url, title: page.title ?? page.url })),
     },
   };
+
+  // What the crawl can actually state, so a shape is only proposed when it can be
+  // filled: a figure post over undated prose is the mistake this prevents.
+  const facts = input.crawl.flatMap((page: any) =>
+    extractFacts([page.title, page.description, page.text, page.body].filter(Boolean).join(". "), page.url),
+  );
+  managerInput.facts = facts;
+  console.error(`facts: ${facts.length} (${facts.filter((f) => f.asOf).length} dated) from ${input.crawl.length} pages`);
 
   const brief = managerBrief(managerInput);
   console.error(`feed: ${feed.length} posts · queued: ${queued.length} · findings: ${managerInput.material.findings.length} · pages: ${managerInput.material.pages.length} · brief: ${brief.length} chars`);
