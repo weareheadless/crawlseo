@@ -40,6 +40,42 @@ function names(representation: ReturnType<typeof parseSiteRepresentation>): stri
   return [...new Set([...places, ...entries].filter(Boolean))];
 }
 
+type StoredImage = { url?: string; alt?: string; width?: number; height?: number };
+
+/**
+ * The pictures worth offering a post.
+ *
+ * A page carries its logo, its social buttons and its spacers alongside its
+ * photographs, and an image with no description cannot be chosen for anything. This
+ * keeps what is described, big enough to be a photograph, and not page furniture.
+ */
+function imagesOn(value: unknown): Array<{ url: string; alt: string }> {
+  const rows = Array.isArray(value) ? (value as StoredImage[]) : [];
+  const furniture = /^(whatsapp|facebook|instagram|youtube|linkedin|twitter|x|tiktok|email|phone|logo|arrow|icon)$/i;
+  return rows
+    .map((row) => ({
+      url: String(row.url ?? ""),
+      alt: String(row.alt ?? "").trim(),
+      width: Number(row.width ?? 0),
+      height: Number(row.height ?? 0),
+    }))
+    .filter((row) => /^https?:/.test(row.url))
+    .filter((row) => row.alt.length >= 6 && !furniture.test(row.alt))
+    // An author headshot and a byline are not pictures of the subject.
+    .filter((row) => !/^(writer|author|by |photo by|image by|staff)\b/i.test(row.alt))
+    // Size comes from the attributes when a page sets them, and from the URL when a
+    // CDN encodes it there — which is what a Wix site does for every rendition.
+    .filter((row) => {
+      const fromUrl = Number(/\/w_(\d+)/.exec(row.url)?.[1] ?? 0);
+      const width = row.width || fromUrl;
+      if (width && width < 400) return false;
+      return !/\.(svg|gif)$/i.test(row.url.split("?")[0]);
+    })
+    .filter((row, index, all) => all.findIndex((other) => other.url === row.url) === index)
+    .slice(0, 12)
+    .map((row) => ({ url: row.url, alt: row.alt.slice(0, 200) }));
+}
+
 function photosCatalog(dir: string): Array<{ file: string; description: string }> {
   const path = `${dir}/photos.json`;
   let entries: Array<{ file: string; description: string; usable?: boolean }> = [];
@@ -230,7 +266,7 @@ export async function bundle(
   const audit = latestCrawl
     ? await db.auditPage.findMany({
         where: { crawlId: latestCrawl.id, statusCode: 200, indexable: true },
-        select: { url: true, title: true, description: true, contentText: true },
+        select: { url: true, title: true, description: true, contentText: true, images: true },
         take: 200,
       })
     : [];
@@ -246,6 +282,9 @@ export async function bundle(
       title: page?.title ?? "",
       description: page?.description ?? "",
       text: (page?.contentText ?? "").slice(0, 4000),
+      // The pictures this page shows, described by their alt text. Crawler output,
+      // so it is the same for every tenant.
+      images: imagesOn(page?.images),
     };
   });
 

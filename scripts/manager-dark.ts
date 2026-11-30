@@ -58,7 +58,10 @@ async function main() {
   const facts = input.crawl.flatMap((page: any) =>
     extractFacts([page.title, page.description, page.text].filter(Boolean).join(". "), page.url),
   );
-  const photographs: Array<{ url: string; shows: string; pageUrl: string }> = [];
+  // The crawler's own pictures, described by their alt text.
+  const photographs: Array<{ url: string; shows: string; pageUrl: string }> = input.crawl.flatMap(
+    (page: any) => (page.images ?? []).map((image: any) => ({ url: image.url, shows: image.alt, pageUrl: page.url })),
+  );
 
   const managerInput: ManagerInput = {
     feed,
