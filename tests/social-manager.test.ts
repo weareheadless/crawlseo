@@ -5,12 +5,12 @@ const input: ManagerInput = {
   today: "2026-11-30",
   feed: [{ subject: "Tulum", shape: "reel", pageUrl: "https://x.com/a", publishedAt: "2026-11-29" }],
   queued: [{ subject: "Playa", shape: "carousel", scheduledFor: "2026-12-01T09:00:00-05:00" }],
+  facts: [],
   material: {
     brand: "A brokerage",
     audience: "Buyers",
     findings: [{ theme: "Prices", summary: "Down 48%", confidence: 0.8 }],
     pages: [{ url: "https://x.com/a", title: "A" }],
-    facts: [],
   },
 };
 
