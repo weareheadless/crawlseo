@@ -310,6 +310,7 @@ export async function bundle(
       ...history.items.map((item) => ({
         subject: item.subject,
         headline: item.onImage[1] ?? item.onImage[0] ?? "",
+        shape: item.shape,
         publishedAt: item.createdAt || null,
         pageUrl: item.pageUrl,
         // A catalogue photo is recorded as content/<name>; the planner names it

@@ -38,6 +38,8 @@ export type PlannerBrand = {
 export type PlannerPost = {
   subject: string;
   headline: string;
+  /** video, carousel or still — what the account actually put out. */
+  shape?: string;
   publishedAt: string | null;
   /** The page it promoted and the photograph it used: the pair not to repeat. */
   pageUrl?: string;
@@ -186,6 +188,17 @@ Rules checked in code:
 - Research findings are ordered by how much evidence a claim could cite from them
   and how close they are to that reader. Read from the top; a finding near the
   bottom is there because it is thin.
+- Read "recent_posts" as a feed, in order, with the shape each one took. You are
+  not choosing one post in isolation: you are choosing what this feed needs next,
+  given what it already says. A feed that repeats a shape, a subject or a page is
+  one post however good each part is. A feed of posts that are each fine alone but
+  together say nothing is the same problem. Ask what the last few would leave a
+  reader thinking, and whether this post adds to it, contradicts it usefully, or
+  just fills a slot. Post nothing when the feed needs silence or needs something
+  you do not have.
+- A shape is a decision about this business, not a house style. Some businesses
+  are pictures, some are explanations, some are one number. Read what this one is
+  from its profile and its own pages; do not assume a video suits it.
 - Do not repeat a headline from "posts".
 - Do not promote a page or use a photograph from "posts": those are the last
   covers this brand published, and a run of posts on one page with one picture
