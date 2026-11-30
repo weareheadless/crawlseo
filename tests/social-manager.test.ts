@@ -11,6 +11,7 @@ const input: ManagerInput = {
     audience: "Buyers",
     findings: [{ theme: "Prices", summary: "Down 48%", confidence: 0.8 }],
     pages: [{ url: "https://x.com/a", title: "A" }],
+    photographs: [{ url: "https://x.com/p.jpg", shows: "the building", pageUrl: "https://x.com/a" }],
   },
 };
 
@@ -42,8 +43,8 @@ describe("the feed's decision", () => {
     expect(result.decisions[1].link).toBe("source");
     expect(dropped[0]).toContain("no such page");
     expect(dropped.some((line) => line.includes("no link and no reason"))).toBe(true);
-    // The carousel has no dated facts behind it, so its shape is the maker's call.
-    expect(dropped.some((line) => line.includes("needs three to five"))).toBe(true);
+    // The carousel has no points behind it, so it takes the best shape that exists.
+    expect(dropped.some((line) => line.includes("three to five distinct points"))).toBe(true);
     expect(result.decisions.find((d) => d.subject === "News")?.shape).toBe("photo_led");
   });
 

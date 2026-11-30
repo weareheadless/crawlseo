@@ -218,12 +218,36 @@ export async function bundle(
     orderBy: { _sum: { impressions: "desc" } },
     take: 40,
   });
-  const crawl = pages.map((row) => ({
-    url: row.url,
-    clicks: row._sum.clicks ?? 0,
-    impressions: row._sum.impressions ?? 0,
-    position: Number((row._avg.position ?? 0).toFixed(1)),
-  }));
+  // The site's own text, from the crawler's stored copy. It already extracts and
+  // keeps body text; reading pages again over HTTP is slower, costs the site a
+  // request per page, and sees whatever the renderer outputs rather than what was
+  // crawled and scored.
+  const latestCrawl = await db.crawl.findFirst({
+    where: { siteId, status: "COMPLETED" },
+    orderBy: { finishedAt: "desc" },
+    select: { id: true },
+  });
+  const audit = latestCrawl
+    ? await db.auditPage.findMany({
+        where: { crawlId: latestCrawl.id, statusCode: 200, indexable: true },
+        select: { url: true, title: true, description: true, contentText: true },
+        take: 200,
+      })
+    : [];
+  const byUrl = new Map(audit.map((row) => [row.url.replace(/\/$/, ""), row]));
+
+  const crawl = pages.map((row) => {
+    const page = byUrl.get(row.url.replace(/\/$/, ""));
+    return {
+      url: row.url,
+      clicks: row._sum.clicks ?? 0,
+      impressions: row._sum.impressions ?? 0,
+      position: Number((row._avg.position ?? 0).toFixed(1)),
+      title: page?.title ?? "",
+      description: page?.description ?? "",
+      text: (page?.contentText ?? "").slice(0, 4000),
+    };
+  });
 
   const opportunities = await db.opportunity.findMany({
     where: { projectId: site.projectId, status: { in: ["detected", "accepted", "in_progress", "delivered"] } },

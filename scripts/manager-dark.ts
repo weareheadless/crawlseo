@@ -53,11 +53,19 @@ async function main() {
       scheduledFor: String(receipt.scheduled_for ?? ""),
     }));
 
+  // The crawler's own text, not a fresh fetch: it is what was crawled, scored and
+  // stored, and it is the same bundle a production run gets.
+  const facts = input.crawl.flatMap((page: any) =>
+    extractFacts([page.title, page.description, page.text].filter(Boolean).join(". "), page.url),
+  );
+  const photographs: Array<{ url: string; shows: string; pageUrl: string }> = [];
+
   const managerInput: ManagerInput = {
     feed,
     queued,
     slots,
     today: new Date().toISOString().slice(0, 10),
+    facts,
     material: {
       brand: `${input.brand.name ?? tenant} — ${input.brand.persona?.positioning ?? ""}`,
       audience: input.brand.persona?.audience ?? "",
@@ -67,24 +75,19 @@ async function main() {
         confidence: finding.confidence,
       })),
       pages: input.crawl.map((page: any) => ({ url: page.url, title: page.title ?? page.url })),
+      photographs: [
+        ...photographs,
+        // The brand's own files, described. They are few and generic, but they are
+        // pictures of this coast rather than page furniture.
+        ...input.photos.map((photo: any) => ({
+          url: `brand-photo:${photo.file}`,
+          shows: photo.description,
+          pageUrl: "",
+        })),
+      ],
     },
   };
 
-  // What the crawl can actually state, so a shape is only proposed when it can be
-  // filled: a figure post over undated prose is the mistake this prevents.
-  // The bundle carries titles, not page text, so the text is read from the site.
-  const plain = (html: string) =>
-    html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
-  const facts = [];
-  for (const page of input.crawl.slice(0, 14)) {
-    try {
-      const res = await fetch(page.url, { headers: { "user-agent": "Mozilla/5.0 (compatible; Cicero/1.0)" }, signal: AbortSignal.timeout(15000) });
-      if (!res.ok) continue;
-      facts.push(...extractFacts(plain(await res.text()), page.url));
-    } catch { /* a page that will not load is not a fact */ }
-  }
-  managerInput.facts = facts;
   console.error(`facts: ${facts.length} (${facts.filter((f) => f.asOf).length} dated) from ${input.crawl.length} pages`);
 
   const brief = managerBrief(managerInput);

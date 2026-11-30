@@ -60,15 +60,15 @@ export function extractFacts(text: string, sourceUrl: string): Fact[] {
  * A carousel is a list of points and a photo post is a picture — demanding years of
  * those was rejecting posts the material could carry perfectly well.
  */
-export const SHAPE_NEEDS: Record<string, { points: number; dated: number; note: string }> = {
-  figure: { points: 1, dated: 1, note: "one number with a unit and a date" },
-  carousel: { points: 3, dated: 0, note: "three to five distinct points that can each stand alone" },
-  reel: { points: 2, dated: 2, note: "two facts that move: a cost that accumulates, two that diverge" },
-  photo_led: { points: 0, dated: 0, note: "a photograph of the subject, and something to say over it" },
+export const SHAPE_NEEDS: Record<string, { points: number; dated: number; photos: number; note: string }> = {
+  figure: { points: 1, dated: 1, photos: 0, note: "one number with a unit and a date" },
+  carousel: { points: 3, dated: 0, photos: 0, note: "three to five distinct points that can each stand alone" },
+  reel: { points: 2, dated: 2, photos: 0, note: "two facts that move: a cost that accumulates, two that diverge" },
+  photo_led: { points: 0, dated: 0, photos: 1, note: "a photograph of the subject, and something to say over it" },
 };
 
 /** Whether the material can carry this shape, and what it is short of. */
-export function canCarry(shape: string, facts: Fact[]): { ok: boolean; reason: string } {
+export function canCarry(shape: string, facts: Fact[], photos = 0): { ok: boolean; reason: string } {
   const need = SHAPE_NEEDS[shape];
   if (!need) return { ok: false, reason: `unknown shape ${shape}` };
   // Distinct points, not repetitions: one sentence quoting three prices is one
@@ -78,6 +78,9 @@ export function canCarry(shape: string, facts: Fact[]): { ok: boolean; reason: s
   const short: string[] = [];
   if (points < need.points) short.push(`${need.points} point(s), has ${points}`);
   if (dated < need.dated) short.push(`${need.dated} dated fact(s), has ${dated}`);
+  // A picture-led post needs a picture of the subject; the material said so or it
+  // did not, and a page's own images are the only ones anyone has checked.
+  if (photos < need.photos) short.push(`${need.photos} photograph(s) of the subject, has ${photos}`);
   return {
     ok: short.length === 0,
     reason: short.length === 0 ? need.note : `${shape} needs ${need.note} — short of ${short.join(" and ")}`,

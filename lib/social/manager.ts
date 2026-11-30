@@ -35,6 +35,12 @@ export type ManagerMaterial = {
   /** What the business is, from its own profile. */
   brand: string;
   audience: string;
+  /**
+   * Photographs the site actually holds, with what each shows. Without these the
+   * manager can only choose shapes that text fills, which is why every week came
+   * back as prose.
+   */
+  photographs?: Array<{ url: string; shows: string; pageUrl: string }>;
 };
 
 export type ManagerInput = {
@@ -45,6 +51,8 @@ export type ManagerInput = {
   material: ManagerMaterial;
   /** How many posts the decision may propose. */
   slots?: number;
+  /** The shape mix the week should reach for; a report, not a rejection. */
+  targets?: string[];
   today: string;
 };
 
@@ -143,6 +151,13 @@ export function managerBrief(input: ManagerInput): string {
     if (list.length < 6) list.push(fact);
     byPage.set(fact.sourceUrl, list);
   }
+  const photographs = (input.material.photographs ?? []).length
+    ? input.material.photographs!
+        .slice(0, 12)
+        .map((photo) => `- ${photo.shows || "picture"} — ${photo.url} (on ${photo.pageUrl})`)
+        .join("\n")
+    : "- none found";
+
   const facts = byPage.size
     ? [...byPage.entries()]
         .slice(0, 12)
@@ -170,7 +185,11 @@ export function managerBrief(input: ManagerInput): string {
     `Numbers found on those pages, so a shape is chosen against material that exists:`,
     facts,
     ``,
-    `Propose ${input.slots ?? 3} posts — a week of them. Each shape must be one the
+    `Photographs the site holds, and what each shows:`,
+    photographs,
+    ``,
+    `Propose ${input.slots ?? 3} posts — a week of them, and reach for this mix of shapes
+where the material allows: ${(input.targets ?? ["reel", "carousel", "photo_led"]).join(", ")}. Each shape must be one the
 material can carry: a figure needs a dated number, a carousel three distinct points,
 a reel two facts that move, a photo_led a picture of the subject. If a good post needs
 material that does not exist yet, say so in "needs" rather than inventing it. Link
@@ -235,13 +254,17 @@ export function parseDecision(
     // not dropped — the maker decides what can be made — but the manager is told
     // why, because "figure" chosen over prose is exactly the mistake this prevents.
     let chosenShape = shape as Decision["shape"];
-    if (chosenShape === "let_the_maker_decide" || !canCarry(chosenShape, input.facts ?? []).ok) {
+    if (
+      chosenShape === "let_the_maker_decide" ||
+      !canCarry(chosenShape, input.facts ?? [], (input.material.photographs ?? []).length).ok
+    ) {
       // A decision without a shape is not a decision a lane can act on. Where the
       // ideal shape cannot be built, take the best one that can, and record what
       // was given up — an open shape is how a thin week hides.
-      const verdict = canCarry(chosenShape, input.facts ?? []);
-      const fallback = (["carousel", "photo_led", "figure", "reel"] as const).find(
-        (candidate) => canCarry(candidate, input.facts ?? []).ok,
+      const photos = (input.material.photographs ?? []).length;
+      const verdict = canCarry(chosenShape, input.facts ?? [], photos);
+      const fallback = (["photo_led", "carousel", "figure", "reel"] as const).find(
+        (candidate) => canCarry(candidate, input.facts ?? [], photos).ok,
       );
       if (fallback) {
         dropped.push(`${subject}: ${chosenShape} not buildable (${verdict.reason}); using ${fallback}`);
@@ -264,6 +287,27 @@ export function parseDecision(
     });
     if (decisions.length >= (input.slots ?? 3)) break;
   }
+  // A week is read as one thing. Three posts of the same shape, or a week that sends
+  // nobody to the site, is a defect whether or not each post is good: this reports
+  // it rather than letting a lane execute it silently.
+  const shapes = decisions.map((decision) => decision.shape);
+  for (const shape of new Set(shapes)) {
+    if (shapes.filter((candidate) => candidate === shape).length > Math.max(1, Math.floor(shapes.length / 2))) {
+      dropped.push(`the week is ${shapes.filter((s) => s === shape).length} ${shape} posts out of ${shapes.length}: mix the shapes`);
+    }
+  }
+  if (decisions.length > 1 && decisions.every((decision) => decision.link === "none")) {
+    dropped.push("no post this week sends anyone to the site");
+  }
+  if (decisions.length === (input.slots ?? 3) && !decisions.some((decision) => decision.link === "page")) {
+    dropped.push("the week links to the site nowhere");
+  }
+  // A picture post is under-used because the site's own pictures are mostly
+  // described by their alt text; report it rather than forcing one.
+  if ((input.material.photographs ?? []).length > 3 && !decisions.some((decision) => decision.shape === "photo_led")) {
+    dropped.push(`no photo-led post this week, though ${(input.material.photographs ?? []).length} photographs were available`);
+  }
+
   if (decisions.length < (input.slots ?? 3) && needs.length === 0) {
     dropped.push(`only ${decisions.length} of ${input.slots ?? 3} posts could be planned`);
   }
