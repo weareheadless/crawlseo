@@ -1493,6 +1493,22 @@ async function executeCrawl(
   }
 
   /* ---- Compute scores ---- */
+  // What each page teaches, read once and kept, so a post can be made from the
+  // method a page describes without the social lane reading the site again. This is
+  // crawl work: it is per page, it is cached by content, and every reader downstream
+  // — social, editorial, recommendations — gets the same answer.
+  try {
+    const { extractProcedures } = await import("@/lib/crawler/procedure");
+    await extractProcedures(
+      successfulPages
+        .filter((page) => (page.contentText ?? "").length > 200)
+        .map((page) => ({ url: page.url, text: `${page.title}. ${page.contentText}` })),
+    );
+  } catch (error) {
+    // A crawl that can read pages but not summarise them is still a valid crawl.
+    console.warn(`procedure extraction skipped: ${(error as Error).message.slice(0, 160)}`);
+  }
+
   const healthScore = computeHealthScore(issues, pages.length);
   const avgContentScore =
     successfulPages.length > 0

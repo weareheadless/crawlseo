@@ -279,6 +279,16 @@ export async function bundle(
     : [];
   const byUrl = new Map(audit.map((row) => [row.url.replace(/\/$/, ""), row]));
 
+  // What the crawl already read out of each page: the method it describes, the
+  // rules it states, the numbers in it. The social lane does not read the site; it
+  // reads what the crawl stored, which is the same answer for every consumer.
+  const stored = audit.length
+    ? await db.pageProcedure.findMany({
+        where: { sourceUrl: { in: audit.map((row) => row.url) } },
+      })
+    : [];
+  const procedures = new Map(stored.map((row) => [row.sourceUrl.replace(/\/$/, ""), row]));
+
   // Ranked pages first, then the crawl's other pages: a page nobody searches for
   // is still a page this business can talk about.
   const ranked = pages.map((row) => row.url.replace(/\/$/, ""));
@@ -304,6 +314,12 @@ export async function bundle(
         title: page?.title ?? "",
         description: page?.description ?? "",
         text: (page?.contentText ?? "").slice(0, 4000),
+        // What the page teaches, as the crawl read it: steps in order, rules, the
+        // language, and one sentence on what a reader would learn.
+        steps: (procedures.get(url)?.steps as string[] | undefined) ?? [],
+        rules: (procedures.get(url)?.rules as string[] | undefined) ?? [],
+        language: procedures.get(url)?.language ?? "",
+        teaches: procedures.get(url)?.teaches ?? "",
         // The pictures this page shows, described by their alt text. Crawler output,
         // so it is the same for every tenant.
         images: imagesOn(page?.images),

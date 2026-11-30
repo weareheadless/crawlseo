@@ -2086,6 +2086,22 @@ model AuditLink {
   @@index([crawlId, sourceUrl])
 }
 
+/// What a page teaches, read once per distinct content and kept.
+model PageProcedure {
+  id          String   @id @default(cuid())
+  /// SHA-256 of the page text, so unchanged pages are never read twice.
+  contentHash String   @unique
+  sourceUrl   String
+  steps       Json?
+  rules       Json?
+  language    String?
+  teaches     String?
+  model       String?
+  createdAt   DateTime @default(now())
+
+  @@index([sourceUrl])
+}
+
 model CrawlIssue {
   id       String        @id @default(cuid())
   crawlId  String

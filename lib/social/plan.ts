@@ -54,7 +54,21 @@ export type PlannerOpportunity = {
   score: number | null;
 };
 
-export type PlannerPage = { url: string; clicks: number; impressions: number; position: number };
+export type PlannerPage = {
+  url: string;
+  clicks: number;
+  impressions: number;
+  position: number;
+  title?: string;
+  description?: string;
+  text?: string;
+  images?: Array<{ url: string; alt: string }>;
+  /** What the crawl read out of this page: its method and its rules. */
+  steps?: string[];
+  rules?: string[];
+  language?: string;
+  teaches?: string;
+};
 
 export type PlannerFinding = {
   theme: string;

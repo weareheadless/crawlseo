@@ -85,46 +85,6 @@ export const SHAPE_NEEDS: Record<
 
 /** Whether the material can carry this shape, and what it is short of. */
 /**
- * Steps and rules stated in prose.
- *
- * A dive school's equalisation progression and an atelier's upholstery process are
- * sequences, written as sentences, with no numbers in them. A video about either is
- * a sequence of moving beats that says nothing about a price.
- */
-// Tenants publish in English, French and Spanish, so the words that mark a step are
-// in all three. An English-only list made a French atelier look like a business with
-// nothing to explain, which is the opposite of what it is.
-const STEP_WORDS = /\b(first|then|next|after that|before you|finally|step \d|begin by|start by|hold|breathe|relax|equalise|equalize|measure|cut|stretch|glue|sand|prime|apply|wait|check|d'abord|ensuite|puis|avant de|enfin|commencez|commencer|tenez|respirez|détendez|mesurez|coupez|tendez|collez|poncez|appliquez|attendez|vérifiez|primero|luego|después|antes de|por último|empieza|comienza|mantén|respira|relaja|mide|corta|estira|pega|lija|aplica|espera|comprueba)\b/i;
-const RULE_WORDS = /\b(never|always|must|only|avoid|do not|don't|not allowed|required|make sure|keep|stop|jamais|toujours|il faut|ne pas|n'|obligatoire|assurez|gardez|arrêtez|nunca|siempre|debes|solo|evita|no se|obligatorio|asegúrate|mantén|para)\b/i;
-
-/** A line from navigation or a menu is not a step, however procedural it reads. */
-const NOT_PROSE = /(↗|→|\|\s*\w+\s*\||^\d{2}\s|\bmenu\b|\baccueil\b|\binicio\b|\bs'inscrire\b|\breservar\b|\bbook now\b|©)/i;
-
-export function extractProcedure(text: string, sourceUrl: string): Fact[] {
-  const facts: Fact[] = [];
-  const sentences = text.split(/(?<=[.!?])\s+|\n+/).map((line) => line.trim()).filter(Boolean);
-  let steps = 0;
-  for (const sentence of sentences) {
-    const words = sentence.split(/\s+/).length;
-    if (words < 6 || words > 60) continue;
-    if (NOT_PROSE.test(sentence)) continue;
-    // A step is something done; a heading has no verb to do it with.
-    if (!/[.!?»"]$/.test(sentence) && words > 20) continue;
-    // A sentence can be both — "then equalise, and never force it" is a step with a
-    // rule in it — so a rule is not allowed to swallow the step it belongs to.
-    if (RULE_WORDS.test(sentence)) {
-      facts.push({ value: "", unit: "rule", kind: "rule", text: sentence, sourceUrl, asOf: null });
-    }
-    if (STEP_WORDS.test(sentence)) {
-      steps += 1;
-      facts.push({ value: "", unit: "step", kind: "step", text: sentence, sourceUrl, asOf: null });
-      if (steps >= 8) break;
-    }
-  }
-  return facts;
-}
-
-/**
  * Whether the material can carry this shape.
  *
  * `points` are things the post can say one at a time — a service, a step, a rule, a
@@ -148,12 +108,13 @@ export function canCarry(
   const short: string[] = [];
   if (points_ < need.points) short.push(`${need.points} point(s), has ${points_}`);
   if (dated < need.dated) short.push(`${need.dated} dated fact(s), has ${dated}`);
-  // A sequence is steps or rules in an order the video can follow.
+  // A sequence is steps or rules in an order the video can follow. They are read
+  // from a page's prose by a model, not matched against a word list, because which
+  // words mean "first" is a property of the language and not of the shape.
   if (need.sequence) {
     const sequence = facts.filter((fact) => fact.kind === "step" || fact.kind === "rule").length;
-    const dated_facts = dated;
-    if (sequence < need.sequence && dated_facts < need.sequence) {
-      short.push(`${need.sequence} step(s) or dated fact(s), has ${sequence} step(s) and ${dated_facts} dated`);
+    if (sequence < need.sequence && dated < need.sequence) {
+      short.push(`${need.sequence} step(s) or dated fact(s), has ${sequence} step(s) and ${dated} dated`);
     }
   }
   // A picture-led post needs a picture of the subject; the material said so or it

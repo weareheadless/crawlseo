@@ -37,6 +37,8 @@ export type ManagerMaterial = {
   audience: string;
   /** Things it can say one at a time: services, topics, rules. Not only numbers. */
   points?: string[];
+  /** What each page teaches, in the page's own words. */
+  teaches?: string[];
   /**
    * Photographs the site actually holds, with what each shows. Without these the
    * manager can only choose shapes that text fills, which is why every week came
@@ -85,6 +87,11 @@ and who it serves.
 Decide what this feed needs next. Not what could be posted: what should be, in what
 order, and why. The test is what a reader who saw the last several posts would think,
 and whether the next one adds something or repeats the same note in a new voice.
+
+What its pages teach is given as steps and rules. Some of those are a real method and
+some are a description of the product wearing a method's clothes — "each lamp is made
+by hand" is not a step in making one. Judge which is which; a video needs a sequence
+someone could follow or watch, not a list of proud sentences.
 
 Read the business from its profile. A shape is a decision about this business, not a
 house style: some businesses are photographs, some are explanations, some are one
@@ -196,6 +203,9 @@ export function managerBrief(input: ManagerInput): string {
     `Photographs the site holds, and what each shows:`,
     photographs,
     ``,
+    input.material.teaches?.length
+      ? `What its pages teach:\n` + input.material.teaches.map((line) => `- ${line}`).join("\n") + "\n"
+      : "",
     `Things this business can say one at a time (services, topics, rules):`,
     (input.material.points ?? []).length ? (input.material.points ?? []).slice(0, 20).map((point) => `- ${point}`).join("\n") : "- none listed",
     ``,

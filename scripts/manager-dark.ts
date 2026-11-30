@@ -9,7 +9,7 @@
 import { db } from "@/lib/db";
 import { bundle } from "@/lib/social/bundle-for-prompt";
 import { managerBrief, parseDecision, type ManagerInput } from "@/lib/social/manager";
-import { extractFacts, extractProcedure } from "@/lib/social/facts";
+import { extractFacts, type Fact } from "@/lib/social/facts";
 import { ciceroConfig } from "@/lib/social/cicero";
 import { plannerConfig } from "@/lib/social/plan";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -55,11 +55,26 @@ async function main() {
 
   // The crawler's own text, not a fresh fetch: it is what was crawled, scored and
   // stored, and it is the same bundle a production run gets.
-  const facts = input.crawl.flatMap((page: any) => {
-    const text = [page.title, page.description, page.text].filter(Boolean).join(". ");
-    // Numbers, and the steps and rules a service business writes in prose instead.
-    return [...extractFacts(text, page.url), ...extractProcedure(text, page.url)];
-  });
+  // Numbers are read deterministically — a digit is the same in every language.
+  const facts: Fact[] = input.crawl.flatMap((page: any) =>
+    extractFacts([page.title, page.description, page.text].filter(Boolean).join(". "), page.url),
+  );
+  // What the pages teach, as the crawl already read and stored it.
+  const procedures = new Map(
+    input.crawl
+      .filter((page: any) => (page.steps ?? []).length || (page.rules ?? []).length || page.teaches)
+      .map((page: any) => [page.url, page]),
+  );
+  for (const [url, page] of procedures) {
+    for (const step of (page as any).steps ?? []) {
+      facts.push({ value: "", unit: "step", kind: "step", text: step, sourceUrl: url as string, asOf: null });
+    }
+    for (const rule of (page as any).rules ?? []) {
+      facts.push({ value: "", unit: "rule", kind: "rule", text: rule, sourceUrl: url as string, asOf: null });
+    }
+  }
+  const languages = [...new Set([...procedures.values()].map((p: any) => p.language).filter(Boolean))];
+  console.error(`procedures: ${procedures.size} pages read, ${facts.filter((f) => f.kind !== "measure").length} steps/rules, languages ${languages.join(",") || "?"}`);
   // The crawler's own pictures, described by their alt text.
   const photographs: Array<{ url: string; shows: string; pageUrl: string }> = input.crawl.flatMap(
     (page: any) => (page.images ?? []).map((image: any) => ({ url: image.url, shows: image.alt, pageUrl: page.url })),
@@ -82,6 +97,10 @@ async function main() {
         ...input.crawl.map((page: any) => page.title).filter(Boolean).slice(0, 20),
         ...input.opportunities.map((item) => item.title).slice(0, 10),
       ],
+      teaches: [...procedures.entries()]
+        .filter(([, page]: any) => page.teaches)
+        .slice(0, 20)
+        .map(([url, page]: any) => `${url}: ${page.teaches}`),
       findings: input.research.map((finding) => ({
         theme: finding.theme,
         summary: finding.summary,
