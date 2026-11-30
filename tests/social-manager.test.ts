@@ -44,7 +44,7 @@ describe("the feed's decision", () => {
     expect(dropped.some((line) => line.includes("no link and no reason"))).toBe(true);
     // The carousel has no dated facts behind it, so its shape is the maker's call.
     expect(dropped.some((line) => line.includes("needs three to five"))).toBe(true);
-    expect(result.decisions.find((d) => d.subject === "News")?.shape).toBe("let_the_maker_decide");
+    expect(result.decisions.find((d) => d.subject === "News")?.shape).toBe("photo_led");
   });
 
   it("downgrades a shape the material cannot carry, and says why", () => {
@@ -55,7 +55,7 @@ describe("the feed's decision", () => {
       input,
     );
     if (result.hold) throw new Error("unreachable");
-    expect(result.decisions[0].shape).toBe("let_the_maker_decide");
+    expect(result.decisions[0].shape).toBe("photo_led");
     expect(dropped[0]).toContain("needs at least one number");
   });
 

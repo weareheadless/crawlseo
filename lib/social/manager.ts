@@ -204,11 +204,17 @@ export function parseDecision(
     // not dropped — the maker decides what can be made — but the manager is told
     // why, because "figure" chosen over prose is exactly the mistake this prevents.
     let chosenShape = shape as Decision["shape"];
-    if (chosenShape !== "let_the_maker_decide") {
+    if (chosenShape === "let_the_maker_decide" || !canCarry(chosenShape, input.facts ?? []).ok) {
+      // A decision without a shape is not a decision a lane can act on. Where the
+      // ideal shape cannot be built, take the best one that can, and record what
+      // was given up — an open shape is how a thin week hides.
       const verdict = canCarry(chosenShape, input.facts ?? []);
-      if (!verdict.ok) {
-        dropped.push(`${subject}: ${verdict.reason}`);
-        chosenShape = "let_the_maker_decide";
+      const fallback = (["carousel", "photo_led", "figure", "reel"] as const).find(
+        (candidate) => canCarry(candidate, input.facts ?? []).ok,
+      );
+      if (fallback) {
+        dropped.push(`${subject}: ${chosenShape} not buildable (${verdict.reason}); using ${fallback}`);
+        chosenShape = fallback;
       }
     }
     decisions.push({
