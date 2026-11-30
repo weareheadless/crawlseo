@@ -1,0 +1,49 @@
+import { describe, expect, it } from "vitest";
+import { managerBrief, parseDecision, type ManagerInput } from "@/lib/social/manager";
+
+const input: ManagerInput = {
+  today: "2026-11-30",
+  feed: [{ subject: "Tulum", shape: "reel", pageUrl: "https://x.com/a", publishedAt: "2026-11-29" }],
+  queued: [{ subject: "Playa", shape: "carousel", scheduledFor: "2026-12-01T09:00:00-05:00" }],
+  material: {
+    brand: "A brokerage",
+    audience: "Buyers",
+    findings: [{ theme: "Prices", summary: "Down 48%", confidence: 0.8 }],
+    pages: [{ url: "https://x.com/a", title: "A" }],
+  },
+};
+
+describe("the feed's decision", () => {
+  it("puts the feed, the queue and the material in front of the model", () => {
+    const brief = managerBrief(input);
+    expect(brief).toContain("reel: Tulum");
+    expect(brief).toContain("carousel: Playa");
+    expect(brief).toContain("Prices: Down 48%");
+    expect(brief).toContain("At most".replace("At most", "at most 3"));
+  });
+
+  it("keeps a decision whose page exists and drops one whose page does not", () => {
+    const { result, dropped } = parseDecision(
+      {
+        hold: false,
+        decisions: [
+          { subject: "Fees", reason: "nobody covered fees", shape: "photo_led", link: "page", page_url: "https://x.com/a", from: "A" },
+          { subject: "Ghost", reason: "x", shape: "reel", link: "page", page_url: "https://x.com/missing", from: "A" },
+          { subject: "News", reason: "fresh", shape: "carousel", link: "source", page_url: "", from: "Prices" },
+        ],
+      },
+      input,
+    );
+    expect(result.hold).toBe(false);
+    if (result.hold) throw new Error("unreachable");
+    expect(result.decisions.map((d) => d.subject)).toEqual(["Fees", "News"]);
+    expect(result.decisions[1].link).toBe("source");
+    expect(dropped).toHaveLength(1);
+    expect(dropped[0]).toContain("no such page");
+  });
+
+  it("accepts a hold, because a thin week is a decision", () => {
+    const { result } = parseDecision({ hold: true, reason: "nothing new until the data lands" }, input);
+    expect(result).toEqual({ hold: true, reason: "nothing new until the data lands" });
+  });
+});
