@@ -178,7 +178,13 @@ async function organicQueries(
 
 export type AnalyticsHistory = {
   coverage: { startDate: string; endDate: string; days: number };
-  daily: Array<{ date: string; sessions: number; activeUsers: number; screenPageViews: number; eventCount: number }>;
+  /**
+   * Additive daily rows. `activeUsers` here is a daily figure and must not be
+   * summed across days; readers average it. `engagedSessions` was added after
+   * the first snapshots were captured, so older rows carry `null` rather than
+   * a zero that would drag an engagement rate down.
+   */
+  daily: Array<{ date: string; sessions: number; activeUsers: number; screenPageViews: number; eventCount: number; engagedSessions: number | null }>;
   pages: Array<{ path: string; views: number; sessions: number }>;
   channels: Array<{ channel: string; sessions: number; users: number; engagementRate: number }>;
   devices: Array<{ device: string; sessions: number; users: number }>;
@@ -223,6 +229,7 @@ async function history(
         { name: "activeUsers" },
         { name: "screenPageViews" },
         { name: "eventCount" },
+        { name: "engagedSessions" },
       ],
       orderBys: [{ dimension: { dimensionName: "date" } }],
       limit: HISTORY_DAYS,
@@ -276,6 +283,9 @@ async function history(
       activeUsers: Math.round(value(row, 1)),
       screenPageViews: Math.round(value(row, 2)),
       eventCount: Math.round(value(row, 3)),
+      // Absent in reports from properties that do not collect it; null keeps
+      // "not measured" distinct from "zero engaged sessions".
+      engagedSessions: row.metricValues?.[4]?.value === undefined ? null : Math.round(value(row, 4)),
     })),
     pages: (pages.rows ?? []).map((row) => ({
       path: row.dimensionValues?.[0]?.value ?? "",

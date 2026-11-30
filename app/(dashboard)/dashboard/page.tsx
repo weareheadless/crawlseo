@@ -13,6 +13,9 @@ import { cn } from "@/lib/utils";
 import { getSupersededSiteIds } from "@/lib/research/execution-authority";
 import { TimeframeSelect } from "@/components/sites/timeframe-select";
 import { parseSeoTimeframe } from "@/lib/seo-timeframes";
+import { loadGa4ForSites, summarizePortfolio } from "@/lib/analytics/ga4-dashboard";
+import { AnalyticsPortfolioStrip } from "@/components/dashboard/analytics-portfolio-strip";
+import { formatAnalyticsCount, formatAnalyticsDelta } from "@/components/dashboard/analytics-metrics";
 
 export default async function DashboardPage({
   searchParams,
@@ -100,6 +103,11 @@ export default async function DashboardPage({
     })
   );
 
+  // Saved GA4 observations for every card in one pass, never per card: this is
+  // the same data the site page renders, read from AnalyticsSnapshot only.
+  const analyticsBySite = await loadGa4ForSites(allSites.map((site) => site.id), days);
+  const portfolio = summarizePortfolio(analyticsBySite.values(), days);
+
   return (
     <div>
       <PageHeader
@@ -132,8 +140,14 @@ export default async function DashboardPage({
         firstSiteId={firstSiteId}
       />
 
+      <div className="mb-4">
+        <AnalyticsPortfolioStrip portfolio={portfolio} days={days} />
+      </div>
+
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {siteCards.map(({ site, metrics }) => (
+        {siteCards.map(({ site, metrics }) => {
+          const analytics = analyticsBySite.get(site.id);
+          return (
           <Link
             key={site.id}
             href={`/sites/${site.id}`}
@@ -192,9 +206,82 @@ export default async function DashboardPage({
                 />
               </div>
             )}
+
+            <SiteAnalyticsLine analytics={analytics} />
           </Link>
-        ))}
+          );
+        })}
       </div>
+    </div>
+  );
+}
+
+/**
+ * The GA4 line on a portfolio card: one number that follows the site even when
+ * Search Console has no rows, plus the coverage caveat when it applies.
+ */
+function SiteAnalyticsLine({
+  analytics,
+}: {
+  analytics: import("@/lib/analytics/ga4-dashboard").Ga4SiteMetrics | undefined;
+}) {
+  if (!analytics || analytics.status === "missing") {
+    return (
+      <p className="mt-3 border-t border-border/50 pt-3 text-[11px] text-muted-foreground">
+        No GA4 property connected
+      </p>
+    );
+  }
+  if (analytics.status === "invalid") {
+    return (
+      <p className="mt-3 border-t border-border/50 pt-3 text-[11px] text-danger">
+        Saved GA4 snapshot unreadable
+      </p>
+    );
+  }
+
+  const sessions = analytics.window?.current.sessions ?? analytics.weekly?.current.sessions ?? null;
+  const views = analytics.window?.current.pageViews ?? analytics.weekly?.current.screenPageViews ?? null;
+  const delta = analytics.window
+    ? analytics.window.delta.sessions
+    : analytics.weekly?.deltaPct.sessions ?? null;
+  const clamped = analytics.window?.clamped === true;
+  const failed = Boolean(analytics.sync?.errorCode);
+  // A weekly-only snapshot reports one saved week, not the selected window.
+  // Say which, or the number reads as if it covered the whole range.
+  const weekly = analytics.mode === "weekly";
+
+  return (
+    <div className="mt-3 flex flex-wrap items-baseline gap-x-3 gap-y-1 border-t border-border/50 pt-3">
+      <span className="text-[10px] uppercase tracking-[0.14em] text-muted-foreground">GA4</span>
+      <span className="font-data text-xs text-foreground">
+        {formatAnalyticsCount(sessions)} sessions
+      </span>
+      <span className="font-data text-[11px] text-muted-foreground">
+        {formatAnalyticsCount(views)} views
+      </span>
+      {weekly && <span className="text-[10px] text-muted-foreground">1 saved week</span>}
+      {delta !== null && (
+        <span
+          className={cn(
+            "font-data text-[11px]",
+            Math.abs(delta) < 0.05
+              ? "text-muted-foreground"
+              : delta > 0
+                ? "text-signal"
+                : "text-danger"
+          )}
+        >
+          {formatAnalyticsDelta(delta)}
+        </span>
+      )}
+      {clamped && <span className="text-[10px] text-[var(--a-warning-700)]">partial window</span>}
+      {failed && <span className="text-[10px] text-[var(--a-warning-700)]">last sync failed</span>}
+      {analytics.stale && !failed && (
+        <span className="text-[10px] text-[var(--a-warning-700)]">
+          stale{analytics.capturedAt ? ` · ${analytics.capturedAt.slice(0, 10)}` : ""}
+        </span>
+      )}
     </div>
   );
 }

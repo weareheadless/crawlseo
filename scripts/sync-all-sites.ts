@@ -21,14 +21,20 @@ type Outcome = {
 };
 
 function hasActiveGrant(
-  grants: Array<{ provider: IntegrationProvider; siteId: string | null }>,
+  grants: Array<{ provider: IntegrationProvider; siteId: string | null; status: IntegrationGrantStatus }>,
   provider: IntegrationProvider,
   siteId: string,
 ): boolean {
+  // ERROR is a report, not a terminal state (lib/integrations/google/connections.ts
+  // relies on the same rule when it selects a grant). Requiring ACTIVE here
+  // meant one transient GA4 failure silently stopped every later scheduled
+  // sync for that site: the grant stayed ERROR and the scheduler skipped it
+  // forever. Revoked grants are still excluded.
   return grants.some(
     (grant) =>
       grant.provider === provider &&
-      (grant.siteId === null || grant.siteId === siteId),
+      (grant.siteId === null || grant.siteId === siteId) &&
+      grant.status !== IntegrationGrantStatus.REVOKED,
   );
 }
 
@@ -55,8 +61,8 @@ async function main() {
       project: {
         select: {
           integrationGrants: {
-            where: { status: IntegrationGrantStatus.ACTIVE },
-            select: { provider: true, siteId: true },
+            where: { status: { not: IntegrationGrantStatus.REVOKED } },
+            select: { provider: true, siteId: true, status: true },
           },
         },
       },

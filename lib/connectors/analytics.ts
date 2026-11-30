@@ -92,7 +92,8 @@ const delta = z.object({ activeUsers: z.number().finite().nullable().optional(),
   screenPageViews: z.number().finite().nullable().optional(), eventCount: z.number().finite().nullable().optional(),
   averageSessionDuration: z.number().finite().nullable().optional() });
 const historyDay = z.object({ date: z.string(), sessions: z.number().finite(), activeUsers: z.number().finite(),
-  screenPageViews: z.number().finite(), eventCount: z.number().finite() });
+  screenPageViews: z.number().finite(), eventCount: z.number().finite(),
+  engagedSessions: z.number().finite().nullable().optional() });
 const analyticsHistory = z.object({
   coverage: z.object({ startDate: z.string(), endDate: z.string(), days: z.number().int().positive() }),
   daily: z.array(historyDay).optional(),
