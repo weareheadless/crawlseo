@@ -20,7 +20,7 @@ describe("the feed's decision", () => {
     expect(brief).toContain("reel: Tulum");
     expect(brief).toContain("carousel: Playa");
     expect(brief).toContain("Prices: Down 48%");
-    expect(brief).toContain("At most".replace("At most", "at most 3"));
+    expect(brief).toContain("Propose 3 posts");
   });
 
   it("keeps a decision whose page exists and drops one whose page does not", () => {
@@ -56,7 +56,7 @@ describe("the feed's decision", () => {
     );
     if (result.hold) throw new Error("unreachable");
     expect(result.decisions[0].shape).toBe("photo_led");
-    expect(dropped[0]).toContain("needs at least one number");
+    expect(dropped[0]).toContain("figure needs one number with a unit and a date");
   });
 
   it("accepts a hold, because a thin week is a decision", () => {

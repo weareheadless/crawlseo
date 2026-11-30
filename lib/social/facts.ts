@@ -54,21 +54,32 @@ export function extractFacts(text: string, sourceUrl: string): Fact[] {
  * discovering it after a design call: choosing "figure" over prose is the whole
  * point, and prose cannot fill it.
  */
-export const SHAPE_NEEDS: Record<string, { facts: number; note: string }> = {
-  figure: { facts: 1, note: "at least one number, with a unit and a date" },
-  carousel: { facts: 3, note: "three to five distinct points that can each stand alone" },
-  reel: { facts: 2, note: "two facts that move: a cost that accumulates, two that diverge" },
-  photo_led: { facts: 0, note: "a photograph of the subject, and something to say over it" },
+/**
+ * What each shape actually needs. Only two of them need dates: a figure is a number
+ * with a "when", and a reel is two facts that move, which is a comparison over time.
+ * A carousel is a list of points and a photo post is a picture — demanding years of
+ * those was rejecting posts the material could carry perfectly well.
+ */
+export const SHAPE_NEEDS: Record<string, { points: number; dated: number; note: string }> = {
+  figure: { points: 1, dated: 1, note: "one number with a unit and a date" },
+  carousel: { points: 3, dated: 0, note: "three to five distinct points that can each stand alone" },
+  reel: { points: 2, dated: 2, note: "two facts that move: a cost that accumulates, two that diverge" },
+  photo_led: { points: 0, dated: 0, note: "a photograph of the subject, and something to say over it" },
 };
 
-/** Whether the material can carry this shape, and by how much it falls short. */
+/** Whether the material can carry this shape, and what it is short of. */
 export function canCarry(shape: string, facts: Fact[]): { ok: boolean; reason: string } {
   const need = SHAPE_NEEDS[shape];
   if (!need) return { ok: false, reason: `unknown shape ${shape}` };
-  const comparable = facts.filter((fact) => fact.asOf);
-  const ok = comparable.length >= need.facts;
+  // Distinct points, not repetitions: one sentence quoting three prices is one
+  // point, and a carousel of it would show the same thing three times.
+  const points = new Set(facts.map((fact) => fact.text)).size;
+  const dated = new Set(facts.filter((fact) => fact.asOf).map((fact) => fact.text)).size;
+  const short: string[] = [];
+  if (points < need.points) short.push(`${need.points} point(s), has ${points}`);
+  if (dated < need.dated) short.push(`${need.dated} dated fact(s), has ${dated}`);
   return {
-    ok,
-    reason: ok ? need.note : `${shape} needs ${need.note}; the material has ${comparable.length} dated fact(s)`,
+    ok: short.length === 0,
+    reason: short.length === 0 ? need.note : `${shape} needs ${need.note} — short of ${short.join(" and ")}`,
   };
 }

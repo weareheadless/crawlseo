@@ -104,9 +104,13 @@ Return one JSON object and nothing else:
     "page_url": "the page it sends people to, or empty",
     "no_link_reason": "required when link is none: why this post sends nobody to the site",
     "when": "YYYY-MM-DD, or the post it should follow",
-    "from": "the finding or page this comes from, copied exactly"}]}
+    "from": "the finding or page this comes from, copied exactly"}],
+ "needs": ["optional: material that does not exist yet"]}
 
-or {"hold": true, "reason": "one sentence, and what would change it"}.`;
+or {"hold": true, "reason": "one sentence, and what would change it"}.
+
+"needs" is a list of strings, optional: what has to be written or found before a post
+you would otherwise make.`;
 
 import { canCarry } from "./facts";
 
@@ -131,6 +135,20 @@ export function managerBrief(input: ManagerInput): string {
   const pages = input.material.pages.length
     ? input.material.pages.map((page) => `- ${page.title}: ${page.url}`).join("\n")
     : "- none";
+  // The numbers, so a shape is chosen against material that exists. Grouped by the
+  // page they came from, because a post is usually one page's facts.
+  const byPage = new Map<string, import("./facts").Fact[]>();
+  for (const fact of input.facts ?? []) {
+    const list = byPage.get(fact.sourceUrl) ?? [];
+    if (list.length < 6) list.push(fact);
+    byPage.set(fact.sourceUrl, list);
+  }
+  const facts = byPage.size
+    ? [...byPage.entries()]
+        .slice(0, 12)
+        .map(([url, list]) => `- ${url}\n` + list.map((f) => `   · ${f.text}${f.asOf ? ` (${f.asOf.slice(0, 4)})` : ""}`).join("\n"))
+        .join("\n")
+    : "- none found";
 
   return [
     `The business: ${input.material.brand}`,
@@ -149,7 +167,15 @@ export function managerBrief(input: ManagerInput): string {
     `The site's pages:`,
     pages,
     ``,
-    `Propose at most ${input.slots ?? 3} posts. Link only to a page listed above, or to a source a finding cites. Hold if the feed needs it.`,
+    `Numbers found on those pages, so a shape is chosen against material that exists:`,
+    facts,
+    ``,
+    `Propose ${input.slots ?? 3} posts — a week of them. Each shape must be one the
+material can carry: a figure needs a dated number, a carousel three distinct points,
+a reel two facts that move, a photo_led a picture of the subject. If a good post needs
+material that does not exist yet, say so in "needs" rather than inventing it. Link
+only to a page listed above, or to a source a finding cites. Hold only if the feed
+needs silence.`,
   ].join("\n");
 }
 
@@ -168,6 +194,10 @@ export function parseDecision(
 
   const pages = new Set(input.material.pages.map((page) => page.url));
   const decisions: Decision[] = [];
+  for (const item of Array.isArray(body.needs) ? body.needs : []) {
+    const line = String(item ?? "").trim();
+    if (line) needs.push(line);
+  }
   for (const item of Array.isArray(body.decisions) ? body.decisions : []) {
     if (!item || typeof item !== "object") continue;
     const row = item as Record<string, unknown>;
