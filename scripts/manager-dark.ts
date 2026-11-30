@@ -72,9 +72,18 @@ async function main() {
 
   // What the crawl can actually state, so a shape is only proposed when it can be
   // filled: a figure post over undated prose is the mistake this prevents.
-  const facts = input.crawl.flatMap((page: any) =>
-    extractFacts([page.title, page.description, page.text, page.body].filter(Boolean).join(". "), page.url),
-  );
+  // The bundle carries titles, not page text, so the text is read from the site.
+  const plain = (html: string) =>
+    html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+  const facts = [];
+  for (const page of input.crawl.slice(0, 14)) {
+    try {
+      const res = await fetch(page.url, { headers: { "user-agent": "Mozilla/5.0 (compatible; Cicero/1.0)" }, signal: AbortSignal.timeout(15000) });
+      if (!res.ok) continue;
+      facts.push(...extractFacts(plain(await res.text()), page.url));
+    } catch { /* a page that will not load is not a fact */ }
+  }
   managerInput.facts = facts;
   console.error(`facts: ${facts.length} (${facts.filter((f) => f.asOf).length} dated) from ${input.crawl.length} pages`);
 
