@@ -146,7 +146,7 @@ function makeDeps(overrides: Partial<WeeklyDeps> = {}): WeeklyDeps {
         (item) => item.publishedAt && input.now.getTime() - Date.parse(item.publishedAt) <= 21 * 86_400_000
       );
       if (fresh.length === 0) {
-        return { proposals: [], errors: ["no news source within 21 days"], rejected: [], truncations: [], summary: null, model: "test-model" };
+        return { proposals: [], errors: ["no news source within 21 days"], rejected: [], truncations: [], summary: null, model: "test-model", pageDecisions: [], undecided: [] };
       }
       return {
         proposals: [
@@ -175,6 +175,8 @@ function makeDeps(overrides: Partial<WeeklyDeps> = {}): WeeklyDeps {
         truncations: [],
         summary: "One current local story.",
         model: "test-model",
+        pageDecisions: [],
+        undecided: [],
       };
     },
     ...overrides,
@@ -231,6 +233,8 @@ describe("weekly refresh", () => {
       truncations: [],
       summary: "One current local story.",
       model: "test-model",
+      pageDecisions: [],
+      undecided: [],
     };
     const result = await runWeeklyRefresh(
       db as never,
@@ -246,7 +250,7 @@ describe("weekly refresh", () => {
     const result = await runWeeklyRefresh(
       db as never,
       { siteId: "site-1", mode: "execute", now, approval: "test" },
-      makeDeps({ draftTimely: async () => ({ proposals: [], errors: ["no news source within 21 days"], rejected: [], truncations: [], summary: null, model: "test-model" }) })
+      makeDeps({ draftTimely: async () => ({ proposals: [], errors: ["no news source within 21 days"], rejected: [], truncations: [], summary: null, model: "test-model", pageDecisions: [], undecided: [] }) })
     );
     expect(result.timely.proposals).toHaveLength(0);
     expect(result.timely.reason).toMatch(/21 days/);

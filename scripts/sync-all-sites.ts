@@ -113,13 +113,16 @@ async function main() {
       sources.push({ source: "crawl" });
     }
 
+    /* A daily point is what makes the speed trend readable. The cron runs once
+       a day; the age guard keeps a manual run from queueing a second check on
+       the same day. */
     const vitalsAgeMs = site.vitals[0]?.date
       ? Date.now() - site.vitals[0].date.getTime()
       : Number.POSITIVE_INFINITY;
     if (
       hasSiteData
       && process.env.GOOGLE_PAGESPEED_KEY
-      && vitalsAgeMs > 7 * 24 * 60 * 60 * 1000
+      && vitalsAgeMs > 24 * 60 * 60 * 1000
     ) {
       if (site.projectId) {
         sources.push({ source: "vitals", projectId: site.projectId });

@@ -23,16 +23,16 @@ export async function syncVitalsForSite(
 
 async function syncVitalsForResolvedSite(siteId: string, domain: string, limit: number) {
   const pages = await getTopPages(siteId, 28, limit);
-  let urls = pages.map((p) => p.url);
-
-  // Fallback to homepage
-  if (urls.length === 0) {
-    urls = [`https://${domain}`];
-  }
-
-  const normalized = urls.map((u) =>
+  const homepage = `https://${domain}`;
+  /* The homepage is always tested. It is the page every visitor lands on and
+     the one whose trend is comparable across runs; the remaining slots are the
+     current top landing pages. Without this, a site with no GSC pages stored
+     only ever measured the homepage, and a site whose top pages changed lost
+     the line the graph was following. */
+  const urls = [homepage, ...pages.map((p) => p.url)];
+  const normalized = [...new Set(urls.map((u) =>
     u.startsWith("http") ? u : `https://${domain}${u.startsWith("/") ? "" : "/"}${u}`
-  );
+  ))].slice(0, Math.max(1, limit));
 
   let inserted = 0;
   const results = [];
