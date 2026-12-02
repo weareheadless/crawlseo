@@ -122,7 +122,7 @@ async function main() {
     if (
       hasSiteData
       && process.env.GOOGLE_PAGESPEED_KEY
-      && vitalsAgeMs > 24 * 60 * 60 * 1000
+      && vitalsAgeMs > 20 * 60 * 60 * 1000
     ) {
       if (site.projectId) {
         sources.push({ source: "vitals", projectId: site.projectId });
