@@ -128,7 +128,10 @@ function runBridge(
         {
           cwd: BRIDGE_ROOT,
           env: { ...process.env, ...fileEnv },
-          timeout: command === "release" ? 300_000 : 90_000,
+          // A site publish is a minutes-long operation: it publishes the saved
+          // revision and then rewrites the SEO tags the publish resets. A 90s
+          // ceiling killed real publishes mid-flight; give it room.
+          timeout: command === "release" || command === "publish-site" ? 300_000 : 90_000,
           maxBuffer: 4 * 1024 * 1024,
         },
         (error, stdout, stderr) => {
