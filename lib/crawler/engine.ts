@@ -1,4 +1,8 @@
 import { createHash } from "crypto";
+import { spawn } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { lookup } from "dns/promises";
 import http from "node:http";
 import https from "node:https";
@@ -8,17 +12,34 @@ import { db } from "@/lib/db";
 import type { IssueSeverity, IssueType } from "@prisma/client";
 import robotsParser from "robots-parser";
 import { REMEDIATION } from "./remediation";
-import { computeHealthScore } from "./health";
+import { buildIssuePriorities, computeHealthScore } from "./health";
 import { auditSchemaSemantics, schemaAuditProjection, type SchemaAuditProjection } from "@/lib/research/crawl-live-check";
 import { readBusinessKnowledge } from "@/lib/projects/business-knowledge";
 import { persistSchemaSemanticsIssues } from "./schema-semantics-persistence";
 
 const ABSOLUTE_MAX_PAGES = 2000;
-const BATCH_SIZE = 2;
-const BATCH_DELAY_MS = 1500;
+// Politeness over speed: a crawl may take an hour and that is acceptable. One
+// request at a time with a pause between them is what keeps a site's bot
+// management from challenging the whole run.
+const BATCH_SIZE = 1;
+const BATCH_DELAY_MS = 3000;
+/** A batch that saw a 429 pauses this long before the next request. */
+const RATE_LIMIT_COOLDOWN_MS = 60_000;
 const FETCH_TIMEOUT_MS = 12_000;
 const MAX_REDIRECTS = 5;
 const MAX_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB
+/**
+ * A page whose served HTML is mostly markup and script can still show a full
+ * body: the content is fetched and rendered by the browser after load. The
+ * crawler reads HTML, so it sees the shell. Below this many words, with visible
+ * text under a small share of the document, the word count is a floor, not the
+ * page's length, and the page is rendered once in a browser before it is stored.
+ */
+export const SPARSE_MAX_WORDS = 400;
+export const SPARSE_TEXT_RATIO = 0.05;
+const RENDER_TIMEOUT_MS = 20_000;
+/** A per-crawl bound. Exceeding it is reported in the crawl summary. */
+export const RENDER_MAX_PAGES = 80;
 // Audit what Google can index, not the bot-protection shell. Wix serves
 // different HTML to unknown crawlers; the Googlebot-compatible user agent
 // receives the prerendered page. Override with CRAWL_USER_AGENT if needed.
@@ -328,8 +349,162 @@ export function documentMarkup(html: string): string {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Client-rendered page fallback                                     */
+/* ------------------------------------------------------------------ */
+
+let cachedChromium: string | null | undefined;
+
+/**
+ * The browser the crawl renders with, when one is installed.
+ *
+ * `CRAWL_CHROMIUM_PATH` names it explicitly. Otherwise the Playwright browser
+ * cache is used, which is where a headless Chromium already lives on the worker
+ * host. No browser means the crawl keeps its HTML-only behaviour and says so in
+ * the summary; it is never an error.
+ */
+function chromiumBinary(): string | null {
+  if (cachedChromium !== undefined) return cachedChromium;
+  const configured = process.env.CRAWL_CHROMIUM_PATH?.trim();
+  if (configured) {
+    cachedChromium = existsSync(configured) ? configured : null;
+    return cachedChromium;
+  }
+  const roots = [
+    join(homedir(), ".cache", "ms-playwright"),
+    "/root/.cache/ms-playwright",
+    "/ms-playwright",
+  ];
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(root);
+    } catch {
+      continue;
+    }
+    const byVersion = (prefix: string) =>
+      entries
+        .filter((entry) => entry.startsWith(prefix))
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    for (const entry of byVersion("chromium-")) {
+      for (const relative of ["chrome-linux64/chrome", "chrome-linux/chrome"]) {
+        const binary = join(root, entry, relative);
+        if (existsSync(binary)) {
+          cachedChromium = binary;
+          return cachedChromium;
+        }
+      }
+    }
+    for (const entry of byVersion("chromium_headless_shell-")) {
+      const binary = join(root, entry, "chrome-headless-shell-linux64/chrome-headless-shell");
+      if (existsSync(binary)) {
+        cachedChromium = binary;
+        return cachedChromium;
+      }
+    }
+  }
+  cachedChromium = null;
+  return cachedChromium;
+}
+
+/**
+ * Does the served HTML look like a page whose body is built in the browser?
+ *
+ * The test is a measurement, not a guess about the site: the extracted text is
+ * short and it is a small share of a document that is mostly markup and script.
+ * A genuinely short page with little markup is not flagged.
+ */
+export function looksUnmeasuredText(textLength: number, byteSize: number, wordCount: number): boolean {
+  if (wordCount >= SPARSE_MAX_WORDS) return false;
+  if (byteSize < 10_000) return false;
+  return textLength / byteSize < SPARSE_TEXT_RATIO;
+}
+
+export function looksClientRendered(html: string, wordCount: number): boolean {
+  const text = stripTags(documentMarkup(html));
+  return looksUnmeasuredText(text.length, Buffer.byteLength(html, "utf8"), wordCount);
+}
+
+/**
+ * Render one URL in a browser and return its DOM. Used only for pages the HTML
+ * pass judged sparse, so the cost stays on the pages that need it.
+ */
+export function renderPageHtml(url: string): Promise<string | null> {
+  const binary = chromiumBinary();
+  if (!binary) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    let output = "";
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const child = spawn(
+      binary,
+      [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--window-size=1440,900",
+        `--user-agent=${USER_AGENT}`,
+        "--virtual-time-budget=10000",
+        "--dump-dom",
+        url,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] }
+    );
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(null);
+    }, RENDER_TIMEOUT_MS);
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+      if (output.length > MAX_RESPONSE_BYTES) {
+        child.kill("SIGKILL");
+        finish(null);
+      }
+    });
+    child.on("error", () => finish(null));
+    child.on("close", () => finish(output.trim() ? output : null));
+  });
+}
+
+/* ------------------------------------------------------------------ */
 /*  Parse a fetched HTML page into a snapshot                         */
 /* ------------------------------------------------------------------ */
+
+/**
+ * Does the page load any subresource over plain HTTP?
+ *
+ * Mixed content is an active/passive resource fetched over HTTP from an HTTPS
+ * document: scripts, styles, images, fonts, media, frames. An ordinary outbound
+ * `<a href="http://...">` is not mixed content, and a URL written in the copy is
+ * text. Checking every `href` made a page insecure because it mentioned a
+ * website.
+ */
+export function hasInsecureSubresource(html: string): boolean {
+  return (
+    /\b(?:src|srcset|poster|data)\s*=\s*["']http:\/\//i.test(html) ||
+    /<link\b[^>]*\bhref\s*=\s*["']http:\/\//i.test(html) ||
+    /url\(\s*["']?http:\/\//i.test(html) ||
+    /@import\s+(?:url\()?["']?http:\/\//i.test(html)
+  );
+}
+
+/**
+ * Is the `alt` attribute present on this `<img>` tag?
+ *
+ * `alt`, `alt=""` and `alt="text"` are all present. `alt=""` is correct for a
+ * decorative image — WCAG requires the attribute, not non-empty text. Astro
+ * serialises an empty alt as the bare `alt` attribute, and an earlier pattern
+ * that only accepted a quoted value flagged every decorative image as missing.
+ */
+export function imageHasAlt(tag: string): boolean {
+  return /\balt(?=[\s/>=])/i.test(tag);
+}
 
 function parseHtml(
   url: string,
@@ -406,9 +581,7 @@ function parseHtml(
   // Images
   const imgTags = [...documentMarkup(html).matchAll(/<img\b[^>]*>/gi)].map((m) => m[0]);
   const imageCount = imgTags.length;
-  const imagesMissingAlt = imgTags.filter(
-    (tag) => !/\balt\s*=\s*["'][^"']+["']/i.test(tag)
-  ).length;
+  const imagesMissingAlt = imgTags.filter((tag) => !imageHasAlt(tag)).length;
 
   // Body text and word count
   const bodyText = stripTags(documentMarkup(html));
@@ -1088,13 +1261,14 @@ export async function runSiteCrawl(
   const crawl = existingCrawlId
     ? await db.crawl.update({
         where: { id: existingCrawlId },
-        data: { status: "RUNNING", startedAt: new Date() },
+        data: { status: "RUNNING", startedAt: new Date(), maxPages: effectiveMax },
       })
     : await db.crawl.create({
         data: {
           siteId,
           status: "RUNNING",
           startedAt: new Date(),
+          maxPages: effectiveMax,
         },
       });
 
@@ -1219,6 +1393,14 @@ async function executeCrawl(
 
   /* ---- Crawl loop with batch concurrency ---- */
   let rateLimitedResponses = 0;
+  // A 429 is the server refusing the crawler, not a page defect. These URLs are
+  // reported as a coverage gap so nobody edits links that were never broken.
+  const rateLimitedUrls: string[] = [];
+  // Pages whose served HTML looked like a browser-built body, and how many of
+  // those were rendered and improved. Both are reported in the crawl summary.
+  let sparsePages = 0;
+  let renderedPages = 0;
+  let renderAttempts = 0;
   while (queue.length > 0 && pages.length < maxPages) {
     // Collect the next batch of unvisited URLs
     const batch: string[] = [];
@@ -1256,10 +1438,19 @@ async function executeCrawl(
       })
     );
 
+    let batchRateLimited = false;
     for (const result of results) {
       if (result.status === "rejected") continue;
       const { url, res, error } = result.value;
-      if (res?.statusCode === 429) rateLimitedResponses += 1;
+      if (res?.statusCode === 429) {
+        rateLimitedResponses += 1;
+        rateLimitedUrls.push(url);
+        batchRateLimited = true;
+        // Do not audit a rate-limit challenge page: its HTML is the server's
+        // block page, and recording it as a 429 "broken link" or a duplicate
+        // title describes the crawler's problem, not the site's.
+        continue;
+      }
 
       if (error || !res) {
         auditPages.push({ url, projection: null });
@@ -1295,7 +1486,7 @@ async function executeCrawl(
       const auditProjection = res.contentType.includes("html") ? schemaAuditProjection(res.html) : null;
       auditPages.push({ url: finalNormalized, projection: auditProjection });
 
-      const page = parseHtml(
+      let page = parseHtml(
         finalNormalized,
         res.html,
         res.statusCode,
@@ -1305,11 +1496,52 @@ async function executeCrawl(
         seedUrl
       );
 
-      // Mixed content check on raw HTML
+      // The served HTML can be a shell that the browser fills in. When that is
+      // the case, read the page once with a browser: a 250-word shell is not a
+      // 250-word page, and calling it thin is a wrong fact in every proposal.
       if (
-        page.url.startsWith("https://") &&
-        /(?:src|href)=["']http:\/\//i.test(res.html)
+        res.statusCode < 400 &&
+        (looksClientRendered(res.html, page.wordCount) ||
+          /* A custom element can draw the page's only heading after hydration.
+             The HTML has no <h1>, but the element does; render once so the
+             audit reads the heading a visitor actually sees. */
+          (page.h1s.length === 0 && /<[a-z][\w-]*-[a-z][\w-]*\b/i.test(res.html)))
       ) {
+        sparsePages += 1;
+        if (renderAttempts < RENDER_MAX_PAGES) {
+          renderAttempts += 1;
+          const renderedHtml = await renderPageHtml(finalNormalized);
+          if (renderedHtml) {
+            const rendered = parseHtml(
+              finalNormalized,
+              renderedHtml,
+              res.statusCode,
+              res.loadMs,
+              res.bytes,
+              redirectUrl,
+              seedUrl
+            );
+            // Keep the rendered snapshot only when it found the body the HTML
+            // pass could not, and when it is the same page rather than a bot
+            // challenge or an interstitial. Otherwise the HTML was the fuller
+            // document and stays.
+            const samePage = !page.title || !rendered.title || page.title === rendered.title;
+            if (
+              samePage &&
+              (rendered.wordCount > page.wordCount + 100 || rendered.h1s.length > page.h1s.length)
+            ) {
+              page = rendered;
+              renderedPages += 1;
+            }
+          }
+        }
+      }
+
+      // Mixed content check on raw HTML. Only a subresource loaded over HTTP
+      // is mixed content: an outbound <a href="http://..."> is a link, not a
+      // resource, and a URL in the copy is text. Flagging those reported a
+      // healthy page as insecure because it mentioned a website.
+      if (page.url.startsWith("https://") && hasInsecureSubresource(res.html)) {
         issues.push({
           url: page.url,
           type: "MIXED_CONTENT",
@@ -1341,10 +1573,14 @@ async function executeCrawl(
     const throttledShare = rateLimitedResponses / (pages.length + rateLimitedResponses);
     if (pages.length > 0 && throttledShare > 0.5) break;
 
-    // Small delay between batches to avoid hammering the target; longer when the
-    // site is already throttling.
+    // Small delay between batches to avoid hammering the target; a full minute
+    // after a 429, longer than the base when the site is throttling at all.
     if (queue.length > 0 && pages.length < maxPages) {
-      const delay = throttledShare > 0.1 ? Math.max(BATCH_DELAY_MS, 5_000) : BATCH_DELAY_MS;
+      const delay = batchRateLimited
+        ? RATE_LIMIT_COOLDOWN_MS
+        : throttledShare > 0.1
+          ? Math.max(BATCH_DELAY_MS, 10_000)
+          : BATCH_DELAY_MS;
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
@@ -1447,7 +1683,6 @@ async function executeCrawl(
   }
 
   /* ---- Compute scores ---- */
-  const healthScore = computeHealthScore(issues, pages.length);
   const avgContentScore =
     successfulPages.length > 0
       ? Math.round(
@@ -1541,16 +1776,22 @@ async function executeCrawl(
   /* ---- Persist CrawlIssue records ---- */
   const semanticsIssues = issues.filter((issue) => issue.details?.kind === "business_schema_semantics");
   await persistSchemaSemanticsIssues(db, crawlId, semanticsIssues as Array<{ url: string; severity: "INFO" | "WARNING"; message: string; details: Record<string, unknown> }>);
-  const toSave = issues.filter((issue) => issue.details?.kind !== "business_schema_semantics").slice(0, 1000);
-  if (toSave.length) {
-    await db.crawlIssue.createMany({ data: toSave.map((i) => ({
+  const toSave = issues.filter((issue) => issue.details?.kind !== "business_schema_semantics");
+  // Save every issue. A cap here used to drop findings the score still counted,
+  // which made the health score impossible to explain from the stored data.
+  const ISSUE_BATCH = 500;
+  for (let i = 0; i < toSave.length; i += ISSUE_BATCH) {
+    const chunk = toSave.slice(i, i + ISSUE_BATCH);
+    await db.crawlIssue.createMany({
+      data: chunk.map((issue) => ({
         crawlId,
-        url: i.url,
-        type: i.type,
-        severity: i.severity,
-        message: i.message,
-        details: (i.details ?? undefined) as undefined | Record<string, string | number | boolean | null>,
-      })) });
+        url: issue.url,
+        type: issue.type,
+        severity: issue.severity,
+        message: issue.message,
+        details: (issue.details ?? undefined) as undefined | Record<string, string | number | boolean | null>,
+      })),
+    });
   }
 
   // Thin content pages as INFO issues
@@ -1581,6 +1822,12 @@ async function executeCrawl(
     });
   }
 
+  // Score the exact issue set that was persisted, so the fix queue and the
+  // health score are the same arithmetic. The score used to be taken before
+  // the last issues were pushed, and the breakdown was never stored.
+  const healthScore = computeHealthScore(issues, pages.length);
+  const healthBreakdown = buildIssuePriorities(issues, pages.length);
+
   // Crawl summary issue
   await db.crawlIssue.create({
     data: {
@@ -1605,6 +1852,18 @@ async function executeCrawl(
         missingFromSitemap: missingFromSitemap.length,
         orphans: orphans.length,
         avgContentScore,
+        // The exact per-type penalties behind healthScore, so the crawl-health
+        // tab can show why the score is what it is without recomputing a
+        // different number from a partial issue set.
+        healthBreakdown,
+        // URLs the server refused with 429. They were not audited, so they are
+        // a coverage gap, not page defects.
+        rateLimited: rateLimitedUrls,
+        // Pages whose HTML looked like a browser-built shell, how many were
+        // rendered, and how many were skipped by the per-crawl bound.
+        sparsePages,
+        renderedPages,
+        renderSkipped: Math.max(0, sparsePages - renderAttempts),
       },
     },
   });
