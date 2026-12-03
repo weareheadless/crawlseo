@@ -97,7 +97,12 @@ describe("when a bundle adds impressions, the stored score moves on its own", ()
           return row;
         }),
       },
-      site: { findMany: vi.fn(async () => []) },
+      // The re-score reads the site's declared offer values for this project and the
+      // cluster's intent; neither is declared in this fixture, so both stay unknown.
+      site: { findMany: vi.fn(async () => []), findFirst: vi.fn(async () => null) },
+      siteProfile: { findUnique: vi.fn(async () => null) },
+      demandMapCluster: { findMany: vi.fn(async () => []) },
+      evidenceRecord: { findMany: vi.fn(async () => []) },
     };
 
     const result = await rescoreProjectOpportunities(db as never, { projectId: "p1" });

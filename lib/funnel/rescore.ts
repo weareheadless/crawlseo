@@ -38,12 +38,14 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { resolveDemand } from "@/lib/funnel/impact";
+import { buildClickValue, readOfferValues } from "@/lib/funnel/offer-values";
+import type { OfferValue } from "@/lib/funnel/value";
 import { ASSESSMENT_VERSION, computeScore, type ScoreInputs } from "@/lib/funnel/scoring";
 
 /** Statuses whose score a person owns, so the sweep leaves them alone. */
 const HUMAN_OWNED = ["accepted", "in_progress", "delivered"] as const;
 
-export type RescoreDb = Pick<PrismaClient, "opportunity" | "demandMapCluster" | "evidenceRecord">;
+export type RescoreDb = Pick<PrismaClient, "opportunity" | "demandMapCluster" | "evidenceRecord" | "site" | "siteProfile">;
 
 export type RescoreScope = {
   /** One project. The pipeline passes the site's project; the sweep walks every one. */
@@ -160,6 +162,27 @@ function withMeasuredWindow(inputs: ScoreInputs, windowDays: number | null): Sco
  * cannot walk a resolved row back to candidate because a later map rebuild dropped
  * `difficulty`. That direction is monotonic on purpose.
  */
+/**
+ * Fill the two inputs the money model ranks on, when the row predates them.
+ *
+ * Only ever fills: a row that already carries an intent or a declared value keeps it, so
+ * a re-score cannot overwrite a producer's judgement with a lookup. A row whose cluster has
+ * no accepted intent stays `unknown`, which is a real state the card shows.
+ */
+function withRankedIdentity(
+  inputs: ScoreInputs,
+  intent: string | null,
+  offerKey: string | null,
+  offers: readonly OfferValue[]
+): ScoreInputs {
+  if (intent == null && offerKey == null) return inputs;
+  const worth = inputs.worth;
+  const next: ScoreInputs["worth"] = { ...worth };
+  if (worth.intent == null && intent != null) next.intent = intent as ScoreInputs["worth"]["intent"];
+  if (worth.clickValue == null) next.clickValue = buildClickValue(offers, offerKey) as ScoreInputs["worth"]["clickValue"];
+  return { ...inputs, worth: next };
+}
+
 function withResolvedDemand(inputs: ScoreInputs, hasSerp: boolean): ScoreInputs {
   const worth = inputs.worth;
   const serp = hasSerp || worth.hasSerp === true;
@@ -239,7 +262,7 @@ export async function rescoreProjectOpportunities(
   const clusters = clusterIds.length
     ? await db.demandMapCluster.findMany({
         where: { id: { in: clusterIds } },
-        select: { id: true, businessRelevance: true },
+        select: { id: true, slug: true, intent: true, businessRelevance: true },
       })
     : [];
   const serpByCluster = new Map(
@@ -247,6 +270,31 @@ export async function rescoreProjectOpportunities(
       const metrics = (cluster.businessRelevance as { metrics?: { difficulty?: unknown } } | null)?.metrics;
       return [cluster.id, metrics?.difficulty != null];
     })
+  );
+  /**
+   * Intent and offer, per cluster.
+   *
+   * A re-score has to be able to fill both, because rows written before the index ranked
+   * on them carry neither — measured 2026-12-03 on the live board: 100 open rows across
+   * nine sites, zero carrying `intent`, so the money model deployed and changed nothing.
+   * The inputs are stored once at detection; without this a row can never learn a field
+   * that did not exist when it was written.
+   *
+   * Read from the accepted cluster, never inferred from the query's words — the same rule
+   * the producers follow.
+   */
+  const intentByCluster = new Map(clusters.map((cluster) => [cluster.id, cluster.intent]));
+  const offerByCluster = new Map(
+    clusters.map((cluster) => {
+      const relevance = (cluster.businessRelevance ?? {}) as { offerKey?: unknown };
+      return [cluster.id, typeof relevance.offerKey === "string" ? relevance.offerKey : null];
+    })
+  );
+  const siteForOffers = await db.site.findFirst({ where: { projectId: scope.projectId }, select: { id: true } });
+  const declaredOffers = readOfferValues(
+    siteForOffers
+      ? (await db.siteProfile.findUnique({ where: { siteId: siteForOffers.id }, select: { constraints: true } }))?.constraints ?? null
+      : null
   );
 
   for (const row of rows) {
@@ -267,7 +315,13 @@ export async function rescoreProjectOpportunities(
      * as it is, so this never invents a resolution either.
      */
     const hasSerp = row.clusterId ? (serpByCluster.get(row.clusterId) ?? false) : false;
-    const inputs = withResolvedDemand(withMeasuredWindow(row.scoreInputs, windowDays), hasSerp);
+    const withIdentity = withRankedIdentity(
+      row.scoreInputs,
+      row.clusterId ? intentByCluster.get(row.clusterId) ?? null : null,
+      row.clusterId ? offerByCluster.get(row.clusterId) ?? null : null,
+      declaredOffers
+    );
+    const inputs = withResolvedDemand(withMeasuredWindow(withIdentity, windowDays), hasSerp);
     const scored = computeScore(inputs);
     const next = scored.scoreValue;
     /**
@@ -343,7 +397,7 @@ export async function rescoreProjectOpportunities(
  * nobody asked to change.
  */
 export async function rescoreAllProjects(
-  db: Pick<PrismaClient, "opportunity" | "site" | "demandMapCluster" | "evidenceRecord">,
+  db: Pick<PrismaClient, "opportunity" | "site" | "siteProfile" | "demandMapCluster" | "evidenceRecord">,
   opts: { includeHumanOwned?: boolean; dryRun?: boolean } = {}
 ): Promise<Map<string, RescoreResult>> {
   const sites = await db.site.findMany({
