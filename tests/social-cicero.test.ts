@@ -51,7 +51,6 @@ describe("the render call", () => {
     });
     await createCiceroClient({ siteId: "site_1", fetchImpl: fetchImpl as unknown as typeof fetch }).render({
       artifact: ARTIFACT,
-      artDirection: "calm",
     });
 
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
@@ -73,7 +72,6 @@ describe("the render call", () => {
     });
     const result = await createCiceroClient({ siteId: "site_1", fetchImpl: fetchImpl as unknown as typeof fetch }).render({
       artifact: ARTIFACT,
-      artDirection: "",
     });
     expect(result).toEqual({
       outcome: "rendered",
@@ -89,7 +87,6 @@ describe("the render call", () => {
     const fetchImpl = respond(404, { detail: "Brand not found" });
     const result = await createCiceroClient({ siteId: "site_1", fetchImpl: fetchImpl as unknown as typeof fetch }).render({
       artifact: ARTIFACT,
-      artDirection: "",
     });
     expect(result).toMatchObject({ outcome: "refused", code: "CICERO_NOT_FOUND", retryable: false });
   });
