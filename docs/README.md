@@ -28,9 +28,13 @@ requirements.
 
 - [Wix delivery loop](wix-delivery-loop.md) — the lanes, page states and human
   steps.
+- [Crawl health brief](crawl-health-brief.md) — the crawl-health tab, its fix
+  queue, the JSON brief and the MCP tool.
 - [Wix page delivery contract](wix-page-delivery-contract.md) — the early
   packet + mount mechanics, locales and reachability. Read this before touching
   Wix delivery code or docs.
+- [DataForSEO capability decisions](dataforseo-capability-decisions.md) — what
+  we buy, why, and what would have to change before a no-buy flips.
 - [Agent coordination](agent-coordination.md)
 - [Agent workflow](architecture/centralized-intelligence/agent-workflow.md)
 - [Business knowledge writers](business-knowledge-writers.md)

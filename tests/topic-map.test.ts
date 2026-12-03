@@ -32,6 +32,7 @@ function page(path: string, title: string, type: TopicMapData["pages"][number]["
     wordCount,
     type,
     text,
+    contentMeasured: true,
   };
 }
 
@@ -755,5 +756,112 @@ describe("page type and owner coverage", () => {
     expect(markdown).toContain("## Deferred to next cycle");
     expect(markdown).toContain("1 queries (5 impressions, 0 clicks)");
     expect(markdown).toContain("Site window: 45 impressions");
+  });
+});
+
+describe("candidate pages for one need", () => {
+  const tulumHouses = {
+    slug: "tulum-houses",
+    name: "Tulum houses for sale",
+    kind: "market" as const,
+    intent: "commercial" as const,
+    relevance: "high" as const,
+    coverageKind: "mixed" as const,
+    offerKey: "tulum-houses",
+    market: { scope: "local" as const, places: ["Tulum"], localIntent: [] },
+    need: { terms: ["homes for sale", "houses for sale", "villas for sale"] },
+    rationale: "",
+    requireAny: ["homes for sale", "houses for sale", "villas for sale"],
+    terms: ["homes for sale", "houses for sale", "villas for sale"],
+    preferredPages: ["/tulum-house-sale"],
+    pageTerms: ["homes for sale", "houses for sale"],
+    actionHint: "",
+  };
+
+  it("lists every page that declares the same need, not only the owner", () => {
+    const map = buildTopicMap(
+      data({
+        queries: [query("homes for sale in tulum", 8)],
+        pages: [
+          page("/tulum-house-sale", "Houses and Villas for Sale in Tulum", "other", 1777),
+          page("/homes-for-sale-in-tulum", "Tulum Real Estate | Homes For Sale in Tulum", "other", 2075),
+          page("/tulum-condos-sale", "Tulum Condos for Sale", "other", 900),
+        ],
+        pageQueries: [
+          {
+            query: "homes for sale in tulum",
+            url: "https://atelier.example/homes-for-sale-in-tulum",
+            impressions: 8,
+            clicks: 0,
+            position: 10.6,
+            positionWeighted: 84.8,
+            positionWeight: 8,
+          },
+        ],
+      }),
+      [tulumHouses]
+    );
+
+    const cluster = map.clusters[0];
+    expect(cluster.candidatePages?.map((page) => page.path)).toEqual([
+      "/tulum-house-sale",
+      "/homes-for-sale-in-tulum",
+    ]);
+    expect(cluster.candidatePages?.[0].isOwner).toBe(true);
+    const guide = cluster.candidatePages?.find((page) => page.path === "/homes-for-sale-in-tulum");
+    expect(guide?.isOwner).toBe(false);
+    expect(guide?.impressions).toBe(8);
+    expect(guide?.position).toBeCloseTo(10.6, 1);
+    // The condos page names the place but not the need.
+    expect(cluster.candidatePages?.some((page) => page.path === "/tulum-condos-sale")).toBe(false);
+  });
+});
+
+describe("owner page locale", () => {
+  it("does not let a preference for the English path match the Spanish twin", () => {
+    const topic = {
+      ...taxonomy[0],
+      slug: "tulum-houses",
+      name: "Tulum houses",
+      requireAny: ["houses"],
+      terms: ["houses"],
+      strongTerms: ["houses"],
+      preferredPages: ["/tulum-house-sale"],
+      coverageKind: "mixed" as const,
+      pageTerms: ["houses"],
+    };
+    const map = buildTopicMap(
+      data({
+        queries: [query("tulum houses for sale", 40)],
+        pages: [
+          page("/es/tulum-house-sale", "Casas en venta en Tulum", "other", 2200),
+          page("/tulum-house-sale", "Houses and Villas for Sale in Tulum", "other", 2100),
+        ],
+      }),
+      [topic]
+    );
+    expect(map.clusters[0].pages[0]?.url).toBe("https://atelier.example/tulum-house-sale");
+  });
+
+  it("matches a preference given as a full URL by its path, exactly", () => {
+    const topic = {
+      ...taxonomy[0],
+      slug: "tulum-condos",
+      name: "Tulum condos",
+      requireAny: ["condos"],
+      terms: ["condos"],
+      strongTerms: ["condos"],
+      preferredPages: ["https://atelier.example/tulum-condos-sale"],
+      coverageKind: "mixed" as const,
+      pageTerms: ["condos"],
+    };
+    const map = buildTopicMap(
+      data({
+        queries: [query("tulum condos for sale", 40)],
+        pages: [page("/tulum-condos-sale", "Tulum Condos for Sale", "other", 900)],
+      }),
+      [topic]
+    );
+    expect(map.clusters[0].pages[0]?.url).toBe("https://atelier.example/tulum-condos-sale");
   });
 });

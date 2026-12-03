@@ -59,28 +59,45 @@ export default async function ClusterPage({ params }: Props) {
   });
   if (!cluster) notFound();
 
-  const memberships = await db.evidenceRecord.findMany({
-    where: { projectId: site.projectId, kind: "keyword_universe_membership", supersededById: null },
-    select: { dimensions: true, observedAt: true },
-  });
-  const members = memberships
-    .map((row) => (row.dimensions ?? {}) as { cluster?: string; query?: string })
-    .filter((dims) => dims.cluster === cluster.slug && dims.query)
-    .map((dims) => dims.query as string);
+  // Cluster membership and our best recorded position per member query live as
+  // jsonb on EvidenceRecord. Read only the two scalars this page consumes: the
+  // project's whole membership and rank history is tens of thousands of rows and
+  // a dozen megabytes of JSON, and pulling it here to filter in JavaScript cost
+  // seconds per view on a large project.
+  const memberRows = await db.$queryRaw<Array<{ query: string | null }>>`
+    SELECT "dimensions"->>'query' AS query
+    FROM "EvidenceRecord"
+    WHERE "projectId" = ${site.projectId}
+      AND kind = 'keyword_universe_membership'
+      AND "supersededById" IS NULL
+      AND "dimensions"->>'cluster' = ${cluster.slug}
+  `;
+  const members = memberRows
+    .map((row) => row.query)
+    .filter((query): query is string => Boolean(query));
 
   // Our best recorded position per member query, from stored rank evidence.
-  const ranks = await db.evidenceRecord.findMany({
-    where: { projectId: site.projectId, kind: "keyword_rank", supersededById: null },
-    select: { dimensions: true, metrics: true },
-  });
+  const rankRows = members.length
+    ? await db.$queryRaw<Array<{ query: string | null; position: string | null }>>`
+        SELECT "dimensions"->>'query' AS query,
+               COALESCE(
+                 "metrics"->'provider:position'->>'value',
+                 "metrics"->'first_party:position'->>'value'
+               ) AS position
+        FROM "EvidenceRecord"
+        WHERE "projectId" = ${site.projectId}
+          AND kind = 'keyword_rank'
+          AND "supersededById" IS NULL
+          AND "dimensions"->>'query' = ANY(${members})
+      `
+    : [];
   const positionByQuery = new Map<string, number>();
-  for (const row of ranks) {
-    const dims = (row.dimensions ?? {}) as { query?: string };
-    const metrics = (row.metrics ?? {}) as Record<string, { value: number | null }>;
-    const position = metrics["provider:position"]?.value ?? metrics["first_party:position"]?.value ?? null;
-    if (!dims.query || position == null) continue;
-    const current = positionByQuery.get(dims.query);
-    if (current == null || position < current) positionByQuery.set(dims.query, position);
+  for (const row of rankRows) {
+    if (!row.query || row.position == null) continue;
+    const position = Number(row.position);
+    if (!Number.isFinite(position)) continue;
+    const current = positionByQuery.get(row.query);
+    if (current == null || position < current) positionByQuery.set(row.query, position);
   }
 
   // Open work only: closed and superseded rows are audit history, not a cluster's

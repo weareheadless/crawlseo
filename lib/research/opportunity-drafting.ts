@@ -82,7 +82,41 @@ export type DraftResult = {
   /** The model's own note on the batch, including why it proposed nothing. */
   summary: string | null;
   model: string | null;
+  /** Which page owns each multi-page cluster, and what the other pages are for. */
+  pageDecisions: PageDecision[];
+  /** Clusters whose candidate set never produced a valid decision. */
+  undecided: string[];
 };
+
+export type PageIntent = "same" | "adjacent" | "different";
+export type PageIntervention = "none" | "retitle" | "rewrite" | "merge" | "redirect" | "link";
+
+export type PageDisposition = {
+  url: string;
+  /** What this page is for, in the model's words. */
+  job: string;
+  /** Its intent relative to the owner's query set. */
+  intent: PageIntent;
+  /** What should happen to it; `none` is valid only for a different job. */
+  intervention: PageIntervention;
+};
+
+export type PageDecision = {
+  topicSlug: string;
+  owner: string;
+  pages: PageDisposition[];
+};
+
+const PAGE_INTENTS: PageIntent[] = ["same", "adjacent", "different"];
+const PAGE_INTERVENTIONS: PageIntervention[] = ["none", "retitle", "rewrite", "merge", "redirect", "link"];
+
+function pathKey(value: string): string {
+  try {
+    return new URL(value, "https://example.invalid").pathname.replace(/\/+$/, "") || "/";
+  } catch {
+    return value.replace(/\/+$/, "") || "/";
+  }
+}
 
 /** Product rule: a story older than this is not timely. */
 export const TIMELY_WINDOW_DAYS = 21;
@@ -190,9 +224,30 @@ function clusterPayload(cluster: TopicCluster, evidence: DraftEvidence[]) {
     pages: cluster.pages.map((page) => ({
       url: page.url,
       type: page.type,
-      words: page.wordCount,
+      crawlWords: page.wordCount,
       title: page.title,
     })),
+    candidatePages: (cluster.candidatePages ?? []).map((page) => ({
+      url: page.url,
+      isOwner: page.isOwner,
+      type: page.type,
+      crawlWords: page.wordCount,
+      wordsMeasured: page.contentMeasured,
+      title: page.title,
+      h1: page.h1,
+      matchedBy: page.reason,
+      // First-party rows for this cluster's queries, per URL. Two pages with
+      // rows here are the two pages Google is choosing between.
+      queries: page.queries,
+      impressions: page.impressions,
+      position: page.position == null ? null : Number(page.position.toFixed(1)),
+      examples: page.topQueries.map((row) => ({
+        query: row.query,
+        impressions: row.impressions,
+        position: row.position == null ? null : Number(row.position.toFixed(1)),
+      })),
+    })),
+    candidatePagesDropped: cluster.candidatePagesDropped,
     evidence: evidence.slice(0, 12),
   };
 }
@@ -213,6 +268,13 @@ const SYSTEM = [
   "You receive the business, its market scope, its topic clusters with measured Search Console demand, the pages that cover each topic, and the evidence rows the map cites.",
   "Decide for each cluster whether there is work worth proposing. It is correct to propose nothing for a cluster: say why in the batch summary.",
   "Coverage is a page match, not visibility. A cluster with strong coverage but no impressions is unproven: the page exists but earns nothing, so it can still be worth proposing. Use the visibility field, not coverage alone, to decide a topic is finished.",
+  "Each cluster lists candidatePages: every page that names the same market and need, not only the assigned owner. A candidate with zero impressions is still a candidate, and a page can be listed because it earned rows for one of the cluster's queries.",
+  "crawlWords is the text the crawl could extract. A page rendered by a script can read a few hundred words while showing far more to a visitor, so treat crawlWords as a floor and do not describe a page as thin from that number alone.",
+  "wordsMeasured false means the crawl could not read this page's rendered body at all: its crawlWords is a floor, not a length. Do not call such a page thin, and do not size the work from its word count.",
+  "When a cluster has more than one candidate page, decide the page question before drafting. Return one pageDecisions entry for that cluster: topicSlug, owner (one candidate URL), and one disposition per candidate: url, job (what that page is for), intent (same, adjacent or different relative to the owner's query set) and intervention (none, retitle, rewrite, merge, redirect or link).",
+  "A page with intent same and intervention none is not a decision: two pages cannot both own one query set and both stay as they are. Mark a page different only when its job genuinely differs from the owner's.",
+  "The owner must be one of the cluster's candidatePages, and every candidate URL must appear exactly once in the decision. Pages marked different may be left alone with intervention none.",
+  "Draft from the decision. A proposal to rewrite, retitle or consolidate a page must follow that page's disposition, and no proposal may restate another candidate's job on a second URL. When a cluster has a single candidate, omit its decision.",
   "The owner is one person. Propose at most two items for a cluster, and only when they are genuinely different jobs (for example a page fix and a new asset). Do not split one job across several rows.",
   "Use only the supplied facts, page URLs and evidence ids. Never invent a metric, a page, a query or an evidence id.",
   "Respect the market scope. A local offer is limited to the business location and service area; a national or international offer is not. Queries listed under outOfMarket are already excluded: never build a proposal on them.",
@@ -223,7 +285,7 @@ const SYSTEM = [
   "Set confidence from the strength of the cited evidence: high only when first-party search data supports the action directly, medium when the data is directional, low for a test or an owner decision. Give a confidenceReason that describes the evidence in plain words for the owner; do not paste evidence ids into it.",
   "Target an existing page URL from the supplied pages when the work updates a page. Use newAsset true and a path only when a new page is genuinely required.",
   "The site's existing paths are listed in existingPaths. Never propose creating a page whose path already exists: propose an update to that page instead.",
-  "Return exactly one JSON object: { summary: string, proposals: [{ lane, kind, title, summary, whyNow, topicSlug, target: { url, newAsset, section }, action, expectedOutcome, effort, confidence, confidenceReason, evidenceIds: string[], expiresAt }] }.",
+  "Return exactly one JSON object: { summary: string, pageDecisions: [{ topicSlug, owner, pages: [{ url, job, intent, intervention }] }], proposals: [{ lane, kind, title, summary, whyNow, topicSlug, target: { url, newAsset, section }, action, expectedOutcome, effort, confidence, confidenceReason, evidenceIds: string[], expiresAt }] }.",
   "lane is one of timely, content_business, aeo_geo. kind is article, update, cluster_hub, business or aeo. effort is small, medium, large or unknown. confidence is high, medium or low.",
   "kind business is an owner decision about the offer with no page to build. When the work creates a page, use article for a new content page and cluster_hub for a hub or category page.",
   "Use lane aeo_geo when the proposal rests on measured AI Overview observations and the work is answer blocks on a page that already exists.",
@@ -231,12 +293,146 @@ const SYSTEM = [
   "Cite a business fact from businessFacts as evidence when the proposal rests on what the business actually offers; do not cite one that does not apply. Every proposal needs at least one evidenceId from the supplied evidence for its cluster. Keep titles under 120 characters, summaries under 300, actions under 600, confidenceReason under 200.",
 ].join("\n");
 
+function parsePageDecisions(
+  parsed: unknown,
+  batchClusters: TopicCluster[]
+): {
+  decisions: PageDecision[];
+  errors: string[];
+  decided: Set<string>;
+} {
+  const record = asRecord(parsed);
+  const rawRows = Array.isArray(record.pageDecisions)
+    ? record.pageDecisions
+    : Array.isArray(record.pageDecision)
+      ? record.pageDecision
+      : [];
+  const bySlug = new Map<string, Record<string, unknown>>();
+  for (const raw of rawRows) {
+    const row = asRecord(raw);
+    const slug = text(row.topicSlug);
+    if (slug) bySlug.set(slug, row);
+  }
+  const decisions: PageDecision[] = [];
+  const errors: string[] = [];
+  const decided = new Set<string>();
+  for (const cluster of batchClusters) {
+    const candidates = cluster.candidatePages ?? [];
+    if (candidates.length < 2) continue;
+    const row = bySlug.get(cluster.slug);
+    if (!row) {
+      errors.push(`"${cluster.slug}": no page decision for ${candidates.length} candidate pages`);
+      continue;
+    }
+    const candidatesByPath = new Map(candidates.map((page) => [pathKey(page.url), page]));
+    // A model copying a long URL can truncate its tail. Resolving to the single
+    // candidate the given path is a prefix of is transport, not judgement;
+    // an ambiguous or unrelated URL is still rejected.
+    const resolveCandidate = (value: string) => {
+      const key = pathKey(value);
+      const exact = candidatesByPath.get(key);
+      if (exact) return exact;
+      const prefixed = candidates.filter((page) => {
+        const candidate = pathKey(page.url);
+        return candidate.startsWith(key) || key.startsWith(candidate);
+      });
+      return prefixed.length === 1 ? prefixed[0] : null;
+    };
+    const ownerUrl = text(row.owner);
+    if (!ownerUrl || !resolveCandidate(ownerUrl)) {
+      errors.push(`"${cluster.slug}": owner is not one of the candidate pages`);
+      continue;
+    }
+    const rawPages = Array.isArray(row.pages) ? row.pages : [];
+    const dispositions: PageDisposition[] = [];
+    const seen = new Set<string>();
+    let invalid: string | null = null;
+    for (const rawPage of rawPages) {
+      const page = asRecord(rawPage);
+      const url = text(page.url);
+      if (!url) {
+        invalid = "a disposition has no URL";
+        break;
+      }
+      const candidate = resolveCandidate(url);
+      if (!candidate) {
+        // An unrelated URL is dropped rather than failing the whole decision;
+        // coverage below still rejects a set that skipped a candidate.
+        continue;
+      }
+      const key = pathKey(candidate.url);
+      if (seen.has(key)) {
+        invalid = `${candidate.url} appears twice`;
+        break;
+      }
+      seen.add(key);
+      const job = text(page.job);
+      const intent = text(page.intent) as PageIntent | null;
+      const intervention = text(page.intervention) as PageIntervention | null;
+      if (!job) {
+        invalid = `${url} has no stated job`;
+        break;
+      }
+      if (!intent || !PAGE_INTENTS.includes(intent)) {
+        invalid = `${url} has an invalid intent`;
+        break;
+      }
+      if (!intervention || !PAGE_INTERVENTIONS.includes(intervention)) {
+        invalid = `${url} has an invalid intervention`;
+        break;
+      }
+      // Two pages cannot both own the same query set and both stay as they
+      // are. The owner itself may need no change: that is a finished page, not
+      // an unresolved decision.
+      const isOwner = key === pathKey(resolveCandidate(ownerUrl)!.url);
+      if (!isOwner && intent === "same" && intervention === "none") {
+        invalid = `${url} is the same intent as the owner but has no intervention`;
+        break;
+      }
+      dispositions.push({ url: candidate.url, job: job.slice(0, 200), intent, intervention });
+    }
+    if (invalid) {
+      errors.push(`"${cluster.slug}": ${invalid}`);
+      continue;
+    }
+    const missing = candidates.filter((page) => !seen.has(pathKey(page.url)));
+    if (missing.length > 0) {
+      errors.push(
+        `"${cluster.slug}": no disposition for ${missing.map((page) => page.url).join(", ")}`
+      );
+      continue;
+    }
+    decisions.push({ topicSlug: cluster.slug, owner: resolveCandidate(ownerUrl)!.url, pages: dispositions });
+    decided.add(cluster.slug);
+  }
+  return { decisions, errors, decided };
+}
+
 function parseProposals(
   parsed: unknown,
   input: DraftInput,
   allowedEvidence: Map<string, DraftEvidence>,
-  batchClusters: TopicCluster[]
-): { proposals: Proposal[]; rejected: Array<{ title: string; reason: string }>; truncations: string[] } {
+  batchClusters: TopicCluster[],
+  options: { requireDecisions?: boolean } = {}
+): {
+  proposals: Proposal[];
+  rejected: Array<{ title: string; reason: string }>;
+  truncations: string[];
+  decisions: PageDecision[];
+  decisionErrors: string[];
+  undecided: string[];
+} {
+  const requireDecisions = options.requireDecisions ?? true;
+  const decisionParse = parsePageDecisions(
+    parsed,
+    requireDecisions ? batchClusters : []
+  );
+  const decisionBySlug = new Map(decisionParse.decisions.map((decision) => [decision.topicSlug, decision]));
+  const undecided = requireDecisions
+    ? batchClusters
+        .filter((cluster) => (cluster.candidatePages ?? []).length > 1 && !decisionParse.decided.has(cluster.slug))
+        .map((cluster) => cluster.slug)
+    : [];
   const record = asRecord(parsed);
   // Accept a list or a single object: a model that returns one proposal often
   // uses the singular key, and losing the proposal over a key name is not a
@@ -283,6 +479,11 @@ function parseProposals(
     const technical = lane === "technical";
     if (technical && topicSlug && !slugs.has(topicSlug)) { reject(title, "unknown topic"); continue; }
     if (!technical && (!topicSlug || !slugs.has(topicSlug))) { reject(title, "unknown topic"); continue; }
+    const decision = topicSlug ? decisionBySlug.get(topicSlug) ?? null : null;
+    if (topicSlug && undecided.includes(topicSlug)) {
+      reject(title, "no valid page decision for this cluster; name the page that owns the query set first");
+      continue;
+    }
     const requestedUrl = text(target.url);
     const normalizedPath = requestedUrl
       ? (() => {
@@ -321,6 +522,15 @@ function parseProposals(
     const url = text(target.url);
     const newAsset = bool(target.newAsset) ?? false;
     const confidenceReason = text(row.confidenceReason);
+    // A page the decision marks as "leave it" cannot also be the proposal's
+    // target: that is the rewrite-with-no-decision failure, caught by fact.
+    if (!technical && !newAsset && url && decision) {
+      const disposition = decision.pages.find((page) => pathKey(page.url) === pathKey(url));
+      if (disposition && disposition.intervention === "none") {
+        reject(title, `${url} is marked as no change in the page decision`);
+        continue;
+      }
+    }
     // Expiry is a timely concept. A content proposal is not "expired" because
     // a date passed, so a stray date from the model is dropped.
     const expiresAt = lane === "timely" ? text(row.expiresAt) : null;
@@ -344,17 +554,28 @@ function parseProposals(
       topicSlug,
       sources: [],
       critique: null,
+      pageDecision: decision,
     };
     proposal.dedupKey = proposalIdentity(proposal);
     proposals.push(proposal);
   }
-  return { proposals, rejected, truncations };
+  return {
+    proposals,
+    rejected,
+    truncations,
+    decisions: decisionParse.decisions,
+    decisionErrors: decisionParse.errors,
+    undecided,
+  };
 }
 
 export async function draftClusterProposals(input: DraftInput): Promise<DraftResult> {
   const config = contentWriterConfig();
   if (!config) {
-    return { proposals: [], errors: ["CONTENT_LLM_API_KEY is not configured"], rejected: [], truncations: [], summary: null, model: null };
+    return {
+      proposals: [], errors: ["CONTENT_LLM_API_KEY is not configured"], rejected: [],
+      truncations: [], summary: null, model: null, pageDecisions: [], undecided: [],
+    };
   }
 
   // Every cluster with demand or coverage is drafted. Batching is a transport
@@ -378,6 +599,8 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
   const rejected: Array<{ title: string; reason: string }> = [];
   const summaries: string[] = [];
   const truncations: string[] = [];
+  const pageDecisions: PageDecision[] = [];
+  const undecided: string[] = [];
   for (let index = 0; index < clusters.length; index += CLUSTER_BATCH) {
     const batch = clusters.slice(index, index + CLUSTER_BATCH);
     const payload = {
@@ -398,22 +621,42 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
         clusterPayload(cluster, input.evidenceByCluster.get(cluster.slug) ?? [])
       ),
     };
-    try {
+    const runBatch = async (correction?: Record<string, unknown>) => {
       const parsed = await chatJson({
         config,
         system: SYSTEM,
-        user: JSON.stringify(payload),
+        user: JSON.stringify(correction ? { ...payload, correction } : payload),
         maxTokens: 24_000,
         temperature: 0.2,
         attempts: 2,
         timeoutMs: 240_000,
         jsonMode: false,
       });
-      const parsedBatch = parseProposals(parsed, input, allowedEvidence, batch);
-      proposals.push(...parsedBatch.proposals);
-      rejected.push(...parsedBatch.rejected);
-      truncations.push(...parsedBatch.truncations);
-      const note = text(asRecord(parsed).summary);
+      return { parsed, batch: parseProposals(parsed, input, allowedEvidence, batch) };
+    };
+    try {
+      let result = await runBatch();
+      // The page decision is the contract, not a suggestion. A batch that
+      // leaves a multi-page cluster undecided is re-proposed once with the
+      // reason, and never silently accepted.
+      if (result.batch.undecided.length > 0 || result.batch.decisionErrors.length > 0) {
+        const corrected = await runBatch({
+          reason: "The page decision was incomplete or contradicted itself.",
+          errors: result.batch.decisionErrors,
+          instruction:
+            "Return a valid page decision for every cluster with more than one candidate page: one owner that is a candidate URL, and one disposition per candidate. A page with the same intent as the owner needs a real intervention.",
+        });
+        if (corrected.batch.undecided.length < result.batch.undecided.length) result = corrected;
+      }
+      proposals.push(...result.batch.proposals);
+      rejected.push(...result.batch.rejected);
+      truncations.push(...result.batch.truncations);
+      pageDecisions.push(...result.batch.decisions);
+      undecided.push(...result.batch.undecided);
+      for (const error of result.batch.decisionErrors) {
+        rejected.push({ title: `${error}`, reason: "invalid page decision" });
+      }
+      const note = text(asRecord(result.parsed).summary);
       if (note) summaries.push(note.slice(0, 300));
     } catch (error) {
       errors.push(
@@ -430,13 +673,18 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
     truncations,
     summary: summaries.length > 0 ? summaries.join(" ") : null,
     model: config.model,
+    pageDecisions,
+    undecided,
   };
 }
 
 export async function draftTimelyProposals(input: DraftInput): Promise<DraftResult> {
   const config = contentWriterConfig();
   if (!config) {
-    return { proposals: [], errors: ["CONTENT_LLM_API_KEY is not configured"], rejected: [], truncations: [], summary: null, model: null };
+    return {
+      proposals: [], errors: ["CONTENT_LLM_API_KEY is not configured"], rejected: [],
+      truncations: [], summary: null, model: null, pageDecisions: [], undecided: [],
+    };
   }
   const current = input.news.filter(
     (item) => item.publishedAt && input.now.getTime() - Date.parse(item.publishedAt) <= TIMELY_WINDOW_DAYS * 86_400_000
@@ -449,6 +697,8 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
       truncations: [],
       summary: null,
       model: config.model,
+      pageDecisions: [],
+      undecided: [],
     };
   }
 
@@ -512,7 +762,7 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
     });
     // The evidence is restricted to the local clusters, but a timely proposal
     // may attach to any real cluster in the map.
-    const parsedBatch = parseProposals(parsed, input, evidence, input.map.clusters);
+    const parsedBatch = parseProposals(parsed, input, evidence, input.map.clusters, { requireDecisions: false });
     const byUrl = new Map(current.map((item) => [item.url, item]));
     const timely = parsedBatch.proposals
       .filter((proposal) => proposal.lane === "timely")
@@ -535,6 +785,8 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
       truncations: parsedBatch.truncations,
       summary: text(asRecord(parsed).summary)?.slice(0, 400) ?? null,
       model: config.model,
+      pageDecisions: parsedBatch.decisions,
+      undecided: parsedBatch.undecided,
     };
   } catch (error) {
     return {
@@ -546,6 +798,8 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
       truncations: [],
       summary: null,
       model: config.model,
+      pageDecisions: [],
+      undecided: [],
     };
   }
 }
@@ -558,11 +812,17 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
 export async function draftTechnicalProposals(input: DraftInput): Promise<DraftResult> {
   const config = contentWriterConfig();
   if (!config) {
-    return { proposals: [], errors: ["CONTENT_LLM_API_KEY is not configured"], rejected: [], truncations: [], summary: null, model: null };
+    return {
+      proposals: [], errors: ["CONTENT_LLM_API_KEY is not configured"], rejected: [],
+      truncations: [], summary: null, model: null, pageDecisions: [], undecided: [],
+    };
   }
   const findings = input.technicalEvidence ?? [];
   if (findings.length === 0) {
-    return { proposals: [], errors: [], rejected: [], truncations: [], summary: null, model: config.model };
+    return {
+      proposals: [], errors: [], rejected: [], truncations: [], summary: null,
+      model: config.model, pageDecisions: [], undecided: [],
+    };
   }
   const allowedEvidence = new Map(findings.map((row) => [row.id, row]));
   const payload = {
@@ -594,7 +854,7 @@ export async function draftTechnicalProposals(input: DraftInput): Promise<DraftR
       timeoutMs: 180_000,
       jsonMode: false,
     });
-    const parsedBatch = parseProposals(parsed, input, allowedEvidence, input.map.clusters);
+    const parsedBatch = parseProposals(parsed, input, allowedEvidence, input.map.clusters, { requireDecisions: false });
     // This call only reviews crawl findings, so its output is technical work by
     // construction. A model that labels it "update" is still proposing a fix.
     const proposals = parsedBatch.proposals.map((proposal) => {
@@ -614,6 +874,8 @@ export async function draftTechnicalProposals(input: DraftInput): Promise<DraftR
       truncations: parsedBatch.truncations,
       summary: text(asRecord(parsed).summary)?.slice(0, 400) ?? null,
       model: config.model,
+      pageDecisions: parsedBatch.decisions,
+      undecided: parsedBatch.undecided,
     };
   } catch (error) {
     return {
@@ -623,6 +885,8 @@ export async function draftTechnicalProposals(input: DraftInput): Promise<DraftR
       truncations: [],
       summary: null,
       model: config.model,
+      pageDecisions: [],
+      undecided: [],
     };
   }
 }
@@ -648,5 +912,7 @@ export async function draftProposals(input: DraftInput): Promise<DraftResult> {
         .filter(Boolean)
         .join("\n\n") || null,
     model: clusters.model ?? technical.model,
+    pageDecisions: clusters.pageDecisions,
+    undecided: clusters.undecided,
   };
 }

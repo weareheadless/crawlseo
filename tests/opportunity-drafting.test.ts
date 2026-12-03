@@ -336,3 +336,186 @@ describe("taxonomy review guard", () => {
     expect(mocks.chatJson).not.toHaveBeenCalled();
   });
 });
+
+function twoCandidatePages() {
+  return [
+    {
+      url: "https://atelier.example/tulum-house-sale",
+      path: "/tulum-house-sale",
+      title: "Houses and Villas for Sale in Tulum",
+      h1: "Houses and villas for sale in Tulum",
+      type: "other" as const,
+      wordCount: 1777,
+      isOwner: true,
+      contentMeasured: true,
+      reason: "owner" as const,
+      queries: 50,
+      impressions: 50,
+      clicks: 0,
+      position: 51.9,
+      topQueries: [{ query: "homes for sale in tulum", impressions: 8, position: 51 }],
+    },
+    {
+      url: "https://atelier.example/homes-for-sale-in-tulum",
+      path: "/homes-for-sale-in-tulum",
+      title: "Tulum Real Estate | Homes For Sale in Tulum",
+      h1: "Homes for sale in Tulum",
+      type: "other" as const,
+      wordCount: 2075,
+      isOwner: false,
+      contentMeasured: true,
+      reason: "wording" as const,
+      queries: 8,
+      impressions: 8,
+      clicks: 0,
+      position: 10.6,
+      topQueries: [{ query: "homes for sale in tulum", impressions: 8, position: 10.6 }],
+    },
+  ];
+}
+
+const decision = {
+  topicSlug: "luminaires",
+  owner: "https://atelier.example/tulum-house-sale",
+  pages: [
+    {
+      url: "https://atelier.example/tulum-house-sale",
+      job: "Listing page for houses and villas",
+      intent: "same",
+      intervention: "rewrite",
+    },
+    {
+      url: "https://atelier.example/homes-for-sale-in-tulum",
+      job: "Tulum real estate market guide",
+      intent: "adjacent",
+      intervention: "retitle",
+    },
+  ],
+};
+
+function multiCandidateInput(overrides: Partial<DraftInput> = {}) {
+  return input({
+    map: {
+      ...(input().map as TopicMap),
+      clusters: [cluster({ candidatePages: twoCandidatePages(), candidatePagesDropped: 0 })],
+    } as TopicMap,
+    ...overrides,
+  });
+}
+
+describe("page decision before drafting", () => {
+  it("rejects proposals for a multi-page cluster that has no decision", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue(draft());
+
+    const result = await draftClusterProposals(multiCandidateInput());
+
+    expect(result.proposals).toHaveLength(0);
+    expect(result.undecided).toEqual(["luminaires"]);
+    expect(result.rejected.some((row) => /page decision/i.test(row.reason))).toBe(true);
+  });
+
+  it("rejects a decision where two pages own the same intent and neither changes", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({
+      ...draft(),
+      pageDecisions: [
+        {
+          ...decision,
+          pages: [
+            decision.pages[0],
+            { ...decision.pages[1], intent: "same", intervention: "none" },
+          ],
+        },
+      ],
+    });
+
+    const result = await draftClusterProposals(multiCandidateInput());
+
+    expect(result.proposals).toHaveLength(0);
+    expect(result.rejected.some((row) => /same intent/i.test(`${row.title} ${row.reason}`))).toBe(true);
+  });
+
+  it("attaches the decision to a proposal that follows it", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({ ...draft(), pageDecisions: [decision] });
+
+    const result = await draftClusterProposals(multiCandidateInput());
+
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0].pageDecision?.owner).toBe(decision.owner);
+    expect(result.proposals[0].pageDecision?.pages).toHaveLength(2);
+    expect(result.undecided).toEqual([]);
+  });
+
+  it("rejects a proposal whose target the decision marked as no change", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({
+      ...draft({
+        target: { url: "https://atelier.example/homes-for-sale-in-tulum", newAsset: false, section: "title" },
+      }),
+      pageDecisions: [{
+        ...decision,
+        pages: [
+          decision.pages[0],
+          { ...decision.pages[1], intent: "adjacent", intervention: "none" },
+        ],
+      }],
+    });
+
+    const result = await draftClusterProposals(multiCandidateInput());
+
+    expect(result.proposals).toHaveLength(0);
+    expect(result.rejected.some((row) => /no change/i.test(row.reason))).toBe(true);
+  });
+
+  it("allows the owner to need no change", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({
+      ...draft(),
+      pageDecisions: [{
+        ...decision,
+        pages: [
+          { ...decision.pages[0], intervention: "none" },
+          decision.pages[1],
+        ],
+      }],
+    });
+
+    const result = await draftClusterProposals(multiCandidateInput());
+
+    expect(result.proposals).toHaveLength(1);
+    expect(result.pageDecisions[0].pages[0].intervention).toBe("none");
+  });
+
+  it("resolves a truncated URL to the single candidate it prefixes", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({
+      ...draft(),
+      pageDecisions: [{
+        ...decision,
+        pages: [
+          decision.pages[0],
+          { ...decision.pages[1], url: "https://atelier.example/homes-for-sale-in-tulu" },
+        ],
+      }],
+    });
+
+    const result = await draftClusterProposals(multiCandidateInput());
+
+    expect(result.proposals).toHaveLength(1);
+    expect(result.pageDecisions[0].pages[1].url).toBe("https://atelier.example/homes-for-sale-in-tulum");
+  });
+
+  it("re-proposes once when the decision is missing", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson
+      .mockResolvedValueOnce(draft())
+      .mockResolvedValueOnce({ ...draft(), pageDecisions: [decision] });
+
+    const result = await draftClusterProposals(multiCandidateInput());
+
+    expect(mocks.chatJson).toHaveBeenCalledTimes(2);
+    expect(result.proposals).toHaveLength(1);
+  });
+});

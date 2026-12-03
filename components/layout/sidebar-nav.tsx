@@ -13,7 +13,7 @@ import {
   Building2,
   Settings,
   Search,
-  Bug,
+  HeartPulse,
   Gauge,
   Sparkles,
   Bot,
@@ -62,7 +62,7 @@ export function buildSidebarGroups(siteId?: string): PipelineNavGroup[] {
       label: "Evidence sources",
       items: [
         { href: `/sites/${siteId}/keywords`, label: "Keywords", icon: Search },
-        { href: `/sites/${siteId}/crawl`, label: "Crawl / Audit", icon: Bug },
+        { href: `/sites/${siteId}/crawl`, label: "Crawl health", icon: HeartPulse },
         { href: `/sites/${siteId}/vitals`, label: "Vitals", icon: Gauge },
         { href: `/sites/${siteId}/aeo-geo`, label: "AEO / GEO", icon: Sparkles },
       ],

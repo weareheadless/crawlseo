@@ -38,6 +38,8 @@ export type ProposalTarget = {
   section: string | null;
 };
 
+import type { PageDecision } from "@/lib/research/opportunity-drafting";
+
 export type Proposal = {
   dedupKey: string;
   lane: ProposalLane;
@@ -57,6 +59,8 @@ export type Proposal = {
   topicSlug: string | null;
   sources: Array<{ title: string; url: string; publishedAt: string | null }>;
   critique?: { verdict: "keep" | "revise" | "drop"; reason: string } | null;
+  /** Which page owns the cluster's query set, and what the other pages are for. */
+  pageDecision?: PageDecision | null;
 };
 
 export type ProposalGenerationDb = OpportunityDb &
@@ -341,6 +345,10 @@ export async function critiqueProposals(
       target: proposal.target,
       action: proposal.action.slice(0, 400),
       evidenceCount: proposal.evidenceRefs.length,
+      // The critic is asked to catch a wrong target page. It cannot do that
+      // while the only page it sees is the target, so the page decision and the
+      // cluster's other candidates travel with the proposal.
+      pageDecision: proposal.pageDecision ?? null,
     })),
   };
   const system = [
@@ -516,6 +524,7 @@ export async function storeProposals(
           topicSlug: proposal.topicSlug,
           sources: proposal.sources,
           critique: proposal.critique ?? null,
+          pageDecision: proposal.pageDecision ?? null,
           topicMapRunId: input.topicMapRunId,
         },
         recommendationVersion: "phase3-v1",
@@ -645,6 +654,11 @@ export function renderProposalBoard(input: {
       lines.push(`- Target: ${proposal.target.url ?? (proposal.target.newAsset ? "new asset" : "no page")}${proposal.target.section ? ` (${proposal.target.section})` : ""}`);
       lines.push(`- Action: ${proposal.action}`);
       lines.push(`- Expected outcome: ${proposal.expectedOutcome}`);
+      if (proposal.pageDecision) {
+        const owner = proposal.pageDecision.owner;
+        const others = proposal.pageDecision.pages.filter((page) => page.url !== owner);
+        lines.push(`- Page decision: ${owner} owns the query set${others.length > 0 ? `; ${others.map((page) => `${page.url} — ${page.job} (${page.intent}, ${page.intervention})`).join("; ")}` : ""}`);
+      }
       lines.push(`- Evidence: ${proposal.evidenceRefs.length} reference(s)`);
       if (proposal.sources.length > 0) {
         lines.push(`- Sources: ${proposal.sources.map((source) => source.url).join(", ")}`);
