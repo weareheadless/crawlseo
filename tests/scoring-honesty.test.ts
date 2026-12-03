@@ -4,7 +4,24 @@ import { assessImpact, ctrCurve } from "@/lib/funnel/impact";
 import { computeScore, type ScoreInputs } from "@/lib/funnel/scoring";
 
 const base = (worth: Partial<ScoreInputs["worth"]> = {}): ScoreInputs => ({
-  worth: { volume: 1_000, ctrAtPosition: 0.03, businessValue: 0.8, ...worth },
+  worth: {
+    volume: 1_000,
+    ctrAtPosition: 0.03,
+    businessValue: 0.8,
+    // A classified intent and a declared offer value, which is what a production row
+    // carries. Without them a fixture measures the unknown-money floor instead.
+    intent: "commercial",
+    clickValue: {
+      source: "declared",
+      relative: 1,
+      currency: "MXN",
+      offer: "listing",
+      perConversion: 180000,
+      conversionRate: 0.02,
+      relativeTo: "listing",
+    },
+    ...worth,
+  },
   winProbability: { rankDistance: 0.6, authorityGap: 0.6, pageStrength: 0.6, serpCompetition: 0.6, playTypeFactor: 0.7 },
   effort: { playTypeBase: 3, sizeFactor: 1 },
   evidenceCompleteness: "both",

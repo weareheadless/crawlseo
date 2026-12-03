@@ -99,6 +99,24 @@ describe("a technical defect is scored by severity and reach", () => {
         targetPosition: 10,
         currentPosition: null,
         observedImpressions: 0,
+        /**
+         * The two inputs the index ranks on, as a production row carries them.
+         *
+         * The stored row predates both, so scoring this fixture without them measures the
+         * "nobody declared what this is worth" floor rather than the article's case. An
+         * informational apnea article on a freediving school is the honest shape: the sport
+         * intent is informational, and the school's course offer is what a reader may buy.
+         */
+        intent: "informational",
+        clickValue: {
+          source: "declared",
+          relative: 0.6,
+          currency: "EUR",
+          offer: "freediving course",
+          perConversion: 450,
+          conversionRate: 0.04,
+          relativeTo: "liveaboard",
+        },
       },
       effort: { sizeFactor: 1, playTypeBase: 8 },
       freshness: 0.9,
