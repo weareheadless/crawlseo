@@ -55,6 +55,9 @@ requirements.
 - [AEO Google AI Overviews contract](aeo-google-contract.md)
 - [AEO Perplexity contract](aeo-perplexity-contract.md)
 - [AEO run contract](aeo-run-contract.md)
+- [External execution over MCP](external-execution-mcp.md) — how an outside agent
+  finds work, does it in a site's own repository, and reports back without pretending a
+  person confirmed it.
 - [Site-agent connector contract](site-agent-connector-contract.md)
 - [Runtime connector credential issuance](runtime-connector-credential-issuance.md)
 - [Legacy budget import](legacy-budget-import.md)
@@ -71,6 +74,14 @@ authoritative.
   second clustering path was retired in #226.
 - [DS-02 run unification](ds-02-run-unification.md) — historical.
 - [Wave 6 cleanup ledger](wave6-cleanup-ledger.md) — historical.
+- [Opportunity capability ownership](architecture/opportunity-capability-ownership.md)
+  — which producer owns each of the 14 opportunity types, who may change a row's
+  state, and how a capability that cannot run reports itself. Read this before
+  adding a producer, a detector or a retirement path.
+- [SEO funnel spine plan](seo-funnel-spine-plan.md)
+- [Demand map cluster discovery](demand-map-cluster-discovery.md)
+- [DS-02 run unification](ds-02-run-unification.md)
+- [Wave 6 cleanup ledger](wave6-cleanup-ledger.md)
 
 ## Historical
 

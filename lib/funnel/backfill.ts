@@ -1,12 +1,12 @@
-import type { PrismaClient } from "@prisma/client";
+import type { OpportunityType, PrismaClient } from "@prisma/client";
 
 import { storeEvidenceRecord, type EvidenceDb } from "@/lib/funnel/evidence";
 import { currentPerformanceWindow, readPagePerformance, readQueryPagePerformance } from "@/lib/funnel/gsc-performance";
 import { previousWindow } from "@/lib/funnel/performance-window";
 import { bridgeBusinessKnowledgeToEvidence } from "@/lib/projects/business-knowledge-evidence";
 import { bridgeQuestionCoverageToEvidence } from "@/lib/research/question-coverage-evidence";
-import { brandTermsFromDomain, runDetectors } from "@/lib/funnel/detectors";
-import { discoverClusters } from "@/lib/funnel/cluster-discovery";
+import { brandTermsFromDomain, runDetectors, type DisabledDetector } from "@/lib/funnel/detectors";
+import { ALL_CAPABILITIES, capabilitiesOwnedBy } from "@/lib/funnel/capabilities";
 import { reassessLegacyFindings } from "@/lib/research/reassess-findings";
 import type { OpportunityDb } from "@/lib/funnel/opportunity";
 
@@ -329,20 +329,60 @@ export async function retireLegacyClustersForTopicMap(
  * produced; their detected rows are parked with a stated reason, and a human
  * decision (accepted, in progress, rejected) is never touched.
  */
+/**
+ * The opportunity types the topic map's producer can emit.
+ *
+ * Read from `CAPABILITY_PRODUCER`, the single declared ownership table, rather than listed here.
+ * It was a hand-maintained list beside the producer's own `TYPE_FOR_PROPOSAL` map, and the two
+ * agreeing was a coincidence rather than a check.
+ *
+ * Retirement below parks a legacy row only when the replacement can express the same kind of
+ * finding; a type the producer never emits is a capability, and parking it deletes the
+ * capability while reporting a successful migration. Measured 2026-11-25: 109 rows.
+ */
+export const TYPES_THE_TOPIC_MAP_PRODUCES: readonly OpportunityType[] = capabilitiesOwnedBy("topic-map");
+
+const TOPIC_MAP_TYPES: readonly OpportunityType[] = TYPES_THE_TOPIC_MAP_PRODUCES;
+
+/**
+ * The topic map owns the opportunities it can express.
+ *
+ * When the project has model topics, the legacy detectors must not add a parallel board
+ * beside the one the job map produced; their rows are parked with a stated reason, and a
+ * human decision (accepted, in progress, rejected) is never touched.
+ *
+ * ## Retirement is per capability, not per producer
+ *
+ * This used to park every legacy row regardless of type, on the assumption that the topic map
+ * replaced the detectors wholesale. It did not: the map's producer emits five of the fourteen
+ * declared types. Measured 2026-11-25, that swept 352 rows away and **109 of them were types
+ * the map cannot emit at all** — striking distance (31), user pain point (30), winnable rank
+ * (28), structured data (15), cannibalisation (4), backlink gap (1). Cannibalisation is why
+ * this was noticed: the detector runs, writes its rows, and the retirement immediately parks
+ * them, so the functionality appears not to exist.
+ *
+ * A row of a type the map cannot express parks for a different reason, and says which: it is
+ * *unreplaced*, not superseded. That keeps it visible in the census and in the board's own
+ * reporting instead of being filed as a successful migration.
+ */
 export async function retireLegacyOpportunitiesForTopicMap(
   db: Pick<PrismaClient, "demandMapCluster" | "opportunity">,
   projectId: string
-): Promise<{ modelled: number; parked: number }> {
+): Promise<{ modelled: number; parked: number; unreplaced: number }> {
   const modelled = await db.demandMapCluster.count({
     where: { projectId, supersededAt: null, proposedBy: "topic-map-v1" },
   });
-  if (modelled === 0) return { modelled, parked: -1 };
+  if (modelled === 0) return { modelled, parked: 0, unreplaced: 0 };
+
+  const candidate = {
+    projectId,
+    status: "detected" as const,
+    detectedBy: { notIn: ["phase3:topic-map", "phase5:weekly"] },
+  };
+
+  // Only the types the replacement can actually produce.
   const parked = await db.opportunity.updateMany({
-    where: {
-      projectId,
-      status: "detected",
-      detectedBy: { notIn: ["phase3:topic-map", "phase5:weekly"] },
-    },
+    where: { ...candidate, type: { in: [...TOPIC_MAP_TYPES] } },
     data: {
       status: "parked",
       parkReason: "superseded by the topic-map pipeline",
@@ -350,7 +390,20 @@ export async function retireLegacyOpportunitiesForTopicMap(
       decidedAt: new Date(),
     },
   });
-  return { modelled, parked: parked.count };
+
+  /**
+   * The rest are left alone and counted.
+   *
+   * Deliberately not parked. They are the detectors' remaining output, and a board that shows
+   * them beside the map's rows is telling the truth: two producers, one of which has no
+   * replacement for this kind of finding yet. Silently dropping them is what made the board
+   * look complete while missing whole classes of work.
+   */
+  const unreplaced = await db.opportunity.count({
+    where: { ...candidate, type: { notIn: [...TOPIC_MAP_TYPES] } },
+  });
+
+  return { modelled, parked: parked.count, unreplaced };
 }
 
 /**
@@ -383,14 +436,19 @@ export async function refreshEvidenceForSite(
   } catch (error) {
     console.error("[funnel] legacy finding reassessment failed", error);
   }
+  // The demand map is owned by the topic map. `cluster-discovery` used to run
+  // here whenever a project had no modelled map yet, proposing clusters from
+  // lexical overlap and from business-knowledge *field names* — which is how
+  // clusters called `voice`, `services` and `location` reached customers. Measured
+  // 2026-11-25: every cluster it ever wrote is superseded, and all 103 live
+  // clusters come from `topic-map-v1`. It is retired rather than fixed, because
+  // proposing a taxonomy is the model's decision, not code's (AGENTS.md).
   const modelled = await retireLegacyClustersForTopicMap(db, projectId);
-  if (modelled.modelled > 0) {
-    backfill.skipped.push(
-      `demand map is owned by the topic map; lexical discovery skipped${modelled.retired > 0 ? `, ${modelled.retired} legacy clusters retired` : ""}`
-    );
-  } else {
-    await discoverClusters(db, projectId, { siteId });
-  }
+  backfill.skipped.push(
+    modelled.modelled > 0
+      ? `demand map is owned by the topic map${modelled.retired > 0 ? `, ${modelled.retired} legacy clusters retired` : ""}`
+      : "demand map is owned by the topic map; no map stored yet, so nothing is proposed until the pipeline runs"
+  );
   return { backfill, knowledgeFacts: knowledge.stored, questionCoverage: coverage.stored };
 }
 
@@ -398,7 +456,27 @@ export async function refreshFunnelForSite(
   db: RefreshDb,
   siteId: string,
   opts: { detectedBy?: string } = {}
-): Promise<BackfillResult & { created: number; updated: number; parked: number; knowledgeFacts: number; questionCoverage: number }> {
+): Promise<
+  BackfillResult & {
+    created: number;
+    updated: number;
+    parked: number;
+    /** Technical defects kept off the board: no demand on the pages they affect. */
+    hygieneOnly: number;
+    knowledgeFacts: number;
+    questionCoverage: number;
+    /**
+     * Capabilities that could not be produced, with the input that is missing.
+     *
+     * Carried out rather than dropped, because this is the only place a missing capability can
+     * become a number. `runDetectors` computed it and the caller discarded it, so a tenant with
+     * no backlink profile reported an empty backlink board instead of "O9 needs
+     * `backlink_profile`, which was never collected". Silence and absence are indistinguishable
+     * without it.
+     */
+    disabled: DisabledDetector[];
+  }
+> {
   const site = await db.site.findUnique({ where: { id: siteId }, select: { projectId: true, domain: true } });
   if (!site?.projectId) {
     return {
@@ -411,28 +489,37 @@ export async function refreshFunnelForSite(
       created: 0,
       updated: 0,
       parked: 0,
+      hygieneOnly: 0,
       knowledgeFacts: 0,
       questionCoverage: 0,
+      disabled: [],
     };
   }
   // The why leg, question coverage and clusters all have to exist before
   // detection; refreshEvidenceForSite owns that order.
   const evidence = await refreshEvidenceForSite(db, siteId, { projectId: site.projectId });
-  // One board per project. A modelled project's board is the topic map's; the
-  // legacy detectors would add a second, differently-reasoned list of work.
+  /**
+   * One board per project — but one board is *both* producers, not whichever ran last.
+   *
+   * This used to return early whenever the project had modelled clusters, on the reading that a
+   * modelled project's board is the topic map's. The map emits 5 of the 14 declared capabilities,
+   * so the early return deleted the other 9 instead of dividing the work: cannibalisation,
+   * striking distance, winnable rank, AEO presence, structured data, backlink gap, page
+   * experience, user pain point and business fact mismatch had no producer at all. Measured
+   * 2026-11-25, all 8 tenants had modelled clusters, so no detector had run in production for any
+   * of them — and the run reported success, because the missing work was missing rather than
+   * failed.
+   *
+   * The detectors now always run, for the capabilities they own. The map keeps its own, so the
+   * "no second, differently-reasoned list of the same finding" rule still holds; it is
+   * `CAPABILITY_PRODUCER` that decides which is which, in one place.
+   */
   const owned = await retireLegacyOpportunitiesForTopicMap(db, site.projectId);
-  if (owned.modelled > 0) {
+  const topicMapOwnsBoard = owned.modelled > 0;
+  if (topicMapOwnsBoard) {
     evidence.backfill.skipped.push(
-      `opportunities are owned by the topic map; legacy detectors skipped${owned.parked > 0 ? `, ${owned.parked} legacy opportunities parked` : ""}`
+      `the topic map owns ${TYPES_THE_TOPIC_MAP_PRODUCES.length} capabilities; detectors ran for the other ${ALL_CAPABILITIES.length - TYPES_THE_TOPIC_MAP_PRODUCES.length}${owned.parked > 0 ? `, ${owned.parked} superseded legacy opportunities parked` : ""}`
     );
-    return {
-      ...evidence.backfill,
-      knowledgeFacts: evidence.knowledgeFacts,
-      questionCoverage: evidence.questionCoverage,
-      created: 0,
-      updated: 0,
-      parked: owned.parked,
-    };
   }
   // Grouping is share-based as well as count-based: the denominator is the
   // pages the latest completed crawl actually assessed, not the pages that
@@ -446,6 +533,7 @@ export async function refreshFunnelForSite(
     detectedBy: opts.detectedBy ?? "funnel-refresh",
     // The site's own name is not an opportunity: a brand query already ranks.
     brandTerms: brandTermsFromDomain(site.domain),
+    topicMapOwnsBoard,
     ...(latestCompletedCrawl?.pagesFound ? { crawledPages: latestCompletedCrawl.pagesFound } : {}),
   });
   return {
@@ -455,5 +543,10 @@ export async function refreshFunnelForSite(
     created: detection.created,
     updated: detection.updated,
     parked: detection.parked.length,
+    // Technical defects kept off the board because the pages they affect carry no
+    // demand. They are not lost — the crawl page lists them with severity and page
+    // count — but their absence from the board has to be countable, not silent.
+    hygieneOnly: detection.hygieneOnly ?? 0,
+    disabled: detection.disabled,
   };
 }

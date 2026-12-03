@@ -6,9 +6,12 @@ import {
   executeDataForSeoRelatedKeywords,
   executeDataForSeoOrganicSerp,
   performDataForSeoOperation,
+  REFERRING_DOMAINS_LIMIT,
 } from "@/lib/dataforseo/client";
 import { ingestAiVisibility, type AiVisibilityObservation } from "@/lib/dataforseo/ai-visibility-adapter";
-import { storeEvidenceRecord } from "@/lib/funnel/evidence";
+import { normalizeSiteDomain, resolveRankedResult, sameSite, type ResolvedResult } from "@/lib/dataforseo/serp-attribution";
+import { extractSerpCompetitors } from "@/lib/dataforseo/serp-competitors";
+import { storeEvidenceRecord, type EvidenceDimensions } from "@/lib/funnel/evidence";
 import { decryptCredential } from "@/lib/encryption";
 import { projectConnectorBudget, reserveProjectConnectorBudget, settleConnectorBudget, ConnectorError } from "@/lib/connectors/service";
 import type { ServicePrincipalContext } from "@/lib/auth/service-credentials";
@@ -38,6 +41,15 @@ export type CollectionInput = {
    * the token is recorded in the reservation detail for audit.
    */
   attempt?: string;
+  /**
+   * The cluster each query belongs to, when the caller already resolved it.
+   *
+   * CMP-003 writes `competitor_rank` rows alongside a snapshot. Their cluster is a
+   * stored membership fact; rather than make this collector read the membership
+   * table on every SERP, the caller that knows it passes it. A query missing from
+   * this map is stored unclustered, never guessed.
+   */
+  clusterByQuery?: Map<string, string>;
 };
 
 export type CollectedEvidence = {
@@ -313,22 +325,42 @@ export async function collectSerpSnapshots(db: CollectionDb, input: CollectionIn
       },
       select: { id: true },
     });
-    const items = serp.result.organic ?? [];
-    const ourPosition = items.findIndex((item) => domain !== "" && (item.url ?? "").includes(domain)) + 1;
-    const covered = ourPosition === 0 || ourPosition > 10;
+    // Resolve first: on live output every organic `url` is an opaque
+    // `google.com/goto` wrapper, so a filter alone would discard the whole SERP.
+    // The resolver recovers the real host from the item's breadcrumb; the URL is
+    // kept only when the provider did not truncate it.
+    const ranked = (serp.result.organic ?? [])
+      .map((item) => ({ item, resolved: resolveRankedResult(item) }))
+      .filter((entry): entry is { item: typeof entry.item; resolved: ResolvedResult } => entry.resolved != null)
+      .map(({ item, resolved }) => ({ ...item, resolvedUrl: resolved.url, resolvedDomain: resolved.domain }));
+    // CMP-003: the competitor extraction lives in one place, shared with the
+    // backfill over SERPs that were paid for before these rows existed.
+    const extraction = extractSerpCompetitors({ organic: serp.result.organic, domain });
+    const ourPosition = extraction.ourPosition;
+    // An empty (or all-wrapper) result set is not evidence that competitors cover
+    // the query. It is evidence of nothing, which is what an absent dimension
+    // says. A board must never read that as a gap.
+    const observed = extraction.observed;
+    const covered = observed && extraction.competitors.length > 0;
+
     const metrics: Record<string, { value: number; unit: string; source: "provider" }> = {
-      "provider:organicResults": { value: items.length, unit: "count", source: "provider" },
+      "provider:organicResults": { value: ranked.length, unit: "count", source: "provider" },
     };
     if (ourPosition > 0) metrics["provider:position"] = { value: ourPosition, unit: "rank", source: "provider" };
-    const dimensions = {
+    // Ordered domains, so a competitor leaderboard reads this snapshot instead of
+    // buying a second SERP for the same query.
+    const topDomains = ranked.map((item) => item.resolvedDomain).filter((value, index, all) => all.indexOf(value) === index);
+    const firstUrl = ranked.find((item) => item.resolvedUrl != null)?.resolvedUrl ?? null;
+    const dimensions: EvidenceDimensions = {
       query,
       device: input.device ?? "desktop",
       // Locale is part of the observation's identity: a SERP is bought for one
       // market, and a later bundle may only reuse it for the same market.
       locale: `${input.languageCode}:${input.locationCode}`,
-      competitorCovered: covered ? "true" : "false",
-      topUrl: items[0]?.url ?? null,
+      topUrl: firstUrl,
+      topDomains,
     };
+    if (observed) dimensions.competitorCovered = covered ? "true" : "false";
     const stored = await storeEvidenceRecord(db, {
       projectId: input.projectId,
       siteId: input.siteId,
@@ -340,6 +372,39 @@ export async function collectSerpSnapshots(db: CollectionDb, input: CollectionIn
       metrics,
     });
     evidence.push({ id: stored.id, kind: "serp_snapshot", observedAt: new Date(), dimensions, metrics });
+
+    // CMP-003: the same snapshot already says who ranks where, so the competitor
+    // rows are written from this response rather than bought with a second call.
+    // Only domains above us are stored: for a query we lead, nobody is above us.
+    const competitorRows = extraction.competitors;
+
+    for (const competitor of competitorRows) {
+      // The cluster is a stored membership fact the caller resolved, not something
+      // to infer here: a query with no accepted membership stays unclustered.
+      const competitorDimensions: EvidenceDimensions = {
+        query,
+        domain: competitor.domain,
+        url: competitor.url,
+        rankAbsolute: competitor.position,
+        device: input.device ?? "desktop",
+        locale: `${input.languageCode}:${input.locationCode}`,
+        // The moment of the sample is part of the observation's identity: two
+        // monthly samples are two measurements, not one re-stated.
+        observedAt: new Date().toISOString().slice(0, 10),
+      };
+      const clusterSlug = input.clusterByQuery?.get(query);
+      if (clusterSlug) competitorDimensions.cluster = clusterSlug;
+      await storeEvidenceRecord(db, {
+        projectId: input.projectId,
+        siteId: input.siteId,
+        kind: "competitor_rank",
+        observedAt: new Date(),
+        producer: "dataforseo",
+        rawResponseId: raw.id,
+        dimensions: competitorDimensions,
+        metrics: { "provider:position": { value: competitor.position, unit: "rank", source: "provider" } },
+      });
+    }
   }
   return { evidence, spentMicros: spent };
 }
@@ -392,6 +457,125 @@ export async function collectBacklinkProfile(
     metrics,
   });
   return { evidence: [{ id: stored.id, kind: "backlink_profile", observedAt: new Date(), dimensions, metrics }], spentMicros: spent };
+}
+
+/**
+ * CMP-007: the domains linking to a target, for the link-target gap.
+ *
+ * **Why one row per domain set, not one row per linking domain.** A referring set
+ * is a single observation of one target at one moment: 200 domains arrived from one
+ * paid call, with one receipt and one cost. Storing 200 `competitor_rank`-shaped
+ * rows would multiply the provenance chain with no reader that wants it — the gap
+ * is computed over the whole set. So the set is stored as `backlink_profile` with
+ * `scope: "competitor_referring_domains"`, the domain list in `dimensions.domains`
+ * and the count in `provider:referringDomains`. Every element still points at the
+ * same raw response, so the same domain cannot appear without a receipt.
+ *
+ * The provider's own per-domain facts travel in `dimensions.domains` as compact
+ * `domain:rank` pairs only when the caller needs them; the gap computation reads
+ * `provider:referringDomains` for the count and the domain list for the set.
+ */
+export async function collectReferringDomains(
+  db: CollectionDb,
+  input: {
+    projectId: string;
+    siteId: string | null;
+    domain: string;
+    /** How many domains to ask for; declared so the cost is knowable. */
+    limit?: number;
+    /** Which competitor this set belongs to, when it is one. */
+    competitor?: string | null;
+    cluster?: string | null;
+  }
+): Promise<CollectionOutput> {
+  const target = input.domain.replace(/^www\./, "");
+  const limit = Math.max(1, Math.min(input.limit ?? REFERRING_DOMAINS_LIMIT, 1000));
+  const { result, spentMicros: spent } = await withResearchBudget(input.projectId, {
+    operation: "dataforseo:referring_domains",
+    detail: { target, limit, competitor: input.competitor ?? null },
+    // Measured 2026-11-24: this call is quoted above the backlinks summary, so the
+    // reservation must not understate it or the bundle passes its own check and
+    // then overspends.
+    expectedMicros: 40_000,
+    run: () =>
+      performDataForSeoOperation(input.projectId, {
+        kind: "REFERRING_DOMAINS",
+        domain: target,
+        limit,
+      }),
+    costOf: (value) => microsOf(value.costMicros),
+  });
+
+  // `performDataForSeoOperation` returns the whole operation; the normalised
+  // referring set is `result.result`. Storing the envelope instead was a real bug in
+  // the first version of this collector: four paid calls landed with a payload whose
+  // `domains` sat one level too deep, and the gap read zero for a site that has 63
+  // referring domains.
+  const referringSet = result.result as { target?: string; domains?: unknown };
+  const domains = Array.isArray(referringSet.domains)
+    ? referringSet.domains.filter(
+        (row): row is { domain: string; rank: number | null; backlinks: number | null; targetUrl: string | null; linkType: string | null } =>
+          row != null && typeof row === "object" && typeof (row as { domain?: unknown }).domain === "string"
+      )
+    : [];
+  const raw = await db.rawProviderResponse.create({
+    data: {
+      provider: "dataforseo",
+      product: "backlinks",
+      endpoint: "referring_domains/live",
+      providerTaskId: result.providerTaskId,
+      locale: null,
+      requestedAt: new Date(),
+      deliveredAt: new Date(),
+      costMicros: BigInt(spent),
+      status: "succeeded",
+      payload: referringSet as never,
+    },
+    select: { id: true },
+  });
+
+  // A call that returned nothing is still a measurement: "this target had no
+  // referring domains in the window" is different from "we did not look". The row
+  // is written with a zero count rather than skipped, so a competitor whose set is
+  // genuinely empty is not confused with one that was never measured.
+  const domainList = domains.map((row) => row.domain).filter((value): value is string => Boolean(value));
+  const dimensions: EvidenceDimensions = {
+    scope: input.competitor ? "competitor_referring_domains" : "own_referring_domains",
+    domain: target,
+    domains: domainList,
+    // The provider's per-domain rank, so an outreach list can show authority
+    // without a second call. Kept as parallel arrays so the dimensions stay
+    // JSON scalars, per the evidence contract.
+    domainRanks: domains.map((row) => (typeof row.rank === "number" ? row.rank : 0)),
+  };
+  if (input.competitor) dimensions.competitor = input.competitor;
+  if (input.cluster) dimensions.cluster = input.cluster;
+
+  const stored = await storeEvidenceRecord(db, {
+    projectId: input.projectId,
+    siteId: input.siteId,
+    kind: "backlink_profile",
+    observedAt: new Date(),
+    producer: "dataforseo",
+    rawResponseId: raw.id,
+    dimensions,
+    metrics: {
+      "provider:referringDomains": { value: domainList.length, unit: "count", source: "provider" },
+    },
+  });
+
+  return {
+    evidence: [
+      {
+        id: stored.id,
+        kind: "backlink_profile",
+        observedAt: new Date(),
+        dimensions,
+        metrics: { "provider:referringDomains": { value: domainList.length, unit: "count", source: "provider" } },
+      },
+    ],
+    spentMicros: spent,
+  };
 }
 
 /**

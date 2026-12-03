@@ -59,6 +59,27 @@ export type DemandQuery = {
   difficulty: number | null;
   observedAt: Date;
   /**
+   * Days the Search Console window covers, as stored on the row.
+   *
+   * The measurement is a rolling window, not a month, so an impression count cannot be
+   * turned into a monthly estimate without it. It was read and discarded, which made
+   * `assessImpact` return "hypothesis" for every generated proposal — see the note in
+   * `clusterMetrics`.
+   */
+  windowDays?: number | null;
+  /**
+   * True when this query came from Search Console, false when its demand is
+   * known only from provider volume.
+   *
+   * The distinction is a fact, and it was being lost: both cases reached the
+   * drafting model as `impressions: 0`, so a site with no Search Console data at
+   * all produced proposals reading "zero impressions, null position" — which
+   * reads as measured-and-failing rather than never-measured. Measured on
+   * astridrincon 2026-11-25: 0 rank rows, 160 queries, and every proposal
+   * described the site as invisible rather than unmeasured.
+   */
+  measured?: boolean;
+  /**
    * Set by the AI review when the query's geography is judged against the
    * business location and the cluster's market scope. Undefined means "not
    * judged", which is treated as in market.
@@ -163,6 +184,22 @@ export type TopicCluster = {
     position: number | null;
     aeoQuestions: number;
     aeoCited: number;
+    /**
+     * How many of the cluster's queries have a first-party Search Console row.
+     *
+     * Zero means the cluster's demand is known only from provider volume: the
+     * queries are real, but this site has never been measured for them. That is
+     * a different statement from "we rank and earn nothing", and the drafting
+     * model needs the difference to write an honest proposal.
+     */
+    measuredQueries?: number;
+    /**
+     * Days the Search Console window covered, or null when no row stated it.
+     *
+     * Carried so a proposal can convert observed impressions into a monthly estimate. A
+     * null here is what made every generated opportunity assess as a hypothesis.
+     */
+    windowDays?: number | null;
   };
   queries: DemandQuery[];
   /** Queries the review placed outside the configured market, kept for audit. */
@@ -265,6 +302,19 @@ export type TopicMap = {
     clicks: number;
     examples: string[];
   };
+  /**
+   * Which bundle this map was built from.
+   *
+   * A map is a projection of the evidence that existed when it ran, and it used
+   * to say nothing about which evidence that was. When the bundle arrived late
+   * or was re-run, the map silently stayed as it was — and an empty cluster
+   * looked exactly like a cluster the site genuinely has no demand for. Measured
+   * 2026-11-25: astridrincon's map was built two hours before its bundle.
+   */
+  inputs: {
+    bundleRunId: string | null;
+    bundleCompletedAt: string | null;
+  };
   counts: {
     queries: number;
     /** Queries with a job-map verdict, carried or judged this cycle. */
@@ -284,6 +334,8 @@ export type TopicMap = {
 
 export type TopicMapData = {
   site: { id: string; domain: string; projectId: string };
+  /** The bundle this data was read from, recorded so staleness can be derived. */
+  bundle?: { runId: string; completedAt: Date | null } | null;
   taxonomy: TopicDefinition[];
   pageTypeRules: TopicPageTypeRule[];
   excludePaths: string[];
@@ -555,6 +607,14 @@ export function clusterMetrics(
     position: weightedPosition(queries),
     aeoQuestions: aeo.questions,
     aeoCited: aeo.cited,
+    measuredQueries: queries.filter((query) => query.measured !== false).length,
+    // The window is a fact about the measurement, so it is read, not assumed: the longest
+    // window any query in the cluster was measured over.
+    windowDays: queries.reduce<number | null>(
+      (longest, query) =>
+        query.windowDays == null ? longest : longest == null ? query.windowDays : Math.max(longest, query.windowDays),
+      null
+    ),
   };
 }
 
@@ -695,7 +755,9 @@ export async function loadTopicMapData(
     db.researchRun.findFirst({
       where: { siteId, idempotencyKey: `monthly:${siteId}:${month}:bundle` },
       orderBy: { createdAt: "desc" },
-      select: { id: true },
+      // `completedAt` is read, not just the id: staleness compares the bundle a
+      // map consumed against the latest completed one.
+      select: { id: true, completedAt: true },
     }),
     db.evidenceRecord.findMany({
       where: {
@@ -766,6 +828,8 @@ export async function loadTopicMapData(
         volume: null,
         difficulty: null,
         observedAt: row.observedAt,
+        windowDays: numberValue(dims.windowDays),
+        measured: true,
       });
     }
   }
@@ -801,6 +865,10 @@ export async function loadTopicMapData(
       impressions: 0,
       clicks: 0,
       position: null,
+      // No first-party row: the demand is real but this site has not been
+      // measured for it. Saying so is what stops "0 impressions" being read as
+      // "we rank and nobody clicks".
+      measured: false,
       volume: metric.volume,
       difficulty: metric.difficulty,
       observedAt: metricOnlyObservedAt,
@@ -880,6 +948,7 @@ export async function loadTopicMapData(
 
   return {
     site: { id: site.id, domain: site.domain, projectId },
+    bundle: bundleRun ? { runId: bundleRun.id, completedAt: bundleRun.completedAt } : null,
     taxonomy: taxonomy?.topics ?? [],
     pageTypeRules: taxonomy?.pageTypeRules ?? [],
     excludePaths: taxonomy?.excludePaths ?? [],
@@ -1096,6 +1165,12 @@ export function buildTopicMap(
     domain: data.site.domain,
     month: data.month,
     generatedAt: now.toISOString(),
+    // Recorded from the data the map was built with, not from the run: a map
+    // that says which bundle it read can be told apart from one that read none.
+    inputs: {
+      bundleRunId: data.bundle?.runId ?? null,
+      bundleCompletedAt: data.bundle?.completedAt?.toISOString() ?? null,
+    },
     taxonomy: topics,
     locale: { language: data.context.language, country: providerCountry(data.context) },
     marketScope: data.marketScope,
@@ -1374,6 +1449,22 @@ export async function storeTopicMap(
   const existingBySlug = new Map(allRows.map((row) => [row.slug, row]));
   const activeBySlug = new Map(existing.map((row) => [row.slug, row]));
   const newSlugs = new Set(map.clusters.map((cluster) => cluster.slug));
+  // CMP-004: a person's tracked-grid declaration is carried forward. Rewriting a
+  // membership from the topic map must not silently untrack the queries somebody
+  // chose to watch, so the flag is read here and re-applied below.
+  const declaredGrid = new Set<string>();
+  {
+    const rows = await db.evidenceRecord.findMany({
+      where: { projectId: map.projectId, kind: "keyword_universe_membership", supersededById: null },
+      select: { dimensions: true },
+    });
+    for (const row of rows) {
+      const dims = asRecord(row.dimensions);
+      if (dims.grid !== "tracked") continue;
+      if (typeof dims.cluster !== "string" || typeof dims.query !== "string") continue;
+      declaredGrid.add(`${dims.cluster}::${dims.query.trim().toLowerCase()}`);
+    }
+  }
   let created = 0;
   let updated = 0;
   let memberships = 0;
@@ -1426,18 +1517,21 @@ export async function storeTopicMap(
       };
       if (query.position != null) metrics["derived:position"] = { value: query.position, unit: "rank", source: "derived" };
       if (query.volume != null) metrics["derived:volume"] = { value: query.volume, unit: "searches/month", source: "derived" };
+      const dimensions: Record<string, unknown> = {
+        cluster: cluster.slug,
+        query: query.query,
+        source: "topic-map-v1",
+        topic: cluster.name,
+      };
+      // CMP-004: keep the grid a person declared for this member.
+      if (declaredGrid.has(`${cluster.slug}::${query.query.trim().toLowerCase()}`)) dimensions.grid = "tracked";
       const stored = await storeEvidenceRecord(db, {
         projectId: map.projectId,
         siteId: map.siteId,
         kind: "keyword_universe_membership",
         observedAt: query.observedAt,
         producer: "topic-map-v1",
-        dimensions: {
-          cluster: cluster.slug,
-          query: query.query,
-          source: "topic-map-v1",
-          topic: cluster.name,
-        },
+        dimensions: dimensions as never,
         metrics,
       });
       await supersedeMembership(db, map.projectId, cluster.slug, query.query, stored.id);
@@ -1529,6 +1623,11 @@ export function renderTopicMapMarkdown(map: TopicMap): string {
   lines.push(`# Topic map — ${map.domain} — ${map.month}`);
   lines.push("");
   lines.push(`Generated ${map.generatedAt}. Locale ${map.locale.language}${map.locale.country ? `/${map.locale.country}` : ""}.`);
+  lines.push(
+    map.inputs?.bundleRunId
+      ? `Built from bundle \`${map.inputs.bundleRunId}\`${map.inputs.bundleCompletedAt ? ` completed ${map.inputs.bundleCompletedAt}` : ""}.`
+      : "Built with no completed bundle: this map describes only what Search Console and the crawl already knew."
+  );
   lines.push("");
   lines.push("## Business");
   lines.push("");

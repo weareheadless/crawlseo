@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { chatJson } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import type { MarketScopeConfig } from "@/lib/site/market-scope";
+import type { UnfiledCompetitorQuery } from "@/lib/research/opportunity-evidence";
+import { selectTranche } from "@/lib/research/monthly-tranche";
 import type { TopicCluster, TopicMap } from "@/lib/research/topic-map";
 import type {
   Proposal,
@@ -37,6 +39,18 @@ export type DraftEvidence = {
   impressions: number | null;
   volume: number | null;
   url: string | null;
+  /**
+   * The domain that holds a sampled SERP position, when the row is a
+   * `competitor_rank`. Null on every other kind.
+   */
+  domain?: string | null;
+  /**
+   * The position *the domain above* holds, for a `competitor_rank` row.
+   *
+   * Distinct from `position`, which is our own Search Console position. Keeping the
+   * two apart is what stops a competitor's #3 being read as our own rank.
+   */
+  rank?: number | null;
 };
 
 export type DraftAeoQuestion = {
@@ -69,6 +83,15 @@ export type DraftInput = {
   knowledgeFacts?: DraftEvidence[];
   /** Site-level crawl defects the model can turn into technical proposals. */
   technicalEvidence?: DraftEvidence[];
+  /**
+   * Queries a paid SERP sampled that no topic could claim, with who holds them.
+   *
+   * These are the queries the site has no page *and* no topic for, so nothing else in the
+   * payload can carry them. Measured 2026-11-24 on atelier-harmonie: `tapisserie de siège`
+   * had 12 competitor rows naming `bucherie.com` at #1, no cluster, and no keyword-universe
+   * row at all — real demand with a named incumbent that the model never saw.
+   */
+  unfiledCompetitors?: UnfiledCompetitorQuery[];
   now: Date;
 };
 
@@ -135,7 +158,9 @@ function hash(value: string): string {
  * proposal that rewrites it are the same board row; the model may change the
  * title and action on every run without growing the board.
  */
-export function proposalIdentity(proposal: Pick<Proposal, "lane" | "target" | "topicSlug" | "kind">): string {
+export function proposalIdentity(
+  proposal: Pick<Proposal, "lane" | "target" | "topicSlug" | "kind"> & { title?: string | null }
+): string {
   // A page that already exists is identified by its URL. A page that does not
   // exist yet is identified by the topic and the kind of asset, because the
   // model invents its URL: the same article on two runs must not become two
@@ -147,7 +172,12 @@ export function proposalIdentity(proposal: Pick<Proposal, "lane" | "target" | "t
         ? proposal.target.url.replace(/\/+$/, "").toLowerCase()
         : proposal.topicSlug
           ? `topic:${proposal.topicSlug}`
-          : "site";
+          // A proposal with neither a page nor a topic is an unfiled-query proposal, and
+          // two of those are not one row. Falling back to the constant "site" made every
+          // one of them collide on a single dedup key, so the second replaced the first.
+          // The title is what distinguishes them, and it is stable enough to identify the
+          // same job across two runs.
+          : `unfiled:${proposal.kind}:${hash(String(proposal.title ?? "").trim().toLowerCase())}`;
   return `phase3:${proposal.lane}:${hash(asset)}`;
 }
 
@@ -199,6 +229,31 @@ const KINDS: ProposalKind[] = ["article", "update", "cluster_hub", "business", "
 const EFFORTS: ProposalEffort[] = ["small", "medium", "large", "unknown"];
 const CONFIDENCES: ProposalConfidence[] = ["high", "medium", "low"];
 
+/**
+ * CMP-003: the evidence rows a cluster payload sends, with competitor rows kept.
+ *
+ * `competitor_rank` rows arrive as several rows per query (one per domain), so a plain
+ * head-slice can spend the whole budget on them and drop our own rank row — or drop them
+ * and leave the model with no competitor at all. Both sides are guaranteed a place: the
+ * first two competitor rows and the first two of every other kind are always kept, then
+ * the rest fill the remaining budget in order.
+ */
+function evidenceForPayload(evidence: DraftEvidence[], limit: number): DraftEvidence[] {
+  const kept: DraftEvidence[] = [];
+  const seen = new Set<string>();
+  const keep = (row: DraftEvidence) => {
+    if (seen.has(row.id) || kept.length >= limit) return;
+    seen.add(row.id);
+    kept.push(row);
+  };
+  const competitors = evidence.filter((row) => row.kind === "competitor_rank");
+  const others = evidence.filter((row) => row.kind !== "competitor_rank");
+  for (const row of competitors.slice(0, 2)) keep(row);
+  for (const row of others.slice(0, 2)) keep(row);
+  for (const row of [...others.slice(2), ...competitors.slice(2)]) keep(row);
+  return kept;
+}
+
 function clusterPayload(cluster: TopicCluster, evidence: DraftEvidence[]) {
   return {
     slug: cluster.slug,
@@ -215,11 +270,28 @@ function clusterPayload(cluster: TopicCluster, evidence: DraftEvidence[]) {
     reviewFlags: cluster.reviewFlags,
     gaps: cluster.gaps.slice(0, 5),
     outOfMarket: cluster.excludedQueries.slice(0, 5),
+    /**
+     * CMP-003: who actually holds each query in this cluster, from sampled SERPs.
+     *
+     * Without this the model can only describe our own position ("we sit at 27") and
+     * calls that a competitive gap. Measured 2026-11-24: 0 of 45 live content-gap rows
+     * named a competitor domain, because the payload carried no competitor field at all.
+     *
+     * `aboveUs` is the sampled domains placed better than our own recorded position for
+     * that query, lowest first, each with the evidence id that proves it. When we have
+     * no recorded position the best-placed sampled domains are listed instead — "we do
+     * not rank" is a different claim from "we rank below these".
+     */
+    competitors: competitorSummary(cluster, evidence),
     queries: cluster.queries.slice(0, 10).map((query) => ({
       query: query.query,
       impressions: query.impressions,
       position: query.position == null ? null : Number(query.position.toFixed(1)),
       volume: query.volume,
+      // Whether this site has ever been measured for the query. `impressions: 0`
+      // alone cannot say that, and a proposal that reads it as "we rank and earn
+      // nothing" is describing a site state that was never observed.
+      measured: query.measured !== false,
     })),
     pages: cluster.pages.map((page) => ({
       url: page.url,
@@ -265,7 +337,7 @@ function businessPayload(input: DraftInput) {
 const SYSTEM = [
   "You are an SEO strategist drafting a proposal board for one business.",
   "Write in the business's language, given in locale.language. Do not mix languages in one board.",
-  "You receive the business, its market scope, its topic clusters with measured Search Console demand, the pages that cover each topic, and the evidence rows the map cites.",
+  "You receive the business, its market scope, its topic clusters with measured Search Console demand, the pages that cover each topic, who holds each query in sampled search results, and the evidence rows the map cites.",
   "Decide for each cluster whether there is work worth proposing. It is correct to propose nothing for a cluster: say why in the batch summary.",
   "Coverage is a page match, not visibility. A cluster with strong coverage but no impressions is unproven: the page exists but earns nothing, so it can still be worth proposing. Use the visibility field, not coverage alone, to decide a topic is finished.",
   "Each cluster lists candidatePages: every page that names the same market and need, not only the assigned owner. A candidate with zero impressions is still a candidate, and a page can be listed because it earned rows for one of the cluster's queries.",
@@ -275,6 +347,11 @@ const SYSTEM = [
   "A page with intent same and intervention none is not a decision: two pages cannot both own one query set and both stay as they are. Mark a page different only when its job genuinely differs from the owner's.",
   "The owner must be one of the cluster's candidatePages, and every candidate URL must appear exactly once in the decision. Pages marked different may be left alone with intervention none.",
   "Draft from the decision. A proposal to rewrite, retitle or consolidate a page must follow that page's disposition, and no proposal may restate another candidate's job on a second URL. When a cluster has a single candidate, omit its decision.",
+  "A cluster's competitors field states who holds its queries. Each query gives ourPosition, nearestAbove (the domain one or a few places above us, with how many places) and leader (the domain at the top). Act on nearestAbove, not the leader: taking one place from the domain just above us is a rewrite, while beating a leader 40 places up is a different project. Say which domain the work is aimed at and cite that competitor's evidence id. When competitors is empty but gives a reason, the SERP was not sampled: do not claim a competitor's absence, and do not invent one.",
+  "When ourPosition is null we do not rank for the query at all. That is the largest gap there is: say so plainly and name the sampled domains that hold it, rather than treating a missing position as position zero.",
+  "Every query carries measured. measured: false means this site has never had a Search Console row for it, so its demand is provider volume only: zero impressions is the absence of a measurement, not evidence that the site ranks and earns nothing. Do not write 'zero impressions' or 'null position' as a finding for those queries. Write what the volume says and that the site is unmeasured, and if the site is new or unranked say the work is to establish the page rather than to recover it. When demand.measuredQueries is 0 for a cluster, the whole cluster is unmeasured.",
+  "unfiledCompetitors lists queries a sampled SERP found and no topic could claim, with who holds each one. They are demand the site has no page and no cluster for. Treat them as real opportunities: propose against them when the market scope fits the business, name the sampled domain holding the query and cite its evidenceId, and set topicSlug to null because they belong to no topic. Do not invent a topic for them and do not fold them into an unrelated cluster. If the business genuinely does not serve the query, say nothing about it rather than proposing it.",
+  "Our own position and a competitor's position are different numbers. Never present a competitor's rank as ours, and never describe a query as a gap without saying who is ahead of us or that nobody was sampled.",
   "The owner is one person. Propose at most two items for a cluster, and only when they are genuinely different jobs (for example a page fix and a new asset). Do not split one job across several rows.",
   "Use only the supplied facts, page URLs and evidence ids. Never invent a metric, a page, a query or an evidence id.",
   "Respect the market scope. A local offer is limited to the business location and service area; a national or international offer is not. Queries listed under outOfMarket are already excluded: never build a proposal on them.",
@@ -407,12 +484,120 @@ function parsePageDecisions(
   }
   return { decisions, errors, decided };
 }
+/**
+ * The prompt for the call that carries only the queries no topic could claim.
+ *
+ * A separate prompt, not the cluster one: the cluster prompt asks "is there work in this
+ * topic", and here there is no topic — there is a list of queries the site has no page
+ * for and somebody else holds. Reusing the cluster prompt made the model answer the
+ * question it was asked for the clusters and skip these entirely, which is exactly what
+ * happened when they rode along in the batch.
+ */
+const UNFILED_SYSTEM = [
+  "You are an SEO strategist deciding whether a small set of measured queries deserves a proposal.",
+  "Write in the business's language, given in locale.language.",
+  "There are NO topic clusters in this payload. clusters is empty by design. Every query you are being asked about is in unfiledCompetitors.",
+  "unfiledCompetitors are queries a paid SERP sample found, where the site has no page and the topic map could not place them. Each one gives ourPosition and the sampled domains holding it, with their positions and evidence ids.",
+  "Decide for each query whether it is a real opportunity for THIS business. Propose for the ones that are, and say nothing about the ones that are not. Returning nothing is a correct answer when none of them fits.",
+  "When ourPosition is null the site does not rank for that query at all. That is the largest kind of gap: say so plainly and name the domain holding it. Never present a competitor's position as ours.",
+  "Aim at the domain just above us when we rank, and at the best-placed sampled domain when we do not. Cite the evidence id of the domain you name.",
+  "Set topicSlug to null for every proposal: these queries belong to no topic and inventing a cluster id for one is not allowed.",
+  "Propose at most one item per query. Prefer an existing page when existingPaths shows one that could answer the query; otherwise newAsset true.",
+  "Respect the market scope. A query outside the business location and service area is not proposed, and neither is one whose product or service the business does not offer.",
+  "Cite at least one evidenceId from that query's competitors. Never invent a metric, a page, a query or an evidence id.",
+  "Return exactly one JSON object: { summary: string, proposals: [{ lane, kind, title, summary, whyNow, topicSlug, target: { url, newAsset, section }, action, expectedOutcome, effort, confidence, confidenceReason, evidenceIds: string[], expiresAt }] }.",
+  "lane is one of timely, content_business, aeo_geo. kind is article, update, cluster_hub, business or aeo. effort is small, medium, large or unknown. confidence is high, medium or low.",
+].join("\n");
+
+function competitorSummary(cluster: TopicCluster, evidence: DraftEvidence[]) {
+  const byQuery = new Map<string, Map<string, { domain: string; position: number; evidenceId: string }>>();
+  for (const row of evidence) {
+    if (row.kind !== "competitor_rank") continue;
+    if (!row.query || !row.domain || row.rank == null) continue;
+    // One line per domain per query: a monthly sample writes the same domain again, and
+    // three copies of one competitor is not three competitors.
+    const held = byQuery.get(row.query) ?? new Map();
+    const existing = held.get(row.domain);
+    if (!existing || row.rank < existing.position) {
+      held.set(row.domain, { domain: row.domain, position: row.rank, evidenceId: row.id });
+    }
+    byQuery.set(row.query, held);
+  }
+
+  const ourPosition = new Map(cluster.queries.map((query) => [query.query, query.position ?? null]));
+  const entries = [...byQuery.entries()].map(([query, rows]) => {
+    const ours = ourPosition.get(query) ?? null;
+    const sorted = [...rows.values()].sort((a, b) => a.position - b.position);
+    // "Above us" means a better (lower) number than our own recorded position. With no
+    // recorded position, "we do not rank" and every sampled domain is ahead by definition.
+    const aboveUs = ours == null ? sorted : sorted.filter((row) => row.position < ours);
+    const nearestAbove = aboveUs.length > 0 ? aboveUs[aboveUs.length - 1] : null;
+    return {
+      query,
+      ourPosition: ours == null ? null : Number(ours.toFixed(1)),
+      // How far the nearest competitor above us is, which is what decides whether this
+      // is a rewrite or a different project.
+      nearestAbove: nearestAbove
+        ? { domain: nearestAbove.domain, position: nearestAbove.position, places: ours == null ? null : Number((ours - nearestAbove.position).toFixed(1)) }
+        : null,
+      leader: sorted[0] ?? null,
+      aboveUs: (ours == null ? sorted.slice(0, 3) : aboveUs.slice(-3).reverse()).map((row) => ({
+        domain: row.domain,
+        position: row.position,
+        evidenceId: row.evidenceId,
+      })),
+    };
+  });
+
+  /**
+   * Ordered the same way the evidence selector orders them: a query we do not rank for
+   * first, then the nearest fight. Sorting by impressions here would reintroduce the bug
+   * the selector just fixed, because a gap earns no impressions.
+   */
+  const ordered = entries.sort((a, b) => {
+    const bucket = (row: typeof a) =>
+      row.ourPosition == null ? 0 : row.nearestAbove?.places != null ? 1 : 2;
+    const ba = bucket(a);
+    const bb = bucket(b);
+    if (ba !== bb) return ba - bb;
+    if (ba === 1) return (a.nearestAbove?.places ?? 0) - (b.nearestAbove?.places ?? 0);
+    return a.query.localeCompare(b.query);
+  });
+
+  const total = ordered.reduce((sum, entry) => sum + entry.aboveUs.length, 0);
+  return {
+    /** Queries in this cluster where a sampled domain placed above us. */
+    aboveUsCount: total,
+    queries: ordered.filter((entry) => entry.aboveUs.length > 0).slice(0, 6),
+    /** Stated when sampled SERPs exist but none placed a domain above us. */
+    ...(total === 0
+      ? {
+          reason:
+            byQuery.size === 0
+              ? "No competitor SERP has been sampled for this cluster, so who holds these queries is unknown — not empty."
+              : "Every sampled query has us at or above the best sampled competitor.",
+        }
+      : {}),
+  };
+}
+
+/**
+ * Exposed for the test that pins the payload shape. Not part of the public contract of the
+ * drafting call; `clusterPayload` is the only production caller.
+ */
+export const competitorSummaryForTest = competitorSummary;
 
 function parseProposals(
   parsed: unknown,
   input: DraftInput,
   allowedEvidence: Map<string, DraftEvidence>,
   batchClusters: TopicCluster[],
+  /**
+   * Both halves of this merge added an argument and the function needs both:
+   * rcl's page decision (which page owns a cluster, mandatory unless relaxed) and
+   * main's unfiled-evidence set (which cited ids came from no cluster's packet).
+   */
+  unfiledEvidenceIds: Set<string> = new Set(),
   options: { requireDecisions?: boolean } = {}
 ): {
   proposals: Proposal[];
@@ -423,10 +608,7 @@ function parseProposals(
   undecided: string[];
 } {
   const requireDecisions = options.requireDecisions ?? true;
-  const decisionParse = parsePageDecisions(
-    parsed,
-    requireDecisions ? batchClusters : []
-  );
+  const decisionParse = parsePageDecisions(parsed, requireDecisions ? batchClusters : []);
   const decisionBySlug = new Map(decisionParse.decisions.map((decision) => [decision.topicSlug, decision]));
   const undecided = requireDecisions
     ? batchClusters
@@ -482,6 +664,19 @@ function parseProposals(
     const decision = topicSlug ? decisionBySlug.get(topicSlug) ?? null : null;
     if (topicSlug && undecided.includes(topicSlug)) {
       reject(title, "no valid page decision for this cluster; name the page that owns the query set first");
+      continue;
+    }
+    /**
+     * A content proposal normally belongs to a topic, and an unknown slug is how a model
+     * invents one. But a proposal about an unfiled query has **no** topic by design, so a
+     * null slug is correct here — and only here: it must still cite an unfiled query's
+     * competitor row, or it is a proposal with nothing behind it.
+     */
+    const fromUnfiledQuery =
+      topicSlug == null &&
+      evidenceIds.some((id) => unfiledEvidenceIds.has(id));
+    if (!technical && !fromUnfiledQuery && (!topicSlug || !slugs.has(topicSlug))) {
+      reject(title, "unknown topic");
       continue;
     }
     const requestedUrl = text(target.url);
@@ -578,21 +773,53 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
     };
   }
 
-  // Every cluster with demand or coverage is drafted. Batching is a transport
-  // detail; it must not decide which topics the owner gets to see. A topic with
-  // no need word is the exception: it is a taxonomy defect, not an opportunity,
-  // and the board lists it under Taxonomy review instead.
-  const clusters = input.map.clusters.filter(
+  // A topic with no need word is a taxonomy defect, not an opportunity: the board lists
+  // it under Taxonomy review instead.
+  const eligible = input.map.clusters.filter(
     (cluster) =>
       !cluster.reviewFlags.includes("no-need-word") &&
       (cluster.queries.length > 0 || cluster.coverage !== "none")
   );
+  // The monthly tranche. A month of work is a handful of pieces, not every cluster: a
+  // site with 24 clusters was six model calls of drafting whose output mostly parked at
+  // the open cap anyway. The selection is by measured evidence, and the deferred clusters
+  // are counted in `truncations` so nothing disappears quietly.
+  const tranche = selectTranche(eligible);
+  const clusters = tranche.selected;
   const allowedEvidence = new Map<string, DraftEvidence>();
   for (const cluster of clusters) {
     for (const row of input.evidenceByCluster.get(cluster.slug) ?? []) allowedEvidence.set(row.id, row);
   }
+  /**
+   * An unfiled competitor row must be citable, or the proposal citing it fails validation
+   * and the whole observation is lost again — the exact failure this exists to fix.
+   */
+  for (const row of input.unfiledCompetitors ?? []) {
+    for (const competitor of row.competitors) {
+      if (allowedEvidence.has(competitor.evidenceId)) continue;
+      allowedEvidence.set(competitor.evidenceId, {
+        id: competitor.evidenceId,
+        kind: "competitor_rank",
+        query: row.query,
+        position: null,
+        impressions: null,
+        volume: null,
+        url: null,
+        domain: competitor.domain,
+        rank: competitor.position,
+      });
+    }
+  }
   for (const row of input.technicalEvidence ?? []) allowedEvidence.set(row.id, row);
   for (const row of input.knowledgeFacts ?? []) allowedEvidence.set(row.id, row);
+
+  /**
+   * The competitor rows that belong to no topic. A proposal may legitimately have no
+   * topicSlug only when it cites one of these, so the validator needs the set.
+   */
+  const unfiledEvidenceIds = new Set(
+    (input.unfiledCompetitors ?? []).flatMap((row) => row.competitors.map((competitor) => competitor.evidenceId))
+  );
 
   const proposals: Proposal[] = [];
   const errors: string[] = [];
@@ -632,13 +859,10 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
         timeoutMs: 240_000,
         jsonMode: false,
       });
-      return { parsed, batch: parseProposals(parsed, input, allowedEvidence, batch) };
+      return { parsed, batch: parseProposals(parsed, input, allowedEvidence, batch, unfiledEvidenceIds) };
     };
     try {
       let result = await runBatch();
-      // The page decision is the contract, not a suggestion. A batch that
-      // leaves a multi-page cluster undecided is re-proposed once with the
-      // reason, and never silently accepted.
       if (result.batch.undecided.length > 0 || result.batch.decisionErrors.length > 0) {
         const corrected = await runBatch({
           reason: "The page decision was incomplete or contradicted itself.",
@@ -666,11 +890,68 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
       );
     }
   }
+  /**
+   * Queries no topic could claim get their own call.
+   *
+   * Riding along inside a four-cluster batch was not enough: measured 2026-11-24, the
+   * model returned 14-18 proposals and none of them was for an unfiled query, because a
+   * cluster payload is a large prompt about a *different* topic. Asked on their own, with
+   * nothing else in the payload, the four queries are the whole question.
+   *
+   * This is one extra call only when there is something unfiled to ask about, and it can
+   * legitimately return nothing: a query the business does not serve is not an
+   * opportunity, and the prompt says so.
+   */
+  const unfiled = input.unfiledCompetitors ?? [];
+  if (unfiled.length > 0) {
+    const payload = {
+      ...businessPayload(input),
+      businessFacts: (input.knowledgeFacts ?? []).map((row) => ({ evidenceId: row.id, fact: row.text })),
+      existingPaths: input.existingPaths ?? [],
+      clusters: [],
+      unfiledCompetitors: unfiled.map((row) => ({
+        query: row.query,
+        ourPosition: row.ourPosition == null ? null : Number(row.ourPosition.toFixed(1)),
+        competitors: row.competitors.slice(0, 4).map((competitor) => ({
+          domain: competitor.domain,
+          position: competitor.position,
+          evidenceId: competitor.evidenceId,
+        })),
+      })),
+    };
+    try {
+      const parsed = await chatJson({
+        config,
+        system: UNFILED_SYSTEM,
+        user: JSON.stringify(payload),
+        maxTokens: 8_000,
+        temperature: 0.2,
+        attempts: 2,
+        timeoutMs: 180_000,
+        jsonMode: false,
+      });
+      const parsedBatch = parseProposals(parsed, input, allowedEvidence, [], unfiledEvidenceIds);
+      proposals.push(...parsedBatch.proposals);
+      rejected.push(...parsedBatch.rejected);
+      truncations.push(...parsedBatch.truncations);
+      const note = text(asRecord(parsed).summary);
+      if (note) summaries.push(note.slice(0, 300));
+    } catch (error) {
+      errors.push(
+        `unfiled queries (${unfiled.map((row) => row.query).join(", ")}): ${
+          error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)
+        }`
+      );
+    }
+  }
+
   return {
     proposals,
     errors,
     rejected,
-    truncations,
+    // The tranche's deferral is a truncation like any other: it must be readable, not
+    // inferred from a shorter board.
+    truncations: tranche.truncation ? [tranche.truncation, ...truncations] : truncations,
     summary: summaries.length > 0 ? summaries.join(" ") : null,
     model: config.model,
     pageDecisions,
@@ -735,7 +1016,7 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
       name: cluster.name,
       marketScope: cluster.marketScope,
       demand: cluster.metrics,
-      evidence: (input.evidenceByCluster.get(cluster.slug) ?? []).slice(0, 12),
+      evidence: evidenceForPayload(input.evidenceByCluster.get(cluster.slug) ?? [], 12),
     })),
   };
   const system = [
@@ -762,7 +1043,7 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
     });
     // The evidence is restricted to the local clusters, but a timely proposal
     // may attach to any real cluster in the map.
-    const parsedBatch = parseProposals(parsed, input, evidence, input.map.clusters, { requireDecisions: false });
+    const parsedBatch = parseProposals(parsed, input, evidence, input.map.clusters, new Set(), { requireDecisions: false });
     const byUrl = new Map(current.map((item) => [item.url, item]));
     const timely = parsedBatch.proposals
       .filter((proposal) => proposal.lane === "timely")
@@ -854,7 +1135,7 @@ export async function draftTechnicalProposals(input: DraftInput): Promise<DraftR
       timeoutMs: 180_000,
       jsonMode: false,
     });
-    const parsedBatch = parseProposals(parsed, input, allowedEvidence, input.map.clusters, { requireDecisions: false });
+    const parsedBatch = parseProposals(parsed, input, allowedEvidence, input.map.clusters, new Set(), { requireDecisions: false });
     // This call only reviews crawl findings, so its output is technical work by
     // construction. A model that labels it "update" is still proposing a fix.
     const proposals = parsedBatch.proposals.map((proposal) => {

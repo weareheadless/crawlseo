@@ -5,7 +5,10 @@ import type { PrismaClient } from "@prisma/client";
 import { chatJson } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { upsertOpportunity, type OpportunityDb } from "@/lib/funnel/opportunity";
-import { ctrAtPosition } from "@/lib/funnel/scoring";
+import { ctrAtPosition, type ScoreInputs } from "@/lib/funnel/scoring";
+import { resolveDemand, TARGET_POSITION } from "@/lib/funnel/impact";
+import { queryFromDedupKey } from "@/lib/funnel/cluster-resolver";
+import { resolveWinProbability } from "@/lib/funnel/win-probability";
 import {
   comparePriority,
   foundationsGate,
@@ -72,7 +75,218 @@ export type ProposalGenerationDb = OpportunityDb &
     | "demandMapCluster"
     | "evidenceRecord"
     | "opportunity"
+    // CMP-012: reading a page's own facts needs the crawl.
+    | "crawl"
+    | "auditPage"
   >;
+
+/**
+ * The Search Console window the stored rank rows were measured over.
+ *
+ * Read from the rows themselves rather than off the topic map: measured 2026-11-24, a map
+ * rebuilt before this change carried no window, so every generated opportunity still
+ * assessed as a `hypothesis` and no sampled SERP could move its priority. The row is the
+ * measurement, so the row is where the window is read. Null when no row states one.
+ */
+async function readSearchConsoleWindow(
+  db: ProposalGenerationDb,
+  input: { projectId: string; siteId: string }
+): Promise<number | null> {
+  // A client without the evidence table cannot state a window; absent stays absent rather
+  // than throwing and losing the whole run.
+  if (typeof db.evidenceRecord?.findMany !== "function") return null;
+  const rows = await db.evidenceRecord.findMany({
+    where: { projectId: input.projectId, siteId: input.siteId, supersededById: null, kind: "keyword_rank" as never },
+    select: { dimensions: true },
+  });
+  let windowDays: number | null = null;
+  for (const row of rows) {
+    const dimensions = (row.dimensions ?? {}) as { windowRole?: string; windowDays?: number };
+    // The previous window is a comparison, not the measurement being scored.
+    if (dimensions.windowRole === "previous") continue;
+    if (typeof dimensions.windowDays !== "number" || dimensions.windowDays <= 0) continue;
+    windowDays = windowDays == null ? dimensions.windowDays : Math.max(windowDays, dimensions.windowDays);
+  }
+  return windowDays;
+}
+
+/**
+ * The query a proposal is about, read from the evidence it cites.
+ *
+ * Only a `competitor_rank` (or `keyword_rank`) row carries a query per proposal, and only
+ * the first one that names a query is needed: the model cites the handful of rows the
+ * proposal rests on, and they describe the same query.
+ */
+async function queryFromCitedEvidence(
+  db: ProposalGenerationDb,
+  projectId: string,
+  evidenceRefs: string[]
+): Promise<string | null> {
+  if (evidenceRefs.length === 0) return null;
+  if (typeof db.evidenceRecord?.findMany !== "function") return null;
+  const rows = await db.evidenceRecord.findMany({
+    where: { id: { in: evidenceRefs }, projectId },
+    select: { kind: true, dimensions: true },
+  });
+  for (const row of rows) {
+    if (row.kind !== "competitor_rank" && row.kind !== "keyword_rank") continue;
+    const query = (row.dimensions ?? {}) as { query?: unknown };
+    if (typeof query.query === "string" && query.query.trim() !== "") return query.query;
+  }
+  return null;
+}
+
+/** Fold a query the way the evidence layer does: case, accents and whitespace. */
+function foldQuery(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * The queries this project has a sampled SERP for, folded.
+ *
+ * Read once per run so a cluster can be scored on a query whose competition was actually
+ * measured, instead of on its biggest query whether or not anyone looked at that SERP.
+ */
+async function readMeasurableQueries(
+  db: ProposalGenerationDb,
+  projectId: string
+): Promise<Set<string>> {
+  // Same rule: no evidence table means nothing is known to be sampled.
+  if (typeof db.evidenceRecord?.findMany !== "function") return new Set();
+  const rows = await db.evidenceRecord.findMany({
+    where: { projectId, supersededById: null, kind: "competitor_rank" as never },
+    select: { dimensions: true },
+  });
+  const queries = new Set<string>();
+  for (const row of rows) {
+    const query = (row.dimensions ?? {}) as { query?: unknown };
+    if (typeof query.query === "string") queries.add(foldQuery(query.query));
+  }
+  return queries;
+}
+
+/** The opportunity type a proposal maps to, from the same table the board stores. */
+function typeForProposal(
+  lane: string,
+  kind: string
+): keyof typeof TARGET_POSITION {
+  return TYPE_FOR_PROPOSAL[`${lane}:${kind}`] ?? "O3_content_gap";
+}
+
+/**
+ * The query a cluster's winnability should be measured on.
+ *
+ * A cluster is many queries and the score needs one, so it takes the one with the most
+ * observed impressions: that is the query the cluster is actually competing for, and it
+ * is arithmetic on a measured number rather than a guess about wording. Ties break on
+ * volume, then on the spelling, so the same cluster always yields the same query.
+ *
+ * Returns `null` for a cluster with no measured query, which leaves the inputs `null` and
+ * the row visibly low-confidence — the honest outcome, not a default.
+ */
+function leadQueryFor(cluster: TopicCluster | null, measurable?: Set<string>): string | null {
+  if (!cluster || cluster.queries.length === 0) return null;
+  const ranked = cluster.queries
+    .filter((query) => typeof query.query === "string" && query.query.trim() !== "")
+    .slice()
+    .sort(
+      (a, b) =>
+        (b.impressions ?? 0) - (a.impressions ?? 0) ||
+        (b.volume ?? 0) - (a.volume ?? 0) ||
+        a.query.localeCompare(b.query)
+    );
+  /**
+   * Prefer the strongest query we can actually measure a fight on.
+   *
+   * A cluster is many queries and only some of them were sampled. Measured 2026-11-24: 8
+   * of 13 clusters had no sampled SERP for their top-impression query, so their priority
+   * was scored blind while competitor rows for other queries in the same cluster sat
+   * unread. Choosing among the queries that do have a sample is arithmetic on what was
+   * measured, not a judgement about which query matters — the impression order still
+   * decides within each group.
+   */
+  if (measurable && measurable.size > 0) {
+    const withSample = ranked.find((query) => measurable.has(foldQuery(query.query)));
+    if (withSample) return withSample.query;
+  }
+  return ranked[0]?.query ?? null;
+}
+
+/**
+ * CMP-012: replace a proposal's winnability literals with stored facts, or null.
+ *
+ * The generator produces a score before anything is measured; that is fine for volume and
+ * effort, but "how likely are we to win" is a claim about a SERP. Measured 2026-11-24:
+ * `phase3:topic-map` rows carried `pageStrength: 0.5` and `serpCompetition: 0.5` on every
+ * one, and those are exactly the rows the board was sorting by.
+ */
+async function withMeasuredWinnability(
+  db: ProposalGenerationDb,
+  input: {
+    projectId: string;
+    siteId: string;
+    dedupKey: string;
+    targetUrl: string | null;
+    /**
+     * The cluster's own lead query, when the proposal belongs to a topic.
+     *
+     * `queryFromDedupKey` reads the query out of a dedup key, but a `phase3:` key is
+     * `phase3:<lane>:<hash>` — it carries no query at all. Measured 2026-11-24: 1 of 23
+     * open opportunities resolved to a query, so `serpCompetition`, `authorityGap` and
+     * `pageStrength` were `assumed` on 22 of them and the board was ordered without ever
+     * looking at the SERP. The cluster knows its query; this passes it in rather than
+     * pretending the key has one.
+     */
+    query: string | null;
+    /**
+     * The evidence the proposal cites. Used as a last resort to find the query: an unfiled
+     * proposal has no cluster, but the competitor row it cites names the query it is about.
+     */
+    evidenceRefs?: string[];
+    /** The Search Console window, read once for the whole run. */
+    windowDays?: number | null;
+    inputs: ReturnType<typeof proposalScoreInputs>;
+  }
+): Promise<ReturnType<typeof proposalScoreInputs>> {
+  /**
+   * The query to measure, from the most specific source available.
+   *
+   * A `phase3:` dedup key is a hash, so it is usually no help. The cluster's lead query
+   * covers a proposal that belongs to a topic. An unfiled proposal has neither — but it
+   * cites the sampled competitor row that made it worth proposing, and that row names the
+   * query. Measured 2026-11-24: without this, the three unfiled proposals scored `null`
+   * on every winnability input and sat at 1/100 on the board, which is the opposite of
+   * what a gap with a named incumbent should rank.
+   */
+  const query =
+    queryFromDedupKey(input.dedupKey) ??
+    input.query ??
+    (await queryFromCitedEvidence(db, input.projectId, input.evidenceRefs ?? []));
+  const resolved = await resolveWinProbability(db as never, {
+    projectId: input.projectId,
+    siteId: input.siteId,
+    query,
+    rankDistance: (input.inputs.winProbability.rankDistance as number | null) ?? null,
+    playTypeFactor: (input.inputs.winProbability.playTypeFactor as number | null) ?? 0.6,
+    targetUrl: input.targetUrl,
+  });
+  const worth = input.inputs.worth as Record<string, unknown>;
+  if (worth.windowDays == null && input.windowDays != null) worth.windowDays = input.windowDays;
+  return {
+    ...input.inputs,
+    winProbability: resolved.winProbability,
+    winProbabilitySource: resolved.provenance.source,
+    winProbabilityObservedAt: Object.fromEntries(
+      Object.entries(resolved.provenance.observedAt).map(([key, value]) => [key, (value as Date).toISOString()])
+    ),
+    winProbabilityMissing: resolved.provenance.missing,
+  } as never;
+}
 
 export type ProposalInputs = {
   site: { id: string; domain: string; projectId: string };
@@ -116,6 +330,18 @@ const TYPE_FOR_PROPOSAL: Record<
   "timely:business": "O14_offer_positioning_gap",
   "technical:technical": "O7_technical_defect",
 };
+
+/**
+ * The opportunity types this producer can emit, for callers that need to know its coverage.
+ *
+ * Exported so `retireLegacyOpportunitiesForTopicMap` can be checked against reality instead of
+ * against a list someone maintained by hand. Retiring a legacy row parks it, so claiming a
+ * capability the map does not have is how whole kinds of analysis disappear while the run
+ * reports success.
+ */
+export function opportunityTypesTheTopicMapCanProduce(): string[] {
+  return [...new Set(Object.values(TYPE_FOR_PROPOSAL))];
+}
 
 const DIMENSION_FOR_TYPE = {
   O3_content_gap: "content",
@@ -202,13 +428,29 @@ export function proposalScoreInputs(
   cluster: TopicCluster | null
 ): {
   worth: Record<string, unknown>;
-  winProbability: Record<string, number>;
+  // CMP-012: nullable, because an unmeasured input is `null` and not a neutral default.
+  winProbability: Record<string, number | null>;
   effort: { playTypeBase: number; sizeFactor: number };
   freshness: number;
   stability: number;
 } {
   const volume = cluster?.metrics.volume || cluster?.metrics.impressions || null;
+  const observedImpressions = cluster?.metrics.impressions ?? null;
   const businessValue = cluster?.relevance === "high" ? 0.85 : cluster?.relevance === "medium" ? 0.55 : 0.25;
+  // Where that number came from. The model rated the topic's commercial relevance
+  // from the site's own knowledge facts and its pages, so the provenance is
+  // `cluster`; a proposal with no cluster behind it has no judgement at all and says
+  // `unknown` rather than borrowing the shape of one.
+  //
+  // This was absent, and absence is not neutral: `computeScore` damped every row
+  // without a source to 0.25, so a generated proposal's own relevance rating never
+  // reached the score. Measured 2026-11-25, all 102 open rows were in that state and
+  // the apnea article scored 7 instead of 22.
+  const businessValueSource: ScoreInputs["worth"]["businessValueSource"] = cluster
+    ? cluster.relevance === "high" || cluster.relevance === "medium" || cluster.relevance === "low"
+      ? "cluster"
+      : "unknown"
+    : "unknown";
   const sizeFactor = proposal.effort === "small" ? 0.5 : proposal.effort === "large" ? 2 : 1;
   return {
     worth: {
@@ -217,6 +459,7 @@ export function proposalScoreInputs(
       // 8 and a page at position 60 look like the same opportunity.
       ctrAtPosition: cluster?.metrics.position != null ? ctrAtPosition(cluster.metrics.position) : null,
       businessValue,
+      businessValueSource,
       intentFit: intentFitFor(cluster?.intent),
       volumeSource: cluster?.metrics.volume ? "provider" : volume ? "first_party" : "unknown",
       readiness: proposal.kind === "business" ? "needs_investigation" : "actionable",
@@ -236,18 +479,56 @@ export function proposalScoreInputs(
       coverageSummary: cluster ? `Topic coverage: ${cluster.coverage}` : null,
       needRationale: proposal.summary,
       offerFitRationale: cluster?.rationale ?? null,
-      targetPosition: null,
+      /**
+       * The position this play is bidding for, from the shared declared table.
+       *
+       * This was `null`, and a null target is not a missing detail: `assessImpact` reads
+       * it to compute the upside, so every generated row assessed as a `hypothesis` and
+       * `computeScore` returned from the low-confidence band before it ever looked at the
+       * winnability inputs. Measured 2026-11-24: the score was identical (20) whether a
+       * sampled SERP was easy or hard, because the competitor evidence was never reached.
+       * A declared target is what lets the fight the competitor data describes become a
+       * priority.
+       */
+      targetPosition: TARGET_POSITION[typeForProposal(proposal.lane, proposal.kind)] ?? null,
       currentPosition: cluster?.metrics.position ?? null,
-      windowDays: null,
-      observedImpressions: cluster?.metrics.impressions ?? null,
-      technical: false,
-      unmeasured: !volume,
+      // The window the impressions were measured over, so they can be read per month.
+      windowDays: cluster?.metrics.windowDays ?? null,
+      observedImpressions,
+      /**
+       * D3: a bought SERP resolves the demand read even when the site has no impressions.
+       *
+       * `metrics.difficulty` is only populated from a purchased snapshot (`topic-map.ts`
+       * reads `provider:difficulty`), so its presence means this cluster has a real
+       * competitive read. That is what lets a new site size a market it has never been
+       * shown for — the whole point of buying the $0.004 snapshot.
+       */
+      hasSerp: cluster?.metrics.difficulty != null,
+      /**
+       * Whether this row's demand is resolved, via the one shared rule.
+       *
+       * Not restated here, so the producer, the scorer and the re-score cannot drift
+       * apart on what "resolved" means. `unresolved` is the D3 candidate: market size with
+       * no read behind it, so the row quotes no return.
+       */
+      demandResolution:
+        resolveDemand({
+          observedImpressions,
+          hasSerp: cluster?.metrics.difficulty != null,
+          hasPage: !proposal.target.newAsset,
+        }) === "unresolved"
+          ? "candidate"
+          : "observed",
     },
+    // CMP-012: no literals here. A generated proposal has measured nothing yet, so every
+    // input is null and the row scores as low-confidence until the resolver reads a stored
+    // fact. `playTypeFactor` is the single permitted constant: a declared property of the
+    // play, not a claim about this SERP.
     winProbability: {
-      rankDistance: 0.5,
-      authorityGap: 0.5,
-      pageStrength: 0.5,
-      serpCompetition: 0.5,
+      rankDistance: null,
+      authorityGap: null,
+      pageStrength: null,
+      serpCompetition: null,
       playTypeFactor: 0.6,
     },
     effort: { playTypeBase: 8, sizeFactor },
@@ -429,6 +710,13 @@ export async function storeProposals(
   const dropped: Array<{ title: string; reason: string }> = [];
   const reproposedClosed: string[] = [];
   const clusterIdBySlug = new Map(input.clusters.map((cluster) => [cluster.slug, cluster.id]));
+  // Read once for the whole run: the window is a property of the measurement period, not
+  // of one proposal.
+  const searchConsoleWindowDays = await readSearchConsoleWindow(db, {
+    projectId: input.projectId,
+    siteId: input.siteId,
+  });
+  const measurableQueries = await readMeasurableQueries(db, input.projectId);
 
   for (const proposal of input.proposals) {
     const invalid = validateProposal(proposal, {
@@ -501,7 +789,22 @@ export async function storeProposals(
         dedupKey: proposal.dedupKey,
         detectedBy: input.detectedBy ?? "phase3:topic-map",
         clusterId: proposal.topicSlug ? clusterIdBySlug.get(proposal.topicSlug) ?? null : null,
-        scoreInputs: proposalScoreInputs(proposal, cluster) as never,
+        // CMP-012: the generated inputs are a starting point; the winnability inputs are
+        // replaced by stored facts at this single place, so a proposal cannot carry a
+        // literal into a score. A proposal whose query has no stored difficulty, no
+        // referring-domain sets and no crawled target page gets nulls, and the row is
+        // visibly low-confidence rather than a fabricated fair fight.
+        scoreInputs: await withMeasuredWinnability(db, {
+          projectId: input.projectId,
+          siteId: input.siteId,
+          dedupKey: proposal.dedupKey,
+          targetUrl: proposal.target.url ?? null,
+          query: leadQueryFor(cluster, measurableQueries),
+          // A proposal with no topic still knows its query through what it cites.
+          evidenceRefs: proposal.evidenceRefs,
+          windowDays: searchConsoleWindowDays,
+          inputs: proposalScoreInputs(proposal, cluster),
+        }) as never,
         whyEvidenceIds,
         howEvidenceIds: howEvidenceIds.length > 0 ? howEvidenceIds : proposal.evidenceRefs.slice(0, 4),
         recommendationDecision: {

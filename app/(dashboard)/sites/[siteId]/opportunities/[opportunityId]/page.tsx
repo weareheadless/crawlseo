@@ -4,8 +4,16 @@ import { notFound, redirect } from "next/navigation";
 import { db } from "@/lib/db";
 import { getUserIdFromCookies } from "@/lib/session-helper";
 import { getOpportunityDetail, type EvidenceLine } from "@/lib/funnel/views";
+import { linkTargetsForOpportunity } from "@/lib/funnel/link-gap-pass";
 import { OPPORTUNITY_LABELS, evidenceKindLabel } from "@/lib/funnel/labels";
 import { DecisionSummaryPanel } from "@/components/funnel/decision-summary";
+import { ImpactPanel } from "@/components/funnel/impact-panel";
+import { LinkTargetPanel } from "@/components/funnel/link-target-panel";
+import { TaskOutcomePanel } from "@/components/funnel/task-outcome-panel";
+import { WinProbabilityPanel } from "@/components/funnel/win-probability-panel";
+import { ASSUMED_WIN_PROBABILITY_CEILING } from "@/lib/funnel/scoring";
+import { PageGapPanel } from "@/components/funnel/page-gap-panel";
+import { storedPageGap } from "@/lib/funnel/competitor-page-gap";
 import { ProposalPanel } from "@/components/funnel/proposal-panel";
 import { PageHeader } from "@/components/ui/page-header";
 import {
@@ -38,11 +46,49 @@ export default async function OpportunityDetailPage({ params }: Props) {
   const { siteId, opportunityId } = await params;
   if (!userId) redirect("/login");
 
-  const site = await db.site.findUnique({ where: { id: siteId }, select: { userId: true, domain: true } });
+  const site = await db.site.findUnique({ where: { id: siteId }, select: { userId: true, domain: true, projectId: true } });
   if (!site) redirect("/sites");
 
   const detail = await getOpportunityDetail(db, opportunityId);
   if (!detail) notFound();
+
+  // CMP-005: the panel states the demand, its source and when it was observed. The
+  // observation date comes from the evidence the detector used, not from the row's
+  // creation time, so it describes the measurement rather than the record.
+  const supporting = await db.evidenceEdge.findFirst({
+    where: { toType: "opportunity", toId: opportunityId, relation: "supporting" },
+    select: { fromId: true },
+  });
+  const supportingRecord = supporting
+    ? await db.evidenceRecord.findUnique({
+        where: { id: supporting.fromId },
+        select: { observedAt: true, dimensions: true },
+      })
+    : null;
+  const impactContext = {
+    query:
+      typeof (supportingRecord?.dimensions as { query?: string } | null)?.query === "string"
+        ? ((supportingRecord?.dimensions as { query: string }).query)
+        : null,
+    observedAt: supportingRecord?.observedAt ?? null,
+  };
+
+  // CMP-006: the pages winning this query, from the profiles a previous pass
+  // already fetched. Reading stored evidence only — a page view never crawls.
+  const pageGapResult = impactContext.query && site.projectId
+    ? await storedPageGap(db, { projectId: site.projectId, query: impactContext.query })
+    : null;
+
+  // CMP-007: a link-gap opportunity shows its target list. Read from the own-domain
+  // profile row the gap was written on — the names, not only the count, because
+  // "306 domains" without the list is not a brief.
+  const linkTargets =
+    detail.type === "O9_backlink_gap" && site.projectId
+      ? await linkTargetsForOpportunity(db, {
+          projectId: site.projectId,
+          howEvidenceIds: detail.howEvidence.map((line) => line.id),
+        })
+      : null;
 
   const label = OPPORTUNITY_LABELS[detail.type];
   const decided = detail.status !== "detected";
@@ -95,6 +141,35 @@ export default async function OpportunityDetailPage({ params }: Props) {
       <ProposalPanel proposal={detail.proposal} />
 
       <DecisionSummaryPanel decision={detail.decision} />
+
+      <ImpactPanel
+        scoreInputs={detail.scoreInputs}
+        query={impactContext.query}
+        observedAt={impactContext.observedAt}
+      />
+
+      {/* CMP-012: winnability with its source and date per input. Without this a typed-in
+          0.5 and a measured SERP look identical, which is the defect the ticket names. */}
+      <WinProbabilityPanel
+        winProbability={(detail.scoreInputs as { winProbability?: Record<string, number | null> } | null)?.winProbability}
+        source={(detail.scoreInputs as { winProbabilitySource?: Record<string, "measured" | "estimated" | "assumed"> } | null)?.winProbabilitySource}
+        observedAt={(detail.scoreInputs as { winProbabilityObservedAt?: Record<string, string> } | null)?.winProbabilityObservedAt}
+        missing={(detail.scoreInputs as { winProbabilityMissing?: string[] } | null)?.winProbabilityMissing}
+        score={detail.score}
+        lowConfidenceCeiling={ASSUMED_WIN_PROBABILITY_CEILING}
+      />
+
+      {pageGapResult && <PageGapPanel gap={pageGapResult} />}
+
+      {linkTargets && (
+        <LinkTargetPanel
+          targets={linkTargets.targets}
+          sharedCount={linkTargets.sharedCount}
+          competitorCount={linkTargets.competitorCount}
+          missing={linkTargets.missing}
+          ourDomainCount={linkTargets.ourDomainCount}
+        />
+      )}
 
       <Stage number={1} title="Why this exists" subtitle="The evidence that produced this opportunity. Both legs, always shown.">
         <div className="grid gap-4 sm:grid-cols-2">
@@ -229,35 +304,10 @@ export default async function OpportunityDetailPage({ params }: Props) {
         title="Outcome"
         subtitle="Baseline before delivery versus after. A verdict is never estimated."
       >
-        {detail.task && detail.task.outcomes.length > 0 ? (
-          <ul className="space-y-3">
-            {detail.task.outcomes.map((outcome) => (
-              <li key={outcome.id} className="rounded-lg border border-border bg-background/40 px-3 py-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <VerdictChip verdict={outcome.verdict} />
-                  <span className="text-[11px] text-muted-foreground">
-                    measured by {outcome.measuredBy} · after {relativeTime(outcome.afterObservedAt)}
-                  </span>
-                </div>
-                <div className="mt-2 grid gap-3 text-xs sm:grid-cols-2">
-                  <div>
-                    <p className="mb-1 text-muted-foreground">Baseline ({outcome.baselineObservedAt.toISOString().slice(0, 10)})</p>
-                    <MetricList metrics={outcome.baselineMetrics} />
-                  </div>
-                  <div>
-                    <p className="mb-1 text-muted-foreground">After ({outcome.afterObservedAt.toISOString().slice(0, 10)})</p>
-                    <MetricList metrics={outcome.afterMetrics} />
-                  </div>
-                </div>
-              </li>
-            ))}
-          </ul>
+        {detail.task ? (
+          <TaskOutcomePanel baselines={detail.task.baselines} outcomes={detail.task.outcomes} />
         ) : (
-          <p className="text-sm text-muted-foreground">
-            {detail.task?.baselines.length
-              ? "Baseline recorded. The verdict appears after the re-check window."
-              : "No baseline recorded, so no verdict can be claimed. An outcome without a pre-delivery baseline is reported as unmeasured, never as a win."}
-          </p>
+          <p className="text-sm text-muted-foreground">Nothing delivered. This opportunity has no task yet.</p>
         )}
       </Stage>
 

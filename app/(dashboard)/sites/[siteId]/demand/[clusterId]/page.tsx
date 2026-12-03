@@ -7,6 +7,13 @@ import { listOpportunities } from "@/lib/funnel/views";
 import { OPPORTUNITY_LABELS } from "@/lib/funnel/labels";
 import { PageHeader } from "@/components/ui/page-header";
 import { Chip, CompletenessChip, ScoreBadge, StatusChip, relativeTime } from "@/components/funnel/badges";
+import { RankTrendChart } from "@/components/funnel/rank-trend-chart";
+import { DeclareGridButton } from "@/components/funnel/declare-grid-button";
+import { CompetitorLeaderboardPanel } from "@/components/funnel/competitor-leaderboard-panel";
+import { ShareOfVoicePanel } from "@/components/funnel/share-of-voice-panel";
+import { clusterScoreboard } from "@/lib/funnel/share-of-voice";
+import { clusterCompetitors } from "@/lib/funnel/competitor-leaderboard";
+import { buildRankChart, combineWeeklySeries, sampledRankSeries, weeklyRankSeries } from "@/lib/funnel/rank-series";
 
 interface Props {
   params: Promise<{ siteId: string; clusterId: string }>;
@@ -59,11 +66,15 @@ export default async function ClusterPage({ params }: Props) {
   });
   if (!cluster) notFound();
 
-  // Cluster membership and our best recorded position per member query live as
-  // jsonb on EvidenceRecord. Read only the two scalars this page consumes: the
-  // project's whole membership and rank history is tens of thousands of rows and
-  // a dozen megabytes of JSON, and pulling it here to filter in JavaScript cost
-  // seconds per view on a large project.
+  /**
+   * Two reads, because the page needs two different things from the same evidence.
+   *
+   * The member query list is one scalar, and the project holds tens of thousands of
+   * membership rows with megabytes of JSON; reading them to filter in JavaScript cost
+   * seconds per view, so that part stays in SQL (rcl). The trend grid needs
+   * `dimensions` and `metrics` for this cluster's members only, which is a bounded
+   * subset once the database has done the filtering (main).
+   */
   const memberRows = await db.$queryRaw<Array<{ query: string | null }>>`
     SELECT "dimensions"->>'query' AS query
     FROM "EvidenceRecord"
@@ -75,6 +86,34 @@ export default async function ClusterPage({ params }: Props) {
   const members = memberRows
     .map((row) => row.query)
     .filter((query): query is string => Boolean(query));
+
+  const memberEvidence = await db.$queryRaw<Array<{ dimensions: unknown; metrics: unknown }>>`
+    SELECT "dimensions", "metrics"
+    FROM "EvidenceRecord"
+    WHERE "projectId" = ${site.projectId}
+      AND kind = 'keyword_universe_membership'
+      AND "supersededById" IS NULL
+      AND "dimensions"->>'cluster' = ${cluster.slug}
+  `;
+  const memberDims = memberEvidence.map((row) => ({
+    dims: (row.dimensions ?? {}) as { cluster?: string; query?: string; grid?: string },
+    metrics: (row.metrics ?? {}) as Record<string, { value?: number | null }>,
+  }));
+  // CMP-004: the grid somebody declared, read from the membership itself.
+  const gridQueries = memberDims
+    .filter((row) => row.dims.grid === "tracked" && row.dims.query)
+    .map((row) => row.dims.query as string);
+  // Before a grid is declared, chart the members with first-party history, ordered by
+  // the measured impressions already stored on the membership.
+  const trendQueries =
+    gridQueries.length > 0
+      ? gridQueries.slice(0, 5)
+      : [...memberDims]
+          .filter((row) => row.dims.query)
+          .sort((a, b) => Number(b.metrics["derived:impressions"]?.value ?? 0) - Number(a.metrics["derived:impressions"]?.value ?? 0))
+          .map((row) => row.dims.query as string)
+          .slice(0, 5);
+
 
   // Our best recorded position per member query, from stored rank evidence.
   const rankRows = members.length
@@ -112,6 +151,40 @@ export default async function ClusterPage({ params }: Props) {
   const coverage = members.length === 0 ? 0 : covered / members.length;
   const relevance = (cluster.businessRelevance ?? {}) as { relevance?: string; decidedBy?: string };
 
+  // CMP-004: the trend, read from the daily rows we already store. No purchase,
+  // no write — and the sampled SERPs are a separate series, never merged.
+  const weeklySeries = await Promise.all(
+    trendQueries.map((query) => weeklyRankSeries(db, { siteId, query, weeks: 26 }))
+  );
+  const combined = combineWeeklySeries(weeklySeries);
+  const sampled = await sampledRankSeries(db, {
+    projectId: site.projectId,
+    queries: trendQueries,
+    weeks: 26,
+  });
+  const chart = buildRankChart({ weekly: combined.points, sampled, suppressed: combined.suppressed });
+
+  // CMP-003: who ranks for this cluster, read from snapshots we already bought.
+  // The declared competitor list is emphasis only, so a site with none renders the
+  // same measurement as a site with ten.
+  const profile = await db.siteProfile.findUnique({ where: { siteId }, select: { competitors: true } });
+  const declaredCompetitors = Array.isArray(profile?.competitors)
+    ? (profile.competitors as unknown[]).filter((domain): domain is string => typeof domain === "string")
+    : [];
+  const leaderboard = await clusterCompetitors(db, {
+    projectId: site.projectId,
+    clusterSlug: cluster.slug,
+    declared: declaredCompetitors,
+  });
+
+  // CMP-008: the measured share of voice for this cluster, from stored samples. Reading
+  // only — the weekly series is written by the pass, not by a page view.
+  const scoreboard = await clusterScoreboard(db, {
+    projectId: site.projectId,
+    clusterSlug: cluster.slug,
+    domain: site.domain,
+  });
+
   return (
     <div className="mx-auto max-w-4xl">
       <nav className="mb-4 text-xs text-muted-foreground">
@@ -146,6 +219,14 @@ export default async function ClusterPage({ params }: Props) {
             Not endorsed yet. Discovery proposes; a person decides whether this need is core or adjacent to the offer.
           </p>
         )}
+        <div className="mt-3 border-t border-border pt-3">
+          <DeclareGridButton siteId={siteId} clusterSlug={cluster.slug} tracked={gridQueries} />
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            {gridQueries.length > 0
+              ? `Tracking ${gridQueries.length} ${gridQueries.length === 1 ? "query" : "queries"} in this cluster.`
+              : "No grid declared yet: this cluster is not being watched week to week."}
+          </p>
+        </div>
       </section>
 
       <section className="mb-5" aria-label="Members">
@@ -156,9 +237,18 @@ export default async function ClusterPage({ params }: Props) {
           <ul className="panel divide-y divide-border">
             {members.map((query) => {
               const position = positionByQuery.get(query);
+              const tracked = gridQueries.includes(query);
               return (
                 <li key={query} className="flex items-center gap-3 px-4 py-2">
                   <span className="min-w-0 flex-1 truncate text-sm text-foreground">{query}</span>
+                  {tracked && (
+                    <span
+                      className="text-[10px] uppercase tracking-[0.12em] text-[var(--a-success-700,#34D399)]"
+                      title="Part of this cluster's tracked grid"
+                    >
+                      tracked
+                    </span>
+                  )}
                   <span className="font-mono text-xs text-muted-foreground">
                     {position == null ? "not ranking" : `#${Math.round(position)}`}
                   </span>
@@ -167,6 +257,21 @@ export default async function ClusterPage({ params }: Props) {
             })}
           </ul>
         )}
+      </section>
+
+      <section className="mb-5" aria-label="Position history">
+        <h2 className="mb-2 font-heading text-sm font-semibold">Position history</h2>
+        <RankTrendChart
+          chart={chart}
+          title={gridQueries.length > 0 ? "Tracked queries, week by week" : "Position over time"}
+        />
+      </section>
+
+      <ShareOfVoicePanel board={scoreboard} />
+
+      <section className="mb-5" aria-label="Who ranks for this cluster">
+        <h2 className="mb-2 font-heading text-sm font-semibold">Who ranks here</h2>
+        <CompetitorLeaderboardPanel board={leaderboard} />
       </section>
 
       <section aria-label="Opportunities in this cluster">

@@ -7,17 +7,20 @@ import { listOpportunities, getFunnelCounts, type OpportunityRow } from "@/lib/f
 import { OPPORTUNITY_LABELS } from "@/lib/funnel/labels";
 import { OPPORTUNITY_LANES, laneLabel } from "@/lib/funnel/proposal";
 import { READINESS_LABELS } from "@/lib/funnel/decision";
-import { DETECTOR_REQUIRES } from "@/lib/funnel/detectors";
+import { DETECTOR_REQUIRES, rankWindowComparison } from "@/lib/funnel/detectors";
 import { PageHeader } from "@/components/ui/page-header";
 import { EmptyState } from "@/components/ui/empty-state";
 import {
   CompletenessChip,
   DimensionChip,
+  EvidenceClassBadge,
   ScoreBadge,
   StatusChip,
   relativeTime,
 } from "@/components/funnel/badges";
 import { RefreshFunnelButton } from "@/components/funnel/refresh-button";
+import { MapStalenessNotice } from "@/components/funnel/map-staleness-notice";
+import { readLatestTopicMapStaleness } from "@/lib/research/map-staleness";
 import { cn } from "@/lib/utils";
 import type { OpportunityStatus } from "@prisma/client";
 
@@ -114,10 +117,23 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
   ]);
   const typeTotal = typeCounts.reduce((sum, entry) => sum + entry._count._all, 0);
   const present = new Set(kindsPresent.map((row) => row.kind));
-  const disabledDetectors: Array<{ type: string; missing: string[] }> = Object.entries(DETECTOR_REQUIRES).flatMap(([type, needs]) => {
+  const disabledDetectors: Array<{ type: string; missing: string[]; reason?: string }> = Object.entries(DETECTOR_REQUIRES).flatMap(([type, needs]) => {
     const missing = needs.filter((kind) => !present.has(kind));
     return missing.length > 0 ? [{ type, missing: missing as string[] }] : [];
   });
+  // CMP-010: O11 needs the `keyword_rank` kind AND two non-overlapping windows. A project
+  // whose rank rows only describe one period has the kind and no comparison, and listing it
+  // as enabled-but-empty says "nothing declined" when the truth is "we cannot tell".
+  if (present.has("keyword_rank")) {
+    const rankRows = await db.evidenceRecord.findMany({
+      where: { projectId: site.projectId, kind: "keyword_rank", supersededById: null },
+      select: { id: true, kind: true, observedAt: true, dimensions: true },
+    });
+    const comparison = rankWindowComparison(rankRows as never);
+    if (comparison.reason) {
+      disabledDetectors.push({ type: "O11_freshness_decay", missing: [], reason: comparison.reason });
+    }
+  }
   // O13/O14 need a finding that states a gap, not just any finding. Research that
   // returned themes only leaves them enabled-but-empty, which reads as "nothing
   // found" when the truth is "no gap was stated".
@@ -145,7 +161,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
     bothLegs: proposalState.filter((row) => row.evidenceCompleteness === "both").length,
     parked: proposalState.filter((row) => row.status === "parked").length,
   };
-  const [rows, counts] = await Promise.all([
+  const [rows, counts, mapStaleness] = await Promise.all([
     listOpportunities(db, {
       projectId: site.projectId,
       statuses: tab.statuses,
@@ -161,6 +177,11 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
             : undefined,
     }),
     getFunnelCounts(db, site.projectId),
+    // Why the board can look empty: a map built before its evidence, or one
+    // built with no paid evidence at all, produces clusters with no queries. That
+    // is a different statement from "this site has no demand", and the board has
+    // to say which one it is.
+    readLatestTopicMapStaleness(db, siteId),
   ]);
 
   return (
@@ -171,6 +192,16 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
         description="What we could win, why it matters, and what it costs. Accept one to turn it into a task."
         actions={<RefreshFunnelButton siteId={siteId} />}
       />
+
+      {mapStaleness && mapStaleness.state !== "current" ? (
+        <MapStalenessNotice
+          state={mapStaleness.state}
+          detail={mapStaleness.detail}
+          month={mapStaleness.month}
+          bundleIsPartial={mapStaleness.latestBundleStatus === "PARTIAL"}
+          bundleCompleteness={mapStaleness.latestBundleCompleteness}
+        />
+      ) : null}
 
       {/* Stage strip: the funnel in one line, every number a link. */}
       <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-5">
@@ -309,9 +340,16 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
 
       {disabledDetectors.length > 0 && (
         <p className="mb-4 text-xs text-muted-foreground">
-          {disabledDetectors.length} detectors are disabled because their evidence is missing:{" "}
+          {disabledDetectors.some((entry) => entry.reason)
+            ? `${disabledDetectors.length} detectors are disabled — some for missing evidence, some because the evidence they have cannot be compared: `
+            : `${disabledDetectors.length} detectors are disabled because their evidence is missing: `}
           {disabledDetectors
-            .map((entry) => `${OPPORTUNITY_LABELS[entry.type as keyof typeof OPPORTUNITY_LABELS]?.code ?? entry.type} needs ${entry.missing.join(" + ")}`)
+            .map((entry) => {
+              const code = OPPORTUNITY_LABELS[entry.type as keyof typeof OPPORTUNITY_LABELS]?.code ?? entry.type;
+              // A reason means the evidence exists and cannot be used — a different fix from
+              // "not collected yet", so it is stated rather than folded into a missing list.
+              return entry.missing.length > 0 ? `${code} needs ${entry.missing.join(" + ")}` : `${code}: ${entry.reason}`;
+            })
             .join(" · ")}
           . An empty type above means “not collected yet”, not “nothing found”.
         </p>
@@ -411,7 +449,57 @@ function OpportunityCard({ siteId, row }: { siteId: string; row: OpportunityRow 
 
         <div className="shrink-0 text-right">
           <ScoreBadge score={row.score} />
-          <p className="mt-1 text-[10px] uppercase tracking-[0.12em] text-muted-foreground">score</p>
+          {/* D1: the board is ordered by evidence class before score, so the class sits
+              beside the number. Without it the order looks arbitrary. */}
+          <div className="mt-1 flex flex-col items-end gap-1">
+            <EvidenceClassBadge evidenceClass={row.evidenceClass} />
+            {/* D3: a candidate's demand is market size, not reach. Without this label the
+                number beside it reads as an expected return. */}
+            {row.demandResolution === "candidate" && (
+              <span
+                className="text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground"
+                title="Market size, not measured reach: no page exists and no SERP has been bought for this topic. One SERP resolves it."
+              >
+                candidate
+              </span>
+            )}
+          </div>
+          {/* CMP-012: a score whose winnability was never looked at is not a fair fight.
+              Measured 2026-11-24: `pageStrength` and `serpCompetition` were the literal
+              0.5 on all 145 live rows, and the board gave no way to notice. */}
+          {row.winnability.lowConfidence && (
+            <p
+              className="mt-1 text-[10px] font-medium uppercase tracking-[0.12em] text-[var(--a-warning-700)]"
+              title="Nothing about this row's SERP has been measured: no difficulty, no referring-domain comparison and no crawled target page"
+            >
+              {`0/${row.winnability.measurable} winnability`}
+            </p>
+          )}
+          {!row.winnability.lowConfidence && row.winnability.measured < row.winnability.measurable && (
+            <p
+              className="mt-1 text-[10px] uppercase tracking-[0.12em] text-muted-foreground"
+              title="Some winnability inputs are measured; the rest are not, and are never substituted with a default"
+            >
+              {`${row.winnability.measured}/${row.winnability.measurable} winnability`}
+            </p>
+          )}
+          {/* CMP-011: a priority with unmeasured demand must say so. Showing a
+              score without this is handing an SEO a fake ranking. */}
+          {row.measurement === "unquantified" ? (
+            <p
+              className="mt-1 text-[10px] font-medium uppercase tracking-[0.12em] text-[var(--a-warning-700)]"
+              title="No first-party impressions and no provider volume: the demand behind this score is unmeasured"
+            >
+              unmeasured
+            </p>
+          ) : row.measurement === "observed_baseline" ? (
+            <p
+              className="mt-1 text-[10px] uppercase tracking-[0.12em] text-muted-foreground"
+              title="Demand comes from impressions this site already earned, not from purchased volume"
+            >
+              reach
+            </p>
+          ) : null}
         </div>
       </div>
     </Link>

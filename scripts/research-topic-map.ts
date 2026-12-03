@@ -5,6 +5,12 @@
  *   npx tsx scripts/research-topic-map.ts --site <siteId> --month 2026-11 \
  *     --execute --approval <reference> [--ai] [--refresh] [--refresh-job-map]
  *
+ * This is a thin wrapper. The stage itself lives in
+ * `lib/research/topic-map-stage.ts` so that this script and the pipeline
+ * (`scripts/research-pipeline.ts`) cannot drift into two implementations of
+ * "build the map for this site and month". What is left here is argument
+ * parsing, progress output and where the report file goes.
+ *
  * One semantic pass: the job map decides the jobs, their markets, pages and
  * topic fields. The taxonomy is projected from it and the map is built from
  * both. A stored job map is reused; `--refresh-job-map` proposes a new one, and
@@ -83,7 +89,7 @@ function parseArgs(argv: string[]): Args {
   };
 }
 
-function printMap(map: TopicMap): void {
+function printMap(map: TopicMap, reportPath: string | null): void {
   process.stdout.write(`${map.domain} — topic map ${map.month}\n`);
   process.stdout.write(
     `queries ${map.counts.queries} · clustered ${map.counts.clusteredQueries} · unmapped ${map.counts.unmappedQueries} · pages ${map.counts.pages} · news ${map.counts.news}\n`
@@ -103,6 +109,7 @@ function printMap(map: TopicMap): void {
     }
   }
   process.stdout.write("\n");
+  if (reportPath) process.stdout.write(`report: ${reportPath}\n`);
 }
 
 async function main(): Promise<void> {
@@ -151,7 +158,7 @@ async function main(): Promise<void> {
       if (args.json) {
         process.stdout.write(`${JSON.stringify({ status: result.status, runId: result.runId, report: result.report }, null, 2)}\n`);
       } else {
-        printMap(result.map);
+        printMap(result.map, outPath);
         if (result.stored) {
           process.stdout.write(`stored: ${result.stored.created} created, ${result.stored.updated} updated, ${result.stored.superseded} superseded, ${result.stored.memberships} memberships\n`);
         }

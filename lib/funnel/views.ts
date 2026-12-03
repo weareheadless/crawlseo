@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import { rankOf } from "@/lib/funnel/evidence";
 
 import type {
   EvidenceRecordKind,
@@ -9,6 +10,7 @@ import type {
 } from "@prisma/client";
 
 import { fallbackLane, parseOpportunityProposal, type OpportunityLane, type OpportunityProposal } from "@/lib/funnel/proposal";
+import { opportunityOrder } from "@/lib/funnel/opportunity-order";
 import { parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
 
 /**
@@ -53,6 +55,19 @@ export type EvidenceLine = {
   sourceUrl: string | null;
 };
 
+/**
+ * How a row's demand was resolved, read from its stored inputs.
+ *
+ * A missing marker reads as `unrecorded`, never as `observed`: rows written before D3
+ * existed have no marker, and assuming they were measured would present a legacy
+ * projection as a measurement.
+ */
+function demandResolutionOf(scoreInputs: unknown): "observed" | "candidate" | "unrecorded" {
+  const worth = (scoreInputs as { worth?: { demandResolution?: unknown } } | null)?.worth;
+  const value = worth?.demandResolution;
+  return value === "observed" || value === "candidate" ? value : "unrecorded";
+}
+
 export type OpportunityRow = {
   id: string;
   type: OpportunityType;
@@ -61,6 +76,18 @@ export type OpportunityRow = {
   title: string;
   summary: string;
   score: number | null;
+  /**
+   * D1: which kind of evidence the score rests on. The board is ordered by this before
+   * the score, so the row has to carry it — an order the reader cannot see the reason
+   * for is worse than the order it replaced.
+   */
+  evidenceClass: string;
+  /**
+   * D3: `candidate` when this row's demand is market size rather than measured reach —
+   * a discovered topic with no present page and no bought SERP. Its expected clicks are
+   * null, and the board must say so rather than show a number.
+   */
+  demandResolution: "observed" | "candidate" | "unrecorded";
   completeness: string;
   detectedBy: string;
   firstDetectedAt: Date;
@@ -71,6 +98,12 @@ export type OpportunityRow = {
   /** Readiness from the decision contract, so the board can separate work from questions. */
   readiness: string | null;
   measurement: string | null;
+  /**
+   * CMP-012: how many of the four measurable winnability inputs were measured, and how
+   * many exist at all. A board row that says `0/4` is not a fair fight — it is a row whose
+   * difficulty, authority, page strength and SERP competition were never looked at.
+   */
+  winnability: { measured: number; measurable: number; lowConfidence: boolean };
   /** The Phase 3 lane, explicit when the row carries the proposal contract. */
   lane: OpportunityLane;
   /** The minimal Phase 3 proposal, when this row has one. */
@@ -184,7 +217,7 @@ export function headlineFor(record: RawEvidence): string {
   switch (record.kind) {
     case "keyword_rank": {
       const query = str(record, "query") ?? "query";
-      const position = num("provider:position") ?? num("first_party:position");
+      const position = rankOf(m);
       const impressions = num("first_party:impressions") ?? num("provider:impressions");
       const parts = [position == null ? null : `position ${Math.round(position)}`, impressions == null ? null : `${impressions} impressions`].filter(Boolean);
       return parts.length ? `"${query}" — ${parts.join(", ")}` : `"${query}"`;
@@ -197,6 +230,18 @@ export function headlineFor(record: RawEvidence): string {
     }
     case "serp_snapshot":
       return `SERP analysed for "${str(record, "query") ?? "query"}"`;
+    case "competitor_rank": {
+      // A competitor row is a domain *and* a position. Showing only the query, as the
+      // fallback did, made the row indistinguishable from our own rank and hid the one
+      // fact it exists to state.
+      const domain = str(record, "domain") ?? "a competitor";
+      const raw = dims(record).rankAbsolute;
+      const position = num("provider:position") ?? (typeof raw === "number" ? raw : null);
+      const query = str(record, "query") ?? "this query";
+      return position == null
+        ? `${domain} ranks for "${query}"`
+        : `${domain} at position ${Math.round(position)} for "${query}"`;
+    }
     case "ai_visibility_observation":
       return `AI answer observed for "${str(record, "question") ?? "question"}"`;
     case "knowledge_fact": {
@@ -259,6 +304,20 @@ export type OpportunityFilter = {
  * field: a hypothesis read as a recommendation is exactly the failure the contract
  * exists to prevent.
  */
+/**
+ * CMP-012: how much of this row's winnability is actually measured.
+ *
+ * Read from the declared source, never from "the value is not null": a legacy row holds the
+ * literal 0.5, and treating that as measured is precisely how the board came to present a
+ * typed-in fair fight as a measurement.
+ */
+export function winnabilityOf(inputs: unknown): { measured: number; measurable: number; lowConfidence: boolean } {
+  const measurable = ["rankDistance", "authorityGap", "pageStrength", "serpCompetition"] as const;
+  const source = (inputs as { winProbabilitySource?: Record<string, string> } | null)?.winProbabilitySource ?? {};
+  const measured = measurable.filter((key) => source[key] === "measured").length;
+  return { measured, measurable: measurable.length, lowConfidence: measured === 0 };
+}
+
 function decisionFromScoreInputs(inputs: unknown): OpportunityDetail["decision"] {
   const worth = (inputs as { worth?: Record<string, unknown> } | null)?.worth ?? {};
   const assessment = (inputs as { assessment?: { kind?: string; incrementalClicksPerMonth?: number | null } } | null)?.assessment;
@@ -414,7 +473,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
         ? [{ title: { contains: filter.search, mode: "insensitive" } }, { summary: { contains: filter.search, mode: "insensitive" } }]
         : undefined,
     },
-    orderBy: [{ scoreValue: "desc" }, { firstDetectedAt: "desc" }],
+    orderBy: opportunityOrder(),
     select: {
       id: true,
       projectId: true,
@@ -424,6 +483,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       title: true,
       summary: true,
       scoreValue: true,
+      evidenceClass: true,
       evidenceCompleteness: true,
       detectedBy: true,
       firstDetectedAt: true,
@@ -466,6 +526,8 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       title: row.title,
       summary: row.summary,
       score: row.scoreValue,
+      evidenceClass: row.evidenceClass,
+      demandResolution: demandResolutionOf(row.scoreInputs),
       completeness: row.evidenceCompleteness,
       detectedBy: row.detectedBy,
       firstDetectedAt: row.firstDetectedAt,
@@ -474,6 +536,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       evidenceCount: rowEdges.length,
       readiness: canonical?.readiness ?? legacy.readiness,
       measurement: canonical ? canonical.benefits[0]?.measurement ?? "unquantified" : legacy.measurement,
+      winnability: winnabilityOf(row.scoreInputs),
       lane: proposal?.lane ?? fallbackLane(row.dimension),
       proposal,
     };
@@ -494,6 +557,7 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
       summary: true,
       scoreValue: true,
       scoreInputs: true,
+      evidenceClass: true,
       evidenceCompleteness: true,
       detectedBy: true,
       firstDetectedAt: true,
@@ -585,10 +649,13 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
     title: row.title,
     summary: row.summary,
     readiness: canonical?.readiness ?? decisionFromScoreInputs(row.scoreInputs).readiness,
+    winnability: winnabilityOf(row.scoreInputs),
     measurement: canonical
       ? canonical.benefits[0]?.measurement ?? "unquantified"
       : decisionFromScoreInputs(row.scoreInputs).measurement,
     score: row.scoreValue,
+    evidenceClass: row.evidenceClass,
+    demandResolution: demandResolutionOf(row.scoreInputs),
     scoreInputs: row.scoreInputs,
     recommendation: canonical,
     lane: parseOpportunityProposal(row.recommendationDecision)?.lane ?? fallbackLane(row.dimension),
@@ -812,6 +879,13 @@ export type TaskRow = {
   opportunityScore: number | null;
   hasOutcome: boolean;
   verdict: string | null;
+  /**
+   * The measured verdict (`improved` / `unchanged` / `declined`), which is finer than the
+   * schema enum. Null when nothing was measured, so a list never implies a result.
+   */
+  verdictDetail: string | null;
+  /** Signed places moved, when measured. Null is "not measured", never zero. */
+  positionDelta: number | null;
 };
 
 export async function listTasks(db: FunnelDb, projectId: string, statuses?: TaskStatus[]): Promise<TaskRow[]> {
@@ -831,7 +905,14 @@ export async function listTasks(db: FunnelDb, projectId: string, statuses?: Task
       humanConfirmedAt: true,
       createdAt: true,
       opportunity: { select: { id: true, title: true, type: true, scoreValue: true } },
-      outcomeObservations: { select: { verdict: true }, orderBy: { createdAt: "desc" }, take: 1 },
+      // CMP-009: the schema enum cannot express `improved`, which collapses to
+      // `no_effect`. The measured verdict travels in `afterMetrics`, so a real
+      // improvement is shown as one instead of as "No effect".
+      outcomeObservations: {
+        select: { verdict: true, afterMetrics: true },
+        orderBy: { createdAt: "desc" },
+        take: 1,
+      },
     },
   });
   return tasks.map((task) => ({
@@ -849,6 +930,14 @@ export async function listTasks(db: FunnelDb, projectId: string, statuses?: Task
     opportunityScore: task.opportunity.scoreValue,
     hasOutcome: task.outcomeObservations.length > 0,
     verdict: task.outcomeObservations[0]?.verdict ?? null,
+    verdictDetail:
+      ((task.outcomeObservations[0]?.afterMetrics ?? null) as { verdict?: unknown } | null)?.verdict as
+        | string
+        | null
+        | undefined ?? null,
+    positionDelta:
+      ((task.outcomeObservations[0]?.afterMetrics ?? null) as { positionDelta?: unknown } | null)
+        ?.positionDelta as number | null | undefined ?? null,
   }));
 }
 
@@ -909,6 +998,26 @@ export type FunnelOverview = {
   topOpportunities: OpportunityRow[];
   tasks: TaskRow[];
   recentVerdicts: Array<{ verdict: string; count: number }>;
+  /**
+   * CMP-009: what the system delivered against what it actually checked.
+   *
+   * The product's definition of done requires accepted work to be measured, so the
+   * overview has to show the gap rather than a verdict count that reads like success.
+   * `measured` is the number of `OutcomeObservation` rows; it reconciles with the table
+   * by construction because it is counted from it.
+   */
+  outcomeCoverage: {
+    /** Tasks in `delivered`. */
+    delivered: number;
+    /** Delivered tasks that carry at least one measurement. */
+    measured: number;
+    /** Delivered with a baseline captured and the window still open. */
+    pending: number;
+    /** Delivered with no baseline, so it can never be measured. */
+    unbaselined: number;
+    /** OutcomeObservation rows, which must equal `measured`. */
+    observationRows: number;
+  };
   evidenceTotal: number;
   clusters: number;
 };
@@ -925,6 +1034,32 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string): Promis
       select: { verdict: true },
     }),
   ]);
+
+  // CMP-009's coverage, counted from the rows themselves rather than assembled from
+  // several queries that could drift: `measured` and `observationRows` are the same
+  // number by construction, and the delivered list is the denominator.
+  const deliveredTasks = await db.task.findMany({
+    where: { status: "delivered", opportunity: { projectId } },
+    select: {
+      id: true,
+      baselines: { select: { id: true, metrics: true }, orderBy: { observedAt: "desc" }, take: 1 },
+      _count: { select: { outcomeObservations: true } },
+    },
+  });
+  const observationRows = outcomes.length;
+  let measuredDelivered = 0;
+  let baselinedPending = 0;
+  let unbaselined = 0;
+  for (const task of deliveredTasks) {
+    if (task._count.outcomeObservations > 0) {
+      measuredDelivered += 1;
+      continue;
+    }
+    const stored = (task.baselines[0]?.metrics ?? null) as { unobserved?: boolean; position?: number | null } | null;
+    const hasBaseline = stored != null && stored.unobserved !== true && stored.position != null;
+    if (hasBaseline) baselinedPending += 1;
+    else unbaselined += 1;
+  }
   const verdictCounts = new Map<string, number>();
   for (const row of outcomes) verdictCounts.set(row.verdict, (verdictCounts.get(row.verdict) ?? 0) + 1);
   return {
@@ -932,6 +1067,13 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string): Promis
     topOpportunities: topOpportunities.slice(0, 5),
     tasks: tasks.slice(0, 5),
     recentVerdicts: [...verdictCounts.entries()].map(([verdict, count]) => ({ verdict, count })),
+    outcomeCoverage: {
+      delivered: deliveredTasks.length,
+      measured: measuredDelivered,
+      pending: baselinedPending,
+      unbaselined,
+      observationRows,
+    },
     evidenceTotal,
     clusters,
   };

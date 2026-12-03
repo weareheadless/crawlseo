@@ -1,12 +1,18 @@
 import { type DemandMapCluster, type EvidenceRecord, type EvidenceRecordKind, type OpportunityDimension, type OpportunityType, type PrismaClient } from "@prisma/client";
 
 import type { OpportunityDb } from "@/lib/funnel/opportunity";
+import { capabilitiesOwnedBy, ALL_CAPABILITIES } from "@/lib/funnel/capabilities";
+import { compareRankWindows, latestWindowPerIdentity, partitionByWindowRole, rankOf } from "@/lib/funnel/evidence";
 import { upsertOpportunity, applyHysteresis } from "@/lib/funnel/opportunity";
 import type { ScoreInputs } from "@/lib/funnel/scoring";
 import { ctrAtPosition, rankDistanceFactor, freshnessFactor } from "@/lib/funnel/scoring";
+import { TARGET_POSITION } from "@/lib/funnel/impact";
 import { clusterFindings } from "@/lib/research/finding-evidence";
+import { clusterByQuery, queryFromDedupKey, resolveCluster } from "@/lib/funnel/cluster-resolver";
 import { decisionFingerprint, parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
 import { scoreInputsFromDecision } from "@/lib/recommendation/publish";
+import { resolveWinProbability } from "@/lib/funnel/win-probability";
+import { opportunityOrder } from "@/lib/funnel/opportunity-order";
 
 /**
  * Automatic opportunity detectors (docs/seo-funnel-spine-plan.md §2/§3).
@@ -21,6 +27,14 @@ export type DetectorCandidate = {
   summary: string;
   dedupKey: string;
   clusterSlug?: string;
+  /**
+   * CMP-012: the page this work targets, when the candidate names one.
+   *
+   * Page strength compares our page against the strongest competitor page profiled for
+   * the same query, so the resolver needs the URL. Candidates that do not name one get
+   * `null` for page strength rather than a default.
+   */
+  targetUrl?: string | null;
   whyEvidenceIds: string[];
   howEvidenceIds: string[];
   scoreInputs: Omit<ScoreInputs, "evidenceCompleteness">;
@@ -79,6 +93,28 @@ export const DETECTOR_THRESHOLDS = {
    * 120 searches/month query fallback (plan §2.3, §10).
    */
   technicalImpactVolume: 10,
+  /**
+   * Whether a *presentational* defect competes for a board slot at all.
+   *
+   * Two kinds of technical work are not the same thing and must not share a rule:
+   *
+   *  - **Crawlability defects** (`O7`: a broken link, a duplicate title, a missing
+   *    canonical, a slow page) can be the reason a page has no demand yet. Requiring
+   *    demand before admitting them is circular: the fix is the precondition for the
+   *    impressions that would justify it. They always earn a slot.
+   *  - **Presentational gaps** (`O8`: missing structured data) do not prevent a page
+   *    from being found or from ranking. They earn a slot only when the pages they
+   *    affect carry measured demand, or belong to a cluster being worked.
+   *
+   * Measured 2026-11-25: inmersionfreediving's "Missing structured data on 48 pages"
+   * sat above the only content proposal while none of its 48 pages had measured
+   * demand, and superincompetence's "on 2 pages" scored 21 for a site with three
+   * queries. An SEO does not choose between a schema sweep and the article that
+   * defines the offer; they add schema when it serves a page that earns.
+   *
+   * Set to `false` to put presentational gaps back on the board.
+   */
+  presentationalGapNeedsDemand: true,
 } as const;
 
 /**
@@ -107,8 +143,16 @@ export const DETECTOR_REQUIRES: Record<OpportunityType, EvidenceRecordKind[]> = 
 
 export type DisabledDetector = {
   type: OpportunityType;
-  /** The kinds it needs and does not have. */
+  /** The kinds it needs and does not have. Empty when the kind exists but cannot be used. */
   missing: EvidenceRecordKind[];
+  /**
+   * Why it is disabled, in words, when the reason is not a missing kind.
+   *
+   * CMP-010: O11 needs two non-overlapping windows, and a project with one projected window
+   * must say that rather than showing an empty board — "nothing declined" and "we cannot
+   * tell" are different claims.
+   */
+  reason?: string;
 };
 
 /**
@@ -363,10 +407,16 @@ function scoreDefaults(over: PartialScoreInputs): Omit<ScoreInputs, "evidenceCom
   return {
     worth: { volume: null, ctrAtPosition: null, businessValue: 0.5, ...(over.worth ?? {}) },
     winProbability: {
+      // CMP-012: every one of these is `null` until something measured it. The
+      // resolver in `lib/funnel/win-probability.ts` fills them from stored evidence at
+      // the place candidates become rows, so a literal here would be overwritten anyway —
+      // but keeping it null is what makes that contract visible. Measured 2026-11-24:
+      // `pageStrength` and `serpCompetition` were the literal 0.5 on all 145 live rows.
       rankDistance: null,
       authorityGap: null,
-      pageStrength: 0.5,
-      serpCompetition: 0.5,
+      pageStrength: null,
+      serpCompetition: null,
+      // The one permitted constant: a declared property of the play, not a measurement.
       playTypeFactor: 0.6,
       ...(over.winProbability ?? {}),
     },
@@ -396,7 +446,27 @@ type DetectContext = {
    * defect is not split into one row per page.
    */
   crawledPages?: number;
+  /** CMP-010: days the two compared rank windows share, so O11 can state it. */
+  comparisonOverlapDays?: number | null;
 };
+
+/**
+ * CMP-012: the page a candidate is about, taken from the evidence it cites.
+ *
+ * This is reading a stored fact back, not inferring one: the crawl and the rank rows both
+ * carry the `url` they observed. Order is preserved so the first cited row wins, which is
+ * the one the detector treated as primary.
+ */
+function urlFromEvidence(evidence: Evidence[], ids: string[]): string | null {
+  for (const id of ids) {
+    const row = evidence.find((entry) => entry.id === id);
+    if (!row) continue;
+    const dims = (row.dimensions ?? {}) as { url?: unknown; scope?: unknown };
+    if (dims.scope === "competitor") continue;
+    if (typeof dims.url === "string" && dims.url.trim() !== "") return dims.url;
+  }
+  return null;
+}
 
 function byKind(evidence: Evidence[], kind: string): Evidence[] {
   return evidence.filter((row) => row.kind === kind);
@@ -422,34 +492,65 @@ function latestValue(evidence: Evidence[], kind: string, key: string): string | 
 /**
  * Keep only the current observation set for kinds that accumulate by run.
  *
- * Two kinds do: `keyword_rank` (one projection per month) and `onpage_crawl` (one
- * set of issues per crawl). Detecting over every historical run counted the same
- * query once per month and kept defects that a later crawl had already fixed —
- * a page whose missing H1 was repaired stayed on the board forever.
+ * The decision itself lives in `currentEvidence` now (CMP-011). This wrapper keeps
+ * the detectors working on an already-loaded list, and it must not grow a second
+ * opinion about "current": that is how CMP-010 happened.
+ *
+ * Two kinds accumulate by run: `keyword_rank` (one projection per month) and
+ * `onpage_crawl` (one set of issues per crawl). Re-detecting over every historical
+ * run counted a query once per month and kept defects a later crawl had fixed.
  */
 export function selectCurrentEvidence(evidence: Evidence[]): Evidence[] {
-  const window = latestValue(evidence, "keyword_rank", "windowEnd");
+  /**
+   * Rank rows: the newest observation per (query, url), not one aligned window.
+   *
+   * This used `partitionByWindowRole`, which narrows to a single `windowEnd` because O11 needs
+   * two aligned windows to diff. That is the wrong question for every other detector: Search
+   * Console projects different queries on different days, so "the newest window" is a subset of
+   * the queries rather than the current state of all of them.
+   *
+   * Measured 2026-11-25 on casamigo: 9 distinct queries carried a `current` role across 5
+   * `windowEnd`s, the newest held 4 rows, and **no query had two competing URLs** — so
+   * cannibalisation could not fire on real data at all, while its detector and its tests both
+   * passed.
+   *
+   * O11 still gets its aligned pair through `rankWindowComparison`, which is called separately
+   * with the unfiltered evidence. The two rules stay separate because they answer different
+   * questions, and conflating them is what starved the other detectors.
+   */
+  const rankRows = latestWindowPerIdentity(evidence.filter((row) => row.kind === "keyword_rank") as never);
+  const currentRankIds = new Set(rankRows.map((row) => (row as { id: string }).id));
   const crawl = latestValue(evidence, "onpage_crawl", "crawlId");
   return evidence.filter((row) => {
-    if (row.kind === "keyword_rank" && window) return dim(row, "windowEnd") === window;
+    if (row.kind === "keyword_rank") return currentRankIds.has(row.id);
     if (row.kind === "onpage_crawl" && crawl) return dim(row, "crawlId") === crawl;
     return true;
   });
 }
 
 /**
- * The comparison window's rank rows: the newest windowEnd that is older than the
- * current one. Empty when only one window has been projected.
+ * The comparison window's rank rows.
+ *
+ * CMP-010: this used to take the second-newest `windowEnd`, which for a daily
+ * rolling 28-day sync is yesterday's *current* window — the two spans shared 27 of
+ * 28 days, so 51 % of pairs differed by exactly 0 and O11 fired once. It now reads
+ * the window a writer labelled `previous`, through the same rule as
+ * `currentEvidence`.
  */
 export function previousWindowEvidence(evidence: Evidence[]): Evidence[] {
-  const windows = [...new Set(
-    byKind(evidence, "keyword_rank")
-      .map((row) => dim(row, "windowEnd"))
-      .filter((value): value is string => typeof value === "string" && value.length > 0)
-  )].sort();
-  if (windows.length < 2) return [];
-  const previous = windows[windows.length - 2];
-  return byKind(evidence, "keyword_rank").filter((row) => dim(row, "windowEnd") === previous);
+  const { previous } = partitionByWindowRole(evidence.filter((row) => row.kind === "keyword_rank") as never);
+  return previous as never;
+}
+
+/**
+ * CMP-010: the rank-window pair O11 is allowed to compare, with the reason when it is not.
+ *
+ * Kept next to the selector so a caller cannot take the rows without the explanation: the
+ * old signature returned `[]` for both "no history yet" and "the windows overlap", and a
+ * detector that returns nothing looks identical to a site with no declines.
+ */
+export function rankWindowComparison(evidence: Evidence[]) {
+  return compareRankWindows(evidence.filter((row) => row.kind === "keyword_rank") as never);
 }
 
 /** @deprecated use selectCurrentEvidence; kept for callers that only rank evidence. */
@@ -565,7 +666,7 @@ const DETECTORS: Detector[] = [
       }
       const candidates: DetectorCandidate[] = [];
       for (const row of byKind(evidence, "keyword_rank")) {
-        const position = num(row, "provider:position") ?? num(row, "first_party:position");
+        const position = rankOf(row.metrics);
         if (position == null || position < 4 || position > 10) continue;
         const query = byQuery(row);
         if (isBrandQuery(query, ctx.brandTerms)) continue;
@@ -620,11 +721,20 @@ const DETECTORS: Detector[] = [
     // still earns almost nothing. The second is the commoner one — 49 impressions
     // at position 5.6 with a 0% CTR is a title problem, not a ranking problem —
     // and it used to be invisible because the band started at 11.
-    detect: (evidence, ctx) =>
-      byKind(evidence, "keyword_rank")
+    detect: (evidence, ctx) => {
+      // CMP-005: both rank detectors must read demand the same way. O1 has always
+      // looked up the bought volume for a query; O2 did not, so the same query
+      // scored differently depending on which detector happened to fire.
+      const volumeByQuery = new Map<string, number>();
+      for (const row of byKind(evidence, "keyword_metrics")) {
+        const query = dim(row, "query");
+        const volume = num(row, "provider:volume");
+        if (query && volume != null) volumeByQuery.set(query, volume);
+      }
+      return byKind(evidence, "keyword_rank")
         .filter((row) => {
           if (isBrandQuery(byQuery(row), ctx.brandTerms)) return false;
-          const position = num(row, "provider:position") ?? num(row, "first_party:position");
+          const position = rankOf(row.metrics);
           const ctr = num(row, "first_party:ctr");
           const impressions = num(row, "first_party:impressions") ?? 0;
           if (position == null || ctr == null) return false;
@@ -635,33 +745,49 @@ const DETECTORS: Detector[] = [
           return striking || snippet;
         })
         .map((row) => {
-          const position = num(row, "provider:position") ?? num(row, "first_party:position")!;
+          const position = rankOf(row.metrics)!;
           const impressions = num(row, "first_party:impressions") ?? 0;
           const clicks = num(row, "first_party:clicks") ?? 0;
           const ctr = num(row, "first_party:ctr") ?? 0;
           const snippet = position <= 10;
+          // CMP-005: a striking-distance row is a *ranking* play, so its target is
+          // the position the play is expected to reach — not the position it is
+          // currently at. Passing `position` here made the incremental upside the
+          // CTR gap between the current position and itself, which understated 57
+          // live rows by a median 2.7×. The snippet play below keeps `position`,
+          // because a snippet rewrite is not expected to change the rank.
+          const targetPosition = snippet ? position : TARGET_POSITION.O2_striking_distance;
+          // CMP-005: read the measured demand the same way O1 does. This branch used
+          // to pass first-party impressions as if they were a search volume and
+          // never looked at a bought volume at all, so the two detectors disagreed
+          // about the same query.
+          const query = byQuery(row);
+          const providerVolume = num(row, "provider:volume") ?? volumeByQuery.get(query) ?? null;
+          const measuredVolume = providerVolume != null && providerVolume >= DETECTOR_THRESHOLDS.minVolume;
+          const knowledge = businessValueForQuery(evidence, query);
           return {
             type: "O2_striking_distance" as const,
             title: snippet
-              ? `Snippet not earning the click: "${byQuery(row)}" at position ${Math.round(position)}`
-              : `Striking distance: "${byQuery(row)}" gets impressions, no clicks`,
+              ? `Snippet not earning the click: "${query}" at position ${Math.round(position)}`
+              : `Striking distance: "${query}" gets impressions, no clicks`,
             summary: snippet
               ? `Position ${Math.round(position)} with ${Math.round(impressions)} impressions but ${Math.round(clicks)} clicks (${(ctr * 100).toFixed(1)}%). The rank is there and the snippet is not earning the click; the cause may be the title, the description, or a SERP feature taking the click.`
               : `Position ${Math.round(position)} with ${Math.round(impressions)} impressions and low CTR — the title/meta is not earning the click.`,
-            dedupKey: `O2:${byQuery(row)}:${dim(row, "url") ?? ""}`,
+            dedupKey: `O2:${query}:${dim(row, "url") ?? ""}`,
             clusterSlug: dim(row, "cluster"),
             whyEvidenceIds: [],
             howEvidenceIds: [row.id],
             scoreInputs: scoreDefaults({
               worth: {
-                volume: impressions,
+                // A measured search volume is the market size; impressions are only
+                // the reachable slice of it. Prefer the volume when it exists.
+                volume: measuredVolume ? (providerVolume as number) : impressions,
                 ctrAtPosition: ctr,
-                businessValue: businessValueForQuery(evidence, byQuery(row)).value,
-                businessValueSource: businessValueForQuery(evidence, byQuery(row)).source,
-                volumeSource: "first_party",
+                businessValue: knowledge.value,
+                businessValueSource: knowledge.source,
+                volumeSource: measuredVolume ? "provider" : "first_party",
                 currentPosition: position,
-                // The snippet play targets the CTR the position already deserves.
-                targetPosition: position,
+                targetPosition,
                 windowDays: dimNum(row, "windowDays"),
                 observedCtr: ctr,
                 observedImpressions: impressions,
@@ -671,7 +797,8 @@ const DETECTORS: Detector[] = [
               freshness: freshnessFactor(row.observedAt, new Date()),
             }),
           };
-        }),
+        });
+    },
   },
   {
     type: "O3_content_gap",
@@ -912,24 +1039,77 @@ const DETECTORS: Detector[] = [
   },
   {
     type: "O9_backlink_gap",
+    // CMP-007: O9 fires on a measured set difference, and its summary names the
+    // domains. "Competitors have more links" is not a brief; a list of domains that
+    // link to the page above us and not to us is one a person can act on.
     detect: (evidence) =>
       byKind(evidence, "backlink_profile")
-        .filter((row) => (num(row, "provider:referringDomainGap") ?? 0) >= DETECTOR_THRESHOLDS.minReferringDomainGap)
-        .map((row) => ({
-          type: "O9_backlink_gap" as const,
-          title: `Authority gap vs ${dim(row, "competitor") ?? "competitor"}`,
-          summary: `${Math.round(num(row, "provider:referringDomainGap") ?? 0)} domains link to competitors but not to us.`,
-          dedupKey: `O9:${dim(row, "competitor") ?? ""}`,
-          clusterSlug: dim(row, "cluster"),
-          whyEvidenceIds: [],
-          howEvidenceIds: [row.id],
-          scoreInputs: scoreDefaults({
-            worth: { volume: null, ctrAtPosition: null, businessValue: 0.4 },
-            winProbability: { authorityGap: 0.3, playTypeFactor: 0.4 },
-            effort: { playTypeBase: 24, sizeFactor: 1 },
-            freshness: freshnessFactor(row.observedAt, new Date()),
-          }),
-        })),
+        .filter((row) => {
+          // A referring *set* is one side of the subtraction, so it never carries a
+          // gap of its own. Excluding it is what stops O9 reporting a competitor's
+          // link strength as our opportunity. Any row that does measure the gap is
+          // read, whatever scope it declares, so a legacy profile is not silenced.
+          const scope = dim(row, "scope") ?? "";
+          if (scope === "competitor_referring_domains" || scope === "own_referring_domains") return false;
+          return (num(row, "provider:referringDomainGap") ?? 0) >= DETECTOR_THRESHOLDS.minReferringDomainGap;
+        })
+        .map((row) => {
+          const gap = Math.round(num(row, "provider:referringDomainGap") ?? 0);
+          const targets = Array.isArray((row.dimensions as { domains?: unknown })?.domains)
+            ? ((row.dimensions as { domains: unknown[] }).domains.filter(
+                (value): value is string => typeof value === "string"
+              ))
+            : [];
+          const ranks = Array.isArray((row.dimensions as { domainRanks?: unknown })?.domainRanks)
+            ? ((row.dimensions as { domainRanks: unknown[] }).domainRanks.filter(
+                (value): value is number => typeof value === "number"
+              ))
+            : [];
+          const named = targets.slice(0, 3);
+          const rankOf = (domain: string): number | null => {
+            const index = targets.indexOf(domain);
+            const rank = index >= 0 ? ranks[index] : null;
+            return typeof rank === "number" && rank > 0 ? rank : null;
+          };
+          const withRank = named.map((domain) => {
+            const rank = rankOf(domain);
+            return rank != null ? `${domain} (authority ${rank})` : domain;
+          });
+          const suffix = targets.length > named.length ? `, and ${targets.length - named.length} more` : "";
+          // The competitor profiles the subtraction read, so the how leg cites both
+          // sides: this opportunity is not just "our profile says there is a gap".
+          const competitorEvidenceIds = Array.isArray(
+            (row.dimensions as { competitorEvidenceIds?: unknown })?.competitorEvidenceIds
+          )
+            ? ((row.dimensions as { competitorEvidenceIds: unknown[] }).competitorEvidenceIds.filter(
+                (value): value is string => typeof value === "string"
+              ))
+            : [];
+          return {
+            type: "O9_backlink_gap" as const,
+            title:
+              named.length > 0
+                ? `Link gap: ${gap} domains link to the pages above us, not to us`
+                : `Authority gap vs ${dim(row, "competitor") ?? "competitors"}`,
+            summary:
+              named.length > 0
+                ? `${gap} domains link to the pages ranking above us without linking to us: ${withRank.join(", ")}${suffix}. The target list is on this opportunity.`
+                : `${gap} domains link to competitors but not to us.`,
+            dedupKey: `O9:${dim(row, "competitor") ?? dim(row, "domain") ?? ""}`,
+            clusterSlug: dim(row, "cluster"),
+            whyEvidenceIds: [],
+            howEvidenceIds: [row.id, ...competitorEvidenceIds],
+            scoreInputs: scoreDefaults({
+              worth: { volume: null, ctrAtPosition: null, businessValue: 0.4 },
+              // A measured gap is a real path to authority, so the win probability is
+              // no longer the flat 0.3 the old detector guessed: the more targets
+              // there are, the more of them a campaign can reach.
+              winProbability: { authorityGap: Math.min(0.7, 0.2 + gap / 50), playTypeFactor: 0.4 },
+              effort: { playTypeBase: 24, sizeFactor: 1 },
+              freshness: freshnessFactor(row.observedAt, new Date()),
+            }),
+          };
+        }),
   },
   {
     type: "O10_cannibalization",
@@ -942,32 +1122,64 @@ const DETECTORS: Detector[] = [
       for (const [query, rows] of urlsByQuery) {
         const competing = rows.filter((row) => {
           const impressions = num(row, "first_party:impressions") ?? 0;
-          const position = num(row, "provider:position") ?? num(row, "first_party:position");
+          const position = rankOf(row.metrics);
           return impressions >= DETECTOR_THRESHOLDS.minImpressions && position != null && position <= 30;
         });
         const urls = new Set(competing.map((row) => dim(row, "url") ?? "").filter(Boolean));
         if (urls.size < 2) continue;
         const [first] = competing;
+
+        /**
+         * The numbers the detector already has, instead of a null.
+         *
+         * It knows how many impressions the query gets, and how far down the pages sit. All
+         * of it was discarded — `volume: null`, no observed impressions, no window — so every
+         * cannibalisation row scored 2 and the hysteresis sweep parked it below a threshold
+         * of 3. Measured 2026-11-25: all 4 cannibalisation rows on the fleet were retired,
+         * which is why the detector looked like it did not exist.
+         *
+         * What is *not* claimed: that the pages compete. Overlap is not proof, so readiness
+         * stays `needs_investigation` and the summary asks for the intent check. The
+         * impressions are the size of the question, not of a win.
+         */
+        const strongest = competing.reduce((best, row) => {
+          const position = rankOf(row.metrics) ?? Number.POSITIVE_INFINITY;
+          const bestPosition = rankOf(best.metrics) ?? Number.POSITIVE_INFINITY;
+          return position < bestPosition ? row : best;
+        }, competing[0]);
+        const totalImpressions = competing.reduce((sum, row) => sum + (num(row, "first_party:impressions") ?? 0), 0);
+        const disputed = Math.max(0, totalImpressions - (num(strongest, "first_party:impressions") ?? 0));
+        const windowDays = dimNum(first, "windowDays") ?? dimNum(strongest, "windowDays") ?? 28;
+
         candidates.push({
           type: "O10_cannibalization",
           title: `Query overlap: ${urls.size} of our pages appear for "${query}"`,
-          summary: `${urls.size} pages each received impressions for this query in the window. Check the query's intent and the pages' content before changing anything: overlap is not proof that they compete, and consolidation is not the default fix.`,
+          summary: `${urls.size} pages each received impressions for this query in the window (${Math.round(totalImpressions)} impressions, ${Math.round(disputed)} on pages other than the best-placed one at position ${Math.round(rankOf(strongest.metrics) ?? 0)}). Check the query's intent and the pages' content before changing anything: overlap is not proof that they compete, and consolidation is not the default fix.`,
           dedupKey: `O10:${query}`,
           clusterSlug: dim(first, "cluster"),
           whyEvidenceIds: [],
           howEvidenceIds: competing.map((row) => row.id),
           scoreInputs: scoreDefaults({
-            // No demand of its own and no declared play: this is a question to
-            // answer, so it stays a hypothesis rather than claiming an upside.
             worth: {
-              volume: null,
-              ctrAtPosition: null,
+              // Measured impressions, so the row is sized by what is actually at stake rather
+              // than being a hypothesis with no evidence behind it.
+              volume: totalImpressions > 0 ? totalImpressions : null,
+              volumeSource: totalImpressions > 0 ? "first_party" : "unknown",
+              observedImpressions: totalImpressions > 0 ? totalImpressions : null,
+              ctrAtPosition: ctrAtPosition(rankOf(strongest.metrics)),
+              currentPosition: rankOf(strongest.metrics),
+              targetPosition: TARGET_POSITION.O10_cannibalization,
+              // The window the impressions cover. Without it the impact cannot be
+              // annualised and the row falls back to a hypothesis.
+              windowDays,
               businessValue: 0.6,
-              volumeSource: "unknown",
               readiness: "needs_investigation",
-              measurement: "unquantified",
+              measurement: "observed_baseline",
               benefitTrack: "organic_growth",
               intervention: "investigate",
+              change: `Decide whether the ${urls.size} pages appearing for "${query}" compete, and consolidate only if they do`,
+              successMeasure: `one page holds the query instead of ${urls.size}`,
+              targetPages: [...urls],
             },
             winProbability: { playTypeFactor: 0.5 },
             effort: { playTypeBase: 4, sizeFactor: 1 },
@@ -986,14 +1198,43 @@ const DETECTORS: Detector[] = [
     detect: (evidence, ctx) => {
       const previous = ctx.previousRank ?? [];
       if (previous.length === 0) return [];
-      const previousByKey = new Map(previous.map((row) => [`${byQuery(row)}|${dim(row, "url") ?? ""}`, row]));
-      const candidates: DetectorCandidate[] = [];
+      const previousByKey = new Map<string, Evidence>();
+      // One previous row per query and URL. The evidence store can hold the same observation
+      // twice — measured 2026-11-24 on Susi: `akumal real estate` had a `segments: 6` row
+      // written twice with an identical position and impression count — and a Map keeps the
+      // last, which is why this is explicit rather than incidental.
+      for (const row of previous) previousByKey.set(`${byQuery(row)}|${dim(row, "url") ?? ""}`, row);
+
+      /**
+       * CMP-010: one candidate per (query, url, window) — the same identity its dedup key
+       * declares.
+       *
+       * A query projected under several segments is stored as several `keyword_rank` rows,
+       * all sharing one dedup key. Emitting one candidate per row made a single run report 45
+       * candidates for 43 distinct observations, and the extras only disappeared because the
+       * row write is idempotent. The row with the most impressions is kept: it carries the
+       * most signal about what actually happened, and the choice is arithmetic on a stored
+       * count rather than a judgement about which projection is "right".
+       */
+      const bestCurrent = new Map<string, Evidence>();
       for (const row of byKind(evidence, "keyword_rank")) {
+        const key = `${byQuery(row)}|${dim(row, "url") ?? ""}`;
+        const existing = bestCurrent.get(key);
+        if (!existing) {
+          bestCurrent.set(key, row);
+          continue;
+        }
+        const impressions = (candidate: Evidence) => num(candidate, "first_party:impressions") ?? 0;
+        if (impressions(row) > impressions(existing)) bestCurrent.set(key, row);
+      }
+
+      const candidates: DetectorCandidate[] = [];
+      for (const row of bestCurrent.values()) {
         const key = `${byQuery(row)}|${dim(row, "url") ?? ""}`;
         const before = previousByKey.get(key);
         if (!before) continue;
-        const currentPosition = num(row, "provider:position") ?? num(row, "first_party:position");
-        const previousPosition = num(before, "provider:position") ?? num(before, "first_party:position");
+        const currentPosition = rankOf(row.metrics);
+        const previousPosition = rankOf(before.metrics);
         const currentImpressions = num(row, "first_party:impressions") ?? 0;
         const previousImpressions = num(before, "first_party:impressions") ?? 0;
         if (currentPosition == null || previousPosition == null) continue;
@@ -1002,11 +1243,28 @@ const DETECTORS: Detector[] = [
         const delta = currentPosition - previousPosition;
         if (delta < DETECTOR_THRESHOLDS.freshnessDecayDelta) continue;
         const windowDays = dimNum(row, "windowDays") ?? 28;
+        // CMP-010: state both periods so a person can check the claim, and say how much the
+        // two windows overlap — a movement between overlapping windows is the same average
+        // moving by less than its own noise.
+        const currentEnd = dim(row, "windowEnd") ?? null;
+        const previousEnd = dim(before, "windowEnd") ?? null;
+        const compared =
+          currentEnd && previousEnd
+            ? `the ${windowDays}-day window ending ${currentEnd.slice(0, 10)} and the one ending ${previousEnd.slice(0, 10)}`
+            : `the previous and current ${windowDays}-day windows`;
+        const overlap = ctx.comparisonOverlapDays;
         candidates.push({
           type: "O11_freshness_decay",
           title: `Position decline: "${byQuery(row)}" ${Math.round(previousPosition)} → ${Math.round(currentPosition)}`,
-          summary: `Average position moved from ${Math.round(previousPosition)} to ${Math.round(currentPosition)} between the previous and current ${windowDays}-day windows (${Math.round(previousImpressions)} → ${Math.round(currentImpressions)} impressions). The cause is not established: check the SERP, competitors and the page before refreshing it.`,
-          dedupKey: `O11:${byQuery(row)}:${dim(row, "url") ?? ""}`,
+          summary:
+            `Average position moved from ${Math.round(previousPosition)} to ${Math.round(currentPosition)} between ${compared}` +
+            ` (${Math.round(previousImpressions)} → ${Math.round(currentImpressions)} impressions)` +
+            (overlap != null ? `; the two windows share ${overlap} day${overlap === 1 ? "" : "s"}` : "") +
+            ". The cause is not established: check the SERP, competitors and the page before refreshing it.",
+          // The later window is part of the identity: a decline in November is not the same
+          // observation as a decline in October, and merging them hides that the site moved
+          // twice.
+          dedupKey: `O11:${byQuery(row)}:${dim(row, "url") ?? ""}:${(currentEnd ?? "").slice(0, 10)}`,
           clusterSlug: dim(row, "cluster"),
           whyEvidenceIds: [],
           howEvidenceIds: [before.id, row.id],
@@ -1070,7 +1328,12 @@ const DETECTORS: Detector[] = [
   },
 ];
 
-export type DetectorDb = Pick<PrismaClient, "opportunity" | "evidenceRecord" | "demandMapCluster" | "evidenceEdge">;
+export type DetectorDb = Pick<
+  PrismaClient,
+  // `crawl` and `auditPage` are read by CMP-012's page-strength resolver: the crawl is
+  // where a page's own word count and schema state actually live.
+  "opportunity" | "evidenceRecord" | "demandMapCluster" | "evidenceEdge" | "crawl" | "auditPage" | "site"
+>;
 
 /** Cluster play: when a tracked cluster is under-covered but has enough
  * tracked queries, emit a topical-authority opportunity that one delivery
@@ -1124,6 +1387,41 @@ export async function clusterPlayDetector(db: DetectorDb, projectId: string, now
   return candidates;
 }
 
+/**
+ * Whether a technical defect has earned a board slot.
+ *
+ * A defect is admitted only when the pages it affects carry measured demand, or when
+ * it belongs to a cluster that is being worked. Otherwise it is a health line: the
+ * crawl page already lists it with its severity and page count, so nothing is hidden
+ * by keeping it off the opportunity board.
+ *
+ * This is a filter at the boundary, not a score adjustment. Adjusting the number
+ * would leave a no-demand schema sweep competing for the slot below a real proposal,
+ * which is the same mistake one rank down.
+ */
+export function technicalDefectEarnsSlot(
+  candidate: DetectorCandidate,
+  opts: { clusterId: string | null; threshold?: boolean }
+): boolean {
+  const gate = opts.threshold ?? DETECTOR_THRESHOLDS.presentationalGapNeedsDemand;
+  if (!gate) return true;
+  const worth = candidate.scoreInputs.worth;
+  if (!worth.technical) return true;
+  // Crawlability defects are never gated: a page that cannot be crawled cannot earn
+  // the demand the gate would ask it for.
+  if (candidate.type === "O7_technical_defect") return true;
+  // A presentational gap earns a slot when the pages it affects carry enough measured
+  // demand to justify the work. The floor is `minImpressions` — the same declared
+  // number the striking-distance detector uses for "enough impressions that a click is
+  // worth winning" — not a second threshold invented for this rule. One impression a
+  // month is not demand, and admitting it would let a schema sweep outrank the article
+  // that defines the offer, which is the defect this gate exists to fix.
+  if (worth.volumeSource === "first_party" && (worth.volume ?? 0) >= DETECTOR_THRESHOLDS.minImpressions) return true;
+  // Or when the page belongs to a topic someone is working: the fix serves that topic.
+  if (opts.clusterId != null) return true;
+  return false;
+}
+
 export type DetectorRunResult = {
   created: number;
   updated: number;
@@ -1132,40 +1430,222 @@ export type DetectorRunResult = {
   disabled: DisabledDetector[];
   /** Every candidate produced, when the run was a dry run (shadow comparison). */
   candidates?: DetectorCandidate[];
+  /**
+   * Technical defects kept off the board because the pages they affect carry no
+   * measured demand, and no cluster is working them. They are still on the crawl
+   * page; this counter is what stops their absence from being invisible.
+   */
+  hygieneOnly?: number;
 };
 
-/** Run every detector for a project, upsert opportunities, then hysteresis. */
+/**
+ * Run the detectors this project's ownership allows, upsert opportunities, then hysteresis.
+ *
+ * ## Which detectors run
+ *
+ * The topic map and the detectors are complementary, not alternatives. The map owns the five
+ * capabilities its proposal pipeline can express; the detectors own the nine that only exist as
+ * arithmetic over stored evidence. When the map owns the board, the detectors run for their own
+ * nine and stay out of the map's five — that is the "one board per project" rule, and it is
+ * right, because two producers reasoning differently about the same finding would show it twice.
+ *
+ * What was wrong is that "the map owns the board" was implemented as "the detectors do not run",
+ * which deleted nine capabilities instead of dividing fourteen. Measured 2026-11-25: all 8
+ * tenants had modelled clusters, so no detector ran in production for any of them.
+ *
+ * A project with no modelled topics still bootstraps through every detector, so an unmodelled
+ * tenant is not left with an empty board.
+ */
 export async function runDetectors(
   db: DetectorDb,
   projectId: string,
-  opts: { detectedBy?: string; now?: Date; dryRun?: boolean; brandTerms?: string[]; crawledPages?: number } = {}
+  opts: {
+    detectedBy?: string;
+    now?: Date;
+    dryRun?: boolean;
+    brandTerms?: string[];
+    crawledPages?: number;
+    /**
+     * The topic map has modelled this project and owns the capabilities it can express.
+     *
+     * The detectors then produce only their own. Ownership comes from `CAPABILITY_PRODUCER`,
+     * the single declared table, so this flag cannot become a second opinion about which
+     * capabilities exist.
+     */
+    topicMapOwnsBoard?: boolean;
+  } = {}
 ): Promise<DetectorRunResult> {
   const detectedBy = opts.detectedBy ?? "funnel-detectors";
   const now = opts.now ?? new Date();
+  const ownedTypes = opts.topicMapOwnsBoard ? capabilitiesOwnedBy("detectors") : ALL_CAPABILITIES;
+  const owned = new Set<OpportunityType>(ownedTypes);
   const allEvidence = (await db.evidenceRecord.findMany({
     where: { projectId, supersededById: null },
   })) as Evidence[];
   const evidence = selectCurrentEvidence(allEvidence);
-  const previousRank = previousWindowEvidence(allEvidence);
+  const comparison = rankWindowComparison(allEvidence);
+  const previousRank = comparison.previous as Evidence[];
+  // One resolver, built once per run. Which cluster a query belongs to is a
+  // stored fact (an accepted membership row), not an inference, so it is read
+  // here and never guessed from the query's words.
+  const byQuery = await clusterByQuery(db, projectId);
+  const slugToId = new Map<string, string>();
+  for (const resolution of byQuery.values()) slugToId.set(resolution.slug, resolution.clusterId);
 
   const available = new Set(evidence.map((row) => row.kind));
+  /**
+   * Capabilities this run owns but cannot produce, with the input that is missing.
+   *
+   * Only owned types are reported: a capability the topic map owns is not this run's business,
+   * and saying "O3 disabled, no SERP snapshot" beside a board full of the map's O3 rows would be
+   * a false alarm. Scoped this way the list is the honest one — absence of *this* producer's
+   * work, which is the number that has to exist for a missing capability to be visible rather
+   * than silent.
+   */
   const disabled: DisabledDetector[] = DETECTORS.flatMap((detector) => {
+    if (!owned.has(detector.type)) return [];
     const missing = (DETECTOR_REQUIRES[detector.type] ?? []).filter((kind) => !available.has(kind));
-    return missing.length > 0 ? [{ type: detector.type, missing }] : [];
+    if (missing.length > 0) return [{ type: detector.type, missing }];
+    // CMP-010: O11 needs two honest windows, not just the `keyword_rank` kind. A project with
+    // one projected window has the kind and no comparison, and reporting it as an empty board
+    // says "nothing declined" when the truth is "we cannot tell".
+    if (detector.type === "O11_freshness_decay" && comparison.reason != null) {
+      return [{ type: detector.type, missing: [], reason: comparison.reason }];
+    }
+    return [];
   });
   const disabledTypes = new Set(disabled.map((entry) => entry.type));
 
+  /**
+   * The cluster an opportunity belongs to, or null when its query has no accepted
+   * membership row. Resolving from the dedup key's query is reading a stored fact
+   * back; a key whose segment matches no membership stays unclustered.
+   */
+  const clusterIdFor = (candidate: DetectorCandidate): string | null => {
+    const resolved = resolveCluster({
+      query: queryFromDedupKey(candidate.dedupKey),
+      slug: candidate.clusterSlug ?? null,
+      byQuery,
+      slugToId,
+    });
+    return resolved?.clusterId ?? null;
+  };
+
   let created = 0;
   let updated = 0;
+  let hygieneOnly = 0;
+  /** Dedup keys the gate kept off the board, so existing rows can be parked as such. */
+  const hygieneParked: string[] = [];
   const candidates: DetectorCandidate[] = [];
   const produced = new Map<OpportunityType, Set<string>>();
+  /**
+   * The one place a candidate becomes part of this run's output, and therefore the one place
+   * the ownership bound has to hold.
+   *
+   * `produced` is what `retireStaleDetected` reads: every `detected` row of a type in this map
+   * whose key is absent gets parked as stale. So a type entering `produced` is a claim of
+   * ownership over every row of that type on the project — and an unowned type entering it is
+   * how one producer deletes another's work.
+   *
+   * That is not hypothetical. `clusterPlayDetector` emits `O3_content_gap`, which the topic map
+   * owns, and it runs outside the `DETECTORS` loop, so the ownership filter on that loop never
+   * saw it. Measured 2026-11-25 on susimacdonald: it put O3 into `produced`, and the stale sweep
+   * then parked **15 of the topic map's own content-gap rows**, scoring 29, 33 and 21 — the
+   * highest-value work on the board, removed by a run that does not own the capability.
+   *
+   * Bounding it here rather than in each loop makes the invariant structural: there is no path
+   * by which an unowned type reaches a sweep, so a new producer path added later cannot reopen
+   * the hole by forgetting a filter.
+   */
   const remember = (candidate: DetectorCandidate) => {
+    if (!owned.has(candidate.type)) return;
     produced.set(candidate.type, (produced.get(candidate.type) ?? new Set()).add(candidate.dedupKey));
   };
+  /**
+   * CMP-012: replace every literal winnability input with a stored fact, or null.
+   *
+   * This runs at the one place candidates become rows, so a detector cannot reintroduce a
+   * constant by accident: whatever it set is overridden by what is measured. The detector
+   * still supplies `rankDistance` (it knows the position it detected at) and
+   * `playTypeFactor` (a declared property of the play).
+   */
+  // One lookup per run: the crawl that holds our page facts belongs to the site. Read from
+  // `site` directly rather than through an opportunity, because a project with no rows yet
+  // still has a site and a crawl.
+  //
+  // The `typeof` guard is not defensive noise: a caller that passes a narrower client (a
+  // test double, a connector) simply cannot measure page strength, and that is reported as
+  // "not measured" downstream instead of throwing here and losing the whole detector run.
+  const siteId =
+    typeof db.site?.findFirst === "function"
+      ? ((await db.site.findFirst({ where: { projectId }, select: { id: true } }))?.id ?? null)
+      : null;
+
+  const withMeasuredWinnability = async (candidate: DetectorCandidate): Promise<DetectorCandidate> => {
+    const resolved = await resolveWinProbability(db, {
+      projectId,
+      siteId,
+      query: queryFromDedupKey(candidate.dedupKey),
+      rankDistance: candidate.scoreInputs.winProbability.rankDistance,
+      // The date the position behind it was observed, so the panel can date every input it
+      // calls measured. Rank distance is the one input computed upstream, not read here.
+      rankObservedAt: candidate.clusterSlug
+        ? null
+        : (evidence.find(
+            (row) =>
+              row.kind === "keyword_rank" &&
+              (row.dimensions as { query?: string } | null)?.query?.toLowerCase() ===
+                (queryFromDedupKey(candidate.dedupKey) ?? "").toLowerCase()
+          )?.observedAt ?? null),
+      playTypeFactor: candidate.scoreInputs.winProbability.playTypeFactor,
+      // The page this work targets, read from the evidence the candidate already cites.
+      // A detector that names the page itself wins; otherwise the first cited row carrying
+      // a `url` dimension is the page the opportunity is about. Never derived from the
+      // dedup key, which does not always carry one.
+      targetUrl: candidate.targetUrl ?? urlFromEvidence(evidence, candidate.howEvidenceIds) ?? urlFromEvidence(evidence, candidate.whyEvidenceIds) ?? null,
+      now,
+    });
+    return {
+      ...candidate,
+      scoreInputs: {
+        ...candidate.scoreInputs,
+        winProbability: resolved.winProbability,
+        winProbabilitySource: resolved.provenance.source,
+        winProbabilityObservedAt: Object.fromEntries(
+          Object.entries(resolved.provenance.observedAt).map(([key, value]) => [
+            key,
+            (value as Date).toISOString(),
+          ])
+        ),
+        winProbabilityMissing: resolved.provenance.missing,
+      },
+    };
+  };
+
   for (const detector of DETECTORS) {
+    // Not this run's capability: its producer of record is elsewhere.
+    if (!owned.has(detector.type)) continue;
     if (disabledTypes.has(detector.type)) continue;
-    for (const candidate of detector.detect(evidence, { now, previousRank, brandTerms: opts.brandTerms, crawledPages: opts.crawledPages })) {
+    for (const rawCandidate of detector.detect(evidence, {
+      now,
+      previousRank,
+      brandTerms: opts.brandTerms,
+      crawledPages: opts.crawledPages,
+      comparisonOverlapDays: comparison.overlapDays,
+    })) {
+      const candidate = await withMeasuredWinnability(rawCandidate);
+      const clusterId = clusterIdFor(candidate);
+      // Remembered before the gate on purpose: `retireStaleDetected` parks rows this
+      // producer no longer emits, and a gated defect must be *parked as hygiene*, not
+      // retired as stale — the difference is whether it comes back when demand does.
       remember(candidate);
+      if (!technicalDefectEarnsSlot(candidate, { clusterId })) {
+        // Counted, not silently dropped: the row stays on the crawl page and this
+        // number is how the run says so.
+        hygieneOnly += 1;
+        if (!opts.dryRun) hygieneParked.push(candidate.dedupKey);
+        continue;
+      }
       if (opts.dryRun) {
         candidates.push(candidate);
         continue;
@@ -1178,7 +1658,7 @@ export async function runDetectors(
         summary: candidate.summary,
         dedupKey: candidate.dedupKey,
         detectedBy,
-        clusterId: null,
+        clusterId,
         scoreInputs: candidate.scoreInputs,
         whyEvidenceIds: candidate.whyEvidenceIds,
         howEvidenceIds: candidate.howEvidenceIds,
@@ -1191,8 +1671,19 @@ export async function runDetectors(
       else updated += 1;
     }
   }
-  for (const candidate of await clusterPlayDetector(db, projectId, now)) {
+  for (const rawCandidate of await clusterPlayDetector(db, projectId, now)) {
+    // Not this run's capability. `clusterPlayDetector` emits `O3_content_gap`, which belongs to
+    // the topic map whenever the map has modelled the project; producing it here would give the
+    // same finding two differently-reasoned rows on one board.
+    if (!owned.has(rawCandidate.type)) continue;
+    const candidate = await withMeasuredWinnability(rawCandidate);
+    const clusterId = clusterIdFor(candidate);
     remember(candidate);
+    if (!technicalDefectEarnsSlot(candidate, { clusterId })) {
+      hygieneOnly += 1;
+      if (!opts.dryRun) hygieneParked.push(candidate.dedupKey);
+      continue;
+    }
     if (opts.dryRun) {
       candidates.push(candidate);
       continue;
@@ -1205,7 +1696,7 @@ export async function runDetectors(
       summary: candidate.summary,
       dedupKey: candidate.dedupKey,
       detectedBy,
-      clusterId: null,
+      clusterId,
       scoreInputs: candidate.scoreInputs,
       whyEvidenceIds: candidate.whyEvidenceIds,
       howEvidenceIds: candidate.howEvidenceIds,
@@ -1214,16 +1705,47 @@ export async function runDetectors(
     else updated += 1;
   }
 
-  const parked = await applyHysteresis(db, { projectId, threshold: DETECTOR_THRESHOLDS.hysteresis, detectedBy });
+  if (hygieneParked.length > 0) {
+    // Park by id, like every other system park, so one shape covers hysteresis, the
+    // cap and this. A dedupKey filter would be a second way to address the same rows.
+    const gated = await db.opportunity.findMany({
+      where: { projectId, status: "detected", detectedBy, dedupKey: { in: hygieneParked } },
+      select: { id: true },
+    });
+    if (gated.length > 0) {
+      await db.opportunity.updateMany({
+        where: { id: { in: gated.map((row) => row.id) } },
+        data: { status: "parked", parkReason: "hygiene_only", decidedBy: detectedBy, decidedAt: now },
+      });
+    }
+  }
+  /**
+   * A dry run performs no writes at all.
+   *
+   * Only `applyDecisionSuppression` used to be guarded, so the three sweeps above it ran on
+   * every "shadow" comparison: `dryRun` skipped creating and updating rows, then parked the
+   * ones already there. Measured 2026-11-25 on susimacdonald, a dry run taken to *measure* what
+   * turning the detectors back on would do parked 35 live rows as `superseded` before anything
+   * was decided. `scripts/shadow-analysis.ts` has the same shape, so every shadow run it ever
+   * made was mutating the board it was comparing against — which is how a measurement can
+   * quietly become the cause of the thing it is measuring.
+   *
+   * A flag named `dryRun` that writes is worse than no flag: it invites exactly the confident
+   * read-only measurement that damages production.
+   */
+  if (opts.dryRun) {
+    return { created, updated, parked: [], hygieneOnly, disabled, candidates };
+  }
+  const parked = await applyHysteresis(db, { projectId, threshold: DETECTOR_THRESHOLDS.hysteresis, detectedBy, ownedTypes });
   const superseded = await retireStaleDetected(db, { projectId, produced, detectedBy });
-  const capped = await applyOpenCap(db, { projectId, cap: DETECTOR_THRESHOLDS.openCap, detectedBy });
-  const suppressed = opts.dryRun ? [] : await applyDecisionSuppression(db, { projectId, detectedBy, evidence });
+  const capped = await applyOpenCap(db, { projectId, cap: DETECTOR_THRESHOLDS.openCap, detectedBy, ownedTypes });
+  const suppressed = await applyDecisionSuppression(db, { projectId, detectedBy, evidence });
   return {
     created,
     updated,
     parked: [...parked, ...superseded, ...capped, ...suppressed],
+    hygieneOnly,
     disabled,
-    ...(opts.dryRun ? { candidates } : {}),
   };
 }
 
@@ -1276,10 +1798,19 @@ export async function retireStaleDetected(
   opts: { projectId: string; produced: Map<OpportunityType, Set<string>>; detectedBy: string }
 ): Promise<string[]> {
   if (opts.produced.size === 0) return [];
-  // Only the rows this producer owns: another producer's proposal of the same
-  // type must not be retired just because this detector did not re-produce it.
+  /**
+   * Only the types this run actually produced, across every writer.
+   *
+   * Scoping by capability rather than by `detectedBy` is deliberate. A type the topic map owns
+   * must not be retired because a detector did not re-produce it — `produced` only holds the
+   * types this run emitted, so that is already excluded. But a type this run *did* emit is this
+   * capability's current state, and rows of it left behind by an older writer (`batch-reanalysis`,
+   * `cmp-005-verify`, and 21 other producers that will never run again) have to be maintained by
+   * whoever owns the capability now. Otherwise they stay `detected` forever: stale work shown
+   * as current, which is the same defect as hiding work.
+   */
   const existing = await db.opportunity.findMany({
-    where: { projectId: opts.projectId, status: "detected", detectedBy: opts.detectedBy, type: { in: [...opts.produced.keys()] } },
+    where: { projectId: opts.projectId, status: "detected", type: { in: [...opts.produced.keys()] } },
     select: { id: true, type: true, dedupKey: true },
   });
   const stale = existing.filter((row) => !(opts.produced.get(row.type)?.has(row.dedupKey) ?? false));
@@ -1297,14 +1828,22 @@ export async function retireStaleDetected(
  */
 export async function applyOpenCap(
   db: DetectorDb,
-  opts: { projectId: string; cap: number; detectedBy: string }
+  opts: { projectId: string; cap: number; detectedBy: string; ownedTypes: OpportunityType[] }
 ): Promise<string[]> {
-  // Only machine-detected work is capped. A human accepted these; parking them
-  // would silently undo a decision.
+  /**
+   * Only machine-detected work is capped, and only work this producer owns.
+   *
+   * A human accepted some of these; parking them would silently undo a decision. The ownership
+   * bound is the other half: the cap used to order the whole board and park whatever fell past
+   * the limit, so turning one producer on could evict another producer's rows to make room for
+   * its own. A resource limit on how much work the owner is shown is a display concern; using
+   * deletion to enforce it is how capabilities vanish. Each producer is accountable for its own
+   * overflow.
+   */
   const open = await db.opportunity.findMany({
-    where: { projectId: opts.projectId, status: "detected" },
+    where: { projectId: opts.projectId, status: "detected", type: { in: opts.ownedTypes } },
     select: { id: true, scoreValue: true, recommendationDecision: true },
-    orderBy: [{ scoreValue: "desc" }, { firstDetectedAt: "asc" }],
+    orderBy: opportunityOrder(),
   });
   // A resource cap must not hide a canonical decision. Legacy rows remain capped.
   const capped = open.filter((row) => row.recommendationDecision == null);
