@@ -120,6 +120,8 @@ export type CiceroClient = {
     artifact: SocialArtifactPayload;
     beats?: number;
     research?: Array<{ theme: string; summary: string; passages?: string[] }>;
+    /** The editor's brief: subject, medium in its own words, assets, ratio, caption. */
+    brief?: Record<string, unknown>;
   }): Promise<PostOutcome>;
   /** A set of frames, when one shape is being exercised on its own. */
   carousel(input: {
@@ -316,8 +318,8 @@ export function createCiceroClient(options: {
       return { outcome: "refused", ...refusalFor(status, text) };
     },
 
-    async post({ artifact, beats = 4, research = [] }) {
-      return runJob<PostOutcome>("/v1/social/posts", { artifact, beats, research }, toPost, "the post");
+    async post({ artifact, beats = 4, research = [], brief }) {
+      return runJob<PostOutcome>("/v1/social/posts", { artifact, beats, research, brief: brief ?? {} }, toPost, "the post");
     },
 
     async carousel({ artifact, frames = 4, research = [] }) {

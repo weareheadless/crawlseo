@@ -1,0 +1,224 @@
+/**
+ * One tenant's turn, from the editor's brief to a published post.
+ *
+ * The editor decides what this business posts and describes the medium in its own
+ * words. This turns one brief into a post: the desk writes the words from the brief,
+ * editorial reads it, and Cicero makes whatever the brief describes.
+ *
+ *   tsx scripts/editor-post.ts --site <id> --tenant <name> [--dry] [--all] [--index 0]
+ *
+ * Nothing here chooses a format. If the brief says "a 25-second vertical clip, phone
+ * shot, no music", the maker's job is to get as close as the machinery allows and the
+ * receipt says what it actually did.
+ */
+import { db } from "@/lib/db";
+import { createCiceroClient } from "@/lib/social/cicero";
+import { editorTools, runEditor } from "@/lib/social/editor-agent";
+import type { Brief } from "@/lib/social/editor";
+import { verifySocialPost, writeSocialCopy } from "@/lib/editorial-service/social";
+import { readSiteBrand } from "@/lib/site/brand";
+import { readPage } from "@/lib/social/tools";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+
+function arg(name: string, fallback = ""): string {
+  const index = process.argv.indexOf(`--${name}`);
+  return index >= 0 ? (process.argv[index + 1] ?? fallback) : fallback;
+}
+
+const siteId = arg("site");
+const tenant = arg("tenant");
+const locale = arg("locale", "en");
+const slots = Number(arg("slots", "3"));
+const dryRun = process.argv.includes("--dry");
+const all = process.argv.includes("--all");
+
+type Store = { weeks: Array<{ decidedAt: string; briefs: Array<Brief & { madeRenderId?: string }> }> };
+
+function path(): string {
+  return `/CICERO/brands/${tenant}/social/briefs.json`;
+}
+
+function load(): Store {
+  if (!existsSync(path())) return { weeks: [] };
+  try {
+    return JSON.parse(readFileSync(path(), "utf8")) as Store;
+  } catch {
+    return { weeks: [] };
+  }
+}
+
+function save(store: Store): void {
+  mkdirSync(`/CICERO/brands/${tenant}/social`, { recursive: true });
+  writeFileSync(path(), JSON.stringify(store, null, 2), "utf8");
+}
+
+async function main(): Promise<void> {
+  const site = await db.site.findUnique({ where: { id: siteId }, select: { projectId: true } });
+  if (!site?.projectId) throw new Error(`site ${siteId} has no project`);
+  const brand = await readSiteBrand(db, siteId);
+  const persona = (brand?.brand?.persona ?? {}) as any;
+
+  const history = await createCiceroClient({ siteId }).history(10).catch(() => ({ items: [], thisWeek: 0 }));
+  const tools = await editorTools({ siteId, tenant, projectId: site.projectId, photoDir: `/CICERO/brands/${tenant}/content` });
+
+  const { result, dropped, transcript } = await runEditor({
+    business: [brand?.brand?.name ?? tenant, persona.positioning ?? ""].filter(Boolean).join(" — "),
+    audience: persona.audience ?? "",
+    voice: (brand?.brand?.voice as any)?.sample ?? "",
+    feed: history.items.map((item) => ({
+      when: item.createdAt?.slice(0, 10) ?? "",
+      shape: item.shape,
+      subject: item.subject,
+      angle: item.angle,
+    })),
+    queued: [],
+    slots,
+    tools,
+  });
+
+  console.log(JSON.stringify({ stage: "transcript", steps: transcript }, null, 2));
+  console.log(JSON.stringify({ stage: "briefs", hold: result.hold, result, dropped }, null, 2));
+  if (result.hold) {
+    await db.$disconnect();
+    return;
+  }
+
+  const store = load();
+  store.weeks.unshift({ decidedAt: new Date().toISOString(), briefs: result.briefs });
+  store.weeks = store.weeks.slice(0, 6);
+  save(store);
+
+  const pending = all ? result.briefs : result.briefs.slice(0, 1);
+  for (const brief of pending) {
+    await makeOne(brief, brand, site.projectId);
+  }
+  await db.$disconnect();
+}
+
+async function makeOne(brief: Brief, brand: any, projectId: string): Promise<void> {
+  console.log(JSON.stringify({ stage: "making", brief: { subject: brief.subject, medium: brief.medium, assets: brief.assets, ratio: brief.ratio } }, null, 2));
+
+  // What the editor read, read again for the copy: the sources it named are the
+  // evidence the desk is allowed to use.
+  const pages = [];
+  for (const source of brief.sources.filter((s) => s.startsWith("http"))) {
+    const page = await readPage(source).catch(() => null);
+    if (page) pages.push(page);
+  }
+  const evidence = pages.length
+    ? pages.map((page) => ({ text: page.description || page.title, source_url: page.url }))
+    : [];
+
+  const written = await writeSocialCopy({
+    tenant,
+    locale,
+    subject: brief.subject,
+    angle: brief.reason || brief.subject,
+    voice: { tone: brand?.voice?.tone ?? [], sample: brand?.voice?.sample ?? "" },
+    brand: { name: brand?.name ?? tenant, persona: brand?.persona },
+    evidence,
+    research: pages.map((page) => ({ theme: page.title, summary: page.description, passages: [page.description] })),
+    page: { url: brief.link, title: pages[0]?.title ?? "", description: pages[0]?.description ?? "" },
+    recentCaptions: [],
+  });
+  if (written.outcome !== "written") {
+    console.log(JSON.stringify({ stage: "copy-refused", written }, null, 2));
+    process.exitCode = 1;
+    return;
+  }
+  console.log(JSON.stringify({ stage: "copy", copy: written.copy }, null, 2));
+
+  const copy = { ...written.copy, caption: brief.link ? `${written.copy.caption.trim()}\n\n${brief.link}` : written.copy.caption.trim() };
+  const verification = await verifySocialPost({
+    tenant,
+    locale,
+    voice: "default",
+    subject: brief.subject,
+    page_url: brief.link,
+    angle: brief.reason || brief.subject,
+    copy,
+    images: [{ name: brief.subject, alt: brief.subject, provenance: "own_photo" }],
+    representation: "represented",
+    claims: evidence,
+    research: pages.map((page) => ({ theme: page.title, summary: page.description, passages: [page.description] })),
+    idempotencyKey: `editor:${siteId}:${brief.subject.slice(0, 48)}`,
+  });
+  console.log(JSON.stringify({ stage: "editorial", state: verification.state, issues: (verification as any).issues }, null, 2));
+  if (verification.state !== "verified") {
+    process.exitCode = 1;
+    return;
+  }
+
+  const artifact = verification.artifact;
+  const photos = pages.flatMap((page) => page.images ?? []).slice(0, 4).map((image) => ({
+    url: image.url,
+    alt: image.alt || brief.subject,
+    credit: "",
+  }));
+
+  const payload = {
+    id: artifact.id,
+    channel: "facebook_page" as const,
+    locale,
+    page_url: brief.link,
+    subject: brief.subject,
+    copy: {
+      kicker: artifact.social.kicker,
+      headline: artifact.social.headline,
+      subline: artifact.social.subline,
+      caption: artifact.social.caption,
+      facts: artifact.social.facts,
+    },
+    assets: photos.length ? photos : [{ path: `content/${(await firstCataloguePhoto(tenant)) ?? "susi-photo-1.jpg"}`, alt: brief.subject, credit: "" }],
+    content_hash: artifact.contentHash,
+  };
+
+  const cicero = createCiceroClient({ siteId });
+  const post = await cicero.post({
+    artifact: payload,
+    beats: Math.min(Math.max(brief.assets || 4, 3), 7),
+    research: pages.map((page) => ({ theme: page.title, summary: page.description, passages: [page.description] })),
+    brief: {
+      subject: brief.subject,
+      medium: brief.medium,
+      assets: brief.assets,
+      ratio: brief.ratio,
+      caption: brief.caption,
+      reason: brief.reason,
+    },
+  });
+  console.log(JSON.stringify({ stage: "post", post }, null, 2));
+  if (post.outcome !== "rendered") {
+    process.exitCode = 1;
+    return;
+  }
+
+  if (dryRun) {
+    console.log(JSON.stringify({ stage: "would-publish", renderId: post.renderId, shape: post.shape }));
+    return;
+  }
+  const published = await cicero.publish({
+    renderId: post.renderId,
+    idempotencyKey: `editor:${siteId}:${post.renderId}`,
+    draft: false,
+    alsoInstagram: true,
+  });
+  console.log(JSON.stringify({ stage: "publish", published }, null, 2));
+}
+
+async function firstCataloguePhoto(tenant: string): Promise<string | null> {
+  const catalogue = `/CICERO/brands/${tenant}/content/photos.json`;
+  if (!existsSync(catalogue)) return null;
+  try {
+    const entries = (JSON.parse(readFileSync(catalogue, "utf8")) as any)?.photos ?? [];
+    const usable = entries.find((entry: any) => entry.usable !== false);
+    return usable?.file ?? null;
+  } catch {
+    return null;
+  }
+}
+
+void main().catch((error: unknown) => {
+  console.error(`stopped: ${(error as Error).message}`);
+  process.exitCode = 1;
+});
