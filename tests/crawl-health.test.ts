@@ -74,6 +74,31 @@ describe("crawl health scoring", () => {
     expect(priorities[0].penalty).toBeGreaterThan(priorities[1].penalty);
   });
 
+  it("does not score a rate-limited URL as a broken link", () => {
+    const issues = Array.from({ length: 50 }, (_, index) =>
+      issue("BROKEN_LINK", "CRITICAL", `https://example.com/page-${index}`, { statusCode: 429 }),
+    );
+    expect(computeHealthScore(issues, 200)).toBe(100);
+  });
+
+  it("does not score a missing business-knowledge revision as a page defect", () => {
+    const issues = Array.from({ length: 50 }, (_, index) =>
+      issue("MISSING_SCHEMA", "INFO", `https://example.com/page-${index}`, {
+        kind: "business_schema_semantics",
+        status: "unknown",
+      }),
+    );
+    expect(computeHealthScore(issues, 200)).toBe(100);
+  });
+
+  it("still scores the fixable URLs in a mixed group", () => {
+    const issues = [
+      issue("BROKEN_LINK", "CRITICAL", "https://example.com/missing", { statusCode: 404 }),
+      issue("BROKEN_LINK", "CRITICAL", "https://example.com/throttled", { statusCode: 429 }),
+    ];
+    expect(computeHealthScore(issues, 200)).toBe(87);
+  });
+
   it("computes a useful score for a mixed issue profile", () => {
     const issues = [
       ...Array.from({ length: 200 }, (_, index) =>

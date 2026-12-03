@@ -124,7 +124,59 @@ added tomorrow needs a model decision instead.
 
 The one sanctioned exception remains the tenant-wired Wix delivery connector.
 
-### 3.5 Universality
+### 3.5 The page decision precedes the proposal
+
+A topic carries every page whose declared topic serves its need, not only the
+assigned owner (`candidatePages`): the owner, pages whose path/title/H1 name the
+same market and need, and pages that earned a Search Console row for the topic's
+queries. It is arithmetic over the model's own terms, and a page with zero
+impressions is a candidate, not an absence.
+
+When a cluster has more than one candidate, the drafting call must return a
+`pageDecisions` entry before its proposals: the owner URL, and one disposition
+per candidate (its job, its intent relative to the owner — same, adjacent,
+different — and the intervention — none, retitle, rewrite, merge, redirect,
+link). A page with the same intent as the owner and no intervention is rejected:
+two pages cannot both own one query set and both stay as they are. A cluster
+without a valid decision has its proposals rejected, and the batch is
+re-proposed once with the reason. A proposal whose target the decision marked as
+"no change" is rejected too.
+
+This exists because the board used to draft from the one page a topic had been
+assigned, so a second page selling the same need was invisible: it produced
+"rewrite this page for the head term" while another page of the same site held
+the head term in its title and H1. The decision is stored on the proposal, given
+to the critic, and printed in the board.
+
+`tests/topic-map.test.ts` — a second page that declares the same need is a
+candidate; a page that names the place but not the need is not.
+`tests/opportunity-drafting.test.ts` — no decision, a same-intent/no-change
+disposition, and a target marked as no change are each rejected; a valid
+decision is attached to the proposal.
+
+### 3.6 A word count is a measurement or a floor
+
+A page whose body is built in the browser serves a shell: navigation, footer and
+a few hundred words. The crawler reads HTML, so it stores that shell. A short
+body in a document that is mostly markup is now flagged as unmeasured
+(`contentMeasured: false` on the page and its candidate entries), and the
+drafting call is told not to call such a page thin or size work from its count.
+
+Before storing a page in that state the crawler tries once to render it in a
+browser: `CRAWL_CHROMIUM_PATH` names the binary, otherwise the Playwright cache
+on the host is used. Pages that render a longer body replace the shell. The
+per-crawl bound is `RENDER_MAX_PAGES`, and the crawl summary reports `sparsePages`,
+`renderedPages` and `renderSkipped` so a bound never hides a page.
+
+Some sites (Wix among them) gate the rendered body behind a session or bot check
+the crawler will not pass. Those pages keep the floor marker, which is honest:
+"the crawler could not measure this page" is a different fact from "this page is
+250 words", and only the second one belongs in a proposal.
+
+`tests/crawler-render.test.ts` — a shell is flagged, a rendered article is not,
+and the stored-text ratio marks a shell as a floor.
+
+### 3.7 Universality
 
 No tenant names, domains, cities, page paths or service words in `lib/`. The one
 sanctioned exception is the tenant-wired Wix delivery connector, which speaks two

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 
 import { chatJson } from "@/lib/ai/chat";
+import { looksUnmeasuredText } from "@/lib/crawler/engine";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { storeEvidenceRecord, type MetricValue } from "@/lib/funnel/evidence";
 import { businessKnowledgeFields, providerCountry, resolveSiteContext } from "@/lib/site/context";
@@ -81,6 +82,12 @@ export type TopicPage = {
   wordCount: number;
   type: "home" | "service" | "category" | "product" | "blog" | "other";
   text: string;
+  /**
+   * Whether the stored word count is a measurement or a floor. A page whose
+   * content is built in the browser stores only the shell, so its count says
+   * nothing about how long the page is.
+   */
+  contentMeasured: boolean;
 };
 
 export type TopicCoveragePage = {
@@ -89,6 +96,47 @@ export type TopicCoveragePage = {
   type: TopicPage["type"];
   wordCount: number;
   score: number;
+};
+
+/**
+ * One Search Console row for a query on a specific URL. The query total is
+ * enough to count demand; the URL split is what shows two pages competing for
+ * the same query, which the owner page alone can never reveal.
+ */
+export type PageQueryRow = {
+  query: string;
+  url: string;
+  impressions: number;
+  clicks: number;
+  position: number | null;
+  positionWeighted: number;
+  positionWeight: number;
+};
+
+/**
+ * A page whose declared topic (URL, title, H1) serves a cluster's need, whether
+ * or not it currently earns impressions. Zero impressions is a candidate, not
+ * an absence: the page may outrank the owner once it is aligned.
+ */
+export type TopicCandidatePage = {
+  url: string;
+  path: string;
+  title: string;
+  h1: string;
+  type: TopicPage["type"];
+  wordCount: number;
+  /** The page the topic map assigned as the coverage for this topic. */
+  isOwner: boolean;
+  /** Whether the stored word count measures the body or only the served shell. */
+  contentMeasured: boolean;
+  /** How the candidate entered the set: the assigned owner, matching wording, or measured rows. */
+  reason: "owner" | "wording" | "evidence";
+  /** Rows this URL earned for this cluster's queries in the window. */
+  queries: number;
+  impressions: number;
+  clicks: number;
+  position: number | null;
+  topQueries: Array<{ query: string; impressions: number; position: number | null }>;
 };
 
 export type TopicCluster = {
@@ -120,6 +168,10 @@ export type TopicCluster = {
   /** Queries the review placed outside the configured market, kept for audit. */
   excludedQueries: ExcludedQuery[];
   pages: TopicCoveragePage[];
+  /** Every page whose declared topic serves this need, owner included. */
+  candidatePages?: TopicCandidatePage[];
+  /** Candidates left out of the payload by the bound; 0 when all were kept. */
+  candidatePagesDropped?: number;
   /** Does a page cover the topic's terms? That is coverage, not visibility. */
   coverage: "strong" | "partial" | "none";
   /** Does the site actually earn impressions for it? */
@@ -239,6 +291,8 @@ export type TopicMapData = {
   fields: Record<string, unknown>;
   marketScope: MarketScopeConfig;
   queries: DemandQuery[];
+  /** The same window split by landing URL: which pages appeared for which query. */
+  pageQueries?: PageQueryRow[];
   pages: TopicPage[];
   aeo: Array<{ question: string; cited: number; observedAt: Date }>;
   news: Array<{ title: string; url: string; publishedAt: string | null; excerpt: string | null }>;
@@ -366,7 +420,109 @@ function ownerCoveragePage(pages: TopicPage[], topic: TopicDefinition): TopicPag
   // Percent-encoding hex case is not a different page; a model that copies
   // %c3 for %C3 still named the page it read in the inventory.
   const target = normalizePathKey(owner);
-  return pages.find((page) => normalizePathKey(page.path) === target || normalizePathKey(page.url).endsWith(target)) ?? null;
+  const exact = pages.find((page) => normalizePathKey(page.path) === target);
+  if (exact) return exact;
+  // A full URL preference compares its path exactly. A suffix match would make
+  // a preference for /tulum-house-sale match /es/tulum-house-sale, which gave
+  // an English cluster a Spanish owner page with no impressions.
+  try {
+    const targetPath = normalizePathKey(new URL(owner).pathname.replace(/\/$/, "") || "/");
+    return pages.find((page) => normalizePathKey(page.path) === targetPath) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A bound on the candidate list per cluster. The payload carries every page that
+ * competes for the cluster's need; when there are more than this, the count is
+ * reported on the cluster so nothing disappears silently.
+ */
+export const MAX_CANDIDATE_PAGES = 12;
+
+/**
+ * Pages that could serve this topic: the assigned owner, every page whose
+ * declared topic (path, title, H1) names the same market and need, and every
+ * page that earned a Search Console row for one of the topic's queries.
+ *
+ * This is arithmetic over the model's own terms. It does not decide which page
+ * should own the demand; it makes sure the model sees all of them before it
+ * proposes a rewrite of one.
+ */
+function candidatePagesFor(
+  topic: TopicDefinition,
+  owner: TopicPage | null,
+  pages: TopicPage[],
+  pageQueries: PageQueryRow[],
+  clusterQueries: DemandQuery[]
+): { pages: TopicCandidatePage[]; dropped: number } {
+  const querySet = new Set(clusterQueries.map((query) => normalizeTopicText(query.query)));
+  const rowsByUrl = new Map<string, PageQueryRow[]>();
+  for (const row of pageQueries) {
+    if (!querySet.has(normalizeTopicText(row.query))) continue;
+    rowsByUrl.set(row.url, [...(rowsByUrl.get(row.url) ?? []), row]);
+  }
+  const byUrl = new Map(pages.map((page) => [page.url, page]));
+  const candidates = new Map<string, { page: TopicPage | null; url: string; reason: TopicCandidatePage["reason"] }>();
+
+  if (owner) candidates.set(owner.url, { page: owner, url: owner.url, reason: "owner" });
+  for (const page of pages) {
+    if (candidates.has(page.url)) continue;
+    if (!topicMatchesQuery(topic, page.text)) continue;
+    candidates.set(page.url, { page, url: page.url, reason: "wording" });
+  }
+  for (const url of rowsByUrl.keys()) {
+    if (candidates.has(url)) continue;
+    candidates.set(url, { page: byUrl.get(url) ?? null, url, reason: "evidence" });
+  }
+
+  const built: Array<{ page: TopicCandidatePage; reasonRank: number }> = [];
+  for (const candidate of candidates.values()) {
+    const rows = rowsByUrl.get(candidate.url) ?? [];
+    const impressions = rows.reduce((sum, row) => sum + row.impressions, 0);
+    const clicks = rows.reduce((sum, row) => sum + row.clicks, 0);
+    const weight = rows.reduce((sum, row) => sum + row.positionWeight, 0);
+    const weighted = rows.reduce((sum, row) => sum + row.positionWeighted, 0);
+    const page = candidate.page;
+    built.push({
+      reasonRank: candidate.reason === "owner" ? 0 : candidate.reason === "evidence" ? 1 : 2,
+      page: {
+        url: candidate.url,
+        path: page?.path ?? (() => {
+          try {
+            return new URL(candidate.url).pathname.replace(/\/$/, "") || "/";
+          } catch {
+            return candidate.url;
+          }
+        })(),
+        title: page?.title ?? "",
+        h1: page?.h1 ?? "",
+        type: page?.type ?? "other",
+        wordCount: page?.wordCount ?? 0,
+        isOwner: candidate.reason === "owner",
+        contentMeasured: page?.contentMeasured ?? false,
+        reason: candidate.reason,
+        queries: rows.length,
+        impressions,
+        clicks,
+        position: weight > 0 ? weighted / weight : null,
+        topQueries: [...rows]
+          .sort((a, b) => b.impressions - a.impressions)
+          .slice(0, 3)
+          .map((row) => ({ query: row.query, impressions: row.impressions, position: row.position })),
+      },
+    });
+  }
+  built.sort(
+    (a, b) =>
+      a.reasonRank - b.reasonRank ||
+      b.page.impressions - a.page.impressions ||
+      b.page.queries - a.page.queries ||
+      b.page.wordCount - a.page.wordCount ||
+      a.page.url.localeCompare(b.page.url)
+  );
+  const kept = built.slice(0, MAX_CANDIDATE_PAGES).map(({ page }) => page);
+  return { pages: kept, dropped: Math.max(0, built.length - kept.length) };
 }
 
 function coverageLevel(owner: TopicPage | null, topic: TopicDefinition): TopicCluster["coverage"] {
@@ -559,6 +715,10 @@ export async function loadTopicMapData(
   const marketScope = parseMarketScope(constraints.marketScope);
 
   const byQuery = new Map<string, DemandQuery>();
+  // The query total hides which URL earned it. Keep the per-URL rows as well, so
+  // a topic can see every page that appears for its queries instead of only the
+  // page it happened to assign as owner.
+  const pageQueryRows = new Map<string, PageQueryRow>();
   for (const row of rankRows) {
     const dims = asRecord(row.dimensions);
     const metrics = asRecord(row.metrics);
@@ -566,6 +726,31 @@ export async function loadTopicMapData(
     const impressions = numberValue(asRecord(metrics["first_party:impressions"]).value);
     const clicks = numberValue(asRecord(metrics["first_party:clicks"]).value);
     const position = numberValue(asRecord(metrics["first_party:position"]).value);
+    if (typeof dims.url === "string" && dims.url) {
+      const key = `${normalizeTopicText(dims.query)}\u0000${dims.url}`;
+      const existing = pageQueryRows.get(key);
+      if (existing) {
+        existing.impressions += impressions;
+        existing.clicks += clicks;
+        if (position != null) {
+          existing.positionWeighted += position * impressions;
+          existing.positionWeight += impressions;
+          existing.position = existing.positionWeight > 0
+            ? existing.positionWeighted / existing.positionWeight
+            : position;
+        }
+      } else {
+        pageQueryRows.set(key, {
+          query: dims.query,
+          url: dims.url,
+          impressions,
+          clicks,
+          position,
+          positionWeighted: position != null ? position * impressions : 0,
+          positionWeight: position != null ? impressions : 0,
+        });
+      }
+    }
     const existing = byQuery.get(dims.query);
     if (existing) {
       existing.impressions += impressions;
@@ -625,7 +810,7 @@ export async function loadTopicMapData(
   const auditPages = crawl
     ? await db.auditPage.findMany({
         where: { crawlId: crawl.id, statusCode: 200 },
-        select: { url: true, title: true, description: true, h1s: true, wordCount: true },
+        select: { url: true, title: true, description: true, h1s: true, wordCount: true, contentText: true, byteSize: true },
         orderBy: { url: "asc" },
       })
     : [];
@@ -647,6 +832,14 @@ export async function loadTopicMapData(
     // marketing copy that often names every service, so it is kept for the
     // report but not used to decide coverage.
     const text = normalizeTopicText(`${path} ${page.title ?? ""} ${h1}`);
+    // The same ratio the crawler uses before it renders: a short body in a
+    // document that is mostly markup is a shell, so its word count is a floor.
+    // The page is not thin until the rendered body says so.
+    const contentMeasured = !looksUnmeasuredText(
+      (page.contentText ?? "").length,
+      page.byteSize,
+      page.wordCount
+    );
     return [{
       url: page.url,
       path,
@@ -656,6 +849,7 @@ export async function loadTopicMapData(
       wordCount: page.wordCount,
       type: pageType(path, taxonomy?.pageTypeRules ?? []),
       text,
+      contentMeasured,
     }];
   });
 
@@ -693,6 +887,7 @@ export async function loadTopicMapData(
     fields,
     marketScope,
     queries: [...byQuery.values()].sort((a, b) => b.impressions - a.impressions),
+    pageQueries: [...pageQueryRows.values()],
     pages,
     aeo,
     news,
@@ -790,6 +985,9 @@ export function buildTopicMap(
     const pages: TopicCoveragePage[] = owner
       ? [{ url: owner.url, title: owner.title, type: owner.type, wordCount: owner.wordCount, score: 10 }]
       : [];
+    // Coverage stays the owner; the candidate list is what the drafting call
+    // sees, so a second page selling the same need cannot stay invisible.
+    const candidates = candidatePagesFor(topic, owner, data.pages, data.pageQueries ?? [], queries);
     const allPages = pages;
     const coverage = coverageLevel(owner, topic);
     const aeo = data.aeo.filter((row) => assignQuery(row.question, taxonomy).some((entry) => entry.topic.slug === topic.slug));
@@ -823,6 +1021,8 @@ export function buildTopicMap(
       queries: queries.sort((a, b) => b.impressions - a.impressions || (b.volume ?? 0) - (a.volume ?? 0)),
       excludedQueries: [],
       pages,
+      candidatePages: candidates.pages,
+      candidatePagesDropped: candidates.dropped,
       coverage,
       visibility,
       coverageFacts: {
@@ -1436,6 +1636,23 @@ export function renderTopicMapMarkdown(map: TopicMap): string {
       lines.push("");
     } else {
       lines.push("No owner page: the taxonomy names none, so the topic has no coverage until it does.");
+      lines.push("");
+    }
+    const others = (cluster.candidatePages ?? []).filter((page) => !page.isOwner);
+    if (others.length > 0) {
+      lines.push("Other candidate pages for this need:");
+      lines.push("");
+      lines.push("| Page | Type | Words | Queries | Impressions | Position | Why listed |");
+      lines.push("|---|---|---:|---:|---:|---:|---|");
+      for (const page of others) {
+        lines.push(
+          `| ${escapePipe(page.path)} | ${page.type} | ${page.contentMeasured ? page.wordCount : `~${page.wordCount}`} | ${page.queries} | ${page.impressions} | ${page.position == null ? "—" : page.position.toFixed(1)} | ${page.reason} |`
+        );
+      }
+      if ((cluster.candidatePagesDropped ?? 0) > 0) {
+        lines.push("");
+        lines.push(`${cluster.candidatePagesDropped} further candidate page(s) were not sent: the list is capped at ${MAX_CANDIDATE_PAGES}.`);
+      }
       lines.push("");
     }
     if (cluster.gaps.length > 0) {
