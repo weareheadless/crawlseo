@@ -64,6 +64,7 @@ B) Final decision:
   "investigation": {"kind":"owner_input|qualified_review|private_data|external_evidence","question","inspect":[],"decisionCriteria":[],"deliverable"} or null,
   "targets": [{"pageId","pageUrl","sectionId","role","rationale"}],
   "benefits": [{"track","mechanism","measurement","baselineReference","assumptions":[],"uncertainty":[]}],
+  "clickValue": {"perConversion","currency","conversionRate","offer","basisNote","evidenceRefs":[],"confidence":"medium|low","limitations":[]} or null,
   "effort": {"size":"small|medium|large|unknown","rationale","uncertainty":[]},
   "risks": [],
   "reviews": [{"requirement":"subject_matter_expert|legal|medical|technical","reason"}],
@@ -96,6 +97,11 @@ Rules:
 - update_page must target a supplied, inspected page whose coverage is partially_answers or does_not_answer. Never target a page you marked "answers"; if the site already answers the question, choose no_action or a different inadequate page. improve_journey may target an adequate answer only when checked link/navigation evidence justifies it; use journey_links first if you have not seen the links. create_asset requires at least one assessed page that does not answer and no unassessable relevant page. If an existing page partially answers but the new asset serves a distinct intent, set assetJustification and explain why the existing answer is insufficient. maintain/investigate/rejected/no_action carry no implementation change.
 - Search evidence may inform intent, demand and prioritisation, but volume is not permission to serve a customer or proof of absence. Do not discuss rankings or traffic when they are not in the packet.
 - Benefits: use customer_value, organic_growth or technical_health. "unquantified" is valid and must state uncertainty. A forecast must state assumptions. An observed baseline must reference a supplied search item. Never invent clicks, revenue, conversions or a guaranteed ranking.
+- Click value: when the packet shows what this business sells and what it costs — a price on a page, a fee, a rate, a stated range in the business facts — state what one converted visitor is worth in "clickValue": perConversion, currency, conversionRate, offer, basisNote naming the exact evidence you reasoned from, evidenceRefs, confidence (medium or low, never high), and limitations listing what the estimate omits.
+  - Reason only from arithmetic the packet supports. A published price and a stated or plainly inferable conversion rate is an estimate; a price alone is not, because a value without a rate is not a per-click figure.
+  - Omit clickValue entirely when the packet has no price, no fee and no stated value. Null is the correct answer for most pages and costs you nothing.
+  - Do not infer a commission, a margin or a close rate that the packet does not state. An estimate that reads "property in this market typically sells for X" is exactly the invention this field forbids.
+  - Never present an estimate as measured. It is a judgement, and the reader will see it labelled as one.
 - Effort must be proportionate; use "unknown" when the packet does not support an estimate. Do not call everything small.
 - Preserve legal, medical, diving-safety and technical review requirements in any language. Use multiple review entries when needed.
 - Cite packet refs exactly: fact:<field>, source:<id>, page:<id>, section:<id>, search:<id>. Every reference must exist in the packet. Do not add a role field; the ref prefix identifies it. Keep uncertainty, contradictions and limitations visible.

@@ -89,6 +89,13 @@ function mockDb(seed: SeedRow[], clusters: Array<{ id: string; slug: string; nam
       }),
     },
     demandMapCluster: { findMany: vi.fn().mockResolvedValue(clusters) },
+    // The priority index ranks on the cluster's intent and the owner's declared offer
+    // value, so the run reads both. Defaulted to "nothing declared", which scores on
+    // intent alone — the same state a real site is in before an owner sets a value.
+    site: { findFirst: vi.fn().mockResolvedValue({ id: "site-1" }) },
+    siteProfile: { findUnique: vi.fn().mockResolvedValue({ constraints: {} }) },
+    crawl: { findFirst: vi.fn().mockResolvedValue(null) },
+    auditPage: { findMany: vi.fn().mockResolvedValue([]) },
     opportunity: {
       findMany: vi.fn(async (args?: { where?: { status?: { in?: string[] }; scoreValue?: { lt?: number } } }) => {
         return [...byDedup.values()]
@@ -362,3 +369,4 @@ describe("superseding stale detected rows (spine plan §3)", () => {
     expect(where.detectedBy).toBeUndefined();
   });
 });
+

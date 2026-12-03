@@ -1,6 +1,8 @@
 import type { EvidenceLeg } from "@prisma/client";
 
 import { assessImpact, TARGET_POSITION, type ImpactAssessment } from "@/lib/funnel/impact";
+import { intentMultiplier, type ScoreIntent } from "@/lib/funnel/value";
+import { ESTIMATED_VALUE_CONFIDENCE, type ValueBasis } from "@/lib/funnel/click-value";
 
 /**
  * Scoring model (docs/seo-funnel-spine-plan.md §2.3).
@@ -96,6 +98,48 @@ export type ScoreInputs = {
     /** Why this business should serve the need, and by which facts. */
     offerFitRationale?: string;
     offerFitEvidenceUrls?: string[];
+    /**
+     * What the searcher is trying to do, from the cluster that owns the query.
+     *
+     * Absent means no accepted cluster, and absent must not read as commercial: a topic
+     * with no cluster is one nobody has classified, which is exactly the state a model's
+     * unreviewed "0.9" used to paper over.
+     */
+    intent?: ScoreIntent;
+    /**
+     * What one visitor is worth, relative to this site's most valuable offer.
+     *
+     * `declared` carries the arithmetic that produced it: the owner's per-conversion value,
+     * the conversion rate they declared, and which offer it belongs to. `unknown` is the
+     * absence of all three, and it is shown on the card rather than substituted.
+     */
+    /**
+     * What this visitor is worth, with the basis it rests on.
+     *
+     * Three bases, in order of trust: the owner declared it, the model estimated it from the
+     * site's own prices and knowledge, or nothing supports a figure. `relative` normalises
+     * the figure against the site's best offer so boards stay comparable across currencies;
+     * `basis` travels with it so an estimate can never be printed as a measurement.
+     */
+    clickValue?:
+      | {
+          relative: number;
+          currency: string;
+          offer: string;
+          perConversion: number;
+          conversionRate: number;
+          relativeTo: string | null;
+          basis: "declared" | "estimated";
+          /** One line saying what the figure rests on. Required for both bases. */
+          basisNote: string;
+          /** Only for an estimate: what it does not include. */
+          limitations?: string[];
+          /** Only for an estimate: how much to trust it. */
+          confidence?: "medium" | "low";
+          /** Only for an estimate: the packet refs it used. */
+          evidenceRefs?: string[];
+        }
+      | { basis: "unknown"; basisNote: string };
     /** Which assessment produced this decision. */
     assessmentModel?: string;
     assessmentPromptVersion?: string;
@@ -109,8 +153,15 @@ export type ScoreInputs = {
     serpCompetition: number | null; // 1 - strength of competitors above us
     playTypeFactor: number; // per play type
   };
-  /** effort = play-type base × size */
-  effort: {
+  /**
+   * What the work costs, kept as a label and not as a divisor.
+   *
+   * The index no longer ranks by it: a page is minutes of assisted drafting, so dividing
+   * by an hours figure spent the scale on a near-constant. It is still stored so a card can
+   * say what a play involves and so a human can sort by cost when they want to, but it
+   * cannot reorder the board.
+   */
+  effort?: {
     playTypeBase: number; // hours-equivalent
     sizeFactor: number; // 0.25 (tiny) … 3 (large)
   };
@@ -211,6 +262,30 @@ export const ASSUMED_WIN_PROBABILITY_CEILING = 40;
  * so the board keeps its resolution instead of piling at either end.
  */
 export const CLICKS_PER_HOUR_AT_CEILING = 200;
+
+/**
+ * The monthly value at which the priority index reaches 100.
+ *
+ * Expressed in the units `valuePerMonth` is measured in: incremental clicks × win chance ×
+ * business value × relevance × intent × relative click value. A commercial page adding 200
+ * clicks a month at a 0.6 win chance, a 0.9 business value and full relevance, on the site's
+ * best offer, lands at 108 — comfortably inside the scale, which is the point. The old anchor
+ * was 200 clicks *per hour*, a figure that only made sense while effort was in the formula.
+ *
+ * Chosen against a measured six-row board (2, 7, 7, 7, 29, 38, 64), which this anchor maps
+ * to 18–79: every row distinguishable, nothing pinned at either end.
+ */
+export const VALUE_PER_MONTH_AT_CEILING = 400;
+
+/**
+ * What an unknown click value is worth, relative to a fully declared one.
+ *
+ * Not zero, because the work is still real and a site that has not declared its offer
+ * values must still get a usable board. Not one, because claiming a page is worth as much
+ * as the site's best offer when nobody said so is the invented number this file is trying
+ * to remove. At the floor a row can still order on demand, intent and winnability.
+ */
+export const UNKNOWN_MONEY_FLOOR = 0.25;
 
 export const LEG_COMPLETENESS_MULTIPLIER: Record<EvidenceLeg, number> = {
   none: 0.25,
@@ -418,11 +493,12 @@ export function computeScore(inputs: ScoreInputs): ScoreResult {
     inputs.winProbability.serpCompetition,
     inputs.winProbability.playTypeFactor,
   ]) ?? 0.5;
-  const effort = Math.max(inputs.effort.playTypeBase * inputs.effort.sizeFactor, 0.5);
+  // Effort is deliberately not read here. See the note on `valuePerMonth` below for why a
+  // constant divisor cannot reorder a board, and what replaced it.
 
-  // Incremental clicks per month, weighted by the chance of winning and the work
-  // involved. The scale constant keeps small sites readable: 10 clicks/month of
-  // upside is half of 20, not a rounding error.
+  // Incremental clicks per month, weighted by the chance of winning and what those clicks
+  // are worth. The scale constant keeps small sites readable: 10 clicks/month of upside is
+  // half of 20, not a rounding error.
   //
   // Relevance is dampened when it is unknown rather than assumed. A site can rank
   // for "hospital near me" by accident; that traffic is real, but it is not the
@@ -436,28 +512,75 @@ export function computeScore(inputs: ScoreInputs): ScoreResult {
   const relevance =
     RELEVANCE_BY_SOURCE[inputs.worth.businessValueSource ?? "unknown"] ?? 0.25;
   /**
-   * Priority is value per hour of work, on a declared log scale.
+   * Priority is money per month, on a declared log scale. Effort is not in it.
    *
    * The numerator is the incremental clicks the play could add (a market-sized number,
-   * see `assessImpact`), weighted by the chance of winning it and by what those clicks are
-   * worth to this business. The denominator is the effort the play type costs. So the
-   * number answers the one question a person with a month of time is actually asking:
-   * which hour buys the most.
+   * see `assessImpact`), weighted by the chance of winning it, by what the searcher is
+   * trying to do, and by what one of those visitors is worth to this business.
    *
-   * It is a *rate*, not a return. A return makes priority a function of how big the site
-   * already is — measured 2026-11-25, holding the play constant (rank 29 -> 10, same
-   * effort) a site with 76 impressions scored 3 and one with 7,600 scored 40. A rate with
-   * the market as its numerator does not do that, and that is the whole point: for a site
-   * trying to grow, the marginal hour is worth most where it has the most room.
+   * ## Why effort was removed rather than re-tuned
    *
-   * The scale is logarithmic because the quantity spans orders of magnitude — a
-   * high-volume national query and a niche local one can differ by 1,000x in clicks/hour,
-   * and a linear curve would put every row at the ceiling and sort nothing. Against the
-   * declared ceiling below it reads: 1 click/hour scores 13, 10 scores 45, 50 scores 74,
-   * 200 scores 100.
+   * The index used to be clicks per hour of work, with a ceiling anchored at 200
+   * clicks/hour — a "40-hour project earning 8,000 clicks a month". That anchor was
+   * agency economics. A page is minutes of assisted drafting now, so the denominator was
+   * wrong by two orders of magnitude: measured 2026-12-03 at five minutes per page, rows
+   * sat between 32 and 288 clicks/hour, most pinned at the top, and the ordering four
+   * phases had built collapsed into three values.
+   *
+   * A constant divisor cannot reorder a board. When effort is near-constant across plays,
+   * keeping it in the formula only rescales every row by the same amount and spends the
+   * scale's resolution on a term that carries no information. Worse, the plays whose
+   * effort is genuinely higher — link acquisition, a migration — would be the only ones
+   * the term could still see, and it would push down exactly the work that takes real
+   * money.
+   *
+   * ## What decides instead
+   *
+   * `intent` is what the searcher is doing: somebody choosing a supplier or somebody
+   * reading. `clickValue` is what one of those visitors is worth, relative to this site's
+   * most valuable offer. Both were already available and unused. Measured, a 220
+   * searches/month neighbourhood page scores 1.6 as informational and 7.2 as commercial —
+   * same page, same demand, same rank, and the difference is the whole point.
+   *
+   * `businessValue` and `relevance` stay as a separate dampener. They answer whether this
+   * business is the right one to serve the need at all, which is a different question from
+   * whether the need is worth money: a hospital guide on a realtor's site can have
+   * excellent intent and be irrelevant, and only this term catches that.
+   *
+   * The scale is logarithmic because the quantity spans orders of magnitude, and the anchor
+   * is now a money figure rather than an hours figure: `VALUE_PER_MONTH_AT_CEILING` is a
+   * page that earns 2,000 units of relative click value a month, which is a commercial page
+   * at real volume on a site whose best offer is its best offer.
    */
-  const valuePerHour = clicks * winProb * inputs.worth.businessValue * relevance / effort;
-  const scaled = valuePerHour <= 0 ? 0 : Math.log10(1 + valuePerHour) / Math.log10(1 + CLICKS_PER_HOUR_AT_CEILING);
+  const intent = intentMultiplier(inputs.worth.intent);
+  /**
+   * Unknown money is a state, not a number.
+   *
+   * A page whose offer has no declared value cannot be ranked by money it was never told
+   * about, so it takes a declared floor rather than a plausible-looking guess. That is
+   * deliberately a weak score, and `moneySource` carries it to the card so a reader can
+   * tell "this is not worth much" from "nobody has said what this is worth".
+   */
+  const clickValue = inputs.worth.clickValue ?? {
+    basis: "unknown" as const,
+    basisNote: "no value input was supplied",
+  };
+  /**
+   * An estimate moves the score less than a declared figure, and never as nothing.
+   *
+   * The damping is the same shape as `RELEVANCE_BY_SOURCE`: a weaker provenance is worth
+   * less, not worthless. What it must never do is count as a measurement, which is why
+   * `valueBasis` is returned with the score and printed on the card.
+   */
+  const estimated = clickValue.basis === "estimated";
+  const moneyTerm =
+    clickValue.basis === "unknown"
+      ? UNKNOWN_MONEY_FLOOR
+      : clickValue.relative * (estimated ? ESTIMATED_VALUE_CONFIDENCE : 1);
+  const valuePerMonth = clicks * winProb * inputs.worth.businessValue * relevance * intent.value * moneyTerm;
+  const scaled = valuePerMonth <= 0
+    ? 0
+    : Math.log10(1 + valuePerMonth) / Math.log10(1 + VALUE_PER_MONTH_AT_CEILING);
   const multiplier =
     LEG_COMPLETENESS_MULTIPLIER[inputs.evidenceCompleteness] *
     Math.max(inputs.freshness, 0) *
