@@ -20,13 +20,29 @@ const declaredOffer: OfferValue = { offer: "listing", value: 180_000, currency: 
 const cheapOffer: OfferValue = { offer: "article", value: 0, currency: "MXN", conversionRate: 0 };
 
 const declaredClick = (relative: number) => ({
-  source: "declared" as const,
   relative,
   currency: "MXN",
   offer: "listing",
   perConversion: 180_000,
   conversionRate: 0.02,
   relativeTo: "listing",
+  basis: "declared" as const,
+  basisNote: "owner, test fixture",
+});
+
+/** The same figure, but reasoned to by the assessment rather than declared. */
+const estimatedClick = (relative: number) => ({
+  relative,
+  currency: "MXN",
+  offer: "listing",
+  perConversion: 180_000,
+  conversionRate: 0.02,
+  relativeTo: "listing",
+  basis: "estimated" as const,
+  basisNote: "pricing page states 180,000 MXN",
+  limitations: ["excludes repeat business"],
+  confidence: "medium" as const,
+  evidenceRefs: ["fact:pricing"],
 });
 
 function play(
@@ -34,7 +50,7 @@ function play(
     /** Incremental clicks a month, produced by moving impressions through a CTR gap. */
     clicks?: number;
     intent?: "transactional" | "commercial" | "local" | "mixed" | "informational" | "unknown";
-    clickValue?: { source: "declared"; relative: number } | { source: "unknown" };
+    clickValue?: ReturnType<typeof declaredClick> | ReturnType<typeof estimatedClick> | { basis: "unknown"; basisNote: string };
     hours?: number;
     win?: number;
   } = {}
@@ -54,10 +70,7 @@ function play(
       observedCtr: 0.02,
       observedImpressions: (over.clicks ?? 20) / (0.04 - 0.02) / (30 / 28),
       intent: over.intent ?? "commercial",
-      clickValue:
-        over.clickValue?.source === "unknown"
-          ? { source: "unknown" as const }
-          : declaredClick(over.clickValue?.relative ?? 1),
+      clickValue: over.clickValue ?? declaredClick(1),
     },
     winProbability: {
       rankDistance: over.win ?? 0.5,
@@ -123,12 +136,12 @@ describe("what the searcher is doing", () => {
 
 describe("what a visitor is worth", () => {
   it("ranks a declared offer above a page nobody has valued", () => {
-    expect(play({}).scoreValue).toBeGreaterThan(play({ clickValue: { source: "unknown" } }).scoreValue);
+    expect(play({}).scoreValue).toBeGreaterThan(play({ clickValue: { basis: "unknown", basisNote: "nothing on the site prices a visitor" } }).scoreValue);
   });
 
   it("ranks the site's best offer above a lesser one", () => {
-    expect(play({ clickValue: { source: "declared", relative: 1 } }).scoreValue).toBeGreaterThan(
-      play({ clickValue: { source: "declared", relative: 0.3 } }).scoreValue
+    expect(play({ clickValue: declaredClick(1) }).scoreValue).toBeGreaterThan(
+      play({ clickValue: declaredClick(0.3) }).scoreValue
     );
   });
 
@@ -185,7 +198,7 @@ describe("what a visitor is worth", () => {
 describe("the scale still says something at both ends", () => {
   it("keeps a declared commercial page with measured winnability clear of an unknown one", () => {
     const strong = play({ clicks: 80, win: 0.8 });
-    const weak = play({ clicks: 3, win: 0.2, clickValue: { source: "unknown" } });
+    const weak = play({ clicks: 3, win: 0.2, clickValue: { basis: "unknown", basisNote: "no price" } });
     expect(strong.scoreValue).toBeGreaterThan(weak.scoreValue + 10);
   });
 

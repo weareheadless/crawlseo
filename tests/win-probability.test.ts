@@ -273,7 +273,8 @@ describe("CMP-012 an unmeasured fight cannot score like a measured one", () => {
       // is a different question from the one these tests ask.
       intent: "commercial",
       clickValue: {
-        source: "declared",
+        basis: "declared",
+        basisNote: "owner, test fixture",
         relative: 1,
         currency: "MXN",
         offer: "listing",
@@ -434,7 +435,8 @@ describe("CMP-003 competitor data reaches the priority, not only the payload", (
         // without them tests the "nobody said what this is worth" floor instead.
         intent: "commercial",
         clickValue: {
-          source: "declared",
+          basis: "declared",
+        basisNote: "owner, test fixture",
           relative: 1,
           currency: "MXN",
           offer: "listing",

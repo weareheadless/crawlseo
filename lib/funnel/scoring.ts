@@ -1,7 +1,8 @@
 import type { EvidenceLeg } from "@prisma/client";
 
 import { assessImpact, TARGET_POSITION, type ImpactAssessment } from "@/lib/funnel/impact";
-import { intentMultiplier, type ClickValue, type ScoreIntent } from "@/lib/funnel/value";
+import { intentMultiplier, type ScoreIntent } from "@/lib/funnel/value";
+import { ESTIMATED_VALUE_CONFIDENCE, type ValueBasis } from "@/lib/funnel/click-value";
 
 /**
  * Scoring model (docs/seo-funnel-spine-plan.md §2.3).
@@ -112,9 +113,33 @@ export type ScoreInputs = {
      * the conversion rate they declared, and which offer it belongs to. `unknown` is the
      * absence of all three, and it is shown on the card rather than substituted.
      */
+    /**
+     * What this visitor is worth, with the basis it rests on.
+     *
+     * Three bases, in order of trust: the owner declared it, the model estimated it from the
+     * site's own prices and knowledge, or nothing supports a figure. `relative` normalises
+     * the figure against the site's best offer so boards stay comparable across currencies;
+     * `basis` travels with it so an estimate can never be printed as a measurement.
+     */
     clickValue?:
-      | { source: "declared"; relative: number; currency: string; offer: string; perConversion: number; conversionRate: number; relativeTo: string | null }
-      | { source: "unknown" };
+      | {
+          relative: number;
+          currency: string;
+          offer: string;
+          perConversion: number;
+          conversionRate: number;
+          relativeTo: string | null;
+          basis: "declared" | "estimated";
+          /** One line saying what the figure rests on. Required for both bases. */
+          basisNote: string;
+          /** Only for an estimate: what it does not include. */
+          limitations?: string[];
+          /** Only for an estimate: how much to trust it. */
+          confidence?: "medium" | "low";
+          /** Only for an estimate: the packet refs it used. */
+          evidenceRefs?: string[];
+        }
+      | { basis: "unknown"; basisNote: string };
     /** Which assessment produced this decision. */
     assessmentModel?: string;
     assessmentPromptVersion?: string;
@@ -536,9 +561,22 @@ export function computeScore(inputs: ScoreInputs): ScoreResult {
    * deliberately a weak score, and `moneySource` carries it to the card so a reader can
    * tell "this is not worth much" from "nobody has said what this is worth".
    */
-  const clickValue = inputs.worth.clickValue ?? { source: "unknown" as const };
-  const money = clickValue.source === "declared" ? clickValue.relative : 0;
-  const moneyTerm = clickValue.source === "declared" ? money : UNKNOWN_MONEY_FLOOR;
+  const clickValue = inputs.worth.clickValue ?? {
+    basis: "unknown" as const,
+    basisNote: "no value input was supplied",
+  };
+  /**
+   * An estimate moves the score less than a declared figure, and never as nothing.
+   *
+   * The damping is the same shape as `RELEVANCE_BY_SOURCE`: a weaker provenance is worth
+   * less, not worthless. What it must never do is count as a measurement, which is why
+   * `valueBasis` is returned with the score and printed on the card.
+   */
+  const estimated = clickValue.basis === "estimated";
+  const moneyTerm =
+    clickValue.basis === "unknown"
+      ? UNKNOWN_MONEY_FLOOR
+      : clickValue.relative * (estimated ? ESTIMATED_VALUE_CONFIDENCE : 1);
   const valuePerMonth = clicks * winProb * inputs.worth.businessValue * relevance * intent.value * moneyTerm;
   const scaled = valuePerMonth <= 0
     ? 0

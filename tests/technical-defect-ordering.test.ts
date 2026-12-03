@@ -109,7 +109,8 @@ describe("a technical defect is scored by severity and reach", () => {
          */
         intent: "informational",
         clickValue: {
-          source: "declared",
+          basis: "declared",
+        basisNote: "owner, test fixture",
           relative: 0.6,
           currency: "EUR",
           offer: "freediving course",

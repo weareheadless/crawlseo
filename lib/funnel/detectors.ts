@@ -9,8 +9,7 @@ import { ctrAtPosition, rankDistanceFactor, freshnessFactor } from "@/lib/funnel
 import { TARGET_POSITION } from "@/lib/funnel/impact";
 import { clusterFindings } from "@/lib/research/finding-evidence";
 import { clusterByQuery, queryFromDedupKey, resolveCluster } from "@/lib/funnel/cluster-resolver";
-import { readOfferValues } from "@/lib/funnel/offer-values";
-import { relativeClickValue, resolveClickValue } from "@/lib/funnel/value";
+import { buildClickValue, readOfferValues } from "@/lib/funnel/offer-values";
 import { decisionFingerprint, parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
 import { scoreInputsFromDecision } from "@/lib/recommendation/publish";
 import { resolveWinProbability } from "@/lib/funnel/win-probability";
@@ -1654,22 +1653,9 @@ export async function runDetectors(
      */
     const cluster = clusterById.get(clusterIdFor(candidate) ?? "");
     const offerKey = cluster ? clusterOfferKeyBySlug.get(cluster.slug) ?? null : null;
-    const resolvedClick = resolveClickValue(declaredOffers, offerKey);
-    const clickValue =
-      resolvedClick.source === "declared"
-        ? (() => {
-            const relative = relativeClickValue(resolvedClick, declaredOffers);
-            return {
-              source: "declared" as const,
-              relative: relative.value,
-              currency: resolvedClick.currency,
-              offer: resolvedClick.offer,
-              perConversion: resolvedClick.perConversion,
-              conversionRate: resolvedClick.conversion,
-              relativeTo: relative.relativeTo,
-            };
-          })()
-        : ({ source: "unknown" as const });
+    // The one shared builder, so the detector path and the proposal path cannot disagree
+    // about which basis wins or how a figure is normalised.
+    const clickValue = buildClickValue(declaredOffers, offerKey);
     return {
       ...candidate,
       scoreInputs: {

@@ -9,8 +9,8 @@ import { ctrAtPosition, type ScoreInputs } from "@/lib/funnel/scoring";
 import { resolveDemand, TARGET_POSITION } from "@/lib/funnel/impact";
 import { queryFromDedupKey } from "@/lib/funnel/cluster-resolver";
 import { resolveWinProbability } from "@/lib/funnel/win-probability";
-import { readOfferValues } from "@/lib/funnel/offer-values";
-import { relativeClickValue, resolveClickValue, type OfferValue } from "@/lib/funnel/value";
+import { buildClickValue, readOfferValues } from "@/lib/funnel/offer-values";
+import type { OfferValue } from "@/lib/funnel/value";
 import {
   comparePriority,
   foundationsGate,
@@ -480,21 +480,7 @@ export function proposalScoreInputs(
        * `unknown` rather than becoming a default. The card has to be able to say "nobody
        * has told us what this is worth" instead of printing a number that ranks.
        */
-      clickValue: (() => {
-        const declared = readOfferValues(offers);
-        const resolved = resolveClickValue(declared, cluster?.offerKey ?? null);
-        if (resolved.source !== "declared") return { source: "unknown" as const };
-        const relative = relativeClickValue(resolved, declared);
-        return {
-          source: "declared" as const,
-          relative: relative.value,
-          currency: resolved.currency,
-          offer: resolved.offer,
-          perConversion: resolved.perConversion,
-          conversionRate: resolved.conversion,
-          relativeTo: relative.relativeTo,
-        };
-      })(),
+      clickValue: buildClickValue(readOfferValues(offers), cluster?.offerKey ?? null),
       volumeSource: cluster?.metrics.volume ? "provider" : volume ? "first_party" : "unknown",
       readiness: proposal.kind === "business" ? "needs_investigation" : "actionable",
       measurement: proposal.kind === "business" ? "unquantified" : volume ? "observed_baseline" : "unquantified",

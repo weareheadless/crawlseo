@@ -45,7 +45,8 @@ const base = (over: Partial<ScoreInputs["worth"]> = {}): ScoreInputs => ({
       // is a different question from the one these tests ask.
       intent: "commercial",
       clickValue: {
-        source: "declared",
+        basis: "declared",
+        basisNote: "owner, test fixture",
         relative: 1,
         currency: "MXN",
         offer: "listing",

@@ -12,7 +12,8 @@ const base = (worth: Partial<ScoreInputs["worth"]> = {}): ScoreInputs => ({
     // carries. Without them a fixture measures the unknown-money floor instead.
     intent: "commercial",
     clickValue: {
-      source: "declared",
+      basis: "declared",
+        basisNote: "owner, test fixture",
       relative: 1,
       currency: "MXN",
       offer: "listing",

@@ -26,7 +26,7 @@
  * offer, and the difference is visible rather than averaged away.
  */
 
-import type { OfferValue } from "@/lib/funnel/value";
+import { relativeClickValue, resolveClickValue, type OfferValue } from "@/lib/funnel/value";
 import type { MarketScopeConfig } from "@/lib/site/market-scope";
 
 /**
@@ -86,4 +86,80 @@ export function readOfferValueInput(raw: unknown): Array<{ offer: string; value:
     if (!offer) return [];
     return [{ offer, value: typed.value, currency: typed.currency, conversionRate: typed.conversionRate }];
   });
+}
+
+/**
+ * Build the `clickValue` score input from whatever the site has.
+ *
+ * One function, because two producers read it — the detectors and the topic-map proposal
+ * pipeline — and two copies of this arithmetic would eventually disagree about what a row
+ * is worth. The order is fixed and deliberate: a declared value always wins; an estimate is
+ * only used when nothing was declared for that offer; and nothing is invented when neither
+ * exists.
+ *
+ * The estimate parameter is the shape `lib/funnel/click-value.ts` validates. Passing it here
+ * rather than computing it means the producer that has packet evidence is the one that
+ * forms the estimate, and this function only decides which basis wins.
+ */
+export function buildClickValue(
+  offers: readonly OfferValue[],
+  offerKey: string | null | undefined,
+  estimate?: {
+    perConversion: number;
+    currency: string;
+    conversionRate: number;
+    offer: string;
+    basisNote: string;
+    evidenceRefs: string[];
+    confidence: "medium" | "low";
+    limitations: string[];
+  } | null
+) {
+  const declared = readOfferValues(offers);
+  const resolved = resolveClickValue(declared, offerKey);
+  if (resolved.source === "declared") {
+    const relative = relativeClickValue(resolved, declared);
+    return {
+      relative: relative.value,
+      currency: resolved.currency,
+      offer: resolved.offer,
+      perConversion: resolved.perConversion,
+      conversionRate: resolved.conversion,
+      relativeTo: relative.relativeTo,
+      basis: "declared" as const,
+      basisNote: "declared by the owner for this offer",
+    };
+  }
+  /**
+   * Nothing declared. An estimate for the same offer is better than a floor, and is marked
+   * as an estimate everywhere it travels.
+   */
+  if (estimate && estimate.offer.trim().toLowerCase() === (offerKey ?? "").trim().toLowerCase()) {
+    // Relative to the best *declared* offer when one exists, otherwise to itself: without any
+    // declared figure there is no site-wide scale, so the estimate is its own reference and
+    // every estimated row on such a site is comparable to the others by construction.
+    const best = declared.length > 0
+      ? Math.max(...declared.map((entry) => entry.value * entry.conversionRate))
+      : estimate.perConversion * estimate.conversionRate;
+    const perClick = estimate.perConversion * estimate.conversionRate;
+    return {
+      relative: best > 0 ? perClick / best : 0,
+      currency: estimate.currency,
+      offer: estimate.offer,
+      perConversion: estimate.perConversion,
+      conversionRate: estimate.conversionRate,
+      relativeTo: declared.length > 0 ? declared[0].offer : estimate.offer,
+      basis: "estimated" as const,
+      basisNote: estimate.basisNote,
+      limitations: estimate.limitations,
+      confidence: estimate.confidence,
+      evidenceRefs: estimate.evidenceRefs,
+    };
+  }
+  return {
+    basis: "unknown" as const,
+    basisNote: offerKey
+      ? `no declared or estimated value for the offer "${offerKey}"`
+      : "this query belongs to no offer, so nothing states what a visitor is worth",
+  };
 }

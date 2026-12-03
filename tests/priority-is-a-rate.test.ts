@@ -69,7 +69,8 @@ function play(over: {
       unmeasured: false,
       intent: over.intent ?? "commercial",
       clickValue: over.clickValue ?? {
-        source: "declared",
+        basis: "declared",
+        basisNote: "owner, test fixture",
         relative: 1,
         currency: "MXN",
         offer: "listing",
@@ -164,7 +165,7 @@ describe("priority is a rate, so effort divides", () => {
 
   it("ranks a declared offer above a page nobody has valued", () => {
     const declared = computeScore(play({}));
-    const unknown = computeScore(play({ clickValue: { source: "unknown" } }));
+    const unknown = computeScore(play({ clickValue: { basis: "unknown", basisNote: "nothing declared" } }));
     expect(declared.scoreValue).toBeGreaterThan(unknown.scoreValue);
   });
 
