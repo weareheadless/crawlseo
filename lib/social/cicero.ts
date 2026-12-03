@@ -140,6 +140,8 @@ export type CiceroClient = {
     caption?: string;
     /** ISO 8601 with an offset: schedule instead of publishing now. */
     scheduledAt?: string;
+    /** Send the same post to the brand's linked Instagram account as well. */
+    alsoInstagram?: boolean;
   }): Promise<PublishOutcome>;
   /** Recent renders, newest first, and how many posts this brand put out this week. */
   history(limit?: number): Promise<{ items: SocialHistoryItem[]; thisWeek: number }>;
@@ -326,13 +328,14 @@ export function createCiceroClient(options: {
       return runJob<ReelOutcome>("/v1/social/reels", { artifact, beats, research }, toReel, "the video");
     },
 
-    async publish({ renderId, idempotencyKey, draft, caption, scheduledAt }) {
+    async publish({ renderId, idempotencyKey, draft, caption, scheduledAt, alsoInstagram }) {
       const { status, payload } = await request("/v1/social/publications", {
         render_id: renderId,
         idempotency_key: idempotencyKey,
         draft,
         caption,
         ...(scheduledAt ? { scheduled_at: scheduledAt } : {}),
+        ...(alsoInstagram ? { also_instagram: true } : {}),
       });
       if (status === 200) {
         const reported = String(payload.status ?? "");

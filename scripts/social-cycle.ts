@@ -46,30 +46,19 @@ function brands(): Array<{ tenant: string; siteId: string; photos: string }> {
   return found;
 }
 
-async function runOne(tenant: string, siteId: string, photos: string): Promise<number> {
+/**
+ * One tenant's turn: the feed manager decides, and the decision is made.
+ *
+ * The decision is what is spent here, not a fresh look at the material: a manager
+ * that plans a week and then lets each slot re-decide has planned nothing.
+ */
+async function runOne(tenant: string, siteId: string, _photos: string): Promise<number> {
   const child = spawn(
     "node_modules/.bin/tsx",
-    ["scripts/social-dry-run.ts", "--site", siteId, "--tenant", tenant, "--photos", photos,
-     "--locale", "en", "--publish", "schedule", "--at", nextSlot()],
+    ["scripts/social-post.ts", "--site", siteId, "--tenant", tenant, "--locale", "en"],
     { stdio: "inherit", env: process.env },
   );
   return new Promise((resolve) => child.on("exit", (code) => resolve(code ?? 1)));
-}
-
-/**
- * The time the post should go out. It is rendered now and scheduled a few hours
- * ahead, inside the window Meta allows, so a person can read it first.
- */
-function nextSlot(): string {
-  const when = new Date(Date.now() + 3 * 3600_000);
-  const offset = -when.getTimezoneOffset();
-  const sign = offset >= 0 ? "+" : "-";
-  const pad = (value: number) => String(Math.floor(Math.abs(value))).padStart(2, "0");
-  return (
-    `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())}` +
-    `T${pad(when.getHours())}:${pad(when.getMinutes())}:00` +
-    `${sign}${pad(offset / 60)}:${pad(offset % 60)}`
-  );
 }
 
 async function main() {

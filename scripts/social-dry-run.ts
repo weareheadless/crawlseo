@@ -165,6 +165,12 @@ async function main() {
     })),
     representation: "represented",
     claims: plan.claims,
+    // The gate sees what the writer saw: findings with the passage behind each.
+    research: input.research.map((finding) => ({
+      theme: finding.theme,
+      summary: finding.summary,
+      passages: (finding.evidence ?? []).map((item) => item.excerpt).filter(Boolean),
+    })),
     idempotencyKey: `plan:${siteId}:${input.today}:${plan.imageUrl || plan.image}:${copy.headline.slice(0, 40)}`,
   });
   console.log(JSON.stringify({ stage: "editorial", verification }, null, 2));

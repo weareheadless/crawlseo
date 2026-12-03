@@ -29,6 +29,12 @@ export type SocialBriefInput = {
   images: Array<{ name: string; alt?: string; provenance?: "own_photo" | "generic_location" | "none" }>;
   representation?: "represented" | "own_service" | "commentary" | "unrepresented";
   claims: Array<{ text: string; source_url: string }>;
+  /**
+   * The research the writer was given. The gate checks a post against the same
+   * material the writer wrote from; without it, every true sentence that came from
+   * research fails as ungrounded.
+   */
+  research?: Array<{ theme?: string; summary?: string; passages?: string[]; source_url?: string }>;
   idempotencyKey: string;
   deadlineMs?: number;
 };
@@ -177,6 +183,19 @@ export function socialBrief(input: SocialBriefInput): Record<string, unknown> {
         source_url: claim.source_url,
         verdict: "supported",
       })),
+      // The same corpus the writer saw, marked as supported because it is the
+      // research it was told to use.
+      research: (input.research ?? []).flatMap((finding) => {
+        const lines = [
+          `${finding.theme ?? ""}: ${finding.summary ?? ""}`.trim().replace(/^:\s*/, ""),
+          ...(finding.passages ?? []),
+        ].filter((line) => line && line.trim().length > 12);
+        return lines.map((line) => ({
+          text: line,
+          source_url: finding.source_url ?? "",
+          verdict: "supported" as const,
+        }));
+      }),
     },
     idempotency_key: input.idempotencyKey,
   };
