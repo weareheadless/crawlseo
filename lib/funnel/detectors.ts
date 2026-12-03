@@ -804,26 +804,69 @@ const DETECTORS: Detector[] = [
     type: "O3_content_gap",
     detect: (evidence) => {
       const ourRanks = new Set(byKind(evidence, "keyword_rank").map(byQuery));
+      /**
+       * Demand comes from `keyword_metrics`, not from the SERP row.
+       *
+       * This branch read `provider:volume` off the `serp_snapshot` row, and the only
+       * production writer of that kind — `lib/dataforseo/collection.ts` — writes
+       * `provider:organicResults` and, when we rank, `provider:position`. It never
+       * writes a volume. So the figure was always 0: measured 2026-12-03, every
+       * content gap scored 2–5 at 0, 10, 200, 900 and 2400 searches alike, and the
+       * ceilings made a missing join look like a deliberate low priority.
+       *
+       * O1 and O2 already index `keyword_metrics` by query for exactly this reason.
+       */
+      const volumeByQuery = new Map<string, number>();
+      for (const row of byKind(evidence, "keyword_metrics")) {
+        const query = dim(row, "query");
+        const volume = num(row, "provider:volume");
+        if (query && volume != null) volumeByQuery.set(query, volume);
+      }
       return byKind(evidence, "serp_snapshot")
         .filter((row) => {
           const covered = dim(row, "competitorCovered");
           return covered === "true" && !ourRanks.has(byQuery(row));
         })
-        .map((row) => ({
-          type: "O3_content_gap" as const,
-          title: `Content gap: competitors answer "${dim(row, "query")}", we do not rank`,
-          summary: `SERP analysis shows competing URLs covering this subtopic; we have no ranking page for it.`,
-          dedupKey: `O3:${dim(row, "query")}`,
-          clusterSlug: dim(row, "cluster"),
-          whyEvidenceIds: [],
-          howEvidenceIds: [row.id],
-          scoreInputs: scoreDefaults({
-            worth: { volume: num(row, "provider:volume") ?? 0, ctrAtPosition: ctrAtPosition(5), businessValue: 0.6 },
-            winProbability: { rankDistance: rankDistanceFactor(11), serpCompetition: 0.4 },
-            effort: { playTypeBase: 16, sizeFactor: 1 },
-            freshness: freshnessFactor(row.observedAt, new Date()),
-          }),
-        }));
+        .map((row) => {
+          const query = byQuery(row);
+          const volume = num(row, "provider:volume") ?? volumeByQuery.get(query) ?? null;
+          return {
+            type: "O3_content_gap" as const,
+            title: `Content gap: competitors answer "${dim(row, "query")}", we do not rank`,
+            summary: `SERP analysis shows competing URLs covering this subtopic; we have no ranking page for it.`,
+            dedupKey: `O3:${dim(row, "query")}`,
+            clusterSlug: dim(row, "cluster"),
+            whyEvidenceIds: [],
+            howEvidenceIds: [row.id],
+            scoreInputs: scoreDefaults({
+              worth: {
+                volume,
+                ctrAtPosition: ctrAtPosition(5),
+                businessValue: 0.6,
+                // A new asset starts outside the top of the result page, so the
+                // declared target is the content-gap position, not the current one.
+                // Without it the impact assessment has nothing to compute against.
+                targetPosition: TARGET_POSITION.O3_content_gap,
+                ...(volume != null
+                  ? {
+                      volumeSource: "provider" as const,
+                      intervention: "create_asset" as const,
+                      measurement: "observed_baseline" as const,
+                      // A content gap with measured demand is ready work, not a question.
+                      // Without this, `applyHysteresis` reads an absent readiness as "not
+                      // actionable" and parks the row below the threshold: a real gap with
+                      // a real volume would vanish on the run after the one that found it.
+                      readiness: "actionable" as const,
+                      benefitTrack: "organic_growth" as const,
+                    }
+                  : {}),
+              },
+              winProbability: { rankDistance: rankDistanceFactor(11), serpCompetition: 0.4 },
+              effort: { playTypeBase: 16, sizeFactor: 1 },
+              freshness: freshnessFactor(row.observedAt, new Date()),
+            }),
+          };
+        });
     },
   },
   {

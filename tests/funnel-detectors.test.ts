@@ -30,8 +30,11 @@ function seedAllTypes(): SeedRow[] {
     row("e-o1", "keyword_rank", { query: "local seo", url: "https://x.com/a", cluster: "local", windowEnd: "2026-10-31T00:00:00.000Z", windowRole: "current" }, { "provider:position": metric(6, "rank"), "provider:volume": metric(400, "searches/month") }),
     // O2 striking distance: position 14, impressions 900, ctr 0.008
     row("e-o2", "keyword_rank", { query: "near me seo", url: "https://x.com/b", cluster: "local", windowEnd: "2026-10-31T00:00:00.000Z", windowRole: "current" }, { "provider:position": metric(14, "rank"), "first_party:impressions": metric(900, "count", "first_party"), "first_party:ctr": metric(0.008, "ratio", "first_party") }),
-    // O3 content gap: competitors cover, we do not rank
-    row("e-o3", "serp_snapshot", { query: "seo audit checklist", cluster: "content", competitorCovered: "true" }, { "provider:volume": metric(220, "searches/month") }),
+    // O3 content gap: competitors cover, we do not rank. The SERP row carries no
+    // volume because the collector does not write one; demand for the query arrives
+    // as separate `keyword_metrics` evidence, which is where the detector now joins it.
+    row("e-o3", "serp_snapshot", { query: "seo audit checklist", cluster: "content", competitorCovered: "true" }, { "provider:organicResults": metric(10, "count") }),
+    row("e-o3-volume", "keyword_metrics", { query: "seo audit checklist" }, { "provider:volume": metric(220, "searches/month") }),
     // O4 AEO citation gap: asked, competitor cited, we not; knowledge answers
     row("e-o4", "ai_visibility_observation", { question: "how much does seo cost", cluster: "faq" }, { "provider:citedCount": metric(0, "count"), "provider:competitorCitedCount": metric(2, "count"), "provider:askCount": metric(5, "count") }),
     row("e-o4-why", "knowledge_fact", { question: "how much does seo cost" }, {}),
@@ -360,5 +363,44 @@ describe("superseding stale detected rows (spine plan §3)", () => {
     const where = findArgs[0].where as Record<string, unknown>;
     expect((where.type as { in: string[] }).in).toEqual(["O8_structured_data_gap"]);
     expect(where.detectedBy).toBeUndefined();
+  });
+});
+
+describe("a content gap is sized by measured demand", () => {
+  /**
+   * O3 read `provider:volume` off the `serp_snapshot` row, and the collector never
+   * writes one there. Every content gap therefore scored 2–5 whatever the phrase was
+   * worth: measured 2026-12-03, 0, 10, 200, 900 and 2400 searches produced 2, 5, 5, 5
+   * and 5. The old fixture hid it by seeding a volume the production writer cannot
+   * emit — the same defect as a test that asserts a function nobody calls.
+   *
+   * These tests fail if the join is removed.
+   */
+  const gap = (query: string, volume?: number): SeedRow[] => [
+    row(`serp-${query}`, "serp_snapshot", { query, cluster: "content", competitorCovered: "true" }, { "provider:organicResults": metric(10, "count") }),
+    ...(volume == null ? [] : [row(`metrics-${query}`, "keyword_metrics", { query }, { "provider:volume": metric(volume, "searches/month") })]),
+  ];
+
+  it("scores two gaps by their measured demand, not identically", async () => {
+    const { db, created } = mockDb([...gap("cheap phrase", 20), ...gap("valuable phrase", 2400)]);
+    await runDetectors(db as never, "p1", { now: NOW });
+    const o3 = created.filter((row) => row.type === "O3_content_gap");
+    expect(o3).toHaveLength(2);
+
+    const byTitle = new Map(o3.map((row) => [String((row as { title?: string }).title ?? ""), row as { scoreValue?: number }]));
+    const cheap = [...byTitle.entries()].find(([title]) => title.includes("cheap phrase"))?.[1];
+    const valuable = [...byTitle.entries()].find(([title]) => title.includes("valuable phrase"))?.[1];
+    expect(cheap).toBeDefined();
+    expect(valuable).toBeDefined();
+    expect(valuable!.scoreValue!).toBeGreaterThan(cheap!.scoreValue!);
+  });
+
+  it("leaves a gap with no measurable demand in the hypothesis band", async () => {
+    const { db, created } = mockDb(gap("nobody measured this"));
+    await runDetectors(db as never, "p1", { now: NOW });
+    const o3 = created.find((row) => row.type === "O3_content_gap") as { scoreValue?: number } | undefined;
+    expect(o3).toBeDefined();
+    // A missing figure is not a small one: it must stay in the band, not read as a win.
+    expect(o3!.scoreValue!).toBeLessThanOrEqual(18);
   });
 });
