@@ -9,7 +9,7 @@ const ARTIFACT = socialArtifact({
   channel: "facebook_page",
   locale: "en",
   copy: COPY,
-  asset: { path: "content/photo.jpg", alt: "" },
+  assets: [{ path: "content/photo.jpg", alt: "" }],
 });
 
 function respond(status: number, body: unknown) {
