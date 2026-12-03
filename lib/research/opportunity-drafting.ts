@@ -362,7 +362,8 @@ const SYSTEM = [
   "Set confidence from the strength of the cited evidence: high only when first-party search data supports the action directly, medium when the data is directional, low for a test or an owner decision. Give a confidenceReason that describes the evidence in plain words for the owner; do not paste evidence ids into it.",
   "Target an existing page URL from the supplied pages when the work updates a page. Use newAsset true and a path only when a new page is genuinely required.",
   "The site's existing paths are listed in existingPaths. Never propose creating a page whose path already exists: propose an update to that page instead.",
-  "Return exactly one JSON object: { summary: string, pageDecisions: [{ topicSlug, owner, pages: [{ url, job, intent, intervention }] }], proposals: [{ lane, kind, title, summary, whyNow, topicSlug, target: { url, newAsset, section }, action, expectedOutcome, effort, confidence, confidenceReason, evidenceIds: string[], expiresAt }] }.",
+  "Return exactly one JSON object: { summary: string, pageDecisions: [{ topicSlug, owner, pages: [{ url, job, intent, intervention }] }], proposals: [{ lane, kind, title, summary, whyNow, topicSlug, target: { url, newAsset, section }, action, expectedOutcome, effort, confidence, confidenceReason, evidenceIds: string[], expiresAt, valuedOffer: { perConversion, currency, conversionRate, basisNote, confidence, limitations } | null }] }.",
+  "Value: when the target page or the business facts state what this business charges, estimate what ONE CONVERTED VISITOR to this target is worth and return it as valuedOffer: { perConversion, currency (ISO 4217), conversionRate (share of visitors who convert, above 0 and at most 1), basisNote (the exact evidence you reasoned from), confidence (medium or low, never high), limitations (what the estimate leaves out) }. Reason only from arithmetic the packet supports: a published price or fee plus a stated, or plainly inferable, conversion rate. A price with no rate is not an estimate — omit valuedOffer instead. Never assume every visitor buys: a rate of 1 is not a rate. Never state a commission, margin or close rate the packet does not give. Omit valuedOffer entirely when nothing in the packet prices a visitor; that is the correct answer for most pages and costs nothing.",
   "lane is one of timely, content_business, aeo_geo. kind is article, update, cluster_hub, business or aeo. effort is small, medium, large or unknown. confidence is high, medium or low.",
   "kind business is an owner decision about the offer with no page to build. When the work creates a page, use article for a new content page and cluster_hub for a hub or category page.",
   "Use lane aeo_geo when the proposal rests on measured AI Overview observations and the work is answer blocks on a page that already exists.",
@@ -505,7 +506,8 @@ const UNFILED_SYSTEM = [
   "Propose at most one item per query. Prefer an existing page when existingPaths shows one that could answer the query; otherwise newAsset true.",
   "Respect the market scope. A query outside the business location and service area is not proposed, and neither is one whose product or service the business does not offer.",
   "Cite at least one evidenceId from that query's competitors. Never invent a metric, a page, a query or an evidence id.",
-  "Return exactly one JSON object: { summary: string, proposals: [{ lane, kind, title, summary, whyNow, topicSlug, target: { url, newAsset, section }, action, expectedOutcome, effort, confidence, confidenceReason, evidenceIds: string[], expiresAt }] }.",
+  "Return exactly one JSON object: { summary: string, proposals: [{ lane, kind, title, summary, whyNow, topicSlug, target: { url, newAsset, section }, action, expectedOutcome, effort, confidence, confidenceReason, evidenceIds: string[], expiresAt, valuedOffer: { perConversion, currency, conversionRate, basisNote, confidence, limitations } | null }] }.",
+  "Value: when the target page or the business facts state what this business charges, estimate what ONE CONVERTED VISITOR to this target is worth and return it as valuedOffer: { perConversion, currency (ISO 4217), conversionRate (share of visitors who convert, above 0 and at most 1), basisNote (the exact evidence you reasoned from), confidence (medium or low, never high), limitations (what the estimate leaves out) }. Reason only from arithmetic the packet supports: a published price or fee plus a stated, or plainly inferable, conversion rate. A price with no rate is not an estimate — omit valuedOffer instead. Never assume every visitor buys: a rate of 1 is not a rate. Never state a commission, margin or close rate the packet does not give. Omit valuedOffer entirely when nothing in the packet prices a visitor; that is the correct answer for most pages and costs nothing.",
   "lane is one of timely, content_business, aeo_geo. kind is article, update, cluster_hub, business or aeo. effort is small, medium, large or unknown. confidence is high, medium or low.",
 ].join("\n");
 
@@ -662,6 +664,31 @@ function parseProposals(
     if (technical && topicSlug && !slugs.has(topicSlug)) { reject(title, "unknown topic"); continue; }
     if (!technical && (!topicSlug || !slugs.has(topicSlug))) { reject(title, "unknown topic"); continue; }
     const decision = topicSlug ? decisionBySlug.get(topicSlug) ?? null : null;
+    /**
+     * The value the model put on a converted visitor to this target.
+     *
+     * Read, not invented here: the drafting call sees the target page's text and the
+     * business facts, so a price on the page is evidence it can reason from. Anything
+     * that does not look like a usable estimate is dropped rather than defaulted — a bad
+     * figure silently becoming `unknown` is correct, and a bad figure with a default rate
+     * is a number nobody can defend.
+     */
+    const valuedOffer = (() => {
+      const raw = asRecord(row.valuedOffer);
+      const perConversion = Number(raw.perConversion);
+      const conversionRate = Number(raw.conversionRate);
+      const currency = text(raw.currency);
+      const basisNote = text(raw.basisNote);
+      const confidence = text(raw.confidence);
+      if (!(perConversion > 0) || !(conversionRate > 0) || conversionRate > 1) return null;
+      if (!currency || !/^[A-Z]{3}$/.test(currency) || !basisNote) return null;
+      if (confidence !== "medium" && confidence !== "low") return null;
+      const limitations = Array.isArray(raw.limitations)
+        ? raw.limitations.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "").slice(0, 6)
+        : [];
+      if (limitations.length === 0) return null;
+      return { perConversion, currency, conversionRate, basisNote: basisNote.slice(0, 600), confidence: confidence as "medium" | "low", limitations };
+    })();
     if (topicSlug && undecided.includes(topicSlug)) {
       reject(title, "no valid page decision for this cluster; name the page that owns the query set first");
       continue;
@@ -750,6 +777,7 @@ function parseProposals(
       sources: [],
       critique: null,
       pageDecision: decision,
+      valuedOffer,
     };
     proposal.dedupKey = proposalIdentity(proposal);
     proposals.push(proposal);

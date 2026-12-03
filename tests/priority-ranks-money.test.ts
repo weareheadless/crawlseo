@@ -218,3 +218,30 @@ describe("the scale still says something at both ends", () => {
     expect(UNKNOWN_MONEY_FLOOR).toBe(0.25);
   });
 });
+
+describe("an estimate keeps a valued page above an unvalued one", () => {
+  /**
+   * The owner asked why the AI could not estimate this. It can: the drafting call already
+   * reads the target page's text and the business facts, so a price on the page is
+   * evidence it can reason from. What it must not do is present that estimate as a
+   * measurement, or invent one where the packet shows no price.
+   */
+  it("ranks an estimated offer above an unknown one at identical demand", () => {
+    const valued = play({ clickValue: estimatedClick(1) });
+    const unvalued = play({ clickValue: { basis: "unknown" as const, basisNote: "no price on the page" } });
+    expect(valued.scoreValue).toBeGreaterThan(unvalued.scoreValue);
+  });
+
+  it("ranks a declared figure above an estimate of the same size", () => {
+    // A person confirming the number is worth more than a model reading it off a page.
+    expect(play({ clickValue: declaredClick(1) }).scoreValue).toBeGreaterThan(
+      play({ clickValue: estimatedClick(1) }).scoreValue
+    );
+  });
+
+  it("still separates two estimated pages by their own prices", () => {
+    expect(play({ clickValue: estimatedClick(1) }).scoreValue).toBeGreaterThan(
+      play({ clickValue: estimatedClick(0.2) }).scoreValue
+    );
+  });
+});

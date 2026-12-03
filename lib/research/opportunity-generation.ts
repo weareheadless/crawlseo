@@ -66,6 +66,21 @@ export type Proposal = {
   critique?: { verdict: "keep" | "revise" | "drop"; reason: string } | null;
   /** Which page owns the cluster's query set, and what the other pages are for. */
   pageDecision?: PageDecision | null;
+  /**
+   * What the model estimates one converted visitor to the target is worth.
+   *
+   * Declared by the drafting call from the site's own evidence — a price on the target
+   * page, a fee in the business facts — never from a market guess. Null when the packet
+   * shows nothing that prices a visitor, which is a common and correct answer.
+   */
+  valuedOffer?: {
+    perConversion: number;
+    currency: string;
+    conversionRate: number;
+    basisNote: string;
+    confidence: "medium" | "low";
+    limitations: string[];
+  } | null;
 };
 
 export type ProposalGenerationDb = OpportunityDb &
@@ -484,7 +499,26 @@ export function proposalScoreInputs(
        * `unknown` rather than becoming a default. The card has to be able to say "nobody
        * has told us what this is worth" instead of printing a number that ranks.
        */
-      clickValue: buildClickValue(readOfferValues(offers), cluster?.offerKey ?? null),
+      clickValue: buildClickValue(
+        readOfferValues(offers),
+        cluster?.offerKey ?? null,
+        // The model's estimate of what a converted visitor to this target is worth.
+        // It is used only when no owner-declared value covers the offer, and it is
+        // carried as `estimated` everywhere it travels — it can never be printed as a
+        // measurement. Most pages have no price, so null here is the common case.
+        proposal.valuedOffer
+          ? {
+              perConversion: proposal.valuedOffer.perConversion,
+              currency: proposal.valuedOffer.currency,
+              conversionRate: proposal.valuedOffer.conversionRate,
+              offer: cluster?.offerKey ?? proposal.topicSlug ?? "target page",
+              basisNote: proposal.valuedOffer.basisNote,
+              evidenceRefs: proposal.evidenceRefs.slice(0, 6),
+              confidence: proposal.valuedOffer.confidence,
+              limitations: proposal.valuedOffer.limitations,
+            }
+          : null
+      ),
       volumeSource: cluster?.metrics.volume ? "provider" : volume ? "first_party" : "unknown",
       readiness: proposal.kind === "business" ? "needs_investigation" : "actionable",
       measurement: proposal.kind === "business" ? "unquantified" : volume ? "observed_baseline" : "unquantified",
