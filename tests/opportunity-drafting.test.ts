@@ -22,6 +22,7 @@ function cluster(overrides: Partial<TopicCluster> = {}): TopicCluster {
   return {
     slug: "luminaires",
     name: "Luminaires",
+    offerKey: "luminaires",
     kind: "market",
     topicSummary: "",
     intent: "commercial",

@@ -9,6 +9,7 @@ import { ctrAtPosition, rankDistanceFactor, freshnessFactor } from "@/lib/funnel
 import { TARGET_POSITION } from "@/lib/funnel/impact";
 import { clusterFindings } from "@/lib/research/finding-evidence";
 import { clusterByQuery, queryFromDedupKey, resolveCluster } from "@/lib/funnel/cluster-resolver";
+import { buildClickValue, readOfferValues } from "@/lib/funnel/offer-values";
 import { decisionFingerprint, parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
 import { scoreInputsFromDecision } from "@/lib/recommendation/publish";
 import { resolveWinProbability } from "@/lib/funnel/win-probability";
@@ -1332,7 +1333,7 @@ export type DetectorDb = Pick<
   PrismaClient,
   // `crawl` and `auditPage` are read by CMP-012's page-strength resolver: the crawl is
   // where a page's own word count and schema state actually live.
-  "opportunity" | "evidenceRecord" | "demandMapCluster" | "evidenceEdge" | "crawl" | "auditPage" | "site"
+  "opportunity" | "evidenceRecord" | "demandMapCluster" | "evidenceEdge" | "crawl" | "auditPage" | "site" | "siteProfile"
 >;
 
 /** Cluster play: when a tracked cluster is under-covered but has enough
@@ -1492,6 +1493,43 @@ export async function runDetectors(
   const slugToId = new Map<string, string>();
   for (const resolution of byQuery.values()) slugToId.set(resolution.slug, resolution.clusterId);
 
+  /**
+   * What a visitor is worth, per offer, as the owner declared it.
+   *
+   * Read once per run from the same market-scope setting that holds the offer list. A run
+   * with no declared values produces `unknown` click values, and every row scores on intent
+   * alone and says so — which is the honest outcome, not a reason to fall back to a default.
+   */
+  const siteForOffers =
+    typeof db.site?.findFirst === "function"
+      ? await db.site.findFirst({ where: { projectId }, select: { id: true } })
+      : null;
+  const constraints =
+    siteForOffers && typeof db.siteProfile?.findUnique === "function"
+      ? (
+          await db.siteProfile.findUnique({ where: { siteId: siteForOffers.id }, select: { constraints: true } })
+        )?.constraints
+      : null;
+  const declaredOffers = readOfferValues(constraints);
+
+  /** The cluster each candidate resolves to, so intent and offer are read from one row. */
+  const clusterById = new Map(
+    (
+      typeof db.demandMapCluster?.findMany === "function"
+        ? await db.demandMapCluster.findMany({
+            where: { projectId, supersededAt: null },
+            select: { id: true, slug: true, intent: true, businessRelevance: true },
+          })
+        : []
+    ).map((cluster) => [cluster.id, cluster])
+  );
+  /** The offer each cluster sells, from the topic map's declaration. */
+  const clusterOfferKeyBySlug = new Map<string, string>();
+  for (const cluster of clusterById.values()) {
+    const relevance = (cluster.businessRelevance ?? {}) as { offerKey?: unknown };
+    if (typeof relevance.offerKey === "string") clusterOfferKeyBySlug.set(cluster.slug ?? "", relevance.offerKey);
+  }
+
   const available = new Set(evidence.map((row) => row.kind));
   /**
    * Capabilities this run owns but cannot produce, with the input that is missing.
@@ -1605,10 +1643,28 @@ export async function runDetectors(
       targetUrl: candidate.targetUrl ?? urlFromEvidence(evidence, candidate.howEvidenceIds) ?? urlFromEvidence(evidence, candidate.whyEvidenceIds) ?? null,
       now,
     });
+    /**
+     * What the searcher is doing, and what this candidate's visitor is worth.
+     *
+     * Read from the cluster this candidate already resolves to, at the single place every
+     * candidate gets its measured inputs. A candidate whose query has no accepted cluster
+     * stays `unknown` on intent and `unknown` on money, and both states are visible on the
+     * card — a detector must never guess either from the query's words.
+     */
+    const cluster = clusterById.get(clusterIdFor(candidate) ?? "");
+    const offerKey = cluster ? clusterOfferKeyBySlug.get(cluster.slug) ?? null : null;
+    // The one shared builder, so the detector path and the proposal path cannot disagree
+    // about which basis wins or how a figure is normalised.
+    const clickValue = buildClickValue(declaredOffers, offerKey);
     return {
       ...candidate,
       scoreInputs: {
         ...candidate.scoreInputs,
+        worth: {
+          ...candidate.scoreInputs.worth,
+          intent: (cluster?.intent ?? "unknown") as never,
+          clickValue: clickValue as never,
+        },
         winProbability: resolved.winProbability,
         winProbabilitySource: resolved.provenance.source,
         winProbabilityObservedAt: Object.fromEntries(

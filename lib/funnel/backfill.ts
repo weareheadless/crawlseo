@@ -293,7 +293,7 @@ export async function backfillSiteEvidence(
   return result;
 }
 
-export type RefreshDb = BackfillDb & OpportunityDb & Pick<PrismaClient, "demandMapCluster" | "keyword" | "businessKnowledgeDocument">;
+export type RefreshDb = BackfillDb & OpportunityDb & Pick<PrismaClient, "demandMapCluster" | "keyword" | "businessKnowledgeDocument" | "siteProfile">;
 
 /**
  * Refresh the funnel for one site: backfill evidence from first-party stores,

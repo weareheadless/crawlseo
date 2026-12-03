@@ -40,6 +40,20 @@ const base = (over: Partial<ScoreInputs["worth"]> = {}): ScoreInputs => ({
     ctrAtPosition: 0.015,
     businessValue: 0.9,
     businessValueSource: "knowledge",
+      // A declared commercial offer, which is what a production row carries. Without it
+      // the row reads as "nobody declared what this is worth" and takes the floor, which
+      // is a different question from the one these tests ask.
+      intent: "commercial",
+      clickValue: {
+        basis: "declared",
+        basisNote: "owner, test fixture",
+        relative: 1,
+        currency: "MXN",
+        offer: "listing",
+        perConversion: 180000,
+        conversionRate: 0.02,
+        relativeTo: "listing",
+      },
     currentPosition: 15,
     targetPosition: 8,
     windowDays: 28,

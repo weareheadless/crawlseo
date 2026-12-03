@@ -171,6 +171,15 @@ export type TopicCluster = {
   rationale: string;
   actionHint: string;
   marketScope: { scope: MarketScopeLevel; markets: string[]; source: "offer" | "default" };
+  /**
+   * The offer this topic sells, as the job map named it.
+   *
+   * Kept rather than resolved and discarded: it is the join between a topic and the value
+   * the owner declared for that offer, which is what the priority index now ranks on. The
+   * market scope was the only consumer and it reads `marketScope`, so losing this made
+   * "what is a visitor to this topic worth" unanswerable even when the owner had declared it.
+   */
+  offerKey: string;
   confidence: number;
   metrics: {
     queries: number;
@@ -1075,6 +1084,7 @@ export function buildTopicMap(
     return {
       slug: topic.slug,
       name: topic.name,
+      offerKey: topic.offerKey,
       kind: isBrandTopic(topic) ? "brand" : "market",
       // The prose is the model's reason for the topic. The counts, coverage and
       // visibility are rendered as facts next to it, not folded into a sentence

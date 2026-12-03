@@ -286,6 +286,36 @@ const BenefitSchema = z.object({
   uncertainty: z.array(z.string().max(400)).max(6),
 });
 
+/**
+ * What the model thinks one converted visitor is worth, and why.
+ *
+ * This is the field the index was missing for its whole life: `businessValue` was a 0–1
+ * relevance number, so a commission and a newsletter signup ranked identically at equal
+ * volume. The fix is not to let a model invent revenue — the prompt still forbids that — it
+ * is to let the model state a figure it can *evidence* and to carry that evidence with it.
+ *
+ * Deliberately narrow:
+ *
+ * - `basisNote` is required and is what a reader judges, not the number.
+ * - `evidenceRefs` must resolve inside the packet, so an estimate cannot cite a page the
+ *   service did not read. Validated against the packet, not merely shape-checked here.
+ * - `limitations` is required, because an estimate with no stated gap is a claim.
+ * - There is no `high` confidence. A model reading a price list does not know margins,
+ *   close rates or refunds, and a field that lets it say "high" would be used.
+ */
+const ClickValueSchema = z
+  .object({
+    perConversion: z.number().positive().max(100_000_000),
+    currency: z.string().regex(/^[A-Z]{3}$/),
+    conversionRate: z.number().positive().max(1),
+    offer: z.string().min(1).max(120),
+    basisNote: z.string().min(1).max(600),
+    evidenceRefs: z.array(ref).min(1).max(6),
+    confidence: z.enum(["medium", "low"]),
+    limitations: z.array(z.string().max(400)).min(1).max(6),
+  })
+  .nullable();
+
 const ReviewSchema = z.object({
   requirement: z.enum(REVIEW_REQUIREMENTS),
   reason: shortText,
@@ -333,6 +363,13 @@ export const ModelDecisionSchema = z.object({
   investigation: InvestigationSchema.nullable(),
   targets: z.array(TargetSchema).max(6),
   benefits: z.array(BenefitSchema).max(4),
+  /**
+   * What one converted visitor is worth on the target of this work, with its basis.
+   *
+   * Null is a valid and common answer: most pages do not state a price and the model must
+   * not guess. Null means the row scores on intent alone, and the card says so.
+   */
+  clickValue: ClickValueSchema.optional(),
   effort: z.object({
     size: z.enum(["small", "medium", "large", "unknown"]),
     rationale: shortText,
@@ -708,6 +745,24 @@ export function validateDecision(decision: RecommendationDecision, packet: Evide
       if (!decision.assetJustification) {
         errors.push("create_asset alongside an answering page needs assetJustification: the distinct intent and why the existing answer is insufficient");
       }
+    }
+  }
+
+  /**
+   * An estimated click value must be evidenced from *this* packet.
+   *
+   * This is the check that separates an estimate from an invention: the model may reason to
+   * a number, and every page, fact and price it reasoned from has to be one the service
+   * actually supplied. Without it a model could cite a plausible-looking ref and the
+   * estimate would become unfalsifiable.
+   */
+  if (decision.clickValue) {
+    for (const reference of decision.clickValue.evidenceRefs) validReference(reference, allowed, errors);
+    if (decision.clickValue.conversionRate > 1) {
+      errors.push("an estimated click value's conversion rate must be a share of visits, at most 1");
+    }
+    if (!decision.clickValue.basisNote.trim()) {
+      errors.push("an estimated click value must state the basis it was formed from");
     }
   }
 

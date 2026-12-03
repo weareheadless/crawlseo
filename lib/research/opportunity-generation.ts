@@ -9,6 +9,8 @@ import { ctrAtPosition, type ScoreInputs } from "@/lib/funnel/scoring";
 import { resolveDemand, TARGET_POSITION } from "@/lib/funnel/impact";
 import { queryFromDedupKey } from "@/lib/funnel/cluster-resolver";
 import { resolveWinProbability } from "@/lib/funnel/win-probability";
+import { buildClickValue, readOfferValues } from "@/lib/funnel/offer-values";
+import type { OfferValue } from "@/lib/funnel/value";
 import {
   comparePriority,
   foundationsGate,
@@ -425,7 +427,13 @@ export function validateProposal(
 
 export function proposalScoreInputs(
   proposal: Proposal,
-  cluster: TopicCluster | null
+  cluster: TopicCluster | null,
+  /**
+   * The owner's declared offer values, so a proposal can be scored on what a visitor is
+   * worth. Optional and defaulted to none: a caller that does not have them produces an
+   * `unknown` click value, which scores weakly and says so, rather than a guess.
+   */
+  offers: readonly OfferValue[] = []
 ): {
   worth: Record<string, unknown>;
   // CMP-012: nullable, because an unmeasured input is `null` and not a neutral default.
@@ -461,6 +469,22 @@ export function proposalScoreInputs(
       businessValue,
       businessValueSource,
       intentFit: intentFitFor(cluster?.intent),
+      /**
+       * What the searcher is doing, which the index now ranks on.
+       *
+       * Read from the cluster the topic map already classified, not guessed from the
+       * proposal's title: a model naming a topic `informational` or `commercial` is a
+       * declared judgement with a provenance, and an unreviewed keyword is not.
+       */
+      intent: cluster?.intent ?? "unknown",
+      /**
+       * What a visitor to this topic is worth, from the owner's declared offer values.
+       *
+       * `unknown` when the offer has no value or no conversion rate, and it stays
+       * `unknown` rather than becoming a default. The card has to be able to say "nobody
+       * has told us what this is worth" instead of printing a number that ranks.
+       */
+      clickValue: buildClickValue(readOfferValues(offers), cluster?.offerKey ?? null),
       volumeSource: cluster?.metrics.volume ? "provider" : volume ? "first_party" : "unknown",
       readiness: proposal.kind === "business" ? "needs_investigation" : "actionable",
       measurement: proposal.kind === "business" ? "unquantified" : volume ? "observed_baseline" : "unquantified",
@@ -699,6 +723,14 @@ export async function storeProposals(
     detectedBy?: "phase3:topic-map" | "phase5:weekly";
     knowledgeEvidenceIds: string[];
     clusters: Array<{ id: string; slug: string }>;
+    /**
+     * The tenant's declared offers, which carry what a conversion is worth.
+     *
+     * Read from the same market-scope setting that holds the offer list, so a proposal can
+     * be scored on money the owner actually stated. Absent means no offer values have been
+     * declared, and every row scores on intent alone.
+     */
+    offers?: unknown;
   }
 ): Promise<{
   stored: Array<{ id: string; dedupKey: string }>;
@@ -803,7 +835,7 @@ export async function storeProposals(
           // A proposal with no topic still knows its query through what it cites.
           evidenceRefs: proposal.evidenceRefs,
           windowDays: searchConsoleWindowDays,
-          inputs: proposalScoreInputs(proposal, cluster),
+          inputs: proposalScoreInputs(proposal, cluster, readOfferValues(input.offers)),
         }) as never,
         whyEvidenceIds,
         howEvidenceIds: howEvidenceIds.length > 0 ? howEvidenceIds : proposal.evidenceRefs.slice(0, 4),

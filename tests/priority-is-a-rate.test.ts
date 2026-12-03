@@ -43,6 +43,8 @@ function play(over: {
   hasSerp?: boolean;
   effortHours?: number;
   win?: number;
+  intent?: ScoreInputs["worth"]["intent"];
+  clickValue?: ScoreInputs["worth"]["clickValue"];
 } = {}): ScoreInputs {
   const win = over.win ?? 0.6;
   return {
@@ -65,6 +67,17 @@ function play(over: {
       observedImpressions: over.observedImpressions ?? 76,
       hasSerp: over.hasSerp ?? false,
       unmeasured: false,
+      intent: over.intent ?? "commercial",
+      clickValue: over.clickValue ?? {
+        basis: "declared",
+        basisNote: "owner, test fixture",
+        relative: 1,
+        currency: "MXN",
+        offer: "listing",
+        perConversion: 180000,
+        conversionRate: 0.02,
+        relativeTo: "listing",
+      },
     },
     effort: { sizeFactor: 1, playTypeBase: over.effortHours ?? 4 },
     freshness: 0.9,
@@ -123,10 +136,37 @@ describe("the market sizes the win, not our current visibility", () => {
 });
 
 describe("priority is a rate, so effort divides", () => {
-  it("prefers the same return for less work", () => {
+  /**
+   * Effort no longer divides, and this test is the record of that decision.
+   *
+   * The index used to be clicks per hour, anchored at 200 clicks/hour for a 40-hour
+   * project. A page is minutes of assisted drafting now, so the denominator was wrong by
+   * two orders of magnitude: measured 2026-12-03 at five minutes per page, rows sat between
+   * 32 and 288 clicks/hour against that anchor, most pinned at the top, and the ordering
+   * collapsed into three values.
+   *
+   * A near-constant divisor cannot reorder a board — it only spends the scale's resolution
+   * on a term that carries no information. What decides now is what the searcher is doing
+   * and what a visitor is worth, and the two tests below pin that instead.
+   */
+  it("does not let the hours a play takes reorder the board", () => {
     const quick = computeScore(play({ effortHours: 1 }));
     const slow = computeScore(play({ effortHours: 16 }));
-    expect(quick.scoreValue).toBeGreaterThan(slow.scoreValue);
+    // Same demand, same fight, same money. How long the work takes is a fact about the
+    // week, not about which work is worth doing.
+    expect(quick.scoreValue).toBe(slow.scoreValue);
+  });
+
+  it("ranks a commercial page above an informational one at identical demand", () => {
+    const commercial = computeScore(play({ intent: "commercial" }));
+    const informational = computeScore(play({ intent: "informational" }));
+    expect(commercial.scoreValue).toBeGreaterThan(informational.scoreValue);
+  });
+
+  it("ranks a declared offer above a page nobody has valued", () => {
+    const declared = computeScore(play({}));
+    const unknown = computeScore(play({ clickValue: { basis: "unknown", basisNote: "nothing declared" } }));
+    expect(declared.scoreValue).toBeGreaterThan(unknown.scoreValue);
   });
 
   it("reaches the declared ceiling at the declared rate, and stops there", () => {
