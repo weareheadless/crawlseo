@@ -59,6 +59,18 @@ describe("worker release guard", () => {
     await writeFile(path.join(build, "static/asset.js"), "asset");
     await mkdir(path.join(source, "public"));
     await writeFile(path.join(source, "public/index.html"), "ok");
+    // The web stager now refuses a source it cannot identify, so the fixture is a real
+    // one-commit repository rather than a bare directory. That requirement is the point.
+    const { execFile } = await import("node:child_process");
+    const git = (args: string[]) =>
+      new Promise<void>((resolve, reject) => {
+        execFile("git", args, { cwd: source }, (error) => (error ? reject(error) : resolve()));
+      });
+    await git(["init", "-q"]);
+    await git(["config", "user.email", "release-test@example.test"]);
+    await git(["config", "user.name", "release test"]);
+    await git(["add", "-A"]);
+    await git(["commit", "-qm", "fixture"]);
     const env = path.join(temp, "env"); await writeFile(env, "SECRET=value\n");
     await stage({ source, buildDir: build, releaseDir: output, envFile: env });
     expect(await readFile(path.join(output, "server.js"), "utf8")).toBe("server");

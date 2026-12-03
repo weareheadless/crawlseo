@@ -80,7 +80,45 @@ async function requireFile(file, label) {
   if (!info?.isFile()) throw new Error(`${label} is missing or is not a file`);
 }
 
+/**
+ * What this release is, recorded from a clean checkout or refused.
+ *
+ * A release directory with no identity is how the running box came to disagree with
+ * every branch: the deployed release was six commits behind the head of the branch it
+ * was built from, nothing said so, and the only way to find out was to read the tree by
+ * hand. `RELEASE_SHA` is required by the worker stager and was simply absent here.
+ *
+ * The dirty-tree check is not tidiness. A build from a checkout with uncommitted edits
+ * produces a release that exists in no commit and can never be reproduced, reviewed or
+ * attributed — which is exactly the state this file found the live checkout in (24
+ * files, 2,235 lines, uncommitted since 2026-12-01). Refusing it here means the work has
+ * to be on a branch before it can run, and a branch can be merged.
+ */
+async function releaseIdentity(source) {
+  const run = async (args) => {
+    const { execFile } = await import("node:child_process");
+    return new Promise((resolve, reject) => {
+      execFile("git", args, { cwd: source }, (error, stdout) => {
+        if (error) reject(new Error(`source is not a readable git checkout: ${error.message.trim()}`));
+        else resolve(stdout.trim());
+      });
+    });
+  };
+  const sha = await run(["rev-parse", "HEAD"]);
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("source HEAD is not a full commit SHA");
+  const dirty = await run(["status", "--porcelain", "--untracked-files=no"]);
+  if (dirty !== "") {
+    const files = dirty.split("\n").filter(Boolean);
+    throw new Error(
+      `source checkout has ${files.length} uncommitted tracked file(s): commit or discard them before staging. ` +
+        "A release must correspond to a commit that exists on a branch, or it cannot be reviewed, merged or reproduced.",
+    );
+  }
+  return { sha };
+}
+
 export async function stage({ source, buildDir, releaseDir, envFile }) {
+  const identity = await releaseIdentity(source);
   const standaloneDir = path.join(buildDir, "standalone");
   const standaloneNextDir = path.join(standaloneDir, ".next");
   const standaloneServer = path.join(standaloneDir, "server.js");
@@ -166,6 +204,9 @@ export async function stage({ source, buildDir, releaseDir, envFile }) {
       requireFile(path.join(tempDir, "server.js"), "Staged standalone server"),
       requireFile(path.join(tempDir, ".next", "BUILD_ID"), "Staged build ID"),
     ]);
+    // The running box must be able to say what it is running. Written before promotion,
+    // so a release can never exist without an identity.
+    await writeFile(path.join(tempDir, "RELEASE_SHA"), `${identity.sha}\n`, { flag: "wx" });
     const stagedStatic = await stat(path.join(tempDir, ".next", "static")).catch(() => null);
     const stagedPublic = await stat(path.join(tempDir, "public")).catch(() => null);
     if (!stagedStatic?.isDirectory() || !stagedPublic?.isDirectory()) {
@@ -188,7 +229,7 @@ async function main() {
   try {
     const paths = parseArgs(process.argv.slice(2));
     await stage(paths);
-    process.stdout.write(`Staged web release ${path.basename(paths.releaseDir)}\n`);
+    process.stdout.write(`Staged web release ${path.basename(paths.releaseDir)} from ${paths.releaseDir}\n`);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : "Release staging failed"}\n${usage()}\n`);
     process.exitCode = 1;
