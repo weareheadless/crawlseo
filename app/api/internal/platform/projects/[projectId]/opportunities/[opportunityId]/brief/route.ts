@@ -1,0 +1,26 @@
+import { db } from "@/lib/db";
+import { readWorkBrief } from "@/lib/opportunities/board";
+import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
+
+/**
+ * One opportunity as the work brief the platform renders into an agent prompt.
+ *
+ * Returned unchanged from `readWorkBrief`: that function already decides which fields it can
+ * honestly fill, and a second interpretation here would drift from the product's own brief.
+ */
+export async function GET(
+  req: Request,
+  { params }: { params: Promise<{ projectId: string; opportunityId: string }> },
+): Promise<Response> {
+  if (!authorizedPlatformRequest(req)) return unauthorized();
+
+  const { projectId, opportunityId } = await params;
+  try {
+    const brief = await readWorkBrief(db, projectId, opportunityId);
+    return noStore(brief);
+  } catch (error) {
+    const status = (error as { status?: number }).status;
+    if (status === 404) return noStore({ error: "Opportunity not found in this project" }, 404);
+    throw error;
+  }
+}
