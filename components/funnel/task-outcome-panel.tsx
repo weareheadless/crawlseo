@@ -29,13 +29,18 @@ export type BaselineMetrics = {
   reason?: string | null;
   query?: string | null;
   position?: number | null;
+  impressions?: number | null;
+  clicks?: number | null;
   competitorDomain?: string | null;
   competitorPosition?: number | null;
   url?: string | null;
+  scope?: "query" | "page" | null;
 };
 
 export type AfterMetrics = {
   position?: number | null;
+  impressions?: number | null;
+  clicks?: number | null;
   competitorPosition?: number | null;
   positionDelta?: number | null;
   competitorDelta?: number | null;
@@ -43,8 +48,19 @@ export type AfterMetrics = {
   verdict?: Verdict | null;
   reason?: string | null;
   limitation?: string | null;
+  scope?: "query" | "page" | null;
   confirmedBy?: string | null;
   confirmedAt?: string | null;
+  /** The model's judgement, kept whole so the panel can show why and by whom. */
+  judgement?: {
+    verdict?: string | null;
+    confidence?: string | null;
+    reasoning?: string | null;
+    whatWouldSettleIt?: string | null;
+    model?: string | null;
+    arithmeticVerdict?: string | null;
+    unjudged?: boolean | null;
+  } | null;
 };
 
 export type OutcomeRow = {
@@ -75,11 +91,37 @@ const VERDICT_WORDING: Record<string, string> = {
   improved: "Moved up",
   unchanged: "No material change",
   declined: "Moved down",
+  inconclusive: "Not enough evidence",
   unmeasurable: "Not measurable",
   no_effect: "No material change",
   regression: "Moved down",
   verified_win: "Verified win",
 };
+
+/**
+ * What the measurement was about.
+ *
+ * A query and a page are different claims: the first is that query's own position, the
+ * second the page's aggregate across every query it earns. Saying which one was measured
+ * is what stops a page-level move being read as a win on one query.
+ */
+function subjectLine(baseline: BaselineMetrics, after?: AfterMetrics): string {
+  // The scope can travel on either side: the baseline carries it when one was captured,
+  // the after-metrics always do. Reading only one hid the page name for older rows.
+  const scope = after?.scope ?? baseline.scope;
+  if (scope === "page") {
+    return baseline.url ? `the page ${baseline.url.replace(/^https?:\/\//, "")}` : "this page";
+  }
+  return `“${baseline.query ?? "this query"}”`;
+}
+
+/** Traffic behind the samples, because a 4-place move means little at 3 impressions. */
+function trafficLine(baseline: BaselineMetrics, after: AfterMetrics): string | null {
+  if (baseline.impressions == null && after.impressions == null) return null;
+  const before = baseline.impressions ?? 0;
+  const now = after.impressions ?? 0;
+  return `Traffic behind the samples: ${before} impressions before, ${now} after.`;
+}
 
 function places(value: number | null | undefined): string {
   if (value == null) return "unknown";
@@ -136,19 +178,32 @@ export function TaskOutcomePanel({
               <div className="flex flex-wrap items-baseline gap-2">
                 <span className="text-sm font-medium">{VERDICT_WORDING[outcome.verdict] ?? outcome.verdict}</span>
                 <span className="text-[11px] text-muted-foreground">
-                  {`measured by ${outcome.measuredBy} · ${outcome.baselineObservedAt.toISOString().slice(0, 10)} → ${outcome.afterObservedAt.toISOString().slice(0, 10)}`}
+                  {`${after.judgement?.confidence ? `${after.judgement.confidence} confidence · ` : ""}judged by ${after.judgement?.model ?? outcome.measuredBy} · ${outcome.baselineObservedAt.toISOString().slice(0, 10)} → ${outcome.afterObservedAt.toISOString().slice(0, 10)}`}
                 </span>
               </div>
 
               <p className="mt-1.5 text-xs">
-                {`“${baseline.query ?? "this query"}”: our position ${position(baseline.position)} → ${position(after.position)}`}
+                {`${subjectLine(baseline, after)}: our position ${position(baseline.position)} → ${position(after.position)}`}
                 {after.positionDelta != null && after.positionDelta !== 0
                   ? ` (${after.positionDelta > 0 ? "up" : "down"} ${places(after.positionDelta)})`
                   : ""}
                 .
               </p>
               <p className="mt-0.5 text-xs text-muted-foreground">{competitorLine(after, baseline)}</p>
-              {after.reason && <p className="mt-0.5 text-[11px] text-muted-foreground">{after.reason}</p>}
+              {trafficLine(baseline, after) && (
+                <p className="mt-0.5 text-xs text-muted-foreground">{trafficLine(baseline, after)}</p>
+              )}
+              {after.judgement?.reasoning && (
+                <p className="mt-1 text-xs">
+                  <span className="text-muted-foreground">Judgement: </span>
+                  {after.judgement.reasoning}
+                </p>
+              )}
+              {after.judgement?.whatWouldSettleIt && (
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  {`What would settle it: ${after.judgement.whatWouldSettleIt}`}
+                </p>
+              )}
               {after.confirmedBy && (
                 <p className="mt-1 text-[11px]">
                   {`Confirmed by ${after.confirmedBy}${after.confirmedAt ? ` on ${after.confirmedAt.slice(0, 10)}` : ""}.`}

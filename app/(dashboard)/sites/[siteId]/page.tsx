@@ -168,6 +168,22 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
                 Outcomes: {funnel.recentVerdicts.map((v) => `${v.count} ${v.verdict.replaceAll("_", " ")}`).join(" · ")}
               </p>
             )}
+            {/* The measured track record: what this account's delivered work actually did,
+                by lane. Until something is measured the line says so rather than showing a
+                zero win rate that would read as a failed record. */}
+            {funnel.trackRecord.measured > 0 ? (
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                {`Track record: ${funnel.trackRecord.improved} of ${funnel.trackRecord.measured} measured changes improved. `}
+                {funnel.trackRecord.lanes
+                  .filter((lane) => lane.lane != null)
+                  .map((lane) => `${lane.lane!.replaceAll("_", " ")} ${lane.improved}/${lane.measured}`)
+                  .join(" · ")}
+              </p>
+            ) : (
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                No delivered change has been measured yet, so there is no track record to show.
+              </p>
+            )}
             {/* CMP-009: delivered work is not measured work. The product's definition of
                 done requires a check, so the gap is stated here rather than left to a
                 verdict count that reads like a result. */}

@@ -471,8 +471,16 @@ model Baseline {
 /// schema-backed join: observation → task → opportunity (plan §3).
 enum OutcomeVerdict {
   verified_win
+  /// Measured improvement. Distinct from `no_effect`: a position that moved in
+  /// our favour is a result, and collapsing it into "no effect" made a measured
+  /// win indistinguishable from a flat one in every count that reads this column.
+  improved
   no_effect
   regression
+  /// Measured, but the evidence cannot support a claim either way (too few
+  /// impressions, a single sample, a move inside the noise band). The model
+  /// judges this; it is never a default.
+  inconclusive
   unmeasured
   pending
 }

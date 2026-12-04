@@ -968,6 +968,20 @@ export async function listEvidence(
     : rows;
 }
 
+export type LaneRecord = {
+  /** The lane this history is for, from the proposal. Null for rows that predate lanes. */
+  lane: string | null;
+  /** Measured outcomes in this lane. */
+  measured: number;
+  /** Of those, how many the judge called a win. */
+  improved: number;
+  unchanged: number;
+  declined: number;
+  inconclusive: number;
+  /** Improvement share, 0–1, or null when nothing has been measured. */
+  winRate: number | null;
+};
+
 export type FunnelOverview = {
   counts: FunnelCounts;
   topOpportunities: OpportunityRow[];
@@ -993,6 +1007,19 @@ export type FunnelOverview = {
     /** OutcomeObservation rows, which must equal `measured`. */
     observationRows: number;
   };
+  /**
+   * The measured track record, by lane.
+   *
+   * This is the loop closing: a lane that keeps coming back `declined` is a lane whose
+   * proposals this business should stop paying for, and a lane with real wins is one to
+   * do more of. Empty until something has been measured — the UI says so rather than
+   * drawing a zero win rate.
+   */
+  trackRecord: {
+    lanes: LaneRecord[];
+    measured: number;
+    improved: number;
+  };
   evidenceTotal: number;
   clusters: number;
 };
@@ -1006,7 +1033,14 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string): Promis
     db.demandMapCluster.count({ where: { projectId } }),
     db.outcomeObservation.findMany({
       where: { task: { opportunity: { projectId } } },
-      select: { verdict: true },
+      select: {
+        verdict: true,
+        task: {
+          select: {
+            opportunity: { select: { recommendationDecision: true } },
+          },
+        },
+      },
     }),
   ]);
 
@@ -1037,11 +1071,55 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string): Promis
   }
   const verdictCounts = new Map<string, number>();
   for (const row of outcomes) verdictCounts.set(row.verdict, (verdictCounts.get(row.verdict) ?? 0) + 1);
+
+  /**
+   * The track record, by lane.
+   *
+   * Read from the same `outcomes` rows the counts above come from, so the two views cannot
+   * disagree. The lane comes from the proposal that produced the work, which is the only
+   * place it is recorded; work that predates the proposal contract has no lane and is
+   * counted under `null` rather than guessed from its opportunity type.
+   */
+  const lanes = new Map<string | null, LaneRecord>();
+  for (const row of outcomes) {
+    const decision = (row.task?.opportunity?.recommendationDecision ?? null) as { lane?: unknown } | null;
+    const lane = typeof decision?.lane === "string" ? decision.lane : null;
+    const record = lanes.get(lane) ?? {
+      lane,
+      measured: 0,
+      improved: 0,
+      unchanged: 0,
+      declined: 0,
+      inconclusive: 0,
+      winRate: null,
+    };
+    record.measured += 1;
+    if (row.verdict === "improved") record.improved += 1;
+    else if (row.verdict === "no_effect") record.unchanged += 1;
+    else if (row.verdict === "regression") record.declined += 1;
+    else if (row.verdict === "inconclusive") record.inconclusive += 1;
+    lanes.set(lane, record);
+  }
+  const laneRecords = [...lanes.values()]
+    .map((record) => ({
+      ...record,
+      // A win rate is only stated when there is a measured outcome to divide by, and
+      // `verified_win` is a person's word, so it is counted as an improvement here
+      // rather than being the denominator's secret.
+      winRate: record.measured > 0 ? Math.round((record.improved / record.measured) * 100) / 100 : null,
+    }))
+    .sort((a, b) => b.measured - a.measured);
+
   return {
     counts,
     topOpportunities: topOpportunities.slice(0, 5),
     tasks: tasks.slice(0, 5),
     recentVerdicts: [...verdictCounts.entries()].map(([verdict, count]) => ({ verdict, count })),
+    trackRecord: {
+      lanes: laneRecords,
+      measured: laneRecords.reduce((sum, lane) => sum + lane.measured, 0),
+      improved: laneRecords.reduce((sum, lane) => sum + lane.improved, 0),
+    },
     outcomeCoverage: {
       delivered: deliveredTasks.length,
       measured: measuredDelivered,

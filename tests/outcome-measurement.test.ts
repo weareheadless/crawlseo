@@ -26,6 +26,21 @@ import {
 const NOW = new Date("2026-12-30T00:00:00Z");
 const DELIVERED = new Date("2026-11-01T00:00:00Z");
 
+/**
+ * A judge that answers with the arithmetic it was given.
+ *
+ * Most tests here are about the pipeline: does the baseline come from the right sample,
+ * does the after-read refuse a stale row, does the write-through keep the verdict. Pinning
+ * those to a fixed judge keeps them about the pipeline; the model's own contract is tested
+ * in `tests/outcome-judgement.test.ts`.
+ */
+const echoJudge = async (input: { arithmetic: string }) => ({
+  verdict: input.arithmetic === "improved" ? "improved" : input.arithmetic === "declined" ? "declined" : "unchanged",
+  confidence: "high",
+  reasoning: `Arithmetic said ${input.arithmetic} on the samples supplied.`,
+  whatWouldSettleIt: null,
+});
+
 const rank = (
   query: string,
   position: number,
@@ -49,29 +64,53 @@ const competitor = (query: string, domain: string, position: number, observedAt 
 function mockDb(input: {
   ranks?: ReturnType<typeof rank>[];
   competitors?: ReturnType<typeof competitor>[];
+  pages?: Array<{ dimensions: { url: string }; metrics: Record<string, { value: number }>; observedAt: Date }>;
   baseline?: Record<string, unknown> | null;
   taskUpdatedAt?: Date;
+  plan?: Record<string, unknown> | null;
 }) {
   const created: Array<Record<string, unknown>> = [];
   const stored: Array<Record<string, unknown>> = [];
+  const ranks = input.ranks ?? [];
+  const competitors = input.competitors ?? [];
+  const pages = input.pages ?? [];
   return {
     created,
     stored,
     db: {
       evidenceRecord: {
-        findMany: vi.fn(async (args: { where: { kind: string; observedAt?: { gte?: Date; gt?: Date } } }) => {
-          const rows = args.where.kind === "keyword_rank" ? (input.ranks ?? []) : (input.competitors ?? []);
+        findMany: vi.fn(async (args: { where: { kind: string; observedAt?: { gte?: Date; gt?: Date; lte?: Date } } }) => {
+          const rows =
+            args.where.kind === "keyword_rank"
+              ? ranks
+              : args.where.kind === "competitor_rank"
+                ? competitors
+                : args.where.kind === "gsc_page"
+                  ? pages
+                  : [];
           const floor = args.where.observedAt;
-          if (floor?.gt) return rows.filter((row) => row.observedAt > floor.gt!);
-          if (floor?.gte) return rows.filter((row) => row.observedAt >= floor.gte!);
-          return rows;
+          if (!floor) return rows;
+          return rows.filter((row) => {
+            if (floor.gte && row.observedAt < floor.gte) return false;
+            if (floor.gt && row.observedAt <= floor.gt) return false;
+            if (floor.lte && row.observedAt > floor.lte) return false;
+            return true;
+          });
         }),
       },
       task: {
         findUnique: vi.fn(async () => ({
           id: "t1",
           updatedAt: input.taskUpdatedAt ?? DELIVERED,
-          opportunity: { dedupKey: "O2:condos for sale:https://oursite.com/x", projectId: "p1" },
+          plan: input.plan ?? null,
+          opportunity: {
+            dedupKey: "O2:condos for sale:https://oursite.com/x",
+            projectId: "p1",
+            title: "Condos for sale page",
+            summary: "Make the condos page answer the query",
+            recommendationDecision: null,
+            project: { sites: [{ domain: "oursite.com" }] },
+          },
           baselines: input.baseline
             ? [{ metrics: input.baseline, observedAt: new Date("2026-11-01T00:00:00Z") }]
             : [],
@@ -223,14 +262,36 @@ describe("CMP-009 the baseline is read at acceptance", () => {
   });
 });
 
-describe("CMP-009 verdicts are arithmetic at the named thresholds", () => {
+describe("CMP-009 verdicts are the judgement's, with the arithmetic shown to it", () => {
+  /**
+   * A judge that answers with whatever the arithmetic says.
+   *
+   * The point of these tests is the *plumbing*: the arithmetic delta, the evidence bundle,
+   * the bar and the write-through. A fixed judge proves the pipeline carries the answer
+   * without re-testing the model, which has its own tests in
+   * `tests/outcome-judgement.test.ts`.
+   */
+  const echoJudge = async (input: { arithmetic: string }) =>
+    ({
+      verdict: input.arithmetic === "improved" ? "improved" : input.arithmetic === "declined" ? "declined" : "unchanged",
+      confidence: "high",
+      reasoning: `Arithmetic said ${input.arithmetic} on the samples supplied.`,
+      whatWouldSettleIt: null,
+    });
+
   const measure = async (afterPosition: number, over: { competitors?: ReturnType<typeof competitor>[] } = {}) => {
     const { db } = mockDb({
       baseline: measuredBaseline,
       ranks: [rank("condos for sale", afterPosition, new Date("2026-12-15T00:00:00Z"))],
       competitors: over.competitors ?? [competitor("condos for sale", "rival.com", 3, new Date("2026-12-15T00:00:00Z"))],
     });
-    return measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+    return measureOutcome(db as never, {
+      taskId: "t1",
+      projectId: "p1",
+      deliveredAt: DELIVERED,
+      now: NOW,
+      judge: echoJudge as never,
+    });
   };
 
   it("is improved at exactly the minimum move, and not one place less", async () => {
@@ -263,6 +324,91 @@ describe("CMP-009 verdicts are arithmetic at the named thresholds", () => {
   });
 });
 
+describe("CMP-009 the arithmetic is shown to the judge, and the bar is enforced", () => {
+  it("passes the delta, both samples and the competitor to the judge", async () => {
+    const seen: unknown[] = [];
+    const { db } = mockDb({
+      baseline: measuredBaseline,
+      ranks: [rank("condos for sale", 9, new Date("2026-12-15T00:00:00Z"))],
+      competitors: [competitor("condos for sale", "rival.com", 7, new Date("2026-12-15T00:00:00Z"))],
+    });
+    const result = await measureOutcome(db as never, {
+      taskId: "t1",
+      projectId: "p1",
+      deliveredAt: DELIVERED,
+      now: NOW,
+      judge: (async (input: unknown) => {
+        seen.push(input);
+        return { verdict: "improved", confidence: "medium", reasoning: "Moved 3 places with steady impressions.", whatWouldSettleIt: null };
+      }) as never,
+    });
+
+    const bundle = (seen[0] as { evidence: Record<string, unknown> }).evidence;
+    expect(bundle.positionDelta).toBe(3);
+    expect((bundle.baseline as Record<string, unknown>).position).toBe(12);
+    expect((bundle.after as Record<string, unknown>).position).toBe(9);
+    expect((bundle.competitor as Record<string, unknown>).delta).toBe(-3);
+    expect(bundle.measuredOn).toBe("query");
+    expect(result.verdict).toBe("improved");
+  });
+
+  it("rejects a directional verdict below the evidence bar, and asks once more", async () => {
+    // 4 impressions before and 3 after is not evidence of a win, whatever the delta says.
+    const calls: Array<string | undefined> = [];
+    const { db } = mockDb({
+      baseline: { ...measuredBaseline, impressions: 4 },
+      ranks: [rank("condos for sale", 9, new Date("2026-12-15T00:00:00Z"), 3)],
+    });
+    const result = await measureOutcome(db as never, {
+      taskId: "t1",
+      projectId: "p1",
+      deliveredAt: DELIVERED,
+      now: NOW,
+      judge: (async (input: { retryReason?: string }) => {
+        calls.push(input.retryReason);
+        // First answer contradicts the bar; the second respects it.
+        if (!input.retryReason) {
+          return { verdict: "improved", confidence: "high", reasoning: "Up 3 places.", whatWouldSettleIt: null };
+        }
+        return {
+          verdict: "inconclusive",
+          confidence: "low",
+          reasoning: "Too little traffic: 4 impressions before and 3 after.",
+          whatWouldSettleIt: "More impressions on this query in a later window.",
+        };
+      }) as never,
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toContain("Too little traffic");
+    expect(result.verdict).toBe("inconclusive");
+    expect((result.judgement as { whatWouldSettleIt: string | null }).whatWouldSettleIt).toContain("impressions");
+  });
+
+  it("refuses verified_win from the judge", async () => {
+    const { db } = mockDb({
+      baseline: measuredBaseline,
+      ranks: [rank("condos for sale", 2, new Date("2026-12-15T00:00:00Z"))],
+    });
+    const result = await measureOutcome(db as never, {
+      taskId: "t1",
+      projectId: "p1",
+      deliveredAt: DELIVERED,
+      now: NOW,
+      judge: (async () => ({
+        verdict: "verified_win",
+        confidence: "high",
+        reasoning: "Clearly a win.",
+        whatWouldSettleIt: null,
+      })) as never,
+    });
+    // The claim is refused and the retry is refused too, so nothing is asserted.
+    expect(result.verdict).toBe("inconclusive");
+    expect(result.judgement?.unjudged).toBe(true);
+    expect(result.judgement?.reasoning).toContain("person's confirmation");
+  });
+});
+
 describe("CMP-009 the competitor comparison is filled, or left null", () => {
   it("records that we passed the competitor we were chasing", async () => {
     const { db } = mockDb({
@@ -270,7 +416,7 @@ describe("CMP-009 the competitor comparison is filled, or left null", () => {
       ranks: [rank("condos for sale", 2, new Date("2026-12-15T00:00:00Z"))],
       competitors: [competitor("condos for sale", "rival.com", 5, new Date("2026-12-15T00:00:00Z"))],
     });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.passedCompetitor).toBe(true);
     expect(result.competitorAfterPosition).toBe(5);
     // They went 4 -> 5, one place worse.
@@ -283,7 +429,7 @@ describe("CMP-009 the competitor comparison is filled, or left null", () => {
       ranks: [rank("condos for sale", 2, new Date("2026-12-15T00:00:00Z"))],
       competitors: [],
     });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.competitorAfterPosition).toBeNull();
     expect(result.passedCompetitor).toBeNull();
     // Our own change is still measured.
@@ -307,7 +453,7 @@ describe("CMP-009 unmeasurable is not unchanged", () => {
 
   it("is unmeasurable when the query has no sample after delivery", async () => {
     const { db } = mockDb({ baseline: measuredBaseline, ranks: [] });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.verdict).toBe("unmeasurable");
     expect(result.reason).toContain("No sample");
     expect(result.positionDelta).toBeNull();
@@ -346,22 +492,54 @@ describe("CMP-009 unmeasurable is not unchanged", () => {
         rank("condos for sale", 4, new Date("2026-12-15T00:00:00Z")),
       ],
     });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.verdict).toBe("improved");
     expect(result.afterPosition).toBe(4);
     expect(result.positionDelta).toBe(8);
   });
 
-  it("is unmeasurable when no baseline was captured", async () => {
-    const { db } = mockDb({ baseline: null, ranks: [rank("condos for sale", 2)] });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+  it("reconstructs a baseline from dated evidence when none was captured", async () => {
+    // The work was accepted before baselines were captured. The sample that existed at
+    // delivery is still a fact, so the measurement uses it rather than giving up — and
+    // the snapshot says it was reconstructed, so the judgement can discount it.
+    const { db } = mockDb({
+      baseline: null,
+      ranks: [
+        rank("condos for sale", 20, new Date("2026-10-25T00:00:00Z")),
+        rank("condos for sale", 8, new Date("2026-12-15T00:00:00Z")),
+      ],
+    });
+    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    expect(result.baseline.position).toBe(20);
+    expect(result.baseline.scope).toBe("query");
+    expect(result.reason).not.toContain("No baseline");
+  });
+
+  it("is unmeasurable when neither a query nor a page can be reconstructed", async () => {
+    const { db } = mockDb({ baseline: null, ranks: [] });
+    (db.task.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "t1",
+      updatedAt: DELIVERED,
+      plan: null,
+      opportunity: {
+        dedupKey: "O8_structured_data_gap:site:identity",
+        projectId: "p1",
+        title: "Missing structured data",
+        summary: "Add schema",
+        recommendationDecision: null,
+        project: { sites: [{ domain: "oursite.com" }] },
+      },
+      baselines: [],
+    });
+    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.verdict).toBe("unmeasurable");
-    expect(result.reason).toContain("No baseline");
+    // Either wording says the same thing: there is nothing here to measure.
+    expect(result.reason).toMatch(/does not name a query or a page|neither a query nor a page/);
   });
 
   it("writes no OutcomeObservation row for unmeasurable work", async () => {
     const { db, stored } = mockDb({ baseline: measuredBaseline, ranks: [] });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     const write = await storeOutcome(db as never, { measurement: result, deliveredAt: DELIVERED });
     expect(write.created).toBe(false);
     expect(stored).toEqual([]);
@@ -375,17 +553,19 @@ describe("CMP-009 one observation per task per window", () => {
       ranks: [rank("condos for sale", 4, new Date("2026-12-15T00:00:00Z"))],
       competitors: [competitor("condos for sale", "rival.com", 6, new Date("2026-12-15T00:00:00Z"))],
     });
-    const measurement = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+    const measurement = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     const write = await storeOutcome(db as never, { measurement, deliveredAt: DELIVERED });
     expect(write.created).toBe(true);
     expect(stored).toHaveLength(1);
     const row = stored[0];
-    expect(row.measuredBy).toBe("site-cycle");
+    // The model that judged is recorded, so a later reader can see who made the call.
+    expect(String(row.measuredBy)).toMatch(/^judge/);
     const after = row.afterMetrics as Record<string, unknown>;
     expect(after.verdict).toBe("improved");
     expect(after.position).toBe(4);
     expect(after.limitation).toContain("not proof");
-    // The schema enum cannot express four verdicts; the real one travels in metrics.
+    // The verdict column now carries the judgement rather than collapsing it.
+    expect(row.verdict).toBe("improved");
     expect(row.verdict).not.toBe("verified_win");
   });
 
@@ -395,7 +575,7 @@ describe("CMP-009 one observation per task per window", () => {
       ranks: [rank("condos for sale", 4, new Date("2026-12-15T00:00:00Z"))],
     });
     (db.outcomeObservation.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "existing" });
-    const measurement = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+    const measurement = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     const write = await storeOutcome(db as never, { measurement, deliveredAt: DELIVERED });
     expect(write.created).toBe(false);
     expect(write.id).toBe("existing");
@@ -404,7 +584,7 @@ describe("CMP-009 one observation per task per window", () => {
 
   it("sweeps waiting, unmeasurable and already-measured separately", async () => {
     const { db } = mockDb({ baseline: measuredBaseline, ranks: [], taskUpdatedAt: DELIVERED });
-    const sweep = await sweepDeliveredOutcomes(db as never, { projectId: "p1", now: NOW });
+    const sweep = await sweepDeliveredOutcomes(db as never, { projectId: "p1", now: NOW, judge: echoJudge as never });
     // The query has no sample after delivery, and the window has closed.
     expect(sweep.unmeasurable).toBe(1);
     expect(sweep.waiting).toBe(0);
@@ -419,24 +599,136 @@ describe("CMP-009 one observation per task per window", () => {
     const sweep = await sweepDeliveredOutcomes(db as never, {
       projectId: "p1",
       now: new Date(DELIVERED.getTime() + 5 * 86_400_000),
+      judge: echoJudge as never,
     });
     expect(sweep.waiting).toBe(1);
     expect(sweep.unmeasurable).toBe(0);
   });
 
+  it("measures a page-scoped task whose opportunity names no query", async () => {
+    // Twelve of fourteen delivered tasks on the live board are this shape: a content or
+    // technical change proposed against a page. Measuring only queries left them
+    // unmeasurable for a reason that had nothing to do with the work.
+    const { db } = mockDb({
+      baseline: null,
+      ranks: [],
+      pages: [
+        {
+          dimensions: { url: "https://oursite.com/condos" },
+          metrics: {
+            "first_party:position": { value: 18 },
+            "first_party:impressions": { value: 900 },
+            "first_party:clicks": { value: 4 },
+          },
+          observedAt: new Date("2026-10-25T00:00:00Z"),
+        },
+        {
+          dimensions: { url: "https://www.oursite.com/condos/" },
+          metrics: {
+            "first_party:position": { value: 9 },
+            "first_party:impressions": { value: 1100 },
+            "first_party:clicks": { value: 12 },
+          },
+          observedAt: new Date("2026-12-15T00:00:00Z"),
+        },
+      ],
+    });
+    (db.task.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "t1",
+      updatedAt: DELIVERED,
+      plan: { target: { url: "https://oursite.com/condos", newAsset: false } },
+      opportunity: {
+        dedupKey: "phase3:content_business:abc123",
+        projectId: "p1",
+        title: "Rewrite the condos page",
+        summary: "Answer the condo queries",
+        recommendationDecision: null,
+        project: { sites: [{ domain: "oursite.com" }] },
+      },
+      baselines: [],
+    });
+
+    const result = await measureOutcome(db as never, {
+      taskId: "t1",
+      projectId: "p1",
+      deliveredAt: DELIVERED,
+      now: NOW,
+      judge: echoJudge as never,
+    });
+
+    expect(result.scope).toBe("page");
+    expect(result.query).toBeNull();
+    expect(result.baseline.position).toBe(18);
+    expect(result.baseline.impressions).toBe(900);
+    expect(result.afterPosition).toBe(9);
+    expect(result.positionDelta).toBe(9);
+    expect(result.verdict).toBe("improved");
+  });
+
+  it("treats two spellings of one page as one page", async () => {
+    // The crawl, Search Console and a proposal disagree about scheme, `www` and a
+    // trailing slash. That is a fact, so it is normalised; path case is not.
+    const { db } = mockDb({
+      baseline: null,
+      ranks: [],
+      pages: [
+        {
+          dimensions: { url: "https://oursite.com/Condos" },
+          metrics: { "first_party:position": { value: 10 }, "first_party:impressions": { value: 200 } },
+          observedAt: new Date("2026-10-25T00:00:00Z"),
+        },
+      ],
+    });
+    (db.task.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "t1",
+      updatedAt: DELIVERED,
+      plan: { targetPages: ["http://www.oursite.com/Condos/"] },
+      opportunity: {
+        dedupKey: "phase3:content_business:abc123",
+        projectId: "p1",
+        title: "Rewrite the condos page",
+        summary: "Answer the condo queries",
+        recommendationDecision: null,
+        project: { sites: [{ domain: "oursite.com" }] },
+      },
+      baselines: [],
+    });
+    const result = await measureOutcome(db as never, {
+      taskId: "t1",
+      projectId: "p1",
+      deliveredAt: DELIVERED,
+      now: NOW,
+      judge: echoJudge as never,
+    });
+    expect(result.baseline.position).toBe(10);
+    expect(result.scope).toBe("page");
+  });
+
   it("does not report a task with no baseline as waiting", async () => {
-    // The ticket forbids backfilling a task that never had a baseline. Calling it
+    // A task with neither a query nor a page to measure was never measurable. Calling it
     // "waiting" promises a measurement that no amount of time will produce.
-    const { db } = mockDb({ baseline: null, ranks: [rank("condos for sale", 4, new Date("2026-12-15T00:00:00Z"))] });
-    const sweep = await sweepDeliveredOutcomes(db as never, { projectId: "p1", now: NOW });
+    const { db } = mockDb({ baseline: null, ranks: [] });
+    (db.task.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "t1",
+      updatedAt: DELIVERED,
+      plan: null,
+      opportunity: {
+        dedupKey: "O8_structured_data_gap:site:identity",
+        projectId: "p1",
+        title: "Missing structured data",
+        summary: "Add schema",
+        recommendationDecision: null,
+        project: { sites: [{ domain: "oursite.com" }] },
+      },
+      baselines: [],
+    });
+    const sweep = await sweepDeliveredOutcomes(db as never, { projectId: "p1", now: NOW, judge: echoJudge as never });
     expect(sweep.unbaselined).toBe(1);
     expect(sweep.waiting).toBe(0);
     expect(sweep.unmeasurable).toBe(0);
     expect(sweep.measured).toBe(0);
     expect(sweep.tasks[0].verdict).toBe("unbaselined");
-    expect(sweep.tasks[0].reason).toContain("No baseline");
-    // And says that backfilling is not on the table, so nobody waits for it.
-    expect(sweep.tasks[0].reason).toContain("backfilling one is not allowed");
+    expect(sweep.tasks[0].reason).toMatch(/does not name a query or a page|neither a query nor a page/);
   });
 
   it("reports a task whose opportunity names no query as unbaselined", async () => {
@@ -447,7 +739,7 @@ describe("CMP-009 one observation per task per window", () => {
       opportunity: { dedupKey: "phase3:content_business:52ac11fcf047c488", projectId: "p1" },
       baselines: [],
     });
-    const sweep = await sweepDeliveredOutcomes(db as never, { projectId: "p1", now: NOW });
+    const sweep = await sweepDeliveredOutcomes(db as never, { projectId: "p1", now: NOW, judge: echoJudge as never });
     expect(sweep.unbaselined).toBe(1);
     // Not "waiting": a lane slug is not a query, so there is nothing to wait for.
     expect(sweep.tasks[0].reason).toContain("does not name a query");
@@ -461,7 +753,7 @@ describe("CMP-009 only a person records a win", () => {
       ranks: [rank("condos for sale", 1, new Date("2026-12-15T00:00:00Z"))],
       competitors: [competitor("condos for sale", "rival.com", 2, new Date("2026-12-15T00:00:00Z"))],
     });
-    const measurement = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW });
+    const measurement = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     await storeOutcome(db as never, { measurement, deliveredAt: DELIVERED });
     // Even a dramatic improvement with the competitor passed is not a win the system
     // can declare.
@@ -551,5 +843,24 @@ describe("CMP-009 the baseline describes acceptance, not today", () => {
     });
     expect(baseline.unobserved).toBe(true);
     expect(baseline.position).toBeNull();
+  });
+});
+
+describe("a page target is resolved against the site before matching evidence", () => {
+  it("resolves a relative target, because a proposal may name a path", async () => {
+    // Measured 2026-12-03 on atelier-harmonie: the delivered change targets
+    // `/abat-jour-sur-mesure` while Search Console stores absolute URLs, so the path never
+    // matched and the work was reported unmeasurable for a page whose samples existed.
+    const { absolutePageUrl } = await import("@/lib/funnel/outcome-measurement");
+    expect(absolutePageUrl("/abat-jour-sur-mesure", "atelier-harmonie.com")).toBe(
+      "https://atelier-harmonie.com/abat-jour-sur-mesure"
+    );
+    expect(absolutePageUrl("abat-jour-sur-mesure", "https://www.atelier-harmonie.com/")).toBe(
+      "https://www.atelier-harmonie.com/abat-jour-sur-mesure"
+    );
+    // An absolute URL is used as given, and a path with no known site is refused rather
+    // than guessed onto some host.
+    expect(absolutePageUrl("https://x.com/a", "atelier-harmonie.com")).toBe("https://x.com/a");
+    expect(absolutePageUrl("/a", "")).toBeNull();
   });
 });

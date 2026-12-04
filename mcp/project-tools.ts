@@ -34,6 +34,7 @@ import {
   reportOpportunityWork,
 } from "@/lib/opportunities/external-execution";
 import { readOpportunityBoard, readWorkBrief } from "@/lib/opportunities/board";
+import { readOutcomeRecord } from "@/lib/opportunities/outcomes";
 import { decideOpportunityAsExecutor } from "@/lib/opportunities/decide";
 import { projectSite } from "@/lib/projects/project-site";
 
@@ -730,6 +731,32 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
       try {
         requireProjectScope(principal, "connector:read");
         return success(await readWorkBrief(db as never, projectId, opportunity_id));
+      } catch (error) {
+        return failure(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    "seo_get_outcome_record",
+    {
+      description:
+        "Read what this project's delivered work actually did: each delivered change with its measured verdict "
+        + "(improved / unchanged / declined / inconclusive), the query or page it was measured on, position and "
+        + "traffic before and after, the reason the judgement gave, and a per-lane summary. A change with no "
+        + "measurement is listed as unmeasured with the reason, never as a failure. A position change is not "
+        + "proof the work caused it; read the limitation on every row.",
+      inputSchema: {
+        limit: z.number().int().min(1).max(50).optional().default(20),
+        cursor: z.string().min(1).max(120).optional().describe("nextCursor from a previous call."),
+      },
+    },
+    async ({ limit, cursor }) => {
+      try {
+        requireProjectScope(principal, "connector:read");
+        const site = await projectSite(projectId);
+        const record = await readOutcomeRecord(db as never, projectId, { siteId: site.id, limit, cursor });
+        return success({ ...record, domain: site.domain });
       } catch (error) {
         return failure(error);
       }

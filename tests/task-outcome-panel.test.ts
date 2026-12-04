@@ -197,3 +197,94 @@ describe("CMP-009 the outcome panel states the absence", () => {
     expect(pending).not.toContain("No material change");
   });
 });
+
+describe("the panel shows the judgement, and never hides it", () => {
+  const judged = (after: Record<string, unknown> = {}) =>
+    outcome({
+      verdict: "improved",
+      after: {
+        judgement: {
+          verdict: "improved",
+          confidence: "medium",
+          reasoning: "Gained three places on steady impressions while the rival ahead fell.",
+          whatWouldSettleIt: null,
+          model: "deepseek/deepseek-v4.1-flash-1017",
+          arithmeticVerdict: "unchanged",
+          unjudged: false,
+        },
+        ...after,
+      },
+    });
+
+  it("names the model that judged and its confidence", () => {
+    const text = textOf(TaskOutcomePanel({ baselines: [], outcomes: [judged()] }));
+    expect(text).toContain("medium confidence");
+    expect(text).toContain("deepseek/deepseek-v4.1-flash-1017");
+  });
+
+  it("shows the reasoning in the model's own words", () => {
+    const text = textOf(TaskOutcomePanel({ baselines: [], outcomes: [judged()] }));
+    expect(text).toContain("rival ahead fell");
+  });
+
+  it("says what would settle an inconclusive result", () => {
+    const text = textOf(
+      TaskOutcomePanel({
+        baselines: [],
+        outcomes: [
+          outcome({
+            verdict: "inconclusive",
+            after: {
+              positionDelta: 10,
+              judgement: {
+                verdict: "inconclusive",
+                confidence: "low",
+                reasoning: "Position moved but the after window has only 78 impressions.",
+                whatWouldSettleIt: "A hundred impressions in both windows.",
+                model: "test",
+                arithmeticVerdict: "improved",
+                unjudged: false,
+              },
+            },
+          }),
+        ],
+      })
+    );
+    expect(text).toContain("Not enough evidence");
+    expect(text).toContain("What would settle it");
+    expect(text).toContain("A hundred impressions in both windows");
+  });
+
+  it("states the traffic behind the samples, because a move means little at low volume", () => {
+    const text = textOf(
+      TaskOutcomePanel({
+        baselines: [],
+        outcomes: [
+          outcome({
+            after: {
+              impressions: 787,
+              judgement: { reasoning: "Both windows clear the bar.", model: "test" },
+            },
+          }),
+        ],
+      })
+    );
+    // The baseline fixture carries no impressions, so the line reports what it has.
+    expect(text).toContain("Traffic behind the samples");
+  });
+
+  it("names a page when the measurement was page-scoped", () => {
+    const text = textOf(
+      TaskOutcomePanel({
+        baselines: [],
+        outcomes: [
+          outcome({
+            after: { scope: "page" },
+          }),
+        ],
+      })
+    );
+    // The scope travels on the measurement, and the baseline's URL is what it names.
+    expect(text).toContain("the page oursite.com/condos");
+  });
+});
