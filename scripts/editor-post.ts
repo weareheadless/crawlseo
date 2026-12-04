@@ -150,9 +150,16 @@ async function makeOne(brief: Brief, brand: any, projectId: string): Promise<voi
   }
 
   const artifact = verification.artifact;
-  const photos = pages.flatMap((page) => page.images ?? []).slice(0, 4).map((image) => ({
-    url: image.url,
-    alt: image.alt || brief.subject,
+  // The pictures the editor chose, and only those. Scraping every page it read used
+  // to attach photographs to posts that had asked for none, and the maker then refused
+  // the post because the picture it was handed did not show the subject.
+  const described = new Map<string, string>();
+  for (const page of pages) {
+    for (const image of page.images ?? []) described.set(image.url, image.alt || "");
+  }
+  const photos = (brief.photos ?? []).map((url) => ({
+    url,
+    alt: described.get(url) || brief.subject,
     credit: "",
   }));
 
@@ -169,7 +176,11 @@ async function makeOne(brief: Brief, brand: any, projectId: string): Promise<voi
       caption: artifact.social.caption,
       facts: artifact.social.facts,
     },
-    assets: photos.length ? photos : [{ path: `content/${(await firstCataloguePhoto(tenant)) ?? "susi-photo-1.jpg"}`, alt: brief.subject, credit: "" }],
+    // The pictures the editor's own sources show, and nothing invented. A medium of
+    // type and drawn lines carries no photograph at all, and a fallback picture from
+    // another tenant is worse than none: the maker would judge a photograph the post
+    // never asked for.
+    assets: photos.map((photo) => ({ url: photo.url, alt: photo.alt, credit: "" })),
     content_hash: artifact.contentHash,
   };
 
@@ -204,18 +215,6 @@ async function makeOne(brief: Brief, brand: any, projectId: string): Promise<voi
     alsoInstagram: true,
   });
   console.log(JSON.stringify({ stage: "publish", published }, null, 2));
-}
-
-async function firstCataloguePhoto(tenant: string): Promise<string | null> {
-  const catalogue = `/CICERO/brands/${tenant}/content/photos.json`;
-  if (!existsSync(catalogue)) return null;
-  try {
-    const entries = (JSON.parse(readFileSync(catalogue, "utf8")) as any)?.photos ?? [];
-    const usable = entries.find((entry: any) => entry.usable !== false);
-    return usable?.file ?? null;
-  } catch {
-    return null;
-  }
 }
 
 void main().catch((error: unknown) => {

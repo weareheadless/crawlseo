@@ -31,6 +31,12 @@ export type Brief = {
   link: string;
   /** The pages, photographs and findings it read, copied exactly. */
   sources: string[];
+  /**
+   * The exact pictures this post uses, copied from list_photos or a page it read.
+   * Empty means the medium needs none — a card of type, a drawn diagram — and the
+   * maker must not attach photographs the editor did not choose.
+   */
+  photos: string[];
 };
 
 export type EditorResult =
@@ -55,7 +61,9 @@ You have tools. Use them before deciding:
 - list_photos: every picture available, with a description of what is in it.
 - look_at_photo: actually look at a picture before you brief it.
 
-For each post answer with a brief. The medium is yours to describe — "a 4-frame set
+For each post answer with a brief. If the medium uses photographs, name the exact ones
+in photos — copy the URL from list_photos or from a page you read. If it uses none, send
+an empty list: the maker will not attach any picture you did not choose. The medium is yours to describe — "a 4-frame set
 of stills", "a 20-second clip with a voice-over", "one image, type only", "a single
 figure and a line", "three photographs in sequence, no words" — whatever this post
 needs. Say how many assets it takes and what shape.
@@ -76,7 +84,8 @@ Return one JSON object and nothing else:
     "ratio": "4:5",
     "caption": "what the caption is for",
     "link": "where it sends people, or empty",
-    "sources": ["the page or finding you read, copied exactly"]}],
+    "sources": ["the page or finding you read, copied exactly"],
+    "photos": ["the exact picture URLs this post uses, or an empty list"]}],
  "needs": ["material that does not exist yet"]}
 
 or {"hold": true, "reason": "one sentence, and what would change it"}.`;
@@ -151,6 +160,7 @@ export function parseBriefs(
       caption: str(row.caption),
       link: str(row.link),
       sources: (Array.isArray(row.sources) ? row.sources : []).map(str).filter(Boolean).slice(0, 8),
+      photos: (Array.isArray(row.photos) ? row.photos : []).map(str).filter(Boolean).slice(0, 9),
     });
     if (briefs.length >= slots) break;
   }
