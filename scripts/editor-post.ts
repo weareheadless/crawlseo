@@ -27,7 +27,9 @@ function arg(name: string, fallback = ""): string {
 
 const siteId = arg("site");
 const tenant = arg("tenant");
-const locale = arg("locale", "en");
+// The language is the site's, not a flag. A French atelier was publishing English
+// captions because this defaulted to "en" and the timer passed it explicitly.
+const localeArg = arg("locale", "");
 const slots = Number(arg("slots", "3"));
 const dryRun = process.argv.includes("--dry");
 const all = process.argv.includes("--all");
@@ -64,6 +66,11 @@ async function main(): Promise<void> {
   if (!site?.projectId) throw new Error(`site ${siteId} has no project`);
   const brand = await readSiteBrand(db, siteId);
   const persona = (brand?.brand?.persona ?? {}) as any;
+  const profile = await db.siteProfile.findUnique({
+    where: { siteId },
+    select: { language: true },
+  });
+  const locale = localeArg || profile?.language || "en";
 
   // A week's briefs are planned once and spent one at a time. Re-running the editor
   // on every tick paid for three briefs and threw two away, and a plan that is
@@ -79,7 +86,7 @@ async function main(): Promise<void> {
   if (pendingIndex >= 0 && !process.argv.includes("--replan")) {
     const pendingBrief = earlier.weeks[0].briefs[pendingIndex];
     console.log(JSON.stringify({ stage: "reuse", subject: pendingBrief.subject.slice(0, 90) }, null, 2));
-    await makeOne(pendingBrief, brand, site.projectId, earlier, pendingIndex);
+    await makeOne(pendingBrief, brand, site.projectId, earlier, pendingIndex, locale);
     await db.$disconnect();
     return;
   }
@@ -116,7 +123,7 @@ async function main(): Promise<void> {
 
   const pending = all ? result.briefs : result.briefs.slice(0, 1);
   for (const brief of pending) {
-    await makeOne(brief, brand, site.projectId, store, result.briefs.indexOf(brief));
+    await makeOne(brief, brand, site.projectId, store, result.briefs.indexOf(brief), locale);
   }
   await db.$disconnect();
 }
@@ -127,6 +134,7 @@ async function makeOne(
   projectId: string,
   store: Store,
   index: number,
+  locale: string,
 ): Promise<void> {
   console.log(JSON.stringify({ stage: "making", brief: { subject: brief.subject, medium: brief.medium, assets: brief.assets, ratio: brief.ratio } }, null, 2));
 

@@ -57,17 +57,9 @@ function brands(): Array<{ tenant: string; siteId: string; photos: string }> {
 async function runOne(tenant: string, siteId: string, _photos: string): Promise<number> {
   const child = spawn(
     "node_modules/.bin/tsx",
-    [
-      "scripts/editor-post.ts",
-      "--site",
-      siteId,
-      "--tenant",
-      tenant,
-      "--locale",
-      "en",
-      "--slots",
-      String(slots),
-    ],
+    // No --locale: the brand's site says what language it publishes in, and the
+    // script reads that. Passing "en" from here made every tenant English.
+    ["scripts/editor-post.ts", "--site", siteId, "--tenant", tenant, "--slots", String(slots)],
     { stdio: "inherit", env: process.env },
   );
   return new Promise((resolve) => child.on("exit", (code) => resolve(code ?? 1)));
