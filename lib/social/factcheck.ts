@@ -144,8 +144,12 @@ export const CHECK_SYSTEM = `You check one social post against the sources it qu
 List every statement of fact in the post — caption, the words on each frame, the
 voice-over — that the quotes do not support, or that says more than they do. A fact is
 a number, a price, a rule, a date, a result, a credential, a claim about what the
-business does or offers, or a claim about the world. Opinion, advice and explanation
-are not facts and are not listed.
+business does or offers, or a claim about the world.
+
+These are not facts and are never listed: opinion, advice, a caution or a hedge ("ask
+the notary", "neither figure is a quote for your purchase"), and a statement about the
+site's own organisation ("it is in the Journal", "the guide is linked", "swipe for the
+checklist"). A post is allowed to guide the reader and to warn them.
 
 Quote generously: a statement is supported when the quote says it, even in different
 words. It is unsupported when it adds a figure, a certainty or a claim the quote does
