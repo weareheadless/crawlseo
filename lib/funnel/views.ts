@@ -10,6 +10,7 @@ import type {
 } from "@prisma/client";
 
 import { fallbackLane, parseOpportunityProposal, type OpportunityLane, type OpportunityProposal } from "@/lib/funnel/proposal";
+import { OUTCOME_MIN_DAYS } from "@/lib/funnel/outcome-measurement";
 import { opportunityOrder } from "@/lib/funnel/opportunity-order";
 import { parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
 
@@ -1051,6 +1052,7 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string): Promis
     where: { status: "delivered", opportunity: { projectId } },
     select: {
       id: true,
+      updatedAt: true,
       baselines: { select: { id: true, metrics: true }, orderBy: { observedAt: "desc" }, take: 1 },
       _count: { select: { outcomeObservations: true } },
     },
@@ -1066,7 +1068,25 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string): Promis
     }
     const stored = (task.baselines[0]?.metrics ?? null) as { unobserved?: boolean; position?: number | null } | null;
     const hasBaseline = stored != null && stored.unobserved !== true && stored.position != null;
-    if (hasBaseline) baselinedPending += 1;
+    /**
+     * A delivery whose window is still open is **pending**, not unbaselined.
+     *
+     * These were counted as unbaselined because their baseline row was captured before
+     * page-scoped baselines existed, so it recorded "no query to measure" — while the
+     * measurement itself now reconstructs the baseline from the page aggregate and reports
+     * the run as waiting. The two counters disagreed about the same task, and the overview
+     * told an operator that work could never be measured when it was one sample away.
+     *
+     * The window is arithmetic: delivery plus `OUTCOME_MIN_DAYS`. A task past it with no
+     * measurement is the genuine unbaselined case.
+     */
+    if (hasBaseline) {
+      baselinedPending += 1;
+      continue;
+    }
+    const windowOpen = Date.now() - task.updatedAt.getTime() < OUTCOME_MIN_DAYS * 86_400_000;
+    const measurableByPage = stored != null && typeof (stored as { url?: unknown }).url === "string";
+    if (windowOpen || measurableByPage) baselinedPending += 1;
     else unbaselined += 1;
   }
   const verdictCounts = new Map<string, number>();
