@@ -160,6 +160,7 @@ async function makeOne(
     research: pages.map((page) => ({ theme: page.title, summary: page.description, passages: [page.description] })),
     page: { url: brief.link, title: pages[0]?.title ?? "", description: pages[0]?.description ?? "" },
     recentCaptions: [],
+    medium: brief.medium,
   });
   if (written.outcome !== "written") {
     console.log(JSON.stringify({ stage: "copy-refused", written }, null, 2));

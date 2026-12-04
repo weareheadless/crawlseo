@@ -78,6 +78,12 @@ export type SocialCopyInput = {
   page?: { url: string; title?: string; description?: string };
   /** The last captions this brand published, so the new one is not a clone. */
   recentCaptions?: string[];
+  /**
+   * The post as the editor described it. The desk writes the words that fit this
+   * medium — one sentence, a set of frames, words alone — not one fixed set of
+   * strings regardless of what the post is.
+   */
+  medium?: string;
   /** The surface the caption's shape is held to. */
   channel?: "facebook_page" | "instagram";
   /** What the research turned up, with a passage per finding. The angle is chosen
@@ -120,6 +126,7 @@ export async function writeSocialCopy(input: SocialCopyInput): Promise<SocialCop
       recent_captions: input.recentCaptions ?? [],
       research: input.research ?? [],
       channel: input.channel ?? "facebook_page",
+      medium: input.medium ?? "",
     }),
   });
   if (response.status !== 200) {
