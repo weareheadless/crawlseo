@@ -142,11 +142,16 @@ describe("CMP-009 the outcome panel shows a measured outcome", () => {
 });
 
 describe("CMP-009 the outcome panel states the absence", () => {
-  it("says a missing baseline was not captured and is not backfilled", () => {
+  it("says how a missing baseline is handled, without promising a backfill", () => {
+    // The measurement reconstructs a baseline from evidence dated at or before delivery.
+    // The panel used to say a baseline "is not backfilled" and that no verdict could be
+    // claimed, which stopped being true when page-scoped reconstruction landed and told an
+    // operator the opposite of what the sweep would do.
     const text = textOf(TaskOutcomePanel({ baselines: [], outcomes: [] }));
-    expect(text).toContain("No baseline was recorded");
-    expect(text).toContain("reported as unmeasured, never as a win");
-    expect(text).toContain("not backfilled");
+    expect(text).toContain("No baseline was captured when this work was accepted");
+    expect(text).toContain("sample that existed at delivery");
+    expect(text).toContain("never from a number recorded afterwards");
+    expect(text).toContain("stays unmeasured rather than being claimed as a win");
   });
 
   it("shows the baseline's own numbers while the window is open, not just a label", () => {

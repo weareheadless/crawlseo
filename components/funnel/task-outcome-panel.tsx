@@ -224,9 +224,10 @@ export function TaskOutcomePanel({
   if (!latest) {
     return (
       <p className="text-sm text-muted-foreground">
-        No baseline was recorded when this work was accepted, so no verdict can be claimed. An outcome without a
-        pre-delivery baseline is reported as unmeasured, never as a win — and it is not backfilled, because a number taken
-        after delivery describes a position the work may already have moved.
+        No baseline was captured when this work was accepted. It is measured against the sample that existed at delivery,
+        taken from stored evidence dated at or before that moment — never from a number recorded afterwards, which would
+        describe a position the work may already have moved. If no such sample exists, the outcome stays unmeasured rather
+        than being claimed as a win.
       </p>
     );
   }
