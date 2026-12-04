@@ -47,15 +47,27 @@ function brands(): Array<{ tenant: string; siteId: string; photos: string }> {
 }
 
 /**
- * One tenant's turn: the feed manager decides, and the decision is made.
+ * One tenant's turn: the editor reads the business and writes the brief, then the
+ * desk, editorial and the maker carry it.
  *
- * The decision is what is spent here, not a fresh look at the material: a manager
- * that plans a week and then lets each slot re-decide has planned nothing.
+ * It used to be social-post.ts, which decided the shape from a fixed list and wrote
+ * the copy into slots before anyone looked at the page. The editor replaced it; the
+ * cycle is the clock, not the art director.
  */
 async function runOne(tenant: string, siteId: string, _photos: string): Promise<number> {
   const child = spawn(
     "node_modules/.bin/tsx",
-    ["scripts/social-post.ts", "--site", siteId, "--tenant", tenant, "--locale", "en"],
+    [
+      "scripts/editor-post.ts",
+      "--site",
+      siteId,
+      "--tenant",
+      tenant,
+      "--locale",
+      "en",
+      "--slots",
+      String(slots),
+    ],
     { stdio: "inherit", env: process.env },
   );
   return new Promise((resolve) => child.on("exit", (code) => resolve(code ?? 1)));
