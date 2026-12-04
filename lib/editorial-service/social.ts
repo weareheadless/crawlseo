@@ -84,6 +84,15 @@ export type SocialCopyInput = {
    * strings regardless of what the post is.
    */
   medium?: string;
+  /**
+   * What this business teaches: its method, the steps in order, and the rules under
+   * which it works. The desk writes as the practitioner, so it needs the training.
+   */
+  method?: {
+    teaches?: string;
+    steps?: string[];
+    rules?: string[];
+  };
   /** The surface the caption's shape is held to. */
   channel?: "facebook_page" | "instagram";
   /** What the research turned up, with a passage per finding. The angle is chosen
@@ -127,6 +136,7 @@ export async function writeSocialCopy(input: SocialCopyInput): Promise<SocialCop
       research: input.research ?? [],
       channel: input.channel ?? "facebook_page",
       medium: input.medium ?? "",
+      method: input.method ?? {},
     }),
   });
   if (response.status !== 200) {

@@ -18,6 +18,7 @@ import type { Brief } from "@/lib/social/editor";
 import { verifySocialPost, writeSocialCopy } from "@/lib/editorial-service/social";
 import { readSiteBrand } from "@/lib/site/brand";
 import { readPage } from "@/lib/social/tools";
+import { methodFor } from "@/lib/social/method";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 function arg(name: string, fallback = ""): string {
@@ -145,9 +146,27 @@ async function makeOne(
     const page = await readPage(source).catch(() => null);
     if (page) pages.push(page);
   }
-  const evidence = pages.length
-    ? pages.map((page) => ({ text: page.description || page.title, source_url: page.url }))
-    : [];
+  // The desk writes from the page's prose, not its meta description. A description is
+  // one sentence written for a search result; a post built from it can only restate
+  // marketing, and that is why an instructor's post read like a stranger's guess.
+  const evidence = pages.flatMap((page) => {
+    const lines = (page.text || "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length >= 40 && line.length <= 600);
+    // The first lines are usually the heading and the intro; the payload is what a
+    // reader came for, so more than a handful is passed, capped to keep the call sane.
+    return lines.slice(0, 12).map((line) => ({ text: line, source_url: page.url }));
+  });
+
+  // What this business actually teaches, from the pages the crawl read: the method,
+  // its steps and its rules. Without it the desk is a copywriter summarising a web
+  // page; with it, the desk writes as the practitioner who wrote the page.
+  const method = await methodFor({
+    projectId,
+    subject: brief.subject,
+    sourceUrls: brief.sources.filter((source) => source.startsWith("http")),
+  }).catch(() => null);
 
   const written = await writeSocialCopy({
     tenant,
@@ -157,10 +176,16 @@ async function makeOne(
     voice: { tone: brand?.voice?.tone ?? [], sample: brand?.voice?.sample ?? "" },
     brand: { name: brand?.name ?? tenant, persona: brand?.persona },
     evidence,
-    research: pages.map((page) => ({ theme: page.title, summary: page.description, passages: [page.description] })),
+    research: pages.map((page) => ({
+      theme: page.title,
+      summary: page.description,
+      // What the page actually says, so a claim can be argued rather than paraphrased.
+      passages: (page.text || "").split("\n").filter((line) => line.trim().length >= 40).slice(0, 8),
+    })),
     page: { url: brief.link, title: pages[0]?.title ?? "", description: pages[0]?.description ?? "" },
     recentCaptions: [],
     medium: brief.medium,
+    method: method ?? undefined,
   });
   if (written.outcome !== "written") {
     console.log(JSON.stringify({ stage: "copy-refused", written }, null, 2));
@@ -181,7 +206,11 @@ async function makeOne(
     images: [{ name: brief.subject, alt: brief.subject, provenance: "own_photo" }],
     representation: "represented",
     claims: evidence,
-    research: pages.map((page) => ({ theme: page.title, summary: page.description, passages: [page.description] })),
+    research: pages.map((page) => ({
+      theme: page.title,
+      summary: page.description,
+      passages: (page.text || "").split("\n").filter((line) => line.trim().length >= 40).slice(0, 8),
+    })),
     idempotencyKey: `editor:${siteId}:${brief.subject.slice(0, 48)}`,
   });
   console.log(JSON.stringify({ stage: "editorial", state: verification.state, issues: (verification as any).issues }, null, 2));
@@ -229,7 +258,11 @@ async function makeOne(
   const post = await cicero.post({
     artifact: payload,
     beats: Math.min(Math.max(brief.assets || 4, 3), 7),
-    research: pages.map((page) => ({ theme: page.title, summary: page.description, passages: [page.description] })),
+    research: pages.map((page) => ({
+      theme: page.title,
+      summary: page.description,
+      passages: (page.text || "").split("\n").filter((line) => line.trim().length >= 40).slice(0, 8),
+    })),
     brief: {
       subject: brief.subject,
       medium: brief.medium,

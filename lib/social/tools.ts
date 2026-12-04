@@ -19,6 +19,12 @@ export type PageRead = {
   url: string;
   title: string;
   description: string;
+  /**
+   * The page's prose, as it reads. This is what the business actually knows: a
+   * meta description is a sentence of marketing written for search results, and a
+   * post written from it has nothing in it an expert would recognise.
+   */
+  text: string;
   images: PageImage[];
   status: number;
   note?: string;
@@ -32,7 +38,33 @@ function meta(html: string, patterns: RegExp[]): string {
   return "";
 }
 
-/** Everything a page shows: its headings and the pictures it declares. */
+/** A page's readable prose: scripts, styles and chrome removed, whitespace folded. */
+export function readableText(html: string): string {
+  const body = html
+    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<svg\b[\s\S]*?<\/svg>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ");
+  // Block elements become paragraph breaks, so two sentences in different
+  // paragraphs do not run together into one.
+  const spaced = body.replace(/<\/(p|div|li|h[1-6]|section|article|blockquote|tr|td|br)\s*>/gi, "\n");
+  return spaced
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter((line) => line.length > 0)
+    .join("\n")
+    .slice(0, 12_000);
+}
+
+/** Everything a page shows: its prose, its headings and the pictures it declares. */
 export function readPageFrom(html: string, url: string): Omit<PageRead, "status"> {
   const title = meta(html, [
     /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
@@ -62,11 +94,17 @@ export function readPageFrom(html: string, url: string): Omit<PageRead, "status"
       alt: altByUrl.get(imageUrl) ?? "",
     });
   }
-  return { url, title, description, images: images.sort((a, b) => b.width - a.width).slice(0, 40) };
+  return {
+    url,
+    title,
+    description,
+    text: readableText(html),
+    images: images.sort((a, b) => b.width - a.width).slice(0, 40),
+  };
 }
 
 export async function readPage(url: string, fetchImpl: typeof fetch = fetch): Promise<PageRead> {
-  const plain: PageRead = { url, title: "", description: "", images: [], status: 0 };
+  const plain: PageRead = { url, title: "", description: "", text: "", images: [], status: 0 };
   let response: Response;
   try {
     response = await fetchImpl(url, {
