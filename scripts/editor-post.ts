@@ -32,7 +32,14 @@ const slots = Number(arg("slots", "3"));
 const dryRun = process.argv.includes("--dry");
 const all = process.argv.includes("--all");
 
-type Store = { weeks: Array<{ decidedAt: string; briefs: Array<Brief & { madeRenderId?: string }> }> };
+type StoredBrief = Brief & {
+  /** Set when the brief produced a render: that brief is spent. */
+  madeRenderId?: string;
+  /** Set when the maker refused it, and why: it is not retried forever. */
+  refused?: string;
+};
+
+type Store = { weeks: Array<{ decidedAt: string; briefs: StoredBrief[] }> };
 
 function path(): string {
   return `/CICERO/brands/${tenant}/social/briefs.json`;
@@ -57,6 +64,25 @@ async function main(): Promise<void> {
   if (!site?.projectId) throw new Error(`site ${siteId} has no project`);
   const brand = await readSiteBrand(db, siteId);
   const persona = (brand?.brand?.persona ?? {}) as any;
+
+  // A week's briefs are planned once and spent one at a time. Re-running the editor
+  // on every tick paid for three briefs and threw two away, and a plan that is
+  // re-planned each slot has planned nothing.
+  const earlier = load();
+  const planned = earlier.weeks[0];
+  const sameWeek =
+    planned &&
+    Date.now() - Date.parse(planned.decidedAt) < 7 * 24 * 60 * 60 * 1000;
+  const pendingIndex = (sameWeek ? planned.briefs : []).findIndex(
+    (brief) => !brief.madeRenderId && !brief.refused,
+  );
+  if (pendingIndex >= 0 && !process.argv.includes("--replan")) {
+    const pendingBrief = earlier.weeks[0].briefs[pendingIndex];
+    console.log(JSON.stringify({ stage: "reuse", subject: pendingBrief.subject.slice(0, 90) }, null, 2));
+    await makeOne(pendingBrief, brand, site.projectId, earlier, pendingIndex);
+    await db.$disconnect();
+    return;
+  }
 
   const history = await createCiceroClient({ siteId }).history(10).catch(() => ({ items: [], thisWeek: 0 }));
   const tools = await editorTools({ siteId, tenant, projectId: site.projectId, photoDir: `/CICERO/brands/${tenant}/content` });
@@ -90,12 +116,18 @@ async function main(): Promise<void> {
 
   const pending = all ? result.briefs : result.briefs.slice(0, 1);
   for (const brief of pending) {
-    await makeOne(brief, brand, site.projectId);
+    await makeOne(brief, brand, site.projectId, store, result.briefs.indexOf(brief));
   }
   await db.$disconnect();
 }
 
-async function makeOne(brief: Brief, brand: any, projectId: string): Promise<void> {
+async function makeOne(
+  brief: Brief,
+  brand: any,
+  projectId: string,
+  store: Store,
+  index: number,
+): Promise<void> {
   console.log(JSON.stringify({ stage: "making", brief: { subject: brief.subject, medium: brief.medium, assets: brief.assets, ratio: brief.ratio } }, null, 2));
 
   // What the editor read, read again for the copy: the sources it named are the
@@ -200,8 +232,19 @@ async function makeOne(brief: Brief, brand: any, projectId: string): Promise<voi
   });
   console.log(JSON.stringify({ stage: "post", post }, null, 2));
   if (post.outcome !== "rendered") {
+    // A refusal is a fact about the brief, not a transient fault: it is recorded so
+    // the week moves on instead of asking the same refused thing every tick.
+    if (store.weeks[0]?.briefs[index]) {
+      store.weeks[0].briefs[index].refused = String(post.detail ?? post.code ?? "refused").slice(0, 300);
+      save(store);
+    }
     process.exitCode = 1;
     return;
+  }
+  // The brief is spent when it produced a render.
+  if (store.weeks[0]?.briefs[index]) {
+    store.weeks[0].briefs[index].madeRenderId = post.renderId;
+    save(store);
   }
 
   if (dryRun) {
