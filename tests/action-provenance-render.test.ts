@@ -37,12 +37,15 @@ describe("opportunity provenance rendering contract", () => {
     expect(page).toContain("No research needed for this play");
     expect(page).toContain("Nothing delivered");
     expect(page).toContain("TaskOutcomePanel");
-    expect(outcomePanel).toContain("No baseline was recorded");
+    expect(outcomePanel).toContain("No baseline was captured when this work was accepted");
   });
 
   it("never fabricates an outcome verdict", () => {
-    expect(outcomePanel).toContain("reported as unmeasured, never as a win");
-    // And it says why a baseline is not backfilled, so nobody waits for one.
-    expect(outcomePanel).toContain("not backfilled");
+    // The phrase wraps in the source, so match across whitespace rather than asserting one
+    // line: a copy edit that reflows the sentence must not fail the contract.
+    expect(outcomePanel).toMatch(/stays unmeasured\s+rather than being claimed as a win/);
+    // And it says the measurement uses the sample that existed at delivery, so nobody
+    // expects a number recorded afterwards to stand in for one.
+    expect(outcomePanel).toContain("never from a number recorded afterwards");
   });
 });

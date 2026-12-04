@@ -226,8 +226,8 @@ export function TaskOutcomePanel({
       <p className="text-sm text-muted-foreground">
         No baseline was captured when this work was accepted. It is measured against the sample that existed at delivery,
         taken from stored evidence dated at or before that moment — never from a number recorded afterwards, which would
-        describe a position the work may already have moved. If no such sample exists, the outcome stays unmeasured rather
-        than being claimed as a win.
+        describe a position the work may already have moved. If no such sample exists the outcome stays unmeasured
+        rather than being claimed as a win.
       </p>
     );
   }
