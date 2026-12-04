@@ -237,6 +237,9 @@ async function makeOne(
       ratio: brief.ratio,
       caption: brief.caption,
       reason: brief.reason,
+      // The pictures the editor chose, so the maker attaches exactly these and not
+      // every picture on every page it read.
+      photos: brief.photos ?? [],
     },
   });
   console.log(JSON.stringify({ stage: "post", post }, null, 2));
