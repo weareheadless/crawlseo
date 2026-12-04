@@ -128,3 +128,19 @@ taxonomy and produced a proposal to create a page that already existed.
 - No tenant names, domains, cities, page paths or service words in `lib/`. If a
   value describes one business, it belongs in the database (taxonomy, market
   scope, business knowledge) or in a test fixture.
+
+## The poster is the specialist
+
+The one who writes the post is the specialist: the freediving instructor, the
+upholsterer, the broker. That is the whole context and it is not a prompt to be
+elaborated.
+
+We trust the AI with the copy, the creativity and the decision. Every rule,
+checklist, test, persona scaffold, phrase list or example added to steer the
+writing is micromanagement and makes the work worse — a practitioner's post
+turns into a marketer summarising a course. Do not add them.
+
+The only goal is a post the audience cares about: educative, interesting, or
+commercial. Nothing else is a requirement. The wrapper carries what the editor
+decided — medium, ratio, pictures, language, the business's own material — and
+never decides what the post says or how it is made.

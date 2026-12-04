@@ -85,6 +85,12 @@ export type SocialCopyInput = {
    */
   medium?: string;
   /**
+   * What the caption is for, in the editor's words: tell the story behind the set,
+   * ask a question, state one line. Without it the desk guesses, and a carousel gets
+   * a caption written frame by frame.
+   */
+  captionJob?: string;
+  /**
    * What this business teaches: its method, the steps in order, and the rules under
    * which it works. The desk writes as the practitioner, so it needs the training.
    */
@@ -137,6 +143,7 @@ export async function writeSocialCopy(input: SocialCopyInput): Promise<SocialCop
       channel: input.channel ?? "facebook_page",
       medium: input.medium ?? "",
       method: input.method ?? {},
+      caption_job: input.captionJob ?? "",
     }),
   });
   if (response.status !== 200) {

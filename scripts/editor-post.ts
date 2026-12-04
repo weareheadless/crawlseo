@@ -149,15 +149,17 @@ async function makeOne(
   // The desk writes from the page's prose, not its meta description. A description is
   // one sentence written for a search result; a post built from it can only restate
   // marketing, and that is why an instructor's post read like a stranger's guess.
-  const evidence = pages.flatMap((page) => {
-    const lines = (page.text || "")
+  // Every line the page states, in order, not a sample of long ones. Dropping short
+  // lines dropped the stat blocks ("154", "99", "AIDA2") and the desk then rebuilt
+  // those figures from prose — true numbers it could not cite. Nothing is filtered:
+  // the page is the business's own statement and the desk decides what matters.
+  const evidence = pages.flatMap((page) =>
+    (page.text || "")
       .split("\n")
       .map((line) => line.trim())
-      .filter((line) => line.length >= 40 && line.length <= 600);
-    // The first lines are usually the heading and the intro; the payload is what a
-    // reader came for, so more than a handful is passed, capped to keep the call sane.
-    return lines.slice(0, 12).map((line) => ({ text: line, source_url: page.url }));
-  });
+      .filter(Boolean)
+      .map((line) => ({ text: line, source_url: page.url })),
+  );
 
   // What this business actually teaches, from the pages the crawl read: the method,
   // its steps and its rules. Without it the desk is a copywriter summarising a web
@@ -180,11 +182,12 @@ async function makeOne(
       theme: page.title,
       summary: page.description,
       // What the page actually says, so a claim can be argued rather than paraphrased.
-      passages: (page.text || "").split("\n").filter((line) => line.trim().length >= 40).slice(0, 8),
+      passages: (page.text || "").split("\n").map((line) => line.trim()).filter(Boolean),
     })),
     page: { url: brief.link, title: pages[0]?.title ?? "", description: pages[0]?.description ?? "" },
     recentCaptions: [],
     medium: brief.medium,
+    captionJob: brief.caption,
     method: method ?? undefined,
   });
   if (written.outcome !== "written") {
@@ -209,7 +212,7 @@ async function makeOne(
     research: pages.map((page) => ({
       theme: page.title,
       summary: page.description,
-      passages: (page.text || "").split("\n").filter((line) => line.trim().length >= 40).slice(0, 8),
+      passages: (page.text || "").split("\n").map((line) => line.trim()).filter(Boolean),
     })),
     idempotencyKey: `editor:${siteId}:${brief.subject.slice(0, 48)}`,
   });
@@ -261,7 +264,7 @@ async function makeOne(
     research: pages.map((page) => ({
       theme: page.title,
       summary: page.description,
-      passages: (page.text || "").split("\n").filter((line) => line.trim().length >= 40).slice(0, 8),
+      passages: (page.text || "").split("\n").map((line) => line.trim()).filter(Boolean),
     })),
     brief: {
       subject: brief.subject,
