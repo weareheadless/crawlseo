@@ -109,6 +109,7 @@ export async function runEditor(input: EditorInput): Promise<{ result: EditorRes
 
   const transcript: string[] = [];
   let nudged = false;
+  let repaired = false;
   const steps = input.maxSteps ?? 14;
   const runTool = async (name: string, args: any): Promise<unknown> => {
     if (name === "search_site") return input.tools.searchSite(String(args?.query ?? ""));
@@ -158,7 +159,24 @@ export async function runEditor(input: EditorInput): Promise<{ result: EditorRes
         });
         continue;
       }
-      const parsed = parseBriefs(JSON.parse(raw.slice(start, end + 1)), input.slots);
+      let value: unknown;
+      try {
+        value = JSON.parse(raw.slice(start, end + 1));
+      } catch (error) {
+        // A brace in a sentence breaks the outer object. Ask once for the same answer
+        // with the quoting fixed rather than losing a week's reading to punctuation.
+        if (repaired) throw error;
+        repaired = true;
+        messages.push({
+          role: "user",
+          content:
+            "That JSON did not parse: " +
+            String((error as Error).message).slice(0, 120) +
+            ". Answer again with the same briefs as valid JSON. Escape any quotation mark inside a string.",
+        });
+        continue;
+      }
+      const parsed = parseBriefs(value, input.slots);
       transcript.push(`answered: ${parsed.result.hold ? "hold" : `${parsed.result.briefs.length} brief(s)`}`);
       return { ...parsed, transcript };
     }
