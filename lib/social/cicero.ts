@@ -257,7 +257,10 @@ export function createCiceroClient(options: {
     to: (payload: any) => T,
     what: string,
   ): Promise<T | { outcome: "refused"; code: string; detail: string; retryable: boolean }> {
-    const started = await request(path, body, 60_000);
+    // Starting a render downloads the pictures and looks at them before the job is
+    // queued; with a set of real photographs that is more than a minute, and a client
+    // that gives up at 60s reported a render that was in fact being made.
+    const started = await request(path, body, 300_000);
     if (started.status === 200) {
       return to(started.payload);
     }
