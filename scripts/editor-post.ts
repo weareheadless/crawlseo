@@ -176,6 +176,12 @@ async function makeOne(
     sourceUrls: brief.sources.filter((source) => source.startsWith("http")),
   }).catch(() => null);
 
+  // The desk writes, the check reads. When the check holds a post, the desk gets the
+  // list once and fixes the post its own way — cut the line, cite the page, or say it
+  // without the figure. The check never rewrites anything itself.
+  let feedback = "";
+  let verification: any = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
   const written = await writeSocialCopy({
     tenant,
     locale,
@@ -192,7 +198,7 @@ async function makeOne(
     })),
     page: { url: brief.link, title: pages[0]?.title ?? "", description: pages[0]?.description ?? "" },
     recentCaptions: [],
-    medium: brief.medium,
+    medium: feedback ? `${brief.medium}\n\n${feedback}` : brief.medium,
     captionJob: brief.caption,
     method: method ?? undefined,
   });
@@ -201,10 +207,10 @@ async function makeOne(
     process.exitCode = 1;
     return;
   }
-  console.log(JSON.stringify({ stage: "copy", copy: written.copy }, null, 2));
+  console.log(JSON.stringify({ stage: "copy", attempt, copy: written.copy }, null, 2));
 
   const copy = { ...written.copy, caption: brief.link ? `${written.copy.caption.trim()}\n\n${brief.link}` : written.copy.caption.trim() };
-  const verification = await verifySocialPost({
+  verification = await verifySocialPost({
     tenant,
     locale,
     voice: "default",
@@ -227,8 +233,15 @@ async function makeOne(
       .digest("hex")
       .slice(0, 12)}`,
   });
-  console.log(JSON.stringify({ stage: "editorial", state: verification.state, issues: (verification as any).issues }, null, 2));
-  if (verification.state !== "verified") {
+  const issues: Array<{ code?: string; detail?: string }> = (verification as any).issues ?? [];
+  console.log(JSON.stringify({ stage: "editorial", attempt, state: verification.state, issues }, null, 2));
+  if (verification.state === "verified") break;
+  feedback =
+    "The fact check held your previous version for these lines:\n" +
+    issues.map((issue) => `- ${issue.detail ?? issue.code ?? ""}`).join("\n") +
+    "\nEvery figure needs the page it comes from. Fix it your own way: cite the page, or say it without the figure.";
+  }
+  if (verification?.state !== "verified") {
     process.exitCode = 1;
     return;
   }
