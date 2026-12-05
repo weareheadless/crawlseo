@@ -35,5 +35,8 @@ if [ -r /etc/cicero/social.env ]; then
 fi
 
 export PLANNER_API_KEY="${PLANNER_API_KEY:-${OPENROUTER_API:-}}"
+# The editor decides what the business posts; that is creative work, so it runs on the
+# model that makes the post, not the cheap one. Platform-wide, never per tenant.
+export PLANNER_MODEL="${PLANNER_MODEL:-openai/gpt-6.2-sol}"
 
 exec node_modules/.bin/tsx scripts/social-cycle.ts "$@"
