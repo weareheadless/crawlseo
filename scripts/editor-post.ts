@@ -18,7 +18,7 @@ import type { Brief } from "@/lib/social/editor";
 import { verifySocialPost, writeSocialCopy } from "@/lib/editorial-service/social";
 import { readSiteBrand } from "@/lib/site/brand";
 import { readPage } from "@/lib/social/tools";
-import { readCrawledPage } from "@/lib/social/crawl";
+import { businessKnowledge, readCrawledPage } from "@/lib/social/crawl";
 import { methodFor } from "@/lib/social/method";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -96,8 +96,12 @@ async function main(): Promise<void> {
   const history = await createCiceroClient({ siteId }).history(10).catch(() => ({ items: [], thisWeek: 0 }));
   const tools = await editorTools({ siteId, tenant, projectId: site.projectId, photoDir: `/CICERO/brands/${tenant}/content` });
 
+  const knowledge = await businessKnowledge(site.projectId).catch(() => "");
   const { result, dropped, transcript } = await runEditor({
-    business: [brand?.brand?.name ?? tenant, persona.positioning ?? ""].filter(Boolean).join(" — "),
+    business: [
+      [brand?.brand?.name ?? tenant, persona.positioning ?? ""].filter(Boolean).join(" — "),
+      knowledge ? `\nWhat CrawlSEO knows about it:\n${knowledge}` : "",
+    ].join(""),
     audience: persona.audience ?? "",
     voice: (brand?.brand?.voice as any)?.sample ?? "",
     feed: history.items.map((item) => ({

@@ -208,3 +208,33 @@ export async function crawledPhotos(siteId: string, limit = 120): Promise<Array<
     .slice(0, limit)
     .map(({ url, shows, page }) => ({ url, shows, page }));
 }
+
+/**
+ * What CrawlSEO knows about the business, as plain lines for a prompt: voice, market,
+ * services, concerns, and the rest of the knowledge document's fields. The provenance
+ * stays in the database; the editor needs the knowledge, not its bookkeeping.
+ */
+export async function businessKnowledge(projectId: string): Promise<string> {
+  const document = await db.businessKnowledgeDocument.findUnique({
+    where: { projectId },
+    select: { id: true, revision: true, acceptedRevision: true },
+  });
+  if (!document) return "";
+  const revision = await db.businessKnowledgeRevision.findUnique({
+    where: { documentId_revision: { documentId: document.id, revision: document.acceptedRevision ?? document.revision } },
+    select: { fields: true },
+  });
+  const fields = (revision?.fields ?? {}) as Record<string, any>;
+  const lines: string[] = [];
+  for (const [name, entry] of Object.entries(fields)) {
+    const value = entry && typeof entry === "object" && "value" in entry ? entry.value : entry;
+    if (value === null || value === undefined || value === "") continue;
+    const text = Array.isArray(value)
+      ? value.map((item) => (typeof item === "object" ? JSON.stringify(item) : String(item))).join("; ")
+      : typeof value === "object"
+        ? JSON.stringify(value)
+        : String(value);
+    if (text.trim()) lines.push(`${name}: ${text.slice(0, 600)}`);
+  }
+  return lines.join("\n");
+}
