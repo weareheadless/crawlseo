@@ -21,6 +21,7 @@ import { readPage } from "@/lib/social/tools";
 import { businessKnowledge, readCrawledPage } from "@/lib/social/crawl";
 import { methodFor } from "@/lib/social/method";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 
 function arg(name: string, fallback = ""): string {
   const index = process.argv.indexOf(`--${name}`);
@@ -219,7 +220,12 @@ async function makeOne(
       summary: page.description,
       passages: (page.text || "").split("\n").map((line) => line.trim()).filter(Boolean),
     })),
-    idempotencyKey: `editor:${siteId}:${brief.subject.slice(0, 48)}`,
+    // The key names this copy, not only this subject: a rewritten post is a different
+    // post, and keying by subject alone replayed the first verdict on new words.
+    idempotencyKey: `editor:${siteId}:${brief.subject.slice(0, 40)}:${createHash("sha256")
+      .update(JSON.stringify(copy))
+      .digest("hex")
+      .slice(0, 12)}`,
   });
   console.log(JSON.stringify({ stage: "editorial", state: verification.state, issues: (verification as any).issues }, null, 2));
   if (verification.state !== "verified") {
