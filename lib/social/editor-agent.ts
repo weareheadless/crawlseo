@@ -11,6 +11,7 @@ import { db } from "@/lib/db";
 import { plannerConfig } from "@/lib/social/plan";
 import { editorBrief, parseBriefs, SYSTEM, type EditorResult } from "@/lib/social/editor";
 import { readPage, rankPages, listSitePages, type PageRead } from "@/lib/social/tools";
+import { crawledPhotos, latestCrawl, pageIndex, readCrawledPage } from "@/lib/social/crawl";
 
 export type EditorTools = {
   searchSite(query: string): Promise<Array<{ url: string; title: string }>>;
@@ -237,13 +238,15 @@ export async function editorTools(options: {
 
   return {
     async searchSite(query) {
-      const all = await listSitePages(origin);
+      // The crawl's page list first; the sitemap only when there is no crawl yet.
+      const crawl = await latestCrawl(options.siteId);
+      const all = crawl ? (await pageIndex(crawl.id)).map((page) => page.url) : await listSitePages(origin);
       return rankPages(query, all)
         .slice(0, 8)
         .map((url) => ({ url, title: url.replace(origin, "") || "/" }));
     },
 
-    readPage: (url) => readPage(url),
+    readPage: (url) => readCrawledPage(options.siteId, url, (live) => readPage(live)),
 
     async searchResearch(query) {
       const rows = await db.researchFinding.findMany({
@@ -273,7 +276,10 @@ export async function editorTools(options: {
     },
 
     async listPhotos() {
-      return photos();
+      // The business's own files, then every picture its site shows, as the crawl
+      // recorded them. The site's photographs are the business's photographs.
+      const site = await crawledPhotos(options.siteId);
+      return [...photos(), ...site.map((photo) => ({ url: photo.url, shows: photo.shows || `on ${photo.page}` }))];
     },
 
     async lookAtPhoto(url) {
@@ -282,6 +288,8 @@ export async function editorTools(options: {
       // at render time, where a wrong picture actually costs something.
       const found = photos().find((photo) => photo.url === url);
       if (found) return { shows: found.shows, usable: true, why: "described in the brand catalogue" };
+      const onSite = (await crawledPhotos(options.siteId)).find((photo) => photo.url === url);
+      if (onSite) return { shows: onSite.shows, usable: true, why: `shown on ${onSite.page}` };
       return { shows: "", usable: false, why: "not in the list this business has" };
     },
   };

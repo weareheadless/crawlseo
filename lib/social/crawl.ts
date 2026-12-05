@@ -155,3 +155,56 @@ function fromRow(
     note: text ? undefined : "the crawl stored no body text for this page",
   };
 }
+
+/**
+ * A page as the old lane's tools expect it, read from the crawl first.
+ *
+ * The crawl is the reviewed copy of the site, with every picture resolved to an
+ * absolute URL and its alt text. A page the crawl does not have yet (a post published
+ * since) is fetched live, so a new page is never invisible.
+ */
+export async function readCrawledPage(
+  siteId: string,
+  url: string,
+  live: (url: string) => Promise<import("@/lib/social/tools").PageRead>,
+): Promise<import("@/lib/social/tools").PageRead> {
+  const page = await pageText(siteId, url);
+  if (page.text.trim()) {
+    return {
+      url,
+      title: page.title,
+      description: "",
+      text: page.text,
+      images: page.images.map((image) => ({ url: image.url, width: image.width ?? 0, alt: image.alt })),
+      status: 200,
+    };
+  }
+  return live(url);
+}
+
+/** Every picture the crawl saw on the site, with its alt text, largest first. */
+export async function crawledPhotos(siteId: string, limit = 120): Promise<Array<{ url: string; shows: string; page: string }>> {
+  const crawl = await latestCrawl(siteId);
+  if (!crawl) return [];
+  const rows = await db.auditPage.findMany({
+    where: { crawlId: crawl.id },
+    select: { url: true, images: true },
+  });
+  const seen = new Map<string, { url: string; shows: string; page: string; width: number }>();
+  for (const row of rows) {
+    if (!Array.isArray(row.images)) continue;
+    for (const image of row.images as any[]) {
+      const src = String(image?.url ?? "");
+      if (!src || /\.svg(\?|$)/i.test(src)) continue;
+      const width = Number(image?.width ?? 0) || 0;
+      const existing = seen.get(src);
+      if (!existing || (!existing.shows && image?.alt)) {
+        seen.set(src, { url: src, shows: decode(String(image?.alt ?? "")).trim(), page: row.url, width });
+      }
+    }
+  }
+  return [...seen.values()]
+    .sort((a, b) => b.width - a.width)
+    .slice(0, limit)
+    .map(({ url, shows, page }) => ({ url, shows, page }));
+}

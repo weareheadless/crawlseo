@@ -18,6 +18,7 @@ import type { Brief } from "@/lib/social/editor";
 import { verifySocialPost, writeSocialCopy } from "@/lib/editorial-service/social";
 import { readSiteBrand } from "@/lib/site/brand";
 import { readPage } from "@/lib/social/tools";
+import { readCrawledPage } from "@/lib/social/crawl";
 import { methodFor } from "@/lib/social/method";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -143,7 +144,7 @@ async function makeOne(
   // evidence the desk is allowed to use.
   const pages = [];
   for (const source of brief.sources.filter((s) => s.startsWith("http"))) {
-    const page = await readPage(source).catch(() => null);
+    const page = await readCrawledPage(siteId, source, (live) => readPage(live)).catch(() => null);
     if (page) pages.push(page);
   }
   // The desk writes from the page's prose, not its meta description. A description is
