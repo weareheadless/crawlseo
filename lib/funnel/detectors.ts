@@ -7,6 +7,7 @@ import { upsertOpportunity, applyHysteresis } from "@/lib/funnel/opportunity";
 import type { ScoreInputs } from "@/lib/funnel/scoring";
 import { ctrAtPosition, rankDistanceFactor, freshnessFactor } from "@/lib/funnel/scoring";
 import { TARGET_POSITION } from "@/lib/funnel/impact";
+import { nextPayingPosition } from "@/lib/funnel/forecast-target";
 import { clusterFindings } from "@/lib/research/finding-evidence";
 import { clusterByQuery, queryFromDedupKey, resolveCluster } from "@/lib/funnel/cluster-resolver";
 import { decisionFingerprint, parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
@@ -682,6 +683,20 @@ const DETECTORS: Detector[] = [
         const volume = measuredVolume ? (providerVolume as number) : impressions;
         const observedCtr = num(row, "first_party:ctr");
         const ctr = observedCtr != null && impressions > 0 ? observedCtr : ctrAtPosition(position);
+        /**
+         * The forecast target is the next position the declared curve actually pays
+         * for, not the play's ambition.
+         *
+         * This row used to set `targetPosition: 3` while only ever detecting
+         * positions 4–10, so every winnable-rank forecast was the 4–10 band to #3:
+         * at #6 that is 4% to 15%, a 4.7× CTR claim from a move `rankDistanceFactor`
+         * itself scores at 0.75. Measured 2026-12-03 on 620 impressions / 20 clicks /
+         * 480 searches: 78.2 clicks a month claimed against 36 already earned.
+         *
+         * The curve is a staircase, so one band up is one checkable step: #5 from the
+         * 6–10 band, #3 from 4–5. See `lib/funnel/forecast-target.ts`.
+         */
+        const forecastTarget = nextPayingPosition(position) ?? position;
         candidates.push({
           type: "O1_winnable_rank" as const,
           title: `Winnable rank: "${query}" at position ${Math.round(position)}`,
@@ -700,7 +715,9 @@ const DETECTORS: Detector[] = [
               volumeSource: measuredVolume ? "provider" : "first_party",
               businessValueSource: knowledge.source,
               currentPosition: position,
-              targetPosition: 3,
+              // The step the forecast is priced on. `TARGET_POSITION.O1` stays the
+              // stated ambition on the card; it is not the denominator of a number.
+              targetPosition: forecastTarget,
               windowDays: windowDays ?? null,
               observedCtr: observedCtr ?? null,
               observedImpressions: impressions,
