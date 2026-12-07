@@ -1226,8 +1226,32 @@ model ResearchFinding {
   run               ResearchRun        @relation(fields: [runId], references: [id], onDelete: Cascade)
   actions           ResearchAction[]
   questionCoverages QuestionCoverage[]
+  rating            ResearchFindingRating?
 
   @@index([runId, type])
+}
+
+enum ResearchFindingRatingValue {
+  relevant
+  ignored
+}
+
+/// The owner's judgement on one finding, kept durably so the proposal prompt can
+/// cite it as a fact: "the owner marked this relevant / not for us, with reasons".
+/// Code never filters on it; the model reads it and decides.
+model ResearchFindingRating {
+  id        String                     @id @default(cuid())
+  findingId String                     @unique
+  siteId    String
+  rating    ResearchFindingRatingValue
+  reason    String?
+  createdAt DateTime                   @default(now())
+  updatedAt DateTime                   @updatedAt
+
+  finding ResearchFinding @relation(fields: [findingId], references: [id], onDelete: Cascade)
+  site    Site            @relation(fields: [siteId], references: [id], onDelete: Cascade)
+
+  @@index([siteId, rating])
 }
 
 enum QuestionCoverageStatus {
@@ -1785,6 +1809,7 @@ model Site {
   legacyBudgetFreezesTo      LegacyBudgetSourceFreezeReceipt[] @relation("LegacyBudgetFreezeTargetSite")
   aeoEvaluationRuns          AeoEvaluationRun[]
   opportunityExecutions      OpportunityExecution[]
+  researchFindingRatings     ResearchFindingRating[]
 
   @@unique([userId, domain])
   @@unique([projectId, domain])

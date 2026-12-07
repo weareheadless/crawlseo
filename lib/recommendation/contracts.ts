@@ -150,6 +150,18 @@ export const EvidencePacketSchema = z.object({
     observedAt: z.string(),
     dedupKey: id,
     sourceIds: z.array(id).max(50),
+    /**
+     * The owner's own judgement on this finding, when they have made one. It is a
+     * fact the model reads, not a filter: the assessment decides what to do with
+     * a finding the owner marked relevant or ignored.
+     */
+    ownerRating: z
+      .object({
+        rating: z.enum(["relevant", "ignored"]),
+        reason: z.string().max(500).nullable(),
+      })
+      .nullable()
+      .optional(),
   }),
   businessFacts: z.array(
     z.object({

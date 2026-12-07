@@ -1,6 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { storeEvidenceRecord } from "@/lib/funnel/evidence";
+import { ownerRatingOf } from "@/lib/research/finding-ratings";
 import { assessFinding, type AssessmentRunDb } from "@/lib/recommendation/run";
 import type { RecommendationDecision } from "@/lib/recommendation/contracts";
 import type { assessRecommendation } from "@/lib/recommendation/assess";
@@ -35,6 +36,8 @@ type StoredFinding = {
   urgency: string | null;
   verification?: unknown;
   evidenceSourceIds?: unknown;
+  /** The owner's judgement on this finding, when they have made one. */
+  rating?: { rating: string; reason: string | null } | null;
   createdAt: Date;
 };
 
@@ -172,6 +175,8 @@ export async function bridgeFindingsToEvidence(
       urgency: true,
       verification: true,
       evidenceSourceIds: true,
+      // The owner's judgement, so the assessment model sees it as a fact.
+      rating: { select: { rating: true, reason: true } },
       createdAt: true,
     },
   })) as StoredFinding[];
@@ -226,6 +231,9 @@ export async function bridgeFindingsToEvidence(
     const sourceIds = Array.isArray(finding.evidenceSourceIds)
       ? finding.evidenceSourceIds.filter((value): value is string => typeof value === "string")
       : [];
+    // The owner's judgement, passed as a fact. It never changes whether the
+    // finding is assessed: code does not filter on a rating.
+    const ownerRating = ownerRatingOf(finding.rating);
     const result = await assessFinding(db, {
       projectId: opts.projectId,
       siteId: opts.siteId,
@@ -242,6 +250,7 @@ export async function bridgeFindingsToEvidence(
         sourceIds,
         dedupKey: bridgeDedupKey(finding),
         dimensions,
+        ...(ownerRating ? { ownerRating } : {}),
       },
     });
 
