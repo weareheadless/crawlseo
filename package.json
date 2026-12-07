@@ -40,7 +40,8 @@
     "seed:demo": "npx tsx scripts/seed-demo.ts",
     "seed:demo:clean": "npx tsx scripts/seed-demo.ts --clean",
     "monthly:cycle": "npx tsx scripts/monthly-cycle.ts",
-    "tenant": "npx tsx scripts/tenant.ts"
+    "tenant": "npx tsx scripts/tenant.ts",
+    "telemetry:public": "npx tsx scripts/set-public-telemetry.ts"
   },
   "dependencies": {
     "@auth/core": "^0.41.0",
