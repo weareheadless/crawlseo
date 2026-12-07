@@ -18,11 +18,15 @@ import { providerCountry, resolveSiteContext } from "@/lib/site/context";
 
 export const DEFAULT_WINDOW_HOURS = 24;
 /** The window a public caller may ask for. Anything larger is clamped, and reported. */
-export const MAX_WINDOW_HOURS = 72;
-/** The tape is a teaser, not an export. */
-export const MAX_EVENTS = 60;
-/** Evidence rows are the most numerous kind, so they may never fill the whole tape. */
-export const EVIDENCE_SHARE_MAX = 0.4;
+export const MAX_WINDOW_HOURS = 720; // 30 days
+/** Cap for short (≤72 h) queries. */
+export const MAX_EVENTS_SHORT = 60;
+/** Cap for long (>72 h) queries — the tape is a log tail, not a full export. */
+export const MAX_EVENTS_LONG = 300;
+/** The threshold that decides which cap applies. */
+export const LONG_WINDOW_HOURS = 72;
+/** No kind may exceed this fraction of the tape when the mix cap is applied. */
+export const KIND_SHARE_MAX = 0.45;
 
 export type TelemetryKind = "research" | "finding" | "crawl" | "evidence" | "opportunity";
 
@@ -47,6 +51,10 @@ export type TelemetryResponse = {
   windowHours: number;
   totals: TelemetryTotals;
   events: TelemetryEvent[];
+  /** The newest event's `at` (or `generatedAt` when empty), for incremental polling. */
+  cursor: string;
+  /** Set to true when the response was truncated at 300/60. Omitted when false. */
+  truncated?: boolean;
 };
 
 /**
@@ -71,6 +79,11 @@ export function clampWindowHours(value: number): number {
   return Math.min(MAX_WINDOW_HOURS, Math.max(1, Math.floor(value)));
 }
 
+/** Resolve the cap from the window size. */
+function maxEvents(windowHours: number): number {
+  return windowHours > LONG_WINDOW_HOURS ? MAX_EVENTS_LONG : MAX_EVENTS_SHORT;
+}
+
 /** "2m14s", "8s" — the shape a run's duration reads as on the tape. */
 function formatDuration(ms: number): string {
   const totalSeconds = Math.max(0, Math.round(ms / 1000));
@@ -90,14 +103,34 @@ type SiteMeta = { category: string | null; country: string | null };
 /** A composed event before it is dressed with its site's category and country. */
 type Candidate = { at: number; kind: TelemetryKind; siteId: string; detail: string };
 
+export type BuildOptions = {
+  hours: number;
+  /** When set, only events strictly newer than this timestamp are included. */
+  after?: string;
+  /** When set to "asc", events are returned oldest-first. Default: newest-first. */
+  order?: "asc" | "desc";
+  now?: Date;
+};
+
 export async function buildPublicTelemetry(
   db: PublicTelemetryDb,
-  options: { hours: number; now?: Date },
+  options: BuildOptions,
 ): Promise<TelemetryResponse> {
   const windowHours = clampWindowHours(options.hours);
   const now = options.now ?? new Date();
-  const since = new Date(now.getTime() - windowHours * 3_600_000);
   const generatedAt = now.toISOString();
+
+  // `since` always covers the full window. When `after` is set the candidate filter
+  // below handles the strict-newer-than cutoff; the DB query must still include
+  // events after `after` so they can be returned.
+  const since = new Date(now.getTime() - windowHours * 3_600_000);
+
+  // Parse the after cutoff for the candidate-level filter.
+  const afterCutoff = options.after ? new Date(options.after).getTime() : NaN;
+
+  const desc = options.order !== "asc";
+  const cap = maxEvents(windowHours);
+  const applyMix = !options.after; // skip the mix cap when polling incrementally
 
   // One read of the registry, ordered oldest-first, serves both the opt-in filter and the
   // project-to-site attribution below.
@@ -119,6 +152,7 @@ export async function buildPublicTelemetry(
     windowHours,
     totals: { researchRuns: 0, findings: 0, evidenceRows: 0, crawls: 0, opportunities: 0 },
     events: [],
+    cursor: generatedAt,
   };
   if (optedIn.length === 0) return empty;
 
@@ -240,6 +274,13 @@ export async function buildPublicTelemetry(
     });
   }
 
+  // Apply the `after` filter strictly (the client already has events at `after`).
+  const filtered = !Number.isNaN(afterCutoff)
+    ? candidates.filter((candidate) => candidate.at > afterCutoff)
+    : candidates;
+
+  const { events, truncated } = selectEvents(filtered, meta, { desc, cap, applyMix });
+
   return {
     generatedAt,
     windowHours,
@@ -250,33 +291,119 @@ export async function buildPublicTelemetry(
       crawls: crawls.length,
       opportunities: opportunityCount,
     },
-    events: selectEvents(candidates, meta),
+    events,
+    cursor: events.length > 0 ? events[desc ? 0 : events.length - 1].at : generatedAt,
+    ...(truncated ? { truncated: true } : {}),
   };
 }
 
+export type SelectOptions = {
+  desc: boolean;
+  cap: number;
+  applyMix: boolean;
+};
+
 /**
- * The newest 60 events, with evidence held to a minority so it cannot drown the rest.
+ * Select and dress events.
  *
- * Evidence is the highest-volume kind, so it is capped both at a share of the tape and at
- * a share of the non-evidence events present. When there is no non-evidence activity at
- * all, evidence is capped at the tape share rather than hidden: there is no "rest" to
- * drown, and the totals still report the full evidence row count.
+ * Mix cap: when `applyMix` is true, no kind may exceed `KIND_SHARE_MAX` of the tape,
+ * avoiding any single kind (typically evidence) from drowning the rest. When `applyMix`
+ * is false (incremental poll), the full cap-sized set is returned so nothing new is dropped.
+ *
+ * The cap is always respected. When the full set of events after selection exceeds `cap`,
+ * the response is truncated.
  */
-function selectEvents(candidates: Candidate[], meta: Map<string, SiteMeta>): TelemetryEvent[] {
-  const newestFirst = [...candidates].sort((a, b) => b.at - a.at);
-  const nonEvidence = newestFirst.filter((candidate) => candidate.kind !== "evidence").slice(0, MAX_EVENTS);
-  const evidence = newestFirst.filter((candidate) => candidate.kind === "evidence");
+function selectEvents(
+  candidates: Candidate[],
+  meta: Map<string, SiteMeta>,
+  opts: SelectOptions,
+): { events: TelemetryEvent[]; truncated: boolean } {
+  if (candidates.length === 0) return { events: [], truncated: false };
 
-  const tapeCap = Math.floor(MAX_EVENTS * EVIDENCE_SHARE_MAX);
-  const maxEvidence =
-    nonEvidence.length === 0
-      ? tapeCap
-      : Math.min(tapeCap, Math.floor((EVIDENCE_SHARE_MAX / (1 - EVIDENCE_SHARE_MAX)) * nonEvidence.length));
+  // Sort once.
+  const sorted = opts.desc
+    ? [...candidates].sort((a, b) => b.at - a.at)
+    : [...candidates].sort((a, b) => a.at - b.at);
 
-  return [...nonEvidence, ...evidence.slice(0, maxEvidence)]
-    .sort((a, b) => b.at - a.at)
-    .slice(0, MAX_EVENTS)
-    .map((candidate) => {
+  let selected: Candidate[];
+  const cap = opts.cap;
+
+  if (!opts.applyMix) {
+    selected = sorted.slice(0, cap);
+  } else {
+    // Group by kind, preserving the request's sort order within each group.
+    const byKind = new Map<TelemetryKind, Candidate[]>();
+    for (const candidate of sorted) {
+      const group = byKind.get(candidate.kind);
+      if (group) group.push(candidate);
+      else byKind.set(candidate.kind, [candidate]);
+    }
+
+    const perKindCap = Math.floor(cap * KIND_SHARE_MAX);
+    const totalNonTruncated: Candidate[] = [];
+
+    // First pass: up to `perKindCap` from each kind, in the request's sort order.
+    for (const candidatesOfKind of byKind.values()) {
+      totalNonTruncated.push(...candidatesOfKind.slice(0, perKindCap));
+    }
+
+    // Second pass: fill remaining slots round-robin across kinds that still have
+    // candidates and are still below the per-kind cap, one event per round.
+    if (totalNonTruncated.length < cap) {
+      const iterators = [...byKind.entries()]
+        .map(([kind, list]) => ({ kind, list, index: perKindCap, used: perKindCap }))
+        .filter((entry) => entry.list.length > entry.index);
+
+      for (let round = 0; totalNonTruncated.length < cap && iterators.length > 0; round += 1) {
+        const entry = iterators[round % iterators.length];
+        // Honour the per-kind cap during the fill as well.
+        if (entry.used >= perKindCap) {
+          iterators.splice(round % iterators.length, 1);
+          round -= 1;
+          continue;
+        }
+        totalNonTruncated.push(entry.list[entry.index]);
+        entry.index += 1;
+        entry.used += 1;
+        if (entry.index >= entry.list.length || entry.used >= perKindCap) {
+          const idx = round % iterators.length;
+          iterators.splice(idx, 1);
+          round -= 1;
+        }
+      }
+    }
+
+    // Re-sort to the requested order and cap.
+    totalNonTruncated.sort((a, b) => (opts.desc ? b.at - a.at : a.at - b.at));
+    selected = totalNonTruncated.slice(0, cap);
+
+    // Kind-level integrity: no kind may drop to zero unless it had zero candidates.
+    if (selected.length > 0) {
+      for (const [kind, candidatesOfKind] of byKind) {
+        if (candidatesOfKind.length === 0) continue;
+        const hasAny = selected.some((candidate) => candidate.kind === kind);
+        if (!hasAny) {
+          // Swap one event of the most populous kind for one of the missing kind.
+          const counts = new Map<TelemetryKind, number>();
+          for (const candidate of selected) {
+            counts.set(candidate.kind, (counts.get(candidate.kind) ?? 0) + 1);
+          }
+          const mostCommon = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+          if (mostCommon && mostCommon[0] !== kind) {
+            const replaceIndex = selected.findLastIndex((candidate) => candidate.kind === mostCommon[0]);
+            if (replaceIndex >= 0) {
+              selected[replaceIndex] = candidatesOfKind[0];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const truncated = candidates.length > cap;
+
+  return {
+    events: selected.map((candidate) => {
       const site = meta.get(candidate.siteId);
       return {
         at: new Date(candidate.at).toISOString(),
@@ -285,5 +412,7 @@ function selectEvents(candidates: Candidate[], meta: Map<string, SiteMeta>): Tel
         country: site?.country ?? null,
         detail: candidate.detail,
       };
-    });
+    }),
+    truncated,
+  };
 }

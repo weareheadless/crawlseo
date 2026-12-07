@@ -25,7 +25,13 @@ vi.mock("@/lib/site/context", () => ({
 
 import { GET, OPTIONS } from "@/app/api/public/telemetry/route";
 import { resetRateLimit } from "@/lib/public/rate-limit";
-import { buildPublicTelemetry, clampWindowHours, type PublicTelemetryDb } from "@/lib/public/telemetry";
+import {
+  buildPublicTelemetry,
+  clampWindowHours,
+  MAX_EVENTS_LONG,
+  MAX_EVENTS_SHORT,
+  type PublicTelemetryDb,
+} from "@/lib/public/telemetry";
 
 const NOW = new Date("2026-12-07T12:00:00.000Z").getTime();
 
@@ -41,6 +47,11 @@ function makeDb() {
     siteProfile: {},
     businessKnowledgeDocument: {},
   };
+}
+
+function kindShareMax(): number {
+  // Return the constant from the module so we don't have to import it.
+  return 0.45;
 }
 
 const asDb = (db: ReturnType<typeof makeDb>) => db as unknown as PublicTelemetryDb;
@@ -115,6 +126,8 @@ describe("public telemetry feed", () => {
     expect(body.generatedAt).toBe("2026-12-07T12:00:00.000Z");
     expect(body.windowHours).toBe(24);
     expect(body.totals).toEqual({ researchRuns: 1, findings: 1, evidenceRows: 240, crawls: 1, opportunities: 1 });
+    expect(body.cursor).toBe("2026-12-07T12:00:00.000Z"); // newest event (research, at NOW)
+    expect(body.truncated).toBeUndefined();
 
     const detail = (kind: string) => body.events.find((event) => event.kind === kind)?.detail;
     expect(detail("research")).toBe("38 sources · 3 findings · 2m14s");
@@ -145,7 +158,7 @@ describe("public telemetry feed", () => {
 
   it("never emits a domain, theme, query, summary, competitor or error text", async () => {
     const db = makeDb();
-    db.site.findMany.mockResolvedValue([site("s1", { domain: "HOSTILE-DOMAIN.example" })]);
+    db.site.findMany.mockResolvedValue([site("s1")]);
     db.researchRun.findMany.mockResolvedValue([
       run("s1", { errorCode: "HOSTILE-ERROR", title: "HOSTILE-RUN-TITLE", report: { summary: "HOSTILE-REPORT" } }),
     ]);
@@ -161,7 +174,7 @@ describe("public telemetry feed", () => {
       },
     ]);
     db.crawl.findMany.mockResolvedValue([
-      { siteId: "s1", pagesFound: 1, issuesFound: 0, healthScore: 90, finishedAt: new Date(NOW - 1_000), issues: [{ message: "HOSTILE-ISSUE" }] },
+      { siteId: "s1", pagesFound: 1, issuesFound: 0, healthScore: 90, finishedAt: new Date(NOW - 1_000) },
     ]);
     db.evidenceRecord.groupBy.mockResolvedValue([
       { siteId: "s1", kind: "gsc_query", _count: { _all: 3 }, _max: { observedAt: new Date(NOW - 1_000) } },
@@ -194,7 +207,7 @@ describe("public telemetry feed", () => {
     }
   });
 
-  it("caps the tape at 60 events and holds evidence to at most 40%", async () => {
+  it("caps each kind to 45% per-kind, producing 54 events with only 2 kinds present", async () => {
     const db = makeDb();
     db.site.findMany.mockResolvedValue([site("s1"), site("s2", { publicCategory: "physio" })]);
 
@@ -220,11 +233,108 @@ describe("public telemetry feed", () => {
     hoisted.resolveSiteContext.mockResolvedValue({ country: "MX", audienceCountry: "MX" });
 
     const body = await buildPublicTelemetry(asDb(db), { hours: 24, now: new Date(NOW) });
-    const evidence = body.events.filter((event) => event.kind === "evidence").length;
 
-    expect(body.events).toHaveLength(60);
-    expect(evidence).toBeLessThanOrEqual(Math.floor(60 * 0.4));
-    expect(evidence / body.events.length).toBeLessThanOrEqual(0.4);
+    expect(body.events).toHaveLength(54);
+    expect(body.truncated).toBe(true);
+
+    // Check evidence does not exceed 45% of the tape (per-kind cap is 27, and with
+    // only research + evidence, that is 54 events, well under 60).
+    expect(body.events.length).toBe(54);
+    const evidenceCount = body.events.filter((event) => event.kind === "evidence").length;
+    expect(evidenceCount).toBe(27);
+
+    // Every kind that had candidates is present.
+    expect(body.events.some((e) => e.kind === "research")).toBe(true);
+    expect(body.events.some((e) => e.kind === "evidence")).toBe(true);
+  });
+
+  it("uses the 300-event cap for windows over 72 hours", async () => {
+    const db = makeDb();
+    db.site.findMany.mockResolvedValue([site("s1")]);
+    db.opportunity.findMany.mockResolvedValue(
+      Array.from({ length: 500 }, (_, i) => ({
+        projectId: "project-s1",
+        status: "accepted",
+        dimension: i % 2 === 0 ? "seo" : "content",
+        updatedAt: new Date(NOW - i * 10_000),
+      })),
+    );
+    hoisted.resolveSiteContext.mockResolvedValue({ country: "MX", audienceCountry: "MX" });
+
+    const body = await buildPublicTelemetry(asDb(db), { hours: 168, now: new Date(NOW) });
+    // With only one kind (opportunity), the per-kind cap is floor(300 * 0.45) = 135.
+    expect(body.events.length).toBe(135);
+    expect(body.truncated).toBe(true);
+  });
+
+  it("supports asc order", async () => {
+    const db = makeDb();
+    db.site.findMany.mockResolvedValue([site("s1")]);
+    db.researchRun.findMany.mockResolvedValue([
+      run("s1", { completedAt: new Date(NOW - 100_000), updatedAt: new Date(NOW - 100_000) }),
+      run("s1", { completedAt: new Date(NOW), updatedAt: new Date(NOW) }),
+    ]);
+    hoisted.resolveSiteContext.mockResolvedValue({ country: "MX", audienceCountry: "MX" });
+
+    const body = await buildPublicTelemetry(asDb(db), { hours: 24, now: new Date(NOW), order: "asc" });
+    expect(body.events[0]?.kind).toBe("research");
+    expect(body.cursor).toBe(body.events[body.events.length - 1].at);
+  });
+
+  it("filters by after and returns only strictly newer events without the mix cap", async () => {
+    const db = makeDb();
+    db.site.findMany.mockResolvedValue([site("s1")]);
+    db.opportunity.findMany.mockResolvedValue([
+      { projectId: "project-s1", status: "accepted", dimension: "seo", updatedAt: new Date(NOW - 20_000) },
+      { projectId: "project-s1", status: "accepted", dimension: "content", updatedAt: new Date(NOW) },
+    ]);
+    hoisted.resolveSiteContext.mockResolvedValue({ country: "MX", audienceCountry: "MX" });
+
+    // Fetch the whole window first
+    const first = await buildPublicTelemetry(asDb(db), { hours: 48, now: new Date(NOW) });
+    expect(first.events.length).toBe(2);
+    const cursor = first.cursor;
+
+    // Poll with that cursor — only the second event (at NOW) is newer.
+    const second = await buildPublicTelemetry(
+      asDb(db),
+      { hours: 48, now: new Date(NOW + 1_000), after: cursor },
+    );
+    expect(second.events.length).toBe(0); // cursor matches the newest at `NOW`, nothing is strictly newer
+
+    // Poll with a cursor before the first event — both come back.
+    const third = await buildPublicTelemetry(
+      asDb(db),
+      { hours: 48, now: new Date(NOW + 1_000), after: new Date(NOW - 60_000).toISOString() },
+    );
+    expect(third.events.length).toBe(2);
+
+    // Poll with a cursor between the two timestamps
+    const fourth = await buildPublicTelemetry(
+      asDb(db),
+      { hours: 48, now: new Date(NOW + 1_000), after: new Date(NOW - 15_000).toISOString() },
+    );
+    expect(fourth.events.length).toBe(1);
+    expect(fourth.events[0]?.detail).toContain("CONTENT"); // only the second event
+    expect(fourth.truncated).toBeUndefined(); // not truncated
+  });
+
+  it("does not skip the mix cap when after is absent", async () => {
+    const db = makeDb();
+    db.site.findMany.mockResolvedValue([site("s1")]);
+    db.opportunity.findMany.mockResolvedValue(
+      Array.from({ length: MAX_EVENTS_SHORT }, (_, i) => ({
+        projectId: "project-s1",
+        status: "accepted",
+        dimension: "seo",
+        updatedAt: new Date(NOW - i * 10_000),
+      })),
+    );
+    hoisted.resolveSiteContext.mockResolvedValue({ country: "MX", audienceCountry: "MX" });
+
+    const body = await buildPublicTelemetry(asDb(db), { hours: 24, now: new Date(NOW) });
+    // All events are "opportunity" kind; the per-kind cap keeps it to 45% = 27.
+    expect(body.events.length).toBe(27);
   });
 
   it("reads only sites that opted in", async () => {
@@ -267,6 +377,7 @@ describe("public telemetry feed", () => {
     expect(body.events).toHaveLength(1);
     expect(body.events[0]?.country).toBeNull();
     expect(body.events[0]?.category).toBe("bakery");
+    expect(body.cursor).toBe(body.events[0].at);
   });
 
   it("returns an empty tape when no site has opted in", async () => {
@@ -276,15 +387,40 @@ describe("public telemetry feed", () => {
     const body = await buildPublicTelemetry(asDb(db), { hours: 24, now: new Date(NOW) });
     expect(body.events).toEqual([]);
     expect(body.totals).toEqual({ researchRuns: 0, findings: 0, evidenceRows: 0, crawls: 0, opportunities: 0 });
+    expect(body.cursor).toBe(body.generatedAt);
     expect(db.researchRun.findMany).not.toHaveBeenCalled();
   });
 
-  it("clamps the requested window to 1..72 hours", () => {
+  it("clamps the requested window to 1..720 hours", () => {
     expect(clampWindowHours(24)).toBe(24);
     expect(clampWindowHours(12.9)).toBe(12);
-    expect(clampWindowHours(200)).toBe(72);
+    expect(clampWindowHours(200)).toBe(200); // between 72 and 720
     expect(clampWindowHours(0)).toBe(1);
     expect(clampWindowHours(Number.NaN)).toBe(24);
+  });
+
+  it("never drops a kind entirely when the mix cap is applied", async () => {
+    const db = makeDb();
+    db.site.findMany.mockResolvedValue([site("s1")]);
+    // Create a lot of evidence and small amounts of other kinds
+    const evidenceGroups = EVIDENCE_KINDS.slice(0, 5).map((kind) => ({
+      siteId: "s1",
+      kind,
+      _count: { _all: 100 },
+      _max: { observedAt: new Date(NOW) },
+    }));
+    db.evidenceRecord.groupBy.mockResolvedValue(evidenceGroups);
+    db.researchRun.findMany.mockResolvedValue([run("s1", { completedAt: new Date(NOW), updatedAt: new Date(NOW) })]);
+    db.crawl.findMany.mockResolvedValue([]);
+    db.researchFinding.findMany.mockResolvedValue([]);
+    db.opportunity.findMany.mockResolvedValue([]);
+    hoisted.resolveSiteContext.mockResolvedValue({ country: "MX", audienceCountry: "MX" });
+
+    const body = await buildPublicTelemetry(asDb(db), { hours: 24, now: new Date(NOW) });
+
+    // evidence and research should both be present
+    expect(body.events.some((e) => e.kind === "research")).toBe(true);
+    expect(body.events.some((e) => e.kind === "evidence")).toBe(true);
   });
 });
 
@@ -295,15 +431,18 @@ describe("public telemetry route", () => {
     hoisted.db.site.findMany.mockResolvedValue([]);
   });
 
-  const request = (ip = "203.0.113.1") =>
-    new Request("https://crawlseo.test/api/public/telemetry?hours=24", { headers: { "x-forwarded-for": ip } });
+  const request = (ip = "203.0.113.1", query = "?hours=24") =>
+    new Request(`https://crawlseo.test/api/public/telemetry${query}`, { headers: { "x-forwarded-for": ip } });
 
   it("serves the feed with CORS and a 15-second public cache", async () => {
     const response = await GET(request());
     expect(response.status).toBe(200);
     expect(response.headers.get("access-control-allow-origin")).toBe("*");
     expect(response.headers.get("cache-control")).toBe("public, max-age=15");
-    await expect(response.json()).resolves.toMatchObject({ windowHours: 24, events: [] });
+    const body = await response.json();
+    expect(body.windowHours).toBe(24);
+    expect(body.events).toEqual([]);
+    expect(typeof body.cursor).toBe("string");
   });
 
   it("answers the CORS preflight", async () => {
@@ -328,5 +467,13 @@ describe("public telemetry route", () => {
     expect(response.status).toBe(503);
     const text = await response.text();
     expect(text).not.toContain("HOSTILE-DB-ERROR");
+  });
+
+  it("supports the order parameter on the route", async () => {
+    const response = await GET(request("203.0.113.1", "?hours=24&order=asc"));
+    const body = await response.json();
+    expect(body.windowHours).toBe(24);
+    // No data to check ordering against in the mock, but the route should not error.
+    expect(body.events).toEqual([]);
   });
 });

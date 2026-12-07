@@ -13,6 +13,13 @@ export const dynamic = "force-dynamic";
  * seconds and rate-limited per IP so a public page cannot turn it into a database load
  * generator. A failure returns a generic 503 with no error text, which is the same rule
  * the events themselves follow.
+ *
+ * Extended contract:
+ *   hours up to 720 (30 days). At >72 h the event cap lifts from 60 to 300.
+ *   order=asc|desc (default desc) — asc streams oldest first for log tail.
+ *   after=<ISO> — only events strictly newer than this timestamp (incremental poll).
+ *     With `after`, the mix cap is skipped so nothing new is dropped.
+ *   cursor in response — the newest event's `at` (or `generatedAt` when empty).
  */
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
@@ -32,11 +39,14 @@ export async function GET(request: Request): Promise<Response> {
     );
   }
 
-  const rawHours = new URL(request.url).searchParams.get("hours");
+  const url = new URL(request.url);
+  const rawHours = url.searchParams.get("hours");
   const hours = clampWindowHours(rawHours === null || rawHours === "" ? DEFAULT_WINDOW_HOURS : Number(rawHours));
+  const order = url.searchParams.get("order") === "asc" ? "asc" : "desc" as "asc" | "desc";
+  const after = url.searchParams.get("after") ?? undefined;
 
   try {
-    const body = await buildPublicTelemetry(db, { hours });
+    const body = await buildPublicTelemetry(db, { hours, order, after });
     return Response.json(body, {
       headers: { ...CORS_HEADERS, "cache-control": "public, max-age=15" },
     });
