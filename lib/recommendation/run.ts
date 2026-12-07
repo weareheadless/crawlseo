@@ -60,6 +60,8 @@ export type FindingForAssessment = {
   sourceIds: string[];
   dedupKey: string;
   dimensions: Record<string, string | number | boolean | null>;
+  /** The owner's judgement on the finding, when they have made one. */
+  ownerRating?: { rating: "relevant" | "ignored"; reason: string | null } | null;
 };
 
 export type FindingAssessmentResult = {
@@ -305,6 +307,9 @@ export async function assessFinding(
       premise: input.finding.premise,
       observedAt: input.finding.observedAt,
       sourceIds: input.finding.sourceIds,
+      // The owner's judgement travels into the packet only when it exists, so a
+      // finding the owner has not judged keeps its existing packet identity.
+      ...(input.finding.ownerRating ? { ownerRating: input.finding.ownerRating } : {}),
     },
   });
   let packet = initialPacket;

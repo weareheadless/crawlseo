@@ -4,6 +4,7 @@ import { contentWriterConfigured } from "@/lib/ai-seo/writer";
 import { parsePersistedDecision } from "@/lib/recommendation/contracts";
 import { buildEvidencePacket } from "@/lib/recommendation/packet";
 import { fallbackDedupKey } from "@/lib/recommendation/projection";
+import { ownerRatingOf } from "@/lib/research/finding-ratings";
 import { assessFinding, findReusableDecision, type AssessmentRunDb, type FindingForAssessment } from "@/lib/recommendation/run";
 import { AnalysisLedger } from "@/lib/recommendation/ledger";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
@@ -53,6 +54,7 @@ function findingFor(row: {
   sourceIds: string[];
   dedupKey: string;
   dimensions: Record<string, string | number | boolean | null>;
+  ownerRating?: { rating: "relevant" | "ignored"; reason: string | null } | null;
 }): FindingForAssessment {
   return {
     id: row.findingId,
@@ -65,6 +67,7 @@ function findingFor(row: {
     sourceIds: row.sourceIds,
     dedupKey: row.dedupKey,
     dimensions: row.dimensions,
+    ...(row.ownerRating ? { ownerRating: row.ownerRating } : {}),
   };
 }
 
@@ -174,7 +177,7 @@ export async function reassessProjectRecommendations(
     }
     const stored = await db.researchFinding.findUnique({
       where: { id: findingId },
-      select: { id: true, runId: true, type: true, theme: true, summary: true, evidenceSourceIds: true, createdAt: true },
+      select: { id: true, runId: true, type: true, theme: true, summary: true, evidenceSourceIds: true, rating: { select: { rating: true, reason: true } }, createdAt: true },
     });
     if (!stored) {
       result.skipped += 1;
@@ -199,6 +202,7 @@ export async function reassessProjectRecommendations(
           ? dimensions.recommendationDedupKey
           : fallbackDedupKey(stored.type, stored.id),
       dimensions: dimensions as Record<string, string | number | boolean | null>,
+      ownerRating: ownerRatingOf(stored.rating),
     });
 
     if (opts.dryRun) {
@@ -216,6 +220,7 @@ export async function reassessProjectRecommendations(
           premise: candidate.premise,
           observedAt: candidate.observedAt,
           sourceIds: candidate.sourceIds,
+          ...(candidate.ownerRating ? { ownerRating: candidate.ownerRating } : {}),
         },
       });
       const existing = parsePersistedDecision(dimensions.recommendationDecisionJson);
@@ -251,6 +256,7 @@ export async function reassessProjectRecommendations(
         premise: candidate.premise,
         observedAt: candidate.observedAt,
         sourceIds: candidate.sourceIds,
+        ...(candidate.ownerRating ? { ownerRating: candidate.ownerRating } : {}),
       },
     });
     const reusable = await findReusableDecision(db, dimensions, currentPacket, model);

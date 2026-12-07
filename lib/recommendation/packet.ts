@@ -58,6 +58,12 @@ export type PacketCandidate = {
   premise: string | null;
   observedAt: Date;
   sourceIds: string[];
+  /**
+   * The owner's judgement on this finding, when they have made one. Carried into
+   * the sealed packet so the assessment model reads it as a fact; the builder
+   * never drops or reorders a finding on it.
+   */
+  ownerRating?: { rating: "relevant" | "ignored"; reason: string | null } | null;
 };
 
 export type PacketOptions = {
@@ -878,6 +884,9 @@ export async function buildEvidencePacket(db: PacketDb, opts: PacketOptions): Pr
         observedAt: opts.candidate.observedAt.toISOString(),
         dedupKey: opts.candidate.dedupKey,
         sourceIds: opts.candidate.sourceIds,
+        // Included only when the owner has judged the finding, so a finding with
+        // no rating keeps the packet hash it already had.
+        ...(opts.candidate.ownerRating ? { ownerRating: opts.candidate.ownerRating } : {}),
       },
       businessFacts: effectiveFacts,
       context: {

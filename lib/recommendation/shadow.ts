@@ -5,6 +5,7 @@ import type { PrismaClient } from "@prisma/client";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { AnalysisLedger } from "@/lib/recommendation/ledger";
 import { buildEvidencePacket, type PacketDb } from "@/lib/recommendation/packet";
+import { ownerRatingOf } from "@/lib/research/finding-ratings";
 import { assessFinding, findReusableDecision, type FindingForAssessment } from "@/lib/recommendation/run";
 import type { assessRecommendation } from "@/lib/recommendation/assess";
 import {
@@ -180,7 +181,7 @@ export async function shadowRecommendations(
     }
     const stored = await db.researchFinding.findUnique({
       where: { id: findingId },
-      select: { id: true, runId: true, type: true, theme: true, summary: true, evidenceSourceIds: true, createdAt: true },
+      select: { id: true, runId: true, type: true, theme: true, summary: true, evidenceSourceIds: true, rating: { select: { rating: true, reason: true } }, createdAt: true },
     });
     if (!stored) {
       entries.push({
@@ -213,6 +214,7 @@ export async function shadowRecommendations(
       typeof dimensions.recommendationDedupKey === "string"
         ? dimensions.recommendationDedupKey
         : fallbackDedupKey(stored.type, stored.id);
+    const ownerRating = ownerRatingOf(stored.rating);
     const candidate: FindingForAssessment = {
       id: stored.id,
       runId: stored.runId,
@@ -224,6 +226,7 @@ export async function shadowRecommendations(
       sourceIds,
       dedupKey,
       dimensions: dimensions as Record<string, string | number | boolean | null>,
+      ...(ownerRating ? { ownerRating } : {}),
     };
     const packet = await buildEvidencePacket(db, {
       projectId: opts.projectId,
@@ -239,6 +242,7 @@ export async function shadowRecommendations(
         premise: candidate.premise,
         observedAt: candidate.observedAt,
         sourceIds: candidate.sourceIds,
+        ...(candidate.ownerRating ? { ownerRating: candidate.ownerRating } : {}),
       },
     });
     const opportunity = opportunityByKey.get(dedupKey) ?? null;
