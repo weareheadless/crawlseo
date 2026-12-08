@@ -106,3 +106,73 @@ export async function saveConfigurationSection(siteId: string, section: Configur
   }
   throw new ConfigurationConflict("Configuration is changing concurrently; reload and try again");
 }
+
+/**
+ * The owner's record, pushed from the platform that owns it.
+ *
+ * Site-Agent keeps the record the owner actually fills in — the intake conversation, then an
+ * editable page — and sends this projection after every save. That makes the platform the single
+ * editor of these fields, so this path has no revision precondition: a 428 here would only leave
+ * the owner with a sync that can never succeed. The product's own settings page keeps its
+ * preconditions, because two browser tabs there can disagree.
+ *
+ * The mapping is the same one `saveConfigurationSection` uses, so a field lands where the rest of
+ * the pipeline already reads it: profile columns for the business facts, `constraints` for the
+ * market and the goals, and the research policy's goals kept in step.
+ */
+export async function savePlatformContext(siteId: string, values: Record<string, unknown>) {
+  const cleaned = Object.fromEntries(
+    Object.entries(values).map(([key, value]) => [
+      key,
+      Array.isArray(value) ? value.map((entry) => (typeof entry === "string" ? entry.trim() : entry)) : typeof value === "string" ? value.trim() : value,
+    ]),
+  );
+  validate("business", cleaned);
+  const changesPolicy = Object.hasOwn(cleaned, "goals");
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await db.$transaction(async (tx) => {
+        const [policy, profile, site] = await Promise.all([
+          tx.researchPolicy.findUnique({ where: { siteId } }),
+          tx.siteProfile.findUnique({ where: { siteId } }),
+          tx.site.findUnique({ where: { id: siteId }, select: { id: true, projectId: true } }),
+        ]);
+        if (!site) throw new InvalidConfigurationSection("Site not found");
+
+        const profilePatch: Record<string, unknown> = {};
+        const constraintsPatch: Record<string, unknown> = {};
+        const policyPatch: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(cleaned)) {
+          if (key === "topics" || key === "audience" || key === "language" || key === "services" || key === "competitors" || key === "brandVoice") {
+            profilePatch[key] = key === "audience" && value === "" ? Prisma.JsonNull : value;
+          } else if (key === "market" || key === "goals") constraintsPatch[key] = value;
+          else policyPatch[key] = value;
+        }
+        if (changesPolicy) policyPatch.goals = cleaned.goals;
+
+        const constraints = mergeConstraints(profile?.constraints, constraintsPatch);
+        const data = { ...profilePatch, ...(Object.keys(constraintsPatch).length ? { constraints: constraints as Prisma.InputJsonValue } : {}) };
+        const updatedProfile = await tx.siteProfile.upsert({
+          where: { siteId },
+          create: { siteId, projectId: site.projectId, ...data } as Prisma.SiteProfileUncheckedCreateInput,
+          update: data,
+        });
+
+        let policyRevision = policy?.revision ?? 0;
+        if (changesPolicy) {
+          if (policy) await tx.researchPolicy.update({ where: { siteId }, data: { ...policyPatch, revision: { increment: 1 } } as Prisma.ResearchPolicyUpdateInput });
+          else await tx.researchPolicy.create({ data: { siteId, ...policyPatch, revision: 1 } as Prisma.ResearchPolicyUncheckedCreateInput });
+          policyRevision += 1;
+        }
+
+        return { profileUpdatedAt: updatedProfile.updatedAt?.toISOString() ?? null, policyRevision };
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (error instanceof InvalidConfigurationSection) throw error;
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError && (error.code === "P2002" || error.code === "P2025" || error.code === "P2034"))) throw error;
+      if (attempt === 2) throw new ConfigurationConflict("Business context is changing concurrently; try again");
+    }
+  }
+  throw new ConfigurationConflict("Business context is changing concurrently; try again");
+}
