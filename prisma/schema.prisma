@@ -2050,6 +2050,10 @@ model AuditPage {
   imageCount       Int @default(0)
   imagesMissingAlt Int @default(0)
 
+  /// The pictures the page shows, with the alt text beside each. A count cannot
+  /// choose a picture for a post; this can.
+  images           Json?
+
   internalLinks Int @default(0)
   externalLinks Int @default(0)
 
