@@ -618,31 +618,6 @@ export function parseHtml(
     .filter((image): image is { url: string; alt: string; width: number; height: number } => image !== null)
     .slice(0, 60);
 
-  // Keep the pictures, not only the count. A post about a place is a picture before
-  // it is a paragraph, and the alt text beside it says which picture.
-  const images = imgTags
-    .map((tag) => {
-      const attr = (name: string) =>
-        new RegExp(`${name}\\s*=\\s*["']([^"']*)["']`, "i").exec(tag)?.[1] ?? "";
-      const raw = attr("src") || attr("data-src") || attr("data-srcset").split(" ")[0];
-      if (!raw) return null;
-      let absolute: string;
-      try {
-        absolute = new URL(raw, url || seedUrl).toString();
-      } catch {
-        return null;
-      }
-      if (!/^https?:/i.test(absolute)) return null;
-      return {
-        url: absolute,
-        alt: attr("alt").trim().slice(0, 300),
-        width: Number(attr("width")) || 0,
-        height: Number(attr("height")) || 0,
-      };
-    })
-    .filter((image): image is { url: string; alt: string; width: number; height: number } => image !== null)
-    .slice(0, 60);
-
   // Body text and word count
   const bodyText = stripTags(documentMarkup(html));
   const words = bodyText ? bodyText.split(/\s+/).filter(Boolean) : [];
