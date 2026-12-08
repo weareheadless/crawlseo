@@ -43,7 +43,10 @@ function db() {
       ]),
     },
     // A bundle that was refused before claiming a run leaves only a job row.
-    job: { findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null) },
+    job: {
+      findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null),
+      findFirst: vi.fn(async () => null),
+    },
     crawl: { create: vi.fn(async () => ({ id: "crawl-1" })), findFirst: vi.fn(async () => ({ id: "crawl-1" })) },
     evidenceRecord: { count: vi.fn(async () => 12) },
     researchRun: { findFirst: vi.fn(async () => null) },
@@ -90,11 +93,14 @@ describe("site cycle bootstrap", () => {
   });
 });
 
-function dbFor(site: Record<string, unknown>, monthResearch: { id: string; status: string } | null = null) {
+function dbFor(site: Record<string, unknown>, monthResearch: { id: string; status: string; startedAt?: Date } | null = null) {
   return {
     site: { findMany: vi.fn(async () => [site]) },
     // A bundle that was refused before claiming a run leaves only a job row.
-    job: { findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null) },
+    job: {
+      findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null),
+      findFirst: vi.fn(async () => null),
+    },
     crawl: { create: vi.fn(async () => ({ id: "crawl-1" })), findFirst: vi.fn(async () => ({ id: "crawl-1" })) },
     evidenceRecord: { count: vi.fn(async () => 12) },
     researchRun: {
@@ -176,6 +182,30 @@ describe("failed research retry", () => {
       idempotencyKey: "research-run:run-failed:retry",
       payload: { researchRunId: "run-failed" },
     }));
+  });
+
+  it("retries a run a dead worker left RUNNING", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const database = dbFor(activeSite(), { id: "run-lost", status: "RUNNING", startedAt: new Date("2026-11-04T04:00:00.000Z") });
+    database.job.findFirst = vi.fn(async () => null) as never;
+
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T09:00:00.000Z") });
+    const research = results[0].stages.find((stage) => stage.stage === "research");
+    expect(research?.detail).toContain("retrying failed run run-lost");
+    expect(database.researchRun.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "run-lost" },
+      data: expect.objectContaining({ status: "FAILED", errorCode: "WORKER_LOST" }),
+    }));
+  });
+
+  it("leaves a young RUNNING run alone", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const database = dbFor(activeSite(), { id: "run-live", status: "RUNNING", startedAt: new Date("2026-11-04T08:50:00.000Z") });
+
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T09:00:00.000Z") });
+    const research = results[0].stages.find((stage) => stage.stage === "research");
+    expect(research?.detail).toContain("already running");
+    expect(database.researchRun.update).not.toHaveBeenCalled();
   });
 });
 

@@ -225,8 +225,38 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
     // the scheduler cannot create two runs for the same window.
     const researchKey = period;
     const existingRun = researchKey
-      ? await db.researchRun.findFirst({ where: { siteId: site.id, scheduleKey: researchKey }, select: { id: true, status: true } })
+      ? await db.researchRun.findFirst({ where: { siteId: site.id, scheduleKey: researchKey }, select: { id: true, status: true, startedAt: true } })
       : null;
+    // A run whose worker died (a deploy reload, an OOM kill) keeps its RUNNING
+    // state because nothing writes the terminal one. The schedule key is unique,
+    // so that window would never run again and the dry run would keep reporting
+    // "already running" for a process that no longer exists. An old run with no
+    // live job of its own is lost; a run started by hand from the CLI has no job
+    // either, so the grace period is what keeps this from touching a live one.
+    const RUNNING_RUN_GRACE_MS = 2 * 60 * 60 * 1000;
+    if (
+      !opts.dryRun &&
+      existingRun?.status === "RUNNING" &&
+      existingRun.startedAt &&
+      now.getTime() - existingRun.startedAt.getTime() > RUNNING_RUN_GRACE_MS
+    ) {
+      const liveJob = await db.job.findFirst({
+        where: {
+          siteId: site.id,
+          kind: JobKind.RESEARCH_RUN,
+          status: { in: ["PENDING", "RUNNING"] },
+          payload: { path: ["researchRunId"], equals: existingRun.id },
+        },
+        select: { id: true },
+      });
+      if (!liveJob) {
+        await db.researchRun.update({
+          where: { id: existingRun.id },
+          data: { status: "FAILED", errorCode: "WORKER_LOST", completedAt: new Date() },
+        });
+        existingRun.status = "FAILED";
+      }
+    }
     if (!knowledgeReady) {
       push("research", cadence === "monthly" ? "monthly" : "weekly", "blocked", "blocked: knowledge is not usable");
     } else if (site.researchPolicy?.enabled === false) {
