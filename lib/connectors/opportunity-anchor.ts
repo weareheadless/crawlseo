@@ -23,6 +23,7 @@
  * because "this page exists" is not something a URL can prove.
  */
 import { parseOpportunityProposal } from "@/lib/funnel/proposal";
+import { canonicalTarget } from "@/lib/opportunities/decision-view";
 
 export type OpportunityAnchor = {
   /** The page the opportunity is about, existing or proposed. */
@@ -110,9 +111,12 @@ export function opportunityAnchor(row: {
   const decision = decisionOf(row.recommendationDecision);
   const worth = worthOf(row.scoreInputs);
   const dedup = dedupAnchor(row.type, row.dedupKey);
+  // The canonical assessment names its page in `targets`, not in `target`.
+  const canonical = canonicalTarget(row.recommendationDecision);
 
   const pageUrl =
     absoluteUrl(proposal?.target.url)
+    ?? canonical.pageUrl
     ?? stringList(worth.targetPages).map(absoluteUrl).find((value): value is string => Boolean(value))
     ?? dedup.pageUrl;
 
@@ -125,8 +129,9 @@ export function opportunityAnchor(row: {
   return {
     pageUrl,
     // `parseOpportunityProposal` only returns a proposal when `target` is
-    // present, so the flag is the proposal's own statement, not a default.
-    newPage: proposal ? proposal.target.newAsset : null,
+    // present, so the flag is the proposal's own statement, not a default. The
+    // canonical assessment states it the same way, as a `new_asset` target.
+    newPage: proposal ? proposal.target.newAsset : canonical.newPage,
     queries,
   };
 }

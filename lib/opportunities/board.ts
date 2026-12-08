@@ -1,5 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 
+import { decisionView } from "@/lib/opportunities/decision-view";
 import { ExecutionError, withExecutions, type ExecutionRecord } from "@/lib/opportunities/external-execution";
 import { decisionReady } from "@/lib/platform/decision-ready";
 
@@ -229,10 +230,12 @@ export async function readOpportunityBoard(
     })
     .map((row) => {
       const anchored = withExecutions(row, []);
-      const decision = (row.recommendationDecision ?? {}) as Record<string, unknown>;
+      // The decision has been stored in three shapes; the view reads all of them, and the
+      // board's own anchor still wins when it has one.
+      const view = decisionView(row.recommendationDecision);
       const worth = ((row.scoreInputs ?? {}) as { worth?: Record<string, unknown> }).worth ?? {};
-      const action = text(decision.action);
-      const successMeasure = text(decision.successMeasure) ?? text(worth.successMeasure);
+      const action = view.action;
+      const successMeasure = view.successMeasure ?? text(worth.successMeasure);
       const projected = {
         id: row.id,
         title: row.title,
@@ -241,8 +244,8 @@ export async function readOpportunityBoard(
         type: row.type,
         evidenceClass: row.evidenceClass,
         score: row.scoreValue,
-        pageUrl: anchored.pageUrl,
-        newPage: anchored.newPage,
+        pageUrl: anchored.pageUrl ?? view.pageUrl,
+        newPage: anchored.newPage ?? view.newPage,
         queries: anchored.queries,
         action,
         successMeasure,
@@ -373,7 +376,8 @@ export async function readWorkBrief(
   if (!row) throw new ExecutionError("Opportunity not found in this project", 404);
 
   const anchored = withExecutions(row, []);
-  const decision = (row.recommendationDecision ?? {}) as Record<string, unknown>;
+  // Three decision shapes exist in the table; this is the one reader that knows them all.
+  const view = decisionView(row.recommendationDecision);
   // The queries belong to the page, and the measurement is keyed by site, so the site is
   // resolved from the opportunity's project rather than passed in by the caller.
   const site = await db.site.findFirst({
@@ -396,9 +400,9 @@ export async function readWorkBrief(
     pageUrl: anchored.pageUrl,
     newPage: anchored.newPage,
     queries: anchored.queries,
-    action: text(decision.action),
-    successMeasure: text(decision.successMeasure) ?? text(worth.successMeasure),
-    rationale: text(decision.rationale) ?? text(worth.offerFitRationale) ?? text(worth.needRationale),
+    action: view.action,
+    successMeasure: view.successMeasure ?? text(worth.successMeasure),
+    rationale: view.rationale ?? text(worth.offerFitRationale) ?? text(worth.needRationale),
     targetPages: Array.isArray(worth.targetPages) ? (worth.targetPages as string[]) : [],
     pageQueries: measured.queries,
     pageQueryCount: measured.totalQueries,
