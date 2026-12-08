@@ -82,6 +82,100 @@ export async function readPageQueries(
   return { queries: queries.slice(0, limit), windowDays, totalQueries: queries.length };
 }
 
+/** The window the board's evidence summary is measured over. */
+export const BOARD_EVIDENCE_WINDOW_DAYS = 28;
+
+/**
+ * The strongest query a page earns impressions for, as the board row shows it.
+ *
+ * A row that says "Measured" and nothing else asks the owner to trust a label. The fact the
+ * measurement is made of — the query, its impressions, clicks and position — is already
+ * stored, so the board carries it. One query per page is a summary, not a cap: the brief still
+ * holds the head of the page's query list.
+ */
+export type BoardEvidence = {
+  query: string;
+  impressions: number;
+  clicks: number;
+  position: number | null;
+  windowDays: number;
+};
+
+/**
+ * Read one evidence summary per page for a board page.
+ *
+ * Two bounded reads rather than one per row: a grouped read picks the heaviest query for each
+ * page, then the chosen query's own rows are read to weight its position by impressions. The
+ * first version of the brief learned that a plain average makes a winnable term look hopeless;
+ * the same arithmetic is applied here.
+ */
+export async function readPageEvidence(
+  db: Pick<PrismaClient, "keyword">,
+  siteId: string,
+  pageUrls: (string | null | undefined)[],
+  windowDays = BOARD_EVIDENCE_WINDOW_DAYS
+): Promise<Map<string, BoardEvidence>> {
+  const pages = [...new Set(pageUrls.filter((url): url is string => typeof url === "string" && url.length > 0))];
+  const found = new Map<string, BoardEvidence>();
+  if (!pages.length) return found;
+
+  const since = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000);
+  const grouped = await db.keyword.groupBy({
+    by: ["page", "query"],
+    where: { siteId, page: { in: pages }, date: { gte: since } },
+    _sum: { clicks: true, impressions: true },
+  });
+
+  const heads = new Map<string, { query: string; clicks: number; impressions: number }>();
+  for (const row of grouped) {
+    const page = row.page;
+    if (!page) continue;
+    const impressions = row._sum.impressions ?? 0;
+    const clicks = row._sum.clicks ?? 0;
+    const current = heads.get(page);
+    if (
+      !current ||
+      impressions > current.impressions ||
+      (impressions === current.impressions && row.query.localeCompare(current.query) < 0)
+    ) {
+      heads.set(page, { query: row.query, clicks, impressions });
+    }
+  }
+  if (!heads.size) return found;
+
+  const detail = await db.keyword.findMany({
+    where: {
+      siteId,
+      date: { gte: since },
+      OR: [...heads.entries()].map(([page, head]) => ({ page, query: head.query })),
+    },
+    select: { page: true, query: true, impressions: true, position: true },
+  });
+  const weighted = new Map<string, { impressions: number; total: number }>();
+  for (const row of detail) {
+    if (!row.page) continue;
+    const current = weighted.get(row.page) ?? { impressions: 0, total: 0 };
+    current.impressions += row.impressions;
+    current.total += (row.position ?? 0) * row.impressions;
+    weighted.set(row.page, current);
+  }
+
+  for (const [page, head] of heads) {
+    const position = weighted.get(page);
+    found.set(page, {
+      query: head.query,
+      impressions: head.impressions,
+      clicks: head.clicks,
+      position:
+        position && position.impressions > 0
+          ? Math.round((position.total / position.impressions) * 10) / 10
+          : null,
+      windowDays,
+    });
+  }
+  return found;
+}
+
 /**
  * The opportunity board for one project, as an external executor sees it.
  *
@@ -143,6 +237,8 @@ export type BoardRow = {
   successMeasure: string | null;
   /** Both of those present, on an open row, with a page: a contract check, not a judgement. */
   decisionReady: boolean;
+  /** The strongest measured query for the row's page, or null when nothing was measured. */
+  evidence: BoardEvidence | null;
   executions: ExecutionRecord[];
   firstDetectedAt: string;
   updatedAt: string;
@@ -187,7 +283,7 @@ const CLASS_RANK: Record<string, number> = { measured: 0, estimated: 1, technica
 const OPEN_STATUSES = ["detected", "accepted", "in_progress"];
 
 export async function readOpportunityBoard(
-  db: Pick<PrismaClient, "opportunity" | "opportunityExecution" | "site">,
+  db: Pick<PrismaClient, "opportunity" | "opportunityExecution" | "site" | "keyword">,
   projectId: string,
   filters: BoardFilters
 ): Promise<Board> {
@@ -269,6 +365,10 @@ export async function readOpportunityBoard(
   if (filters.cursor && start === 0) throw new ExecutionError("Opportunity cursor does not belong to this project", 400);
   const page = matched.slice(start, start + filters.limit);
 
+  // Evidence is read for this page of rows only, in two bounded reads. It is the measurement
+  // behind the label, so a row can say "390 impressions, #29" instead of "Measured".
+  const evidenceByPage = await readPageEvidence(db, site.id, page.map((row) => row.pageUrl));
+
   // Delivery history is read for the page, not for the project. Reading it beside every row
   // made the board take seconds on a project with a thousand findings; the list shows a page.
   const deliveries = page.length
@@ -302,7 +402,11 @@ export async function readOpportunityBoard(
     projectId,
     siteId: site.id,
     domain: site.domain,
-    opportunities: page.map((row) => ({ ...row, executions: deliveriesByRow.get(row.id) ?? [] })),
+    opportunities: page.map((row) => ({
+      ...row,
+      evidence: row.pageUrl ? evidenceByPage.get(row.pageUrl) ?? null : null,
+      executions: deliveriesByRow.get(row.id) ?? [],
+    })),
     counts: {
       total: ordered.length,
       ready: ordered.filter((row) => row.decisionReady).length,

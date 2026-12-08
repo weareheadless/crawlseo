@@ -87,6 +87,14 @@ export async function GET(
       newPage: row.newPage ?? view.newPage,
       action: view.action ?? row.action,
       successMeasure: view.successMeasure ?? row.successMeasure ?? text(worth.successMeasure),
+      // The board's own order is only explicable if the client can see what it is ordered by:
+      // the evidence class, the score, and the measured query behind the row.
+      evidenceClass: row.evidenceClass,
+      score: row.score,
+      queries: row.queries,
+      evidence: row.evidence,
+      firstDetectedAt: row.firstDetectedAt,
+      updatedAt: row.updatedAt,
     };
     return { ...item, decisionReady: decisionReady(item) };
   });

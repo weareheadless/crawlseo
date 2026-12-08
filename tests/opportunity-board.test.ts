@@ -36,11 +36,17 @@ function row(over: Partial<Record<string, unknown>> = {}) {
   };
 }
 
-function db(rows: unknown[], executions: unknown[] = [], site: unknown = { id: "site-1", domain: "example.test" }) {
+function db(
+  rows: unknown[],
+  executions: unknown[] = [],
+  site: unknown = { id: "site-1", domain: "example.test" },
+  keyword: unknown = { groupBy: async () => [], findMany: async () => [] }
+) {
   return {
     site: { findFirst: async () => site },
     opportunity: { findMany: async () => rows },
     opportunityExecution: { findMany: async () => executions },
+    keyword,
   } as never;
 }
 
@@ -90,6 +96,52 @@ describe("the board carries what a client needs to act", () => {
       filters
     );
     expect(board.opportunities[0].pageUrl).toBe("https://example.test/x");
+  });
+
+  it("carries the measured query behind a row, so 'Measured' is not just a label", async () => {
+    const keyword = {
+      groupBy: async () => [
+        { page: "https://example.test/alex-karp", query: "alex karp height", _sum: { clicks: 12, impressions: 390 } },
+        { page: "https://example.test/alex-karp", query: "alex karp net worth", _sum: { clicks: 1, impressions: 90 } },
+        { page: "https://example.test/jeffrey-yass", query: "jeff yass", _sum: { clicks: 4, impressions: 14800 } },
+      ],
+      findMany: async () => [
+        { page: "https://example.test/alex-karp", query: "alex karp height", impressions: 390, position: 29 },
+        { page: "https://example.test/jeffrey-yass", query: "jeff yass", impressions: 14800, position: 87 },
+      ],
+    };
+    const board = await readOpportunityBoard(
+      db(
+        [
+          row({ id: "a", pageUrl: "https://example.test/alex-karp", scoreInputs: {} }),
+          row({
+            id: "b",
+            pageUrl: "https://example.test/jeffrey-yass",
+            dedupKey: "O2:https://example.test/jeffrey-yass:STRIKING",
+            scoreInputs: {},
+          }),
+        ],
+        [],
+        undefined,
+        keyword
+      ),
+      "p1",
+      filters
+    );
+    const byId = new Map(board.opportunities.map((o) => [o.id, o]));
+    expect(byId.get("a")?.evidence).toEqual({
+      query: "alex karp height",
+      impressions: 390,
+      clicks: 12,
+      position: 29,
+      windowDays: 28,
+    });
+    expect(byId.get("b")?.evidence?.query).toBe("jeff yass");
+  });
+
+  it("says nothing measured rather than inventing a query", async () => {
+    const board = await readOpportunityBoard(db([row({ id: "a", pageUrl: null, scoreInputs: {} })]), "p1", filters);
+    expect(board.opportunities[0].evidence).toBeNull();
   });
 
   it("attaches delivery history so 'done' is checkable", async () => {
