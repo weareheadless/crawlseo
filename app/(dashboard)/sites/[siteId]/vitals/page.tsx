@@ -4,6 +4,7 @@ import { redirect } from "next/navigation";
 import { PageHeader } from "@/components/ui/page-header";
 import { EmptyState } from "@/components/ui/empty-state";
 import { VitalsButton, IndexCheckButton } from "@/components/sites/action-buttons";
+import { VitalsTrendChart } from "@/components/sites/vitals-trend-chart";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -21,10 +22,13 @@ export default async function VitalsPage({ params }: Props) {
   });
   if (!site) redirect("/sites");
 
+  /* The chart needs history, the table needs the latest rows. One read keeps
+     them on the same data: 200 rows is roughly a year of daily checks for the
+     five pages a run tests. */
   const reports = await db.vitalsReport.findMany({
     where: { siteId },
     orderBy: { date: "desc" },
-    take: 40,
+    take: 200,
   });
 
   return (
@@ -32,7 +36,7 @@ export default async function VitalsPage({ params }: Props) {
       <PageHeader
         eyebrow={site.domain}
         title="Core Web Vitals"
-        description="PageSpeed Insights lab data for your top pages · set GOOGLE_PAGESPEED_KEY for higher quota"
+        description="Daily mobile PageSpeed Insights check of your top pages, stored so the trend is visible"
         actions={<VitalsButton siteId={siteId} />}
       />
 
@@ -40,9 +44,22 @@ export default async function VitalsPage({ params }: Props) {
         <EmptyState
           icon="⚡"
           title="No vitals yet"
-          description="Run a check on your top landing pages (mobile Lighthouse)."
+          description="Run a check on your top landing pages (mobile Lighthouse). The daily check stores a point every day."
         />
       ) : (
+        <>
+        <div className="mb-6">
+          <VitalsTrendChart
+            points={reports.map((report) => ({
+              date: report.date.toISOString(),
+              url: report.url,
+              perfScore: report.perfScore,
+              lcp: report.lcp,
+              cls: report.cls,
+              ttfb: report.ttfb,
+            }))}
+          />
+        </div>
         <div className="panel overflow-x-auto">
           <table className="w-full min-w-[720px] text-sm">
             <thead>
@@ -57,7 +74,7 @@ export default async function VitalsPage({ params }: Props) {
               </tr>
             </thead>
             <tbody className="divide-y divide-border/40">
-              {reports.map((r) => (
+              {reports.slice(0, 40).map((r) => (
                 <tr key={r.id} className="hover:bg-muted/20">
                   <td className="max-w-xs truncate px-4 py-2.5 font-medium">{r.url}</td>
                   <td className="px-4 py-2.5 text-right font-data">
@@ -93,6 +110,7 @@ export default async function VitalsPage({ params }: Props) {
             </tbody>
           </table>
         </div>
+        </>
       )}
 
       <div className="panel mt-6 p-5">

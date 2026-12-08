@@ -4,6 +4,8 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
 import { db } from "@/lib/db";
+import { markTaxonomyReviewed } from "@/lib/research/taxonomy-review";
+import { requireSiteAccess } from "@/lib/site/require-access";
 import { canAccessSite } from "@/lib/site/access";
 import { getUserIdFromCookies } from "@/lib/session-helper";
 import { declareTrackedGrid } from "@/lib/funnel/tracked-grid";
@@ -77,4 +79,19 @@ export async function declareAllTrackedGridsAction(
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : "Could not declare the grids" };
   }
+}
+
+/**
+ * A person has read the automatically approved taxonomy.
+ *
+ * The taxonomy is already in use; this records the human check the notice asks for,
+ * so the notice does not stay on screen for a version somebody has seen. Committed
+ * on rcl; kept here because the merge of the two branches needs both actions.
+ */
+export async function markTaxonomyReviewedAction(siteId: string) {
+  const { userId } = await requireSiteAccess(siteId);
+  const review = await markTaxonomyReviewed(db, siteId, { reviewedBy: userId });
+  if (!review) throw new Error("No taxonomy is awaiting review");
+  revalidatePath(`/sites/${siteId}`);
+  revalidatePath(`/sites/${siteId}/demand`);
 }

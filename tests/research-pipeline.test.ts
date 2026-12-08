@@ -125,7 +125,13 @@ describe("the pipeline re-scores the board it just drafted", () => {
       site: {
         findUnique: async () => ({ id: "site-1", domain: "example.test", projectId: "proj-1", retiredAt: null }),
         findMany: async () => [{ domain: "example.test", projectId: "proj-1" }],
+        findFirst: async () => ({ id: "site-1" }),
       },
+      // The re-score fills intent and offer value from the cluster and the site's declared
+      // offers. This fixture declares neither, so both stay unknown — which is the state
+      // the row was written in, and why its score still moves on the inputs alone.
+      siteProfile: { findUnique: async () => null },
+      evidenceRecord: { findMany: async () => [] },
       researchRun: { findFirst: async ({ where }: { where: { idempotencyKey?: string } }) =>
         where.idempotencyKey === "monthly:site-1:2026-11:bundle" ? bundleRun() : where.idempotencyKey === "topic-map:site-1:2026-11" ? topicRun() : null },
       demandMapCluster: { count: async () => 1 },

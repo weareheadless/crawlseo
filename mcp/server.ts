@@ -23,6 +23,7 @@ import {
 } from "../lib/seo-metrics";
 import { getAllOpportunities } from "../lib/seo-opportunities";
 import { runSiteCrawl } from "../lib/crawler/engine";
+import { loadCrawlHealth } from "../lib/crawler/load-health";
 
 import {
   formatSiteOverview,
@@ -198,16 +199,8 @@ server.tool(
       return { content: [{ type: "text", text: `Site not found: ${siteId}` }] };
     }
 
-    // Update default max pages if specified
-    if (maxPages && maxPages !== 200) {
-      await db.crawl.updateMany({
-        where: { siteId, status: "PENDING" },
-        data: { maxPages },
-      });
-    }
-
     // Fire and forget — the crawl runs in the background
-    const crawlPromise = runSiteCrawl(siteId, site.domain);
+    const crawlPromise = runSiteCrawl(siteId, site.domain, maxPages);
     crawlPromise.catch((err) => {
       console.error(`Crawl failed for site ${siteId}:`, err);
     });
@@ -313,7 +306,35 @@ server.tool(
 );
 
 // ---------------------------------------------------------------------------
-// 9. get_vitals
+// 9. get_crawl_health
+// ---------------------------------------------------------------------------
+
+server.tool(
+  "get_crawl_health",
+  "Get the actionable crawl-health brief for a site's latest crawl: the score, the points each problem costs, every affected URL, and the fix to apply. Use this when asked to fix crawl problems.",
+  {
+    siteId: z.string().describe("The site ID"),
+  },
+  async ({ siteId }) => {
+    const view = await loadCrawlHealth(siteId);
+    if (!view) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `No completed crawl for site ${siteId}. Run run_crawl first.`,
+          },
+        ],
+      };
+    }
+    return {
+      content: [{ type: "text", text: JSON.stringify(view.brief, null, 2) }],
+    };
+  }
+);
+
+// ---------------------------------------------------------------------------
+// 10. get_vitals
 // ---------------------------------------------------------------------------
 
 server.tool(
@@ -335,7 +356,7 @@ server.tool(
 );
 
 // ---------------------------------------------------------------------------
-// 10. get_opportunities
+// 11. get_opportunities
 // ---------------------------------------------------------------------------
 
 server.tool(

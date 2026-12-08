@@ -5,297 +5,273 @@ import { PageHeader } from "@/components/ui/page-header";
 import { EmptyState } from "@/components/ui/empty-state";
 import { CrawlButton } from "@/components/sites/action-buttons";
 import { CrawlStatusPoller } from "@/components/sites/crawl-status-poller";
+import { CrawlFixQueue } from "@/components/sites/crawl-fix-queue";
+import { CrawlBriefActions } from "@/components/sites/crawl-brief-actions";
+import { loadCrawlHealth } from "@/lib/crawler/load-health";
+import { toFixGroupView } from "@/lib/crawler/health";
 import { cn } from "@/lib/utils";
-import { buildIssuePriorities } from "@/lib/crawler/health";
-import { REMEDIATION } from "@/lib/crawler/remediation";
 
 interface Props {
   params: Promise<{ siteId: string }>;
 }
 
-export default async function CrawlPage({ params }: Props) {
+const STATUS_LABELS: Record<number, string> = {
+  200: "Audited",
+  301: "Redirect",
+  302: "Redirect",
+  404: "Dead",
+  410: "Gone",
+  429: "Rate-limited",
+  500: "Server error",
+  503: "Unavailable",
+};
+
+export default async function CrawlHealthPage({ params }: Props) {
   const userId = await getUserIdFromCookies();
   const { siteId } = await params;
   if (!userId) redirect("/login");
 
   const site = await db.site.findUnique({
     where: { id: siteId },
-    select: { userId: true, domain: true },
+    select: { id: true, domain: true },
   });
   if (!site) redirect("/sites");
 
-  // Check for running crawl
-  const runningCrawl = await db.crawl.findFirst({
-    where: { siteId, status: "RUNNING" },
-    select: { id: true, pagesFound: true, startedAt: true },
-  });
+  const view = await loadCrawlHealth(siteId);
 
-  const latest = await db.crawl.findFirst({
-    where: { siteId, status: "COMPLETED" },
-    orderBy: { finishedAt: "desc" },
-    include: {
-      issues: {
-        orderBy: [{ severity: "asc" }, { type: "asc" }],
-        take: 1000,
-      },
+  if (!view) {
+    return (
+      <div>
+        <PageHeader
+          eyebrow={site.domain}
+          title="Crawl health"
+          description="What is broken, what it costs, and how to fix it"
+          actions={<CrawlButton siteId={siteId} />}
+        />
+        <EmptyState
+          icon="◎"
+          title="No crawl yet"
+          description="Run a crawl to get a fix queue: every problem, the pages it affects, and the change that resolves it."
+        />
+      </div>
+    );
+  }
+
+  const { brief, crawl, runningCrawl } = view;
+  const fixes = brief.fixes.map((group) => toFixGroupView(group));
+  const setupGaps = brief.setupGaps.map((group) => toFixGroupView(group));
+  const crawlGaps = brief.crawlGaps.map((group) => toFixGroupView(group));
+  const briefEndpoint = `/crawlseo/api/sites/${siteId}/crawl/health`;
+
+  const auditPages = await db.auditPage.findMany({
+    where: { crawlId: crawl.id },
+    orderBy: { contentScore: "desc" },
+    take: 50,
+    select: {
+      id: true,
+      url: true,
+      statusCode: true,
+      contentScore: true,
+      wordCount: true,
+      h1Count: true,
+      imagesMissingAlt: true,
+      imageCount: true,
+      responseTimeMs: true,
     },
   });
 
-  // Get AuditPage data for the latest crawl
-  const auditPages = latest
-    ? await db.auditPage.findMany({
-        where: { crawlId: latest.id },
-        orderBy: { contentScore: "desc" },
-        take: 200,
-      })
-    : [];
-
-  const realIssues = latest?.issues.filter((i) => {
-    const kind = (i.details as { kind?: string } | null)?.kind;
-    return kind !== "crawl_summary" && kind !== "content_score";
-  }) || [];
-
-  const bySeverity = {
-    CRITICAL: realIssues.filter((i) => i.severity === "CRITICAL").length,
-    WARNING: realIssues.filter((i) => i.severity === "WARNING").length,
-    INFO: realIssues.filter((i) => i.severity === "INFO").length,
-  };
-
-  const issuePriorities = latest
-    ? buildIssuePriorities(realIssues, latest.pagesFound)
-    : [];
-
-  const avgContentScore = auditPages.length > 0
-    ? Math.round(auditPages.reduce((s, p) => s + p.contentScore, 0) / auditPages.length)
-    : null;
-
-  const orphanCount = auditPages.filter((p) => p.internalLinks === 0 && p.url !== "/").length;
+  const tone =
+    (crawl.healthScore ?? 0) >= 80 ? "good" : (crawl.healthScore ?? 0) >= 60 ? "mid" : "bad";
 
   return (
     <div>
       <PageHeader
         eyebrow={site.domain}
-        title="Site crawl"
-        description="Technical SEO audit · meta, headings, schema, sitemap, orphans, content score"
-        actions={<CrawlButton siteId={siteId} />}
+        title="Crawl health"
+        description="Every problem the last crawl found, what it costs, and how to fix it"
+        actions={
+          <>
+            <CrawlBriefActions endpoint={briefEndpoint} domain={site.domain} />
+            <CrawlButton siteId={siteId} />
+          </>
+        }
       />
 
-      {/* Running crawl indicator */}
       {runningCrawl && (
-        <CrawlStatusPoller
-          siteId={siteId}
-          crawlId={runningCrawl.id}
-        />
+        <CrawlStatusPoller siteId={siteId} crawlId={runningCrawl.id} />
       )}
 
-      {!latest ? (
-        <EmptyState
-          icon="◎"
-          title="No crawl yet"
-          description="Run a crawl to check titles, H1s, canonicals, broken pages, sitemap coverage, and on-page content scores."
+      <div className="mb-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
+        <ScoreCard
+          label="Health"
+          value={crawl.healthScore != null ? `${crawl.healthScore}` : "—"}
+          hint="/100"
+          tone={tone}
         />
-      ) : (
-        <div className="space-y-6">
-          <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
-            <ScoreCard
-              label="Health"
-              value={`${latest.healthScore ?? "—"}`}
-              hint="/100 page-normalized"
-              tone={(latest.healthScore ?? 0) >= 80 ? "good" : (latest.healthScore ?? 0) >= 60 ? "mid" : "bad"}
-            />
-            <ScoreCard label="Pages" value={String(latest.pagesFound)} hint="crawled" />
-            <ScoreCard label="Issues" value={String(realIssues.length)} hint={`${bySeverity.CRITICAL} critical`} />
-            <ScoreCard
-              label="Content avg"
-              value={String(avgContentScore ?? "—")}
-              hint="/100"
-            />
-            <ScoreCard
-              label="Orphans"
-              value={String(orphanCount)}
-              hint="no inlinks"
-            />
+        <ScoreCard
+          label="Points lost"
+          value={`${brief.score.pointsLost}`}
+          hint="across all problems"
+        />
+        <ScoreCard
+          label="Pages audited"
+          value={String(crawl.pagesFound)}
+          hint={
+            crawl.maxPages == null
+              ? "crawled"
+              : crawl.maxPages >= crawl.pagesFound
+                ? `cap ${crawl.maxPages}`
+                : "cap not recorded"
+          }
+        />
+        <ScoreCard
+          label="Issues"
+          value={String(crawl.issuesFound)}
+          hint={`${brief.fixes.length} fix groups`}
+        />
+      </div>
+
+      <p className="mb-6 text-xs text-muted-foreground">
+        Last crawl{" "}
+        {crawl.finishedAt ? new Date(crawl.finishedAt).toLocaleString() : "in progress"}
+        {brief.coverage.rateLimited.length > 0 &&
+          ` · ${brief.coverage.rateLimited.length} URLs not audited (rate-limited)`}
+        {" · "}
+        Copy AI brief puts the whole report (score, every affected URL, the fix) on your
+        clipboard for an agent; MCP clients can call{" "}
+        <code className="font-data text-foreground">get_crawl_health</code> instead.
+      </p>
+
+      {!brief.score.reconciled && (
+        <div className="mb-6 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-warning">
+          This crawl&apos;s stored score is {brief.score.stored ?? "—"}, but its stored issues add up to{" "}
+          {brief.score.computed}. The report below is built from the stored issues. Re-run the crawl to
+          write a report whose deductions reconcile with the score.
+        </div>
+      )}
+
+      <CrawlFixQueue
+        fixes={fixes}
+        setupGaps={setupGaps}
+        crawlGaps={crawlGaps}
+        pagesAudited={crawl.pagesFound}
+      />
+
+      <section className="panel mt-6 overflow-hidden">
+        <div className="border-b border-border/60 px-5 py-4">
+          <h2 className="font-heading text-lg font-semibold">Coverage</h2>
+          <p className="text-sm text-muted-foreground">
+            What the crawl reached, so the score&apos;s denominator is visible.
+          </p>
+        </div>
+        <div className="grid gap-6 px-5 py-4 md:grid-cols-2">
+          <div>
+            <p className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">
+              Responses
+            </p>
+            <ul className="mt-2 space-y-1 text-sm">
+              {brief.coverage.byStatus.map((row) => (
+                <li key={row.statusCode} className="flex items-center justify-between gap-4">
+                  <span className="text-muted-foreground">
+                    {STATUS_LABELS[row.statusCode] ?? "Other"} ({row.statusCode})
+                  </span>
+                  <span className="font-data text-foreground">{row.count}</span>
+                </li>
+              ))}
+            </ul>
           </div>
-
-          {/* Prioritised issues */}
-          {issuePriorities.length > 0 && (
-            <div className="panel overflow-hidden">
-              <div className="border-b border-border/60 px-5 py-4">
-                <h3 className="font-heading text-lg font-semibold">Fix first</h3>
-                <p className="text-sm text-muted-foreground">
-                  Ranked by severity and share of crawled pages affected, not raw issue count.
-                </p>
-              </div>
-              <ul className="divide-y divide-border/40">
-                {issuePriorities.slice(0, 5).map((issue, index) => (
-                  <li key={issue.type} className="flex items-start gap-3 px-5 py-3">
-                    <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-muted font-data text-[10px] font-semibold text-muted-foreground">
-                      {index + 1}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="text-sm font-medium text-foreground">
-                          {issue.type.replace(/_/g, " ").toLowerCase()}
-                        </p>
-                        <span
-                          className={cn(
-                            "rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide",
-                            issue.severity === "CRITICAL" && "bg-danger/15 text-danger",
-                            issue.severity === "WARNING" && "bg-warning/15 text-warning",
-                            issue.severity === "INFO" && "bg-muted text-muted-foreground"
-                          )}
-                        >
-                          {issue.severity}
-                        </span>
-                        <span className="font-data text-[11px] text-muted-foreground">
-                          {issue.affectedPages}/{latest.pagesFound} pages · {issue.affectedPct}%
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
-                        {REMEDIATION[issue.type]?.howToFix ?? "Review the affected pages and fix the underlying template or content issue."}
-                      </p>
-                      <p className="truncate font-data text-[10px] text-muted-foreground/70" title={issue.sampleUrl}>
-                        {issue.sampleUrl}
-                      </p>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {/* Crawled pages table (from AuditPage model) */}
-          {auditPages.length > 0 && (
-            <div className="panel overflow-hidden">
-              <div className="border-b border-border/60 px-5 py-4">
-                <h3 className="font-heading text-lg font-semibold">Crawled pages</h3>
-                <p className="text-sm text-muted-foreground">
-                  {auditPages.length} pages stored with full metadata
-                </p>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[800px] text-sm">
-                  <thead>
-                    <tr className="border-b border-border/50 bg-muted/20 text-[11px] uppercase tracking-[0.14em] text-muted-foreground">
-                      <th className="px-4 py-3 text-left">URL</th>
-                      <th className="px-4 py-3 text-right">Status</th>
-                      <th className="px-4 py-3 text-right">Score</th>
-                      <th className="px-4 py-3 text-right">Words</th>
-                      <th className="px-4 py-3 text-right">H1s</th>
-                      <th className="px-4 py-3 text-right">Images</th>
-                      <th className="px-4 py-3 text-right">Int. links</th>
-                      <th className="px-4 py-3 text-right">Time</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border/40">
-                    {auditPages.slice(0, 100).map((p) => (
-                      <tr key={p.id} className="hover:bg-muted/20">
-                        <td className="max-w-md truncate px-4 py-2.5 font-medium" title={p.url}>
-                          {p.url}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-data">
-                          <span className={cn(
-                            p.statusCode >= 400 ? "text-danger" :
-                            p.statusCode >= 300 ? "text-warning" : "text-signal"
-                          )}>
-                            {p.statusCode}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-data">
-                          <span className={cn(
-                            p.contentScore >= 70 ? "text-signal" :
-                            p.contentScore >= 50 ? "text-warning" : "text-danger"
-                          )}>
-                            {p.contentScore}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-data text-muted-foreground">
-                          {p.wordCount}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-data text-muted-foreground">
-                          {p.h1Count}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-data text-muted-foreground">
-                          {p.imagesMissingAlt > 0 ? (
-                            <span className="text-warning">
-                              {p.imagesMissingAlt}/{p.imageCount}
-                            </span>
-                          ) : (
-                            p.imageCount
-                          )}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-data text-muted-foreground">
-                          {p.internalLinks}
-                        </td>
-                        <td className="px-4 py-2.5 text-right font-data text-muted-foreground">
-                          {p.responseTimeMs}ms
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {/* Issues list with remediation */}
-          <div className="panel overflow-hidden">
-            <div className="border-b border-border/60 px-5 py-4">
-              <h3 className="font-heading text-lg font-semibold">Issues</h3>
-              <p className="text-sm text-muted-foreground">
-                Critical {bySeverity.CRITICAL} · Warning {bySeverity.WARNING} · Info{" "}
-                {bySeverity.INFO}
-              </p>
-            </div>
-            {realIssues.length === 0 ? (
-              <p className="px-5 py-8 text-sm text-muted-foreground">No issues found</p>
-            ) : (
-              <ul className="divide-y divide-border/40">
-                {realIssues.slice(0, 100).map((issue) => {
-                  const details = issue.details as { howToFix?: string; kind?: string; field?: string; status?: string; expected?: string | null; observed?: string | null; observedLocation?: string | null; evidence?: string; knowledgeDocumentId?: string | null; knowledgeRevision?: number | null } | null;
-                  return (
-                    <li key={issue.id} className="px-5 py-3">
-                      <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
-                        <div className="min-w-0">
-                          <p className="font-medium text-foreground">{issue.message}</p>
-                          <p className="truncate text-xs text-muted-foreground">{issue.url}</p>
-                          <p className="mt-0.5 font-data text-[11px] text-muted-foreground">
-                            {issue.type.replace(/_/g, " ")}
-                            {details?.kind === "orphan" ? " · orphan" : ""}
-                          </p>
-                        </div>
-                        <span
-                          className={cn(
-                            "shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide",
-                            issue.severity === "CRITICAL" && "bg-danger/15 text-danger",
-                            issue.severity === "WARNING" && "bg-warning/15 text-warning",
-                            issue.severity === "INFO" && "bg-muted text-muted-foreground"
-                          )}
-                        >
-                          {issue.severity}
-                        </span>
-                      </div>
-                      {details?.howToFix && (
-                        <p className="mt-1.5 rounded-lg bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                          <span className="font-semibold text-foreground/80">Fix: </span>
-                          {details.howToFix}
-                        </p>
-                      )}
-                      {details?.kind === "business_schema_semantics" && (
-                        <div className="mt-1.5 rounded-lg bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                          <p><span className="font-semibold text-foreground/80">Audit: </span>{details.status ?? "unknown"} · {details.field ?? "business field"}</p>
-                          {details.evidence && <p>{details.evidence}</p>}
-                          {details.expected && <p>Expected: {details.expected}{details.knowledgeDocumentId ? ` (knowledge ${details.knowledgeDocumentId}, revision ${details.knowledgeRevision ?? "unknown"})` : " (canonical knowledge source unavailable)"}</p>}
-                          {details.observed && <p>Observed at {details.observedLocation ?? "page"}: {details.observed}</p>}
-                        </div>
-                      )}
+          <div>
+            <p className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">
+              Sitemap
+            </p>
+            <p className="mt-2 text-sm text-muted-foreground">
+              {brief.coverage.sitemapUrls == null
+                ? "No sitemap data in this crawl."
+                : `${brief.coverage.sitemapUrls} URLs in the sitemap · ${brief.coverage.missingFromSitemap ?? 0} crawled pages not listed.`}
+            </p>
+            {brief.coverage.rateLimited.length > 0 && (
+              <details className="mt-3">
+                <summary className="cursor-pointer text-sm text-warning">
+                  {brief.coverage.rateLimited.length} URLs returned 429 and were not audited
+                </summary>
+                <ul className="mt-2 max-h-48 space-y-1 overflow-y-auto text-[11px] text-muted-foreground">
+                  {brief.coverage.rateLimited.map((url) => (
+                    <li key={url} className="break-all font-data">
+                      {url}
                     </li>
-                  );
-                })}
-              </ul>
+                  ))}
+                </ul>
+              </details>
             )}
           </div>
         </div>
+      </section>
+
+      {auditPages.length > 0 && (
+        <details className="panel mt-6 overflow-hidden">
+          <summary className="cursor-pointer border-b border-border/60 px-5 py-4">
+            <span className="font-heading text-lg font-semibold">Audited pages</span>
+            <span className="ml-2 text-sm text-muted-foreground">
+              top {auditPages.length} by content score
+            </span>
+          </summary>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] text-sm">
+              <thead>
+                <tr className="border-b border-border/50 bg-muted/20 text-[11px] uppercase tracking-[0.14em] text-muted-foreground">
+                  <th className="px-4 py-3 text-left">URL</th>
+                  <th className="px-4 py-3 text-right">Status</th>
+                  <th className="px-4 py-3 text-right">Score</th>
+                  <th className="px-4 py-3 text-right">Words</th>
+                  <th className="px-4 py-3 text-right">H1s</th>
+                  <th className="px-4 py-3 text-right">Alt missing</th>
+                  <th className="px-4 py-3 text-right">Time</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/40">
+                {auditPages.map((page) => (
+                  <tr key={page.id} className="hover:bg-muted/20">
+                    <td className="max-w-md truncate px-4 py-2.5 font-medium" title={page.url}>
+                      {page.url}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-data">
+                      <span
+                        className={cn(
+                          page.statusCode >= 400
+                            ? "text-danger"
+                            : page.statusCode >= 300
+                              ? "text-warning"
+                              : "text-signal",
+                        )}
+                      >
+                        {page.statusCode}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-data">{page.contentScore}</td>
+                    <td className="px-4 py-2.5 text-right font-data text-muted-foreground">
+                      {page.wordCount}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-data text-muted-foreground">
+                      {page.h1Count}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-data text-muted-foreground">
+                      {page.imagesMissingAlt > 0 ? (
+                        <span className="text-warning">
+                          {page.imagesMissingAlt}/{page.imageCount}
+                        </span>
+                      ) : (
+                        0
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-data text-muted-foreground">
+                      {page.responseTimeMs}ms
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
       )}
     </div>
   );
@@ -314,21 +290,17 @@ function ScoreCard({
 }) {
   return (
     <div className="panel p-4">
-      <p className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">
-        {label}
-      </p>
+      <p className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">{label}</p>
       <p
         className={cn(
           "mt-2 font-heading text-2xl font-semibold",
           tone === "good" && "text-signal",
           tone === "mid" && "text-warning",
-          tone === "bad" && "text-danger"
+          tone === "bad" && "text-danger",
         )}
       >
         {value}
-        {hint && (
-          <span className="ml-1 text-sm font-normal text-muted-foreground">{hint}</span>
-        )}
+        {hint && <span className="ml-1 text-sm font-normal text-muted-foreground">{hint}</span>}
       </p>
     </div>
   );

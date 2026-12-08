@@ -50,8 +50,8 @@ export default async function SettingsPage({ params }: Props) {
   // Check API key status
   const [apiKeys, platformGrant, operations, deliveryConfig, designProfile, locales, brandRecord] = await Promise.all([
     db.apiKey.findMany({
-      where: { userId },
       select: { provider: true, updatedAt: true },
+      orderBy: { updatedAt: "desc" },
     }),
     site.projectId
       ? db.projectApiKeyGrant.findFirst({

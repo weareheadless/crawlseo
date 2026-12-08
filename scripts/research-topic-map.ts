@@ -16,6 +16,10 @@
  * both. A stored job map is reused; `--refresh-job-map` proposes a new one, and
  * a missing or pre-contract map is proposed automatically. `--ai` adds one
  * synthesis review of the finished map; it cannot add queries or pages.
+ *
+ * The work lives in `lib/research/topic-map-run.ts` so the site cycle runs the
+ * same function. This wrapper only parses flags, writes the review artefacts to
+ * `docs/`, and prints.
  */
 
 import { loadEnvConfig } from "@next/env";
@@ -23,7 +27,7 @@ import { PrismaClient } from "@prisma/client";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { runTopicMapStage } from "@/lib/research/topic-map-stage";
+import { runTopicMap, TopicMapRunError } from "@/lib/research/topic-map-run";
 import { renderTopicMapMarkdown, type TopicMap } from "@/lib/research/topic-map";
 
 loadEnvConfig(process.cwd());
@@ -110,63 +114,64 @@ function printMap(map: TopicMap, reportPath: string | null): void {
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
+  if (args.mode === "execute" && !args.approval?.trim()) {
+    throw new CliError("--execute requires --approval <reference>", 2);
+  }
   const db = new PrismaClient();
   try {
-    const month = args.month?.trim() || new Date().toISOString().slice(0, 7);
-    const site = await db.site.findUnique({ where: { id: args.siteId }, select: { domain: true } });
-    const slug = (site?.domain ?? args.siteId).replace(/[^a-z0-9.-]+/gi, "-");
-    const outPath = args.out ?? path.join("docs", `${slug}-topic-map-${month}.md`);
-
-    const result = await runTopicMapStage(db, {
+    const result = await runTopicMap(db, {
       siteId: args.siteId,
-      month,
+      month: args.month,
       mode: args.mode,
-      approval: args.approval,
+      approval: args.approval?.trim() || null,
       ai: args.ai,
       refresh: args.refresh,
       refreshJobMap: args.refreshJobMap,
-      onNote: (message) => process.stderr.write(`${message}\n`),
-      reports: {
-        write: async (name, body) => {
-          // The stage names each report by the site and month; only the map's
-          // markdown follows `--out`, which is the file an operator opens.
-          const target = name.endsWith(`-topic-map-${month}.md`) ? outPath : path.join("docs", name);
-          await writeFile(target, body, "utf8");
-        },
-      },
     });
 
-    if (result.status === "failed") {
-      if (args.json) process.stdout.write(`${JSON.stringify({ status: "failed", detail: result.detail }, null, 2)}\n`);
-      else process.stderr.write(`${result.detail}\n`);
-      process.exitCode = 4;
-      return;
-    }
+    for (const warning of result.warnings) process.stderr.write(`${warning}\n`);
 
-    if (result.status === "skipped") {
+    if (result.status === "existing") {
       if (args.json) {
-        process.stdout.write(`${JSON.stringify({ status: "existing", runId: result.runId }, null, 2)}\n`);
+        process.stdout.write(`${JSON.stringify({ status: "existing", runId: result.runId, report: result.report }, null, 2)}\n`);
       } else {
-        process.stdout.write(`existing topic map: ${result.runId}; ${result.detail}\n`);
+        process.stdout.write(`existing topic map: ${result.runId} (use --refresh to rebuild)\n`);
       }
-      process.exitCode = 0;
       return;
     }
 
-    if (args.json) {
-      process.stdout.write(`${JSON.stringify({ status: "completed", runId: result.runId, map: result.map, detail: result.detail }, null, 2)}\n`);
-    } else if (result.map) {
-      printMap(result.map, args.mode === "dry-run" ? outPath : null);
-      process.stdout.write(`${result.detail}\nrun: ${result.runId}\n`);
+    const stem = result.site.domain.replace(/[^a-z0-9.-]+/gi, "-");
+    if (result.jobMap) {
+      const jobMapPath = path.join("docs", `${stem}-job-map-${result.month}.json`);
+      await writeFile(jobMapPath, JSON.stringify(result.jobMap, null, 2), "utf8");
+      process.stderr.write(
+        `job map: ${result.jobMap.jobs.length} jobs, ${result.jobMap.counts.assigned}/${result.jobMap.counts.sent} tranche queries assigned, ${result.jobMap.counts.judged}/${result.jobMap.counts.queries} judged so far (${result.jobMap.counts.carried} carried), ${result.jobMap.counts.deferred} unjudged; written to ${jobMapPath}\n`
+      );
     }
-    process.exitCode = 0;
+    if (result.taxonomy) {
+      const taxonomyPath = path.join("docs", `${stem}-taxonomy-${result.month}.json`);
+      await writeFile(taxonomyPath, JSON.stringify(result.taxonomy, null, 2), "utf8");
+    }
+    if (result.map) {
+      const outPath = args.out ?? path.join("docs", `${stem}-topic-map-${result.month}.md`);
+      await writeFile(outPath, renderTopicMapMarkdown(result.map), "utf8");
+      if (args.json) {
+        process.stdout.write(`${JSON.stringify({ status: result.status, runId: result.runId, report: result.report }, null, 2)}\n`);
+      } else {
+        printMap(result.map, outPath);
+        if (result.stored) {
+          process.stdout.write(`stored: ${result.stored.created} created, ${result.stored.updated} updated, ${result.stored.superseded} superseded, ${result.stored.memberships} memberships\n`);
+        }
+        process.stdout.write(`run: ${result.runId}\napproval: ${result.approvalReference ?? "none"}\nreport: ${outPath}\n`);
+      }
+    }
   } finally {
     await db.$disconnect();
   }
 }
 
 main().catch((error) => {
-  if (error instanceof CliError) {
+  if (error instanceof CliError || error instanceof TopicMapRunError) {
     process.stderr.write(`${error.message}\n`);
     process.exitCode = error.exitCode;
     return;

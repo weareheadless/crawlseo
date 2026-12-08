@@ -185,9 +185,9 @@ function stringList(value: unknown): string[] {
     : [];
 }
 
-type ContextDb = Pick<PrismaClient, "site" | "siteProfile" | "businessKnowledgeDocument"> &
-  // `keyword` is optional so an existing caller that does not pass it still works: a
-  // profile-only context is a valid context, and the measured countries are additive.
+export type ContextDb = Pick<PrismaClient, "site" | "siteProfile" | "businessKnowledgeDocument"> &
+  // `keyword` is optional so a caller that does not pass it still works: a
+  // profile-only context is valid, and the measured countries are additive.
   Partial<Pick<PrismaClient, "keyword">>;
 
 /**
@@ -316,7 +316,7 @@ export async function resolveSiteContext(db: ContextDb, siteId: string): Promise
     ?? (statedMarket && countryFromText(statedMarket) ? statedMarket : null)
     ?? null;
   const audienceText = typeof profile?.audience === "string" ? profile.audience : null;
-  let audienceCountry = countryFromText(audienceMarket) ?? countryFromText(audienceText);
+  const audienceCountry = countryFromText(audienceMarket) ?? countryFromText(audienceText);
   let audienceSource: ContextSource = audienceCountry ? "site_profile" : "unknown";
   if (audienceCountry && firstString(factValue(fields, "audienceMarket"))) audienceSource = "business_knowledge";
 

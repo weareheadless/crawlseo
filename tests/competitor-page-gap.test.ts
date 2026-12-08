@@ -219,6 +219,7 @@ describe("CMP-006 reading a crawler snapshot", () => {
         url: "https://rival.com/x",
         statusCode: 200,
         redirectUrl: null,
+        images: [],
         title: "A page",
         description: null,
         h1s: ["One", "Two"],

@@ -16,6 +16,9 @@ import { CsvExportButton } from "@/components/ui/csv-export-button";
 import { TimeframeSelect } from "@/components/sites/timeframe-select";
 import { parseSeoTimeframe } from "@/lib/seo-timeframes";
 import { getFunnelOverview } from "@/lib/funnel/views";
+import { TaxonomyReviewNotice } from "@/components/research/taxonomy-review-notice";
+import { loadGa4ForSites } from "@/lib/analytics/ga4-dashboard";
+import { AnalyticsDetail } from "@/components/dashboard/analytics-detail";
 
 interface SitePageProps {
   params: Promise<{ siteId: string }>;
@@ -31,6 +34,7 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
   const site = await db.site.findUnique({
     where: { id: siteId },
     select: {
+      id: true,
       userId: true,
       domain: true,
       gscProperty: true,
@@ -43,19 +47,21 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
     redirect("/sites");
   }
 
-  const latestCrawl = await db.crawl.findFirst({
-    where: { siteId, status: "COMPLETED" },
-    orderBy: { finishedAt: "desc" },
-    select: { healthScore: true, issuesFound: true, pagesFound: true, finishedAt: true },
-  });
-
-  const latestVital = await db.vitalsReport.findFirst({
-    where: { siteId },
-    orderBy: { date: "desc" },
-    select: { perfScore: true, lcp: true, url: true },
-  });
-
-  const funnel = site.projectId ? await getFunnelOverview(db, site.projectId) : null;
+  const [latestCrawl, latestVital, funnel, analytics] = await Promise.all([
+    db.crawl.findFirst({
+      where: { siteId, status: "COMPLETED" },
+      orderBy: { finishedAt: "desc" },
+      select: { healthScore: true, issuesFound: true, pagesFound: true, finishedAt: true },
+    }),
+    db.vitalsReport.findFirst({
+      where: { siteId },
+      orderBy: { date: "desc" },
+      select: { perfScore: true, lcp: true, url: true },
+    }),
+    site.projectId ? getFunnelOverview(db, site.projectId) : Promise.resolve(null),
+    loadGa4ForSites([site.id], days),
+  ]);
+  const analyticsMetrics = analytics.get(site.id);
 
   return (
     <div>
@@ -73,6 +79,8 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
           </div>
         }
       />
+
+      <TaxonomyReviewNotice siteId={siteId} />
 
       {/* The funnel, in order. Each stage links to its surface. */}
       <ol className="mb-6 grid grid-cols-1 gap-2 sm:grid-cols-5">
@@ -243,6 +251,9 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
           </div>
 
           <DashboardMetrics siteId={siteId} days={days} />
+          {analyticsMetrics && (
+            <AnalyticsDetail metrics={analyticsMetrics} siteId={siteId} days={days} />
+          )}
           <TrafficChart siteId={siteId} days={days} />
           <TopKeywords siteId={siteId} days={days} />
 

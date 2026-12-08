@@ -8,7 +8,6 @@ const store = vi.hoisted(() => ({
 vi.mock("@/lib/jobs/queue", () => ({ enqueueJob: store.enqueue }));
 vi.mock("@/lib/research/pipeline", () => ({ runResearchPipeline: store.pipeline }));
 
-import { runMonthlyCycle } from "@/lib/jobs/monthly-cycle";
 import { runPipelineJob } from "@/lib/jobs/research-pipeline-job";
 import type { PipelineResult, PipelineStageResult } from "@/lib/research/pipeline";
 
@@ -69,47 +68,6 @@ beforeEach(() => {
   store.enqueue.mockResolvedValue({ id: "job-1", status: "PENDING" });
 });
 
-describe("the monthly cycle queues the research pipeline", () => {
-  it("queues it once per month, keyed so it cannot double-queue", async () => {
-    const results = await runMonthlyCycle(cycleDb(), { now: new Date("2026-11-04T00:00:00.000Z") });
-    const pipelineStage = results[0].stages.find((entry) => entry.stage === "pipeline");
-
-    expect(pipelineStage?.status).toBe("queued");
-    const queued = store.enqueue.mock.calls.find((call) => call[0].payload?.pipeline === "monthly");
-    expect(queued?.[0]).toMatchObject({
-      siteId: "s1",
-      idempotencyKey: "monthly:2026-11:research-pipeline",
-      payload: { pipeline: "monthly", month: "2026-11" },
-    });
-  });
-
-  it("carries no approval reference, so the paid bundle reports blocked rather than spending", async () => {
-    await runMonthlyCycle(cycleDb(), { now: new Date("2026-11-04T00:00:00.000Z") });
-    const queued = store.enqueue.mock.calls.find((call) => call[0].payload?.pipeline === "monthly");
-    expect(queued?.[0].payload).not.toHaveProperty("approval");
-    // The stage says why, rather than the requirement being invisible.
-    expect((await runMonthlyCycle(cycleDb(), { dryRun: true, now: new Date("2026-11-04T00:00:00.000Z") }))[0].stages
-      .find((entry) => entry.stage === "pipeline")?.detail).toContain("approval");
-  });
-
-  it("skips the pipeline when proposals already completed this month", async () => {
-    const results = await runMonthlyCycle(cycleDb({ opportunityRun: { id: "opp-1", status: "COMPLETED" } }), {
-      now: new Date("2026-11-04T00:00:00.000Z"),
-    });
-    const pipelineStage = results[0].stages.find((entry) => entry.stage === "pipeline");
-    expect(pipelineStage?.status).toBe("skipped");
-    expect(pipelineStage?.detail).toContain("opp-1");
-    expect(store.enqueue.mock.calls.some((call) => call[0].payload?.pipeline === "monthly")).toBe(false);
-  });
-
-  it("skips when the job for this month already exists", async () => {
-    const results = await runMonthlyCycle(cycleDb({ existingJob: { id: "job-9", status: "PENDING" } }), {
-      now: new Date("2026-11-04T00:00:00.000Z"),
-    });
-    expect(results[0].stages.find((entry) => entry.stage === "pipeline")?.status).toBe("skipped");
-    expect(store.enqueue).not.toHaveBeenCalled();
-  });
-});
 
 describe("the pipeline job", () => {
   it("treats a blocked stage as terminal: no retry can supply an approval reference", async () => {

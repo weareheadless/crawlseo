@@ -9,6 +9,8 @@ import { ctrAtPosition, type ScoreInputs } from "@/lib/funnel/scoring";
 import { resolveDemand, TARGET_POSITION } from "@/lib/funnel/impact";
 import { queryFromDedupKey } from "@/lib/funnel/cluster-resolver";
 import { resolveWinProbability } from "@/lib/funnel/win-probability";
+import { buildClickValue, readOfferValues } from "@/lib/funnel/offer-values";
+import type { OfferValue } from "@/lib/funnel/value";
 import {
   comparePriority,
   foundationsGate,
@@ -41,6 +43,8 @@ export type ProposalTarget = {
   section: string | null;
 };
 
+import type { PageDecision } from "@/lib/research/opportunity-drafting";
+
 export type Proposal = {
   dedupKey: string;
   lane: ProposalLane;
@@ -60,6 +64,23 @@ export type Proposal = {
   topicSlug: string | null;
   sources: Array<{ title: string; url: string; publishedAt: string | null }>;
   critique?: { verdict: "keep" | "revise" | "drop"; reason: string } | null;
+  /** Which page owns the cluster's query set, and what the other pages are for. */
+  pageDecision?: PageDecision | null;
+  /**
+   * What the model estimates one converted visitor to the target is worth.
+   *
+   * Declared by the drafting call from the site's own evidence — a price on the target
+   * page, a fee in the business facts — never from a market guess. Null when the packet
+   * shows nothing that prices a visitor, which is a common and correct answer.
+   */
+  valuedOffer?: {
+    perConversion: number;
+    currency: string;
+    conversionRate: number;
+    basisNote: string;
+    confidence: "medium" | "low";
+    limitations: string[];
+  } | null;
 };
 
 export type ProposalGenerationDb = OpportunityDb &
@@ -421,7 +442,13 @@ export function validateProposal(
 
 export function proposalScoreInputs(
   proposal: Proposal,
-  cluster: TopicCluster | null
+  cluster: TopicCluster | null,
+  /**
+   * The owner's declared offer values, so a proposal can be scored on what a visitor is
+   * worth. Optional and defaulted to none: a caller that does not have them produces an
+   * `unknown` click value, which scores weakly and says so, rather than a guess.
+   */
+  offers: readonly OfferValue[] = []
 ): {
   worth: Record<string, unknown>;
   // CMP-012: nullable, because an unmeasured input is `null` and not a neutral default.
@@ -457,6 +484,41 @@ export function proposalScoreInputs(
       businessValue,
       businessValueSource,
       intentFit: intentFitFor(cluster?.intent),
+      /**
+       * What the searcher is doing, which the index now ranks on.
+       *
+       * Read from the cluster the topic map already classified, not guessed from the
+       * proposal's title: a model naming a topic `informational` or `commercial` is a
+       * declared judgement with a provenance, and an unreviewed keyword is not.
+       */
+      intent: cluster?.intent ?? "unknown",
+      /**
+       * What a visitor to this topic is worth, from the owner's declared offer values.
+       *
+       * `unknown` when the offer has no value or no conversion rate, and it stays
+       * `unknown` rather than becoming a default. The card has to be able to say "nobody
+       * has told us what this is worth" instead of printing a number that ranks.
+       */
+      clickValue: buildClickValue(
+        readOfferValues(offers),
+        cluster?.offerKey ?? null,
+        // The model's estimate of what a converted visitor to this target is worth.
+        // It is used only when no owner-declared value covers the offer, and it is
+        // carried as `estimated` everywhere it travels — it can never be printed as a
+        // measurement. Most pages have no price, so null here is the common case.
+        proposal.valuedOffer
+          ? {
+              perConversion: proposal.valuedOffer.perConversion,
+              currency: proposal.valuedOffer.currency,
+              conversionRate: proposal.valuedOffer.conversionRate,
+              offer: cluster?.offerKey ?? proposal.topicSlug ?? "target page",
+              basisNote: proposal.valuedOffer.basisNote,
+              evidenceRefs: proposal.evidenceRefs.slice(0, 6),
+              confidence: proposal.valuedOffer.confidence,
+              limitations: proposal.valuedOffer.limitations,
+            }
+          : null
+      ),
       volumeSource: cluster?.metrics.volume ? "provider" : volume ? "first_party" : "unknown",
       readiness: proposal.kind === "business" ? "needs_investigation" : "actionable",
       measurement: proposal.kind === "business" ? "unquantified" : volume ? "observed_baseline" : "unquantified",
@@ -622,6 +684,10 @@ export async function critiqueProposals(
       target: proposal.target,
       action: proposal.action.slice(0, 400),
       evidenceCount: proposal.evidenceRefs.length,
+      // The critic is asked to catch a wrong target page. It cannot do that
+      // while the only page it sees is the target, so the page decision and the
+      // cluster's other candidates travel with the proposal.
+      pageDecision: proposal.pageDecision ?? null,
     })),
   };
   const system = [
@@ -691,6 +757,14 @@ export async function storeProposals(
     detectedBy?: "phase3:topic-map" | "phase5:weekly";
     knowledgeEvidenceIds: string[];
     clusters: Array<{ id: string; slug: string }>;
+    /**
+     * The tenant's declared offers, which carry what a conversion is worth.
+     *
+     * Read from the same market-scope setting that holds the offer list, so a proposal can
+     * be scored on money the owner actually stated. Absent means no offer values have been
+     * declared, and every row scores on intent alone.
+     */
+    offers?: unknown;
   }
 ): Promise<{
   stored: Array<{ id: string; dedupKey: string }>;
@@ -795,7 +869,7 @@ export async function storeProposals(
           // A proposal with no topic still knows its query through what it cites.
           evidenceRefs: proposal.evidenceRefs,
           windowDays: searchConsoleWindowDays,
-          inputs: proposalScoreInputs(proposal, cluster),
+          inputs: proposalScoreInputs(proposal, cluster, readOfferValues(input.offers)),
         }) as never,
         whyEvidenceIds,
         howEvidenceIds: howEvidenceIds.length > 0 ? howEvidenceIds : proposal.evidenceRefs.slice(0, 4),
@@ -819,6 +893,7 @@ export async function storeProposals(
           topicSlug: proposal.topicSlug,
           sources: proposal.sources,
           critique: proposal.critique ?? null,
+          pageDecision: proposal.pageDecision ?? null,
           topicMapRunId: input.topicMapRunId,
         },
         recommendationVersion: "phase3-v1",
@@ -948,6 +1023,11 @@ export function renderProposalBoard(input: {
       lines.push(`- Target: ${proposal.target.url ?? (proposal.target.newAsset ? "new asset" : "no page")}${proposal.target.section ? ` (${proposal.target.section})` : ""}`);
       lines.push(`- Action: ${proposal.action}`);
       lines.push(`- Expected outcome: ${proposal.expectedOutcome}`);
+      if (proposal.pageDecision) {
+        const owner = proposal.pageDecision.owner;
+        const others = proposal.pageDecision.pages.filter((page) => page.url !== owner);
+        lines.push(`- Page decision: ${owner} owns the query set${others.length > 0 ? `; ${others.map((page) => `${page.url} — ${page.job} (${page.intent}, ${page.intervention})`).join("; ")}` : ""}`);
+      }
       lines.push(`- Evidence: ${proposal.evidenceRefs.length} reference(s)`);
       if (proposal.sources.length > 0) {
         lines.push(`- Sources: ${proposal.sources.map((source) => source.url).join(", ")}`);

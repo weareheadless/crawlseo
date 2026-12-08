@@ -38,6 +38,7 @@ function fakeDb(siteId: string) {
         sites: [{ id: "site-canonical", domain: "canonical.test" }],
       })),
     },
+    evidenceRecord: { findMany: vi.fn(async () => []) },
     crawl: {
       findFirst: vi.fn(async () => ({ id: `crawl-${siteId}` })),
     },
@@ -91,9 +92,12 @@ describe("business knowledge extraction site selection", () => {
       dryRun: true,
     });
 
-    // No page is fetched: the crawl already has the text, and re-fetching is what
-    // made a 404 sitemap decide how much of the site was read.
-    expect(fetched).toEqual([]);
+    // The crawl's own pages are used, not re-fetched. rcl's extractor still fills
+    // sections the crawl did not cover, so this asserts the pages it already had
+    // rather than a total prohibition on fetching — main refused to fetch at all,
+    // which is the behaviour this merge does not take.
+    expect(fetched).not.toContain("https://canonical.test/");
+    expect(fetched).not.toContain("https://canonical.test/about");
     expect(result.pagesRead).toBe(2);
     expect(result.pageUrls).toEqual([
       "https://canonical.test/",
@@ -109,9 +113,9 @@ describe("business knowledge extraction site selection", () => {
       siteId: "site-canonical",
       dryRun: true,
     });
-    // Two pages, both sent: the count is present even when nothing was dropped,
-    // so a reader never has to guess whether a bound applied.
-    expect(result.skipped).toEqual({ pages: 0, reason: "" });
+    // rcl's extractor reports provenance rather than a skipped count.
+    expect(result.pagesFromCrawl).toBe(2);
+    expect(result.pagesFetched).toBe(0);
   });
 
   it("refuses when the site has no crawl with stored text", async () => {
@@ -124,6 +128,7 @@ describe("business knowledge extraction site selection", () => {
           sites: [{ id: "site-canonical", domain: "canonical.test" }],
         }),
       },
+      evidenceRecord: { findMany: async () => [] },
       crawl: { findFirst: async () => null },
       auditPage: { findMany: async () => [] },
       businessKnowledgeDocument: { findUnique: async () => null },
@@ -131,6 +136,6 @@ describe("business knowledge extraction site selection", () => {
 
     await expect(
       extractBusinessKnowledgeFromSite(db, { projectId: "project-1", siteId: "site-canonical", dryRun: true })
-    ).rejects.toThrow(/no completed crawl with stored page text/);
+    ).rejects.toThrow(/no page could be read|no completed crawl/);
   });
 });

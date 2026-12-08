@@ -93,6 +93,33 @@ export function scoreInputsFromDecision(decision: RecommendationDecision, eviden
       assessmentModel: decision.model,
       assessmentPromptVersion: decision.promptVersion,
       assessedAt: decision.assessedAt,
+      /**
+       * The money the assessment reasoned to, if it reasoned to any.
+       *
+       * This is where the estimate enters the priority index. `relative` is 1 because a
+       * decision carries one figure for its own offer and there is no site-wide set of
+       * declared offers to normalise against here — so the estimate is its own reference,
+       * which keeps every estimated row mutually comparable. It is labelled `estimated` and
+       * cannot be presented otherwise: `valueBasis` travels with the score.
+       */
+      clickValue: decision.clickValue
+        ? {
+            relative: 1,
+            currency: decision.clickValue.currency,
+            offer: decision.clickValue.offer,
+            perConversion: decision.clickValue.perConversion,
+            conversionRate: decision.clickValue.conversionRate,
+            relativeTo: decision.clickValue.offer,
+            basis: "estimated" as const,
+            basisNote: decision.clickValue.basisNote,
+            limitations: decision.clickValue.limitations,
+            confidence: decision.clickValue.confidence,
+            evidenceRefs: decision.clickValue.evidenceRefs,
+          }
+        : {
+            basis: "unknown" as const,
+            basisNote: "the assessment found nothing in the packet that prices a visitor",
+          },
     },
     winProbability: {
       rankDistance: null,

@@ -3,11 +3,8 @@ import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 
 import { writeBusinessKnowledge } from "@/lib/projects/business-knowledge";
-import {
-  PAGE_SELECTION_BOUNDS,
-  readCrawledPages,
-  selectPagesForExtraction,
-} from "@/lib/projects/knowledge-page-selection";
+import { hasUsableKnowledgeFields } from "@/lib/projects/business-knowledge-facts";
+import { buildPageInventory } from "@/lib/research/page-inventory";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { chatJson } from "@/lib/ai/chat";
 
@@ -27,6 +24,9 @@ import { chatJson } from "@/lib/ai/chat";
  * Acceptance stays the owner's call.
  */
 
+const MAX_PAGES = 10;
+const MAX_CHARS_PER_PAGE = 6_000;
+
 export function htmlToText(html: string): string {
   return html
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -37,6 +37,22 @@ export function htmlToText(html: string): string {
     .replace(/&quot;/g, '"')
     .replace(/\s+/g, " ")
     .trim();
+}
+
+async function fetchPage(url: string): Promise<{ url: string; text: string; title: string } | null> {
+  try {
+    const res = await fetch(url, {
+      redirect: "follow",
+      headers: { "User-Agent": "CrawlSEO business knowledge extractor (+https://crawlseo.app)" },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.trim() ?? "";
+    return { url: res.url || url, text: htmlToText(html).slice(0, MAX_CHARS_PER_PAGE), title };
+  } catch {
+    return null;
+  }
 }
 
 type Extracted = {
@@ -50,24 +66,6 @@ type Extracted = {
   concerns?: string[];
   conversionGoals?: string[];
   voice?: string;
-  /**
-   * Who the business sells to, and in what language.
-   *
-   * These were missing entirely, and they are the fields the site-context
-   * resolver reads to decide which market to measure in. Without them a document
-   * could be extracted perfectly and still leave the pipeline unable to plan a
-   * bundle — measured 2026-11-25: atelier and susimacdonald only had an audience
-   * market because somebody typed it into the site profile, and the three
-   * tenants without one could never buy any paid evidence at all.
-   *
-   * `market` is where the business is (already implied by `location`, stated
-   * explicitly when the site does); `audienceMarket` is where its buyers are,
-   * which is a different question and often a different country.
-   */
-  market?: string;
-  audienceMarket?: string;
-  audienceMarkets?: string[];
-  audienceLanguages?: string[];
 };
 
 export type ExtractedKnowledge = {
@@ -85,16 +83,10 @@ const SYSTEM = `You extract business knowledge from a website for a company docu
 Answer with JSON only, keys: contentLanguage (ISO 639-1 code of the pages' language),
 businessName (text), services (list), location (text),
 serviceArea (list), differentiators (list), audienceMotivations (list), concerns (list),
-conversionGoals (list), voice (text), market (text), audienceMarket (text),
-audienceMarkets (list), audienceLanguages (list).
+conversionGoals (list), voice (text).
 Rules: invent nothing. If a fact does not appear explicitly on the pages, omit the key.
 Values must be short, factual, in the language of the site content, and quoted verbatim when they are a name.
-Always return a JSON object. Return {} when the pages contain no extractable business fact.
-
-market is the country or region the business operates in, named as the site names it. location is the town or city.
-audienceMarket is where the business's customers are, when the site says so and it differs from market: a school in Mexico teaching students who fly in from the United States has market Mexico and audienceMarket United States. Only state a country the pages name, or the country a named town unambiguously sits in when the pages also name it elsewhere.
-audienceMarkets is that as a list when several are named. audienceLanguages is the ISO 639-1 codes the site publishes in, only when it publishes in more than one.
-The country matters more than any other field: without it nothing downstream can be measured. Look for it in about, contact, legal, shipping and footer text as well as the homepage.`;
+Always return a JSON object. Return {} when the pages contain no extractable business fact.`;
 
 export type ExtractBusinessKnowledgeResult = {
   /**
@@ -106,19 +98,18 @@ export type ExtractBusinessKnowledgeResult = {
   extracted: string[];
   /** The values themselves, so an evaluation can inspect them without writing. */
   fields: Extracted;
+  /** Fields no page contains verbatim: written without an evidence URI. */
+  unattributed: string[];
   /** Pages the extractor read, with their retrieved text. */
   pageUrls: string[];
-  /**
-   * Crawled pages that were not sent, and why.
-   *
-   * A selection is not a truncation, but a selection nobody counts is: the
-   * extractor used to read 10 of 483 pages with no record of the other 473.
-   */
-  skipped: { pages: number; reason: string };
   documentId: string;
   revision: number;
   state: string;
   pagesRead: number;
+  /** Where the pages came from, so a thin extraction is not mistaken for an empty site. */
+  pagesFromCrawl: number;
+  pagesFetched: number;
+  pagesUnreadable: number;
 };
 
 type ExtractDb = PrismaClient;
@@ -170,13 +161,51 @@ export async function extractBusinessKnowledgeFromPages(
   return { contentLanguage, fields: parsed, extracted, pagesRead: pages.length };
 }
 
+function sectionOf(url: string): string {
+  try {
+    return new URL(url).pathname.replace(/^\/+/, "").split("/")[0] || "/";
+  } catch {
+    return "/";
+  }
+}
+
+/**
+ * Pages the site's own crawl already retrieved.
+ *
+ * The crawl stored the text, so re-fetching the same pages over HTTP was both
+ * slower and the main reason extraction failed on sites behind a WAF. The sample
+ * is the crawl's page-type inventory, so this reads the same pages the
+ * synthesizer sees rather than a second, different selection.
+ */
+async function crawlExtractionPages(db: ExtractDb, siteId: string, limit: number) {
+  const crawl = await db.crawl.findFirst({
+    where: { siteId, status: "COMPLETED" },
+    orderBy: { finishedAt: "desc" },
+    select: { id: true },
+  });
+  if (!crawl) return [];
+  const inventory = buildPageInventory(
+    await db.auditPage.findMany({ where: { crawlId: crawl.id }, select: { url: true, contentScore: true } }),
+    limit
+  );
+  if (inventory.sampled.length === 0) return [];
+  const stored = await db.auditPage.findMany({
+    where: { crawlId: crawl.id, url: { in: inventory.sampled }, contentText: { not: null } },
+    select: { url: true, title: true, contentText: true },
+  });
+  return stored
+    .map((page) => ({ url: page.url, title: page.title ?? "", text: (page.contentText ?? "").slice(0, MAX_CHARS_PER_PAGE) }))
+    .filter((page) => page.text.trim().length > 0);
+}
+
 /**
  * Read the site's own pages and write a working business-knowledge revision.
  *
- * Pages come from traffic evidence first, then one representative per top-level
- * sitemap section, then the root. Traffic pages alone miss service sections that
- * rarely rank — a service offered on its own page was absent from an earlier
- * extraction for exactly that reason.
+ * Pages come from the latest completed crawl first (its text is already stored
+ * and its sample covers every page type), then one representative per top-level
+ * sitemap section the crawl did not reach, then the root. Traffic evidence ranks
+ * the candidates only when the site has never been crawled. Every source is
+ * counted in the result, so a thin extraction says why it was thin.
  */
 export async function extractBusinessKnowledgeFromSite(
   db: ExtractDb,
@@ -199,23 +228,56 @@ export async function extractBusinessKnowledgeFromSite(
   const site = project.sites[0];
   if (!site) throw new Error(opts.siteId ? `project has no site ${opts.siteId}` : "project has no site");
 
-  // Read what the crawl already stored, not ten URLs re-fetched over HTTP.
-  //
-  // The HTTP path had three faults that composed into one: it read at most ten
-  // pages of a 483-page site, two of the three country-less tenants return 404 on
-  // /sitemap.xml so the section list was empty and the selection collapsed to the
-  // homepage, and the word that would have named the country sat unread on /about.
-  // The crawl has the text of every page; this reads it.
-  const crawled = await readCrawledPages(db, site.id);
-  if (!crawled || crawled.pages.length === 0) {
-    throw new Error("no completed crawl with stored page text: run a crawl before extracting business knowledge");
+  const crawlEvidence = await db.evidenceRecord.findMany({
+    where: { projectId: project.id, kind: "gsc_page", supersededById: null },
+    select: { dimensions: true, metrics: true },
+  });
+  const ranked = crawlEvidence
+    .map((row) => ({
+      url: (row.dimensions as { url?: string } | null)?.url ?? "",
+      impressions: Number((row.metrics as Record<string, { value?: number }> | null)?.["first_party:impressions"]?.value ?? 0),
+    }))
+    .filter((row) => row.url)
+    .sort((a, b) => b.impressions - a.impressions)
+    .map((row) => row.url);
+
+  const origin = `https://${site.domain.replace(/^https?:\/\//, "").replace(/\/$/, "")}`;
+  const sitemapSections: string[] = [];
+  try {
+    const xml = await (await fetch(`${origin}/sitemap.xml`, { signal: AbortSignal.timeout(15_000) })).text();
+    const locs = [...xml.matchAll(/<loc>\s*([^<]+)\s*<\/loc>/gi)].map((match) => match[1].trim());
+    const seen = new Set<string>();
+    for (const loc of locs) {
+      const path = new URL(loc).pathname.replace(/^\/+/, "");
+      const section = path.split("/")[0] || "/";
+      if (seen.has(section)) continue;
+      seen.add(section);
+      sitemapSections.push(loc);
+    }
+  } catch {
+    // No sitemap: traffic pages and the root are still enough to start.
   }
-  const selection = selectPagesForExtraction(crawled.pages, PAGE_SELECTION_BOUNDS);
-  if (selection.selected.length === 0) {
-    throw new Error(`the crawl stored no usable page text (${selection.skipped.reason})`);
+  const pages = await crawlExtractionPages(db, site.id, MAX_PAGES);
+  const fromCrawl = pages.length;
+  const coveredSections = new Set(pages.map((page) => sectionOf(page.url)));
+  // Without a crawl, traffic pages rank the fetch order; with one, the crawl's
+  // page-type sample already leads and only uncovered sections are fetched.
+  const candidates = [
+    `${origin}/`,
+    ...(fromCrawl === 0 ? ranked : []),
+    ...sitemapSections.filter((url) => !coveredSections.has(sectionOf(url))),
+  ];
+  let pagesFetched = 0;
+  let pagesUnreadable = 0;
+  for (const url of [...new Set(candidates)]) {
+    if (pages.length >= MAX_PAGES) break;
+    if (pages.some((page) => page.url === url)) continue;
+    const page = await fetchPage(url);
+    pagesFetched += 1;
+    if (page) pages.push(page);
+    else pagesUnreadable += 1;
   }
-  const pages = selection.selected.map((page) => ({ url: page.url, text: page.text, title: page.title ?? page.path }));
-  const skipped = selection.skipped;
+  if (pages.length === 0) throw new Error("no page could be read: the crawl stored no text and no page could be fetched");
 
   const knowledge = await extractBusinessKnowledgeFromPages(pages);
   const parsed = knowledge.fields;
@@ -273,12 +335,6 @@ export async function extractBusinessKnowledgeFromSite(
       concerns: fact(parsed.concerns),
       conversionGoals: fact(parsed.conversionGoals),
       voice: fact(parsed.voice),
-      // The fields the site-context resolver reads to choose a market. Without
-      // them the document can be complete and the bundle still cannot plan.
-      market: fact(parsed.market),
-      audienceMarket: fact(parsed.audienceMarket),
-      audienceMarkets: fact(parsed.audienceMarkets),
-      audienceLanguages: fact(parsed.audienceLanguages),
     }).filter(([, value]) => value !== undefined)
   );
 
@@ -288,13 +344,16 @@ export async function extractBusinessKnowledgeFromSite(
     return {
       contentLanguage,
       extracted: Object.keys(changes),
+      unattributed: Object.keys(changes).filter((field) => !attribute(parsed[field as keyof Extracted])),
       fields: parsed,
       pageUrls: pages.map((page) => page.url),
-      skipped,
       documentId: "",
       revision: 0,
       state: "dry-run",
       pagesRead: pages.length,
+      pagesFromCrawl: fromCrawl,
+      pagesFetched,
+      pagesUnreadable,
     };
   }
 
@@ -325,12 +384,74 @@ export async function extractBusinessKnowledgeFromSite(
   return {
     contentLanguage,
     extracted: Object.keys(changes),
+    // The same page-attribution test the fact writer used: a field with no page
+    // that contains it is written with no evidence URI, and reported here.
+    unattributed: Object.keys(changes).filter((field) => !attribute(parsed[field as keyof Extracted])),
     fields: parsed,
     pageUrls: pages.map((page) => page.url),
-    skipped,
     documentId: result.documentId,
     revision: result.revision,
     state: result.state,
     pagesRead: pages.length,
+    pagesFromCrawl: fromCrawl,
+    pagesFetched,
+    pagesUnreadable,
+  };
+}
+
+export class BusinessKnowledgeMissingError extends Error {
+  constructor(reason: string) {
+    super(`BUSINESS_KNOWLEDGE_MISSING: ${reason}`);
+    this.name = "BusinessKnowledgeMissingError";
+  }
+}
+
+export type EnsureBusinessKnowledgeResult = {
+  documentId: string;
+  revision: number;
+  state: "existing" | "extracted";
+  extracted: string[];
+  contentLanguage: string | null;
+};
+
+/**
+ * The one gate every analysis path uses: a project either has a usable business
+ * knowledge document or gets one from its own pages before anything reads it.
+ *
+ * It throws rather than returning empty. A research run with no business facts
+ * produces findings that could have been written for any site in the market, and
+ * the run report used to present that as a completed analysis.
+ */
+export async function ensureBusinessKnowledge(
+  db: ExtractDb,
+  opts: { projectId: string; siteId?: string }
+): Promise<EnsureBusinessKnowledgeResult> {
+  const head = await db.businessKnowledgeDocument.findUnique({
+    where: { projectId: opts.projectId },
+    select: {
+      logicalId: true,
+      revision: true,
+      revisions: { orderBy: { revision: "desc" }, take: 1, select: { fields: true } },
+    },
+  });
+  if (head && hasUsableKnowledgeFields(head.revisions[0]?.fields)) {
+    return { documentId: head.logicalId, revision: head.revision, state: "existing", extracted: [], contentLanguage: null };
+  }
+
+  let extracted: ExtractBusinessKnowledgeResult;
+  try {
+    extracted = await extractBusinessKnowledgeFromSite(db, opts);
+  } catch (error) {
+    throw new BusinessKnowledgeMissingError(error instanceof Error ? error.message.slice(0, 200) : "extraction failed");
+  }
+  if (extracted.extracted.length === 0) {
+    throw new BusinessKnowledgeMissingError(`no business fact could be extracted from ${extracted.pagesRead} page(s)`);
+  }
+  return {
+    documentId: extracted.documentId,
+    revision: extracted.revision,
+    state: "extracted",
+    extracted: extracted.extracted,
+    contentLanguage: extracted.contentLanguage,
   };
 }

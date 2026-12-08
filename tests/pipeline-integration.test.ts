@@ -42,7 +42,7 @@ describe("pipeline UI integration", () => {
     expect(funnel.items[0].exact).toBe(true);
     // Tools are demoted to evidence producers, not competing top-level stages.
     const sources = groups.find((group) => group.label === "Evidence sources")!;
-    expect(sources.items.map((item) => item.label)).toEqual(["Keywords", "Crawl / Audit", "Vitals", "AEO / GEO"]);
+    expect(sources.items.map((item) => item.label)).toEqual(["Keywords", "Crawl health", "Vitals", "AEO / GEO"]);
   });
 
   it("carries the opportunity board and evidence collection rules as the live surfaces", () => {

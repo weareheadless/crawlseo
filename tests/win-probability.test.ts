@@ -268,6 +268,20 @@ describe("CMP-012 an unmeasured fight cannot score like a measured one", () => {
       businessValue: 0.85,
       volumeSource: "provider",
       businessValueSource: "knowledge",
+      // A declared commercial offer, which is what a production row carries. Without it
+      // the row reads as "nobody declared what this is worth" and takes the floor, which
+      // is a different question from the one these tests ask.
+      intent: "commercial",
+      clickValue: {
+        basis: "declared",
+        basisNote: "owner, test fixture",
+        relative: 1,
+        currency: "MXN",
+        offer: "listing",
+        perConversion: 180000,
+        conversionRate: 0.02,
+        relativeTo: "listing",
+      },
       currentPosition: 12,
       targetPosition: 3,
       windowDays: 30,
@@ -417,6 +431,19 @@ describe("CMP-003 competitor data reaches the priority, not only the payload", (
         ctrAtPosition: 0.005,
         businessValue: 0.85,
         intentFit: 1,
+        // Production rows carry a classified intent and a declared click value; a fixture
+        // without them tests the "nobody said what this is worth" floor instead.
+        intent: "commercial",
+        clickValue: {
+          basis: "declared",
+        basisNote: "owner, test fixture",
+          relative: 1,
+          currency: "MXN",
+          offer: "listing",
+          perConversion: 180000,
+          conversionRate: 0.02,
+          relativeTo: "listing",
+        },
         readiness: "actionable",
         measurement: "observed_baseline",
         targetPosition: 10,

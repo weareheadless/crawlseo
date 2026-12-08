@@ -416,6 +416,9 @@ export async function runOpportunitiesStage(
     firstPartyEvidenceIds,
     knowledgeEvidenceIds: knowledge.map((row) => row.id),
     clusters,
+    // The same market-scope setting the topic map already resolved, which is where a
+    // tenant's declared offer values live. One place an owner edits their offers.
+    offers: map.marketScope,
   });
   dropped.push(...stored.dropped);
   const keptKeys = kept.map((proposal) => proposal.dedupKey);

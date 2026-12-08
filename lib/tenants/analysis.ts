@@ -8,6 +8,7 @@ import { readQueryPagePerformance } from "@/lib/funnel/gsc-performance";
 import { runJoinFollowUps } from "@/lib/funnel/join-runner";
 import { enqueueJob } from "@/lib/jobs/queue";
 import { extractBusinessKnowledgeFromSite } from "@/lib/projects/business-knowledge-extract";
+import { hasUsableKnowledgeFields } from "@/lib/projects/business-knowledge-facts";
 import { normalizeResearchCadence } from "@/lib/research/policy";
 import { researchCadenceWindow } from "@/lib/research/schedule";
 import { createResearchRun } from "@/lib/research/service";
@@ -138,20 +139,6 @@ async function deriveTopics(
     });
   }
   return topics;
-}
-
-function hasUsableKnowledgeFields(fields: unknown): boolean {
-  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return false;
-  for (const [key, entry] of Object.entries(fields as Record<string, unknown>)) {
-    // A language tag alone is not a business fact: the why-leg needs an offer,
-    // audience, service or differentiator it can actually cite.
-    if (key === "contentLanguage") continue;
-    const value = entry && typeof entry === "object" ? (entry as { value?: unknown }).value : entry;
-    if (typeof value === "string" && value.trim().length > 0) return true;
-    if (Array.isArray(value) && value.some((item) => typeof item === "string" && item.trim().length > 0)) return true;
-    if (value != null && typeof value !== "string" && typeof value !== "object") return true;
-  }
-  return false;
 }
 
 export type TenantAnalysisOptions = {
@@ -416,7 +403,7 @@ export async function ensureTenantAnalysis(
       replace(step({
         step: "business-knowledge",
         status: opts.dryRun ? "ok" : "fixed",
-        detail: `${opts.dryRun ? "dry run extracted" : "extracted"} ${extraction.extracted.length} field(s) from ${extraction.pagesRead} page(s), revision ${extraction.revision}`,
+        detail: `${opts.dryRun ? "dry run extracted" : "extracted"} ${extraction.extracted.length} field(s) from ${extraction.pagesRead} page(s)${extraction.unattributed.length ? `, ${extraction.unattributed.length} without a page source` : ""}, revision ${extraction.revision}`,
       }));
     } catch (error) {
       replace(step({

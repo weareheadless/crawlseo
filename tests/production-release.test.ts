@@ -14,6 +14,43 @@ async function tempRoot() {
   return root;
 }
 
+/**
+ * A source checkout the stager will accept: a real git repository with one commit.
+ *
+ * The stager now refuses to build a release from a tree it cannot identify — that is the
+ * gate this fixture has to satisfy rather than bypass. A fake directory cannot be staged,
+ * which is the point: a release must correspond to a commit.
+ */
+async function gitInit(dir: string) {
+  const { execFile } = await import("node:child_process");
+  const run = (args: string[]) =>
+    new Promise<void>((resolve, reject) => {
+      execFile("git", args, { cwd: dir }, (error) => (error ? reject(error) : resolve()));
+    });
+  await run(["init", "-q"]);
+  await run(["config", "user.email", "release-test@example.test"]);
+  await run(["config", "user.name", "release test"]);
+  await run(["add", "-A"]);
+  await run(["commit", "-qm", "fixture"]);
+}
+
+async function gitAdd(dir: string) {
+  const { execFile } = await import("node:child_process");
+  await new Promise<void>((resolve, reject) => {
+    execFile("git", ["add", "-A"], { cwd: dir }, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
+async function gitCommit(dir: string, message: string) {
+  const { execFile } = await import("node:child_process");
+  const run = (args: string[]) =>
+    new Promise<void>((resolve, reject) => {
+      execFile("git", args, { cwd: dir }, (error) => (error ? reject(error) : resolve()));
+    });
+  await run(["add", "-A"]);
+  await run(["commit", "-qm", message]);
+}
+
 async function makeBuild(root: string) {
   const source = path.join(root, "source");
   const buildDir = path.join(source, ".next");
@@ -29,11 +66,58 @@ async function makeBuild(root: string) {
   await writeFile(path.join(source, "public", "robots.txt"), "User-agent: *\n");
   const envFile = path.join(root, "runtime.env");
   await writeFile(envFile, "DATABASE_URL=secret-test-value\n");
+  await gitInit(source);
   return { source, buildDir, envFile };
 }
 
 afterEach(async () => {
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe("a release must correspond to a commit", () => {
+  /**
+   * The failure this guards, measured on the live box 2026-12-03: the deployed release was
+   * six commits behind the head of its own branch, built from a checkout holding 24
+   * uncommitted files totalling 2,235 lines. Nothing recorded what the release was, so the
+   * only way to find out was to read the tree by hand — and the running application
+   * disagreed with every branch in the repository.
+   */
+  it("refuses a source checkout with uncommitted tracked changes", async () => {
+    const root = await tempRoot();
+    const paths = await makeBuild(root);
+    await writeFile(path.join(paths.source, "public", "edited-after-commit.txt"), "work in progress\n");
+    await gitAdd(paths.source);
+
+    await expect(stage({ ...paths, releaseDir: path.join(root, "releases", "release-1") }))
+      .rejects.toThrow(/uncommitted/);
+  });
+
+  it("stamps every release with the commit it was built from", async () => {
+    const root = await tempRoot();
+    const paths = await makeBuild(root);
+    const releaseDir = path.join(root, "releases", "release-1");
+    await stage({ ...paths, releaseDir });
+    const sha = await readFile(path.join(releaseDir, "RELEASE_SHA"), "utf8");
+    expect(sha.trim()).toMatch(/^[0-9a-f]{40}$/);
+    // And it is the commit that was actually staged, not an arbitrary one.
+    const { execFile } = await import("node:child_process");
+    const head = await new Promise<string>((resolve, reject) => {
+      execFile("git", ["rev-parse", "HEAD"], { cwd: paths.source }, (error, stdout) =>
+        error ? reject(error) : resolve(stdout.trim()),
+      );
+    });
+    expect(sha.trim()).toBe(head);
+  });
+
+  it("refuses a source that is not a git checkout at all", async () => {
+    const root = await tempRoot();
+    const paths = await makeBuild(root);
+    const plain = path.join(root, "plain");
+    await mkdir(path.join(plain, "public"), { recursive: true });
+    await writeFile(path.join(plain, "public", "robots.txt"), "User-agent: *\n");
+    await expect(stage({ ...paths, source: plain, releaseDir: path.join(root, "releases", "r") }))
+      .rejects.toThrow(/not a readable git checkout/);
+  });
 });
 
 describe("production web release slots", () => {
@@ -56,6 +140,9 @@ describe("production web release slots", () => {
     const root = await tempRoot();
     const paths = await makeBuild(root);
     await writeFile(path.join(paths.buildDir, "standalone", ".next", "BUILD_ID"), "other-build\n");
+    // Commit the mutation so the identity gate does not fire first: this test is about
+    // the build-ID check, and the stager now refuses a dirty tree before reaching it.
+    await gitCommit(paths.source, "mismatched build id");
 
     await expect(stage({ ...paths, releaseDir: path.join(root, "releases", "release-1") }))
       .rejects.toThrow("does not match");
@@ -80,9 +167,11 @@ describe("production web release slots", () => {
     expect(releaseBranch).toContain('readlink -f -- "$CRAWLSEO_WEB_RELEASE_DIR"');
     expect(releaseBranch).toContain('[[ ! -d "$release_dir" || ! -f "$release_dir/server.js" || ! -f "$release_dir/.next/BUILD_ID" ]]');
     expect(releaseBranch).toContain('cd "$release_dir"');
-    expect(releaseBranch).toContain('exec node server.js');
+    // The server is started through the cluster launcher beside this script, so
+    // both branches use every configured core and share one code path.
+    expect(releaseBranch).toContain('exec node "$script_dir/cluster-server.cjs"');
     expect(releaseBranch).not.toMatch(/\b(rm|cp|mv)\b/);
-    expect(startup).toContain("exec node .next/standalone/server.js");
+    expect(startup).toContain('exec node "$script_dir/cluster-server.cjs"');
   });
 
   it("requires explicit staging inputs", () => {

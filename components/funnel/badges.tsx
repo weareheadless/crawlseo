@@ -127,9 +127,20 @@ export function EvidenceClassBadge({ evidenceClass }: { evidenceClass: string | 
 export function scoreHint(inputs: unknown): string | undefined {
   const value = inputs as
     | {
-        worth?: { volume?: number | null; ctrAtPosition?: number | null; businessValue?: number };
+        worth?: {
+          volume?: number | null;
+          ctrAtPosition?: number | null;
+          businessValue?: number;
+          intent?: string;
+          clickValue?: {
+            basis?: "declared" | "estimated" | "unknown";
+            offer?: string;
+            perConversion?: number;
+            currency?: string;
+            basisNote?: string;
+          };
+        };
         winProbability?: { rankDistance?: number | null; authorityGap?: number | null };
-        effort?: { playTypeBase?: number; sizeFactor?: number };
         freshness?: number;
         stability?: number;
       }
@@ -140,9 +151,27 @@ export function scoreHint(inputs: unknown): string | undefined {
   if (value.worth?.ctrAtPosition != null) parts.push(`CTR ${(value.worth.ctrAtPosition * 100).toFixed(1)}%`);
   if (value.worth?.businessValue != null) parts.push(`business value ${value.worth.businessValue}`);
   if (value.winProbability?.rankDistance != null) parts.push(`win chance ${value.winProbability.rankDistance}`);
-  if (value.effort?.playTypeBase != null) parts.push(`effort ${value.effort.playTypeBase}h×${value.effort.sizeFactor ?? 1}`);
+  /**
+   * The two inputs the index actually ranks on.
+   *
+   * The formula used to read "worth × win chance ÷ effort", which is no longer what the
+   * number means: effort left the index when a page became minutes of assisted drafting.
+   * A card that explains a score with a formula the score does not use is worse than no
+   * hint at all, so intent and money are named here and effort is not.
+   */
+  if (value.worth?.intent) parts.push(`intent ${value.worth.intent}`);
+  const click = value.worth?.clickValue;
+  if (click?.basis === "declared" && click.perConversion != null) {
+    parts.push(`worth ${click.perConversion} ${click.currency ?? ""} per ${click.offer ?? "conversion"} — declared`);
+  } else if (click?.basis === "estimated" && click.perConversion != null) {
+    parts.push(`worth ${click.perConversion} ${click.currency ?? ""} per ${click.offer ?? "conversion"} — estimated`);
+  } else if (click?.basis === "unknown") {
+    parts.push("visitor value not declared");
+  }
   if (value.freshness != null) parts.push(`freshness ${value.freshness.toFixed(2)}`);
-  return parts.length ? `Score = worth × win chance ÷ effort — ${parts.join(" · ")}` : undefined;
+  return parts.length
+    ? `Score = clicks x win chance x intent x visitor value — ${parts.join(" · ")}`
+    : undefined;
 }
 
 export function CompletenessChip({ completeness }: { completeness: string }) {

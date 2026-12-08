@@ -80,6 +80,13 @@ function mockDb(rows: Row[]) {
   return {
     updates,
     db: {
+      // The re-score reads the site's declared offer values and the cluster's intent, so
+      // a row written before the index ranked on them can learn them. No offers declared
+      // and no cluster means both stay unknown, which is the state these fixtures test.
+      // `site` carries both reads: the sweep filters retired sites, and the re-score
+      // reads the site's declared offer values for this project.
+      site: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []) },
+      siteProfile: { findUnique: vi.fn(async () => null) },
       opportunity: {
         findMany: vi.fn(async () => rows),
         update: vi.fn(async (args: { where: { id: string }; data: Record<string, unknown> }) => {
@@ -89,7 +96,6 @@ function mockDb(rows: Row[]) {
           return row;
         }),
       },
-      site: { findMany: vi.fn(async () => []) },
     },
   };
 }
@@ -219,7 +225,10 @@ describe("the sweep walks live sites only", () => {
         ),
         update: vi.fn(),
       },
-      site: { findMany },
+      site: { findMany, findFirst: vi.fn(async () => null) },
+      siteProfile: { findUnique: vi.fn(async () => null) },
+      demandMapCluster: { findMany: vi.fn(async () => []) },
+      evidenceRecord: { findMany: vi.fn(async () => []) },
     };
     const out = await rescoreAllProjects(db as never, { dryRun: true });
     expect([...out.keys()]).toEqual(["p1"]);

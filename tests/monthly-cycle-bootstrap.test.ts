@@ -15,8 +15,18 @@ vi.mock("@/lib/research/service", () => ({ createResearchRun: store.createRun })
 vi.mock("@/lib/site/context", () => ({
   resolveSiteContext: vi.fn(async () => ({ language: "en", market: null })),
 }));
+vi.mock("@/lib/research/topic-map", () => ({
+  topicMapKey: (siteId: string, month: string) => `topic-map:${siteId}:${month}`,
+}));
+vi.mock("@/lib/research/topic-map-run", () => ({
+  runTopicMap: vi.fn(async () => ({ status: "completed", runId: "tm-1", map: { clusters: [] }, taxonomy: { topics: [] } })),
+}));
+vi.mock("@/lib/research/weekly-refresh", () => ({
+  runWeeklyRefresh: vi.fn(async () => ({ status: "completed", week: "2026-W45", news: { stored: 0 }, timely: { stored: 0, proposals: [] } })),
+}));
 
-import { runMonthlyCycle } from "@/lib/jobs/monthly-cycle";
+import { runSiteCycle } from "@/lib/jobs/site-cycle";
+import { runTopicMap } from "@/lib/research/topic-map-run";
 
 function db() {
   return {
@@ -28,13 +38,16 @@ function db() {
           projectId: "p1",
           userId: "u1",
           siteProfile: { topics: [], audience: null },
-          researchPolicy: { enabled: true },
+          researchPolicy: { enabled: true, cadence: "weekly" },
         },
       ]),
     },
-    job: { findUnique: vi.fn(async () => null) },
-    crawl: { create: vi.fn(async () => ({ id: "crawl-1" })) },
+    // A bundle that was refused before claiming a run leaves only a job row.
+    job: { findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null) },
+    crawl: { create: vi.fn(async () => ({ id: "crawl-1" })), findFirst: vi.fn(async () => ({ id: "crawl-1" })) },
+    evidenceRecord: { count: vi.fn(async () => 12) },
     researchRun: { findFirst: vi.fn(async () => null) },
+    businessKnowledgeDocument: { findUnique: vi.fn(async () => null) },
     siteProfile: {
       findUnique: vi.fn(async () => ({ topics: store.topics, audience: null })),
     },
@@ -54,9 +67,9 @@ beforeEach(() => {
   store.enqueue.mockResolvedValue({});
 });
 
-describe("monthly cycle bootstrap", () => {
+describe("site cycle bootstrap", () => {
   it("bootstraps a new tenant before deciding research has no topics", async () => {
-    const results = await runMonthlyCycle(db() as never, { now: new Date("2026-11-04T00:00:00.000Z") });
+    const results = await runSiteCycle(db() as never, { now: new Date("2026-11-04T00:00:00.000Z") });
     expect(store.ensure).toHaveBeenCalledWith(
       expect.anything(),
       "s1",
@@ -72,70 +85,133 @@ describe("monthly cycle bootstrap", () => {
   });
 
   it("does not bootstrap during a dry run", async () => {
-    await runMonthlyCycle(db() as never, { dryRun: true, now: new Date("2026-11-04T00:00:00.000Z") });
+    await runSiteCycle(db() as never, { dryRun: true, now: new Date("2026-11-04T00:00:00.000Z") });
     expect(store.ensure).not.toHaveBeenCalled();
   });
 });
 
-describe("CMP-009 the outcome stage", () => {
-  function outcomeDb(over: { enableResearch?: boolean } = {}) {
-    const base = db() as never as Record<string, unknown> & {
-      site: { findMany: ReturnType<typeof vi.fn> };
-    };
-    base.site.findMany = vi.fn(async () => [
-      {
-        id: "s1",
-        domain: "new.example",
-        projectId: "p1",
-        userId: "u1",
-        siteProfile: { topics: ["Fitted wardrobes"], audience: null },
-        researchPolicy: { enabled: over.enableResearch ?? true },
-      },
-    ]);
-    // The sweep reads its own tables; a project with no delivered work reports zeros.
-    (base as Record<string, unknown>).task = { findMany: vi.fn(async () => []) };
-    (base as Record<string, unknown>).outcomeObservation = {
-      findMany: vi.fn(async () => []),
-      findFirst: vi.fn(async () => null),
-      create: vi.fn(),
-    };
-    (base as Record<string, unknown>).evidenceRecord = { findMany: vi.fn(async () => []) };
-    return base;
-  }
+function dbFor(site: Record<string, unknown>, monthResearch: { id: string; status: string } | null = null) {
+  return {
+    site: { findMany: vi.fn(async () => [site]) },
+    // A bundle that was refused before claiming a run leaves only a job row.
+    job: { findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null) },
+    crawl: { create: vi.fn(async () => ({ id: "crawl-1" })), findFirst: vi.fn(async () => ({ id: "crawl-1" })) },
+    evidenceRecord: { count: vi.fn(async () => 12) },
+    researchRun: {
+      // The bundle's existence check asks by idempotency key; the dependency
+      // checks ask by schedule or by month window.
+      findFirst: vi.fn(async (args?: { where?: { idempotencyKey?: unknown } }) =>
+        args?.where?.idempotencyKey ? null : monthResearch
+      ),
+      update: vi.fn(async () => ({})),
+    },
+    siteProfile: { findUnique: vi.fn(async () => ({ topics: store.topics, audience: null })) },
+    businessKnowledgeDocument: { findUnique: vi.fn(async () => null) },
+  };
+}
 
-  it("reports the sweep as a stage, with its counts", async () => {
-    const results = await runMonthlyCycle(outcomeDb() as never, { now: new Date("2026-11-04T00:00:00.000Z") });
-    const stage = results[0].stages.find((entry) => entry.stage === "outcome");
-    expect(stage).toBeTruthy();
-    // No delivered work yet, so nothing to measure — and the stage says so rather than
-    // reporting a bare zero.
-    expect(stage?.detail).toContain("0 measured");
-    expect(stage?.detail).toContain("0 unbaselined");
-  });
+const activeSite = (over: Record<string, unknown> = {}) => ({
+  id: "s1",
+  domain: "new.example",
+  projectId: "p1",
+  userId: "u1",
+  siteProfile: { topics: [], audience: null },
+  researchPolicy: { enabled: true, cadence: "weekly" },
+  project: { researchBudgetTimeZone: "UTC" },
+  ...over,
+});
 
-  it("runs even when research is switched off, because it asks a different question", async () => {
-    // Whether the work we shipped did anything is not the same decision as whether to
-    // research more. Gating the outcome sweep on the research switch would leave a site
-    // that turned research off permanently unmeasured.
-    const results = await runMonthlyCycle(outcomeDb({ enableResearch: false }) as never, {
-      now: new Date("2026-11-04T00:00:00.000Z"),
+describe("site cycle dependency order", () => {
+  it("blocks research and the bundle when knowledge cannot be established", async () => {
+    store.ensure.mockResolvedValue({
+      steps: [{ step: "business-knowledge", status: "failed", detail: "no page could be read" }],
     });
-    const research = results[0].stages.find((entry) => entry.stage === "research");
-    const outcome = results[0].stages.find((entry) => entry.stage === "outcome");
-    expect(research?.status).toBe("skipped");
-    expect(research?.detail).toContain("research disabled");
-    expect(outcome).toBeTruthy();
-    expect(outcome?.status).not.toBe("failed");
-    expect(outcome?.detail).toContain("measured");
+    const results = await runSiteCycle(dbFor(activeSite()) as never, { now: new Date("2026-11-04T00:00:00.000Z") });
+    const stages = results[0].stages;
+    expect(stages.find((stage) => stage.stage === "research")?.status).toBe("blocked");
+    expect(stages.find((stage) => stage.stage === "bundle")?.status).toBe("blocked");
+    expect(store.createRun).not.toHaveBeenCalled();
   });
 
-  it("does not sweep on a dry run", async () => {
-    const database = outcomeDb();
-    await runMonthlyCycle(database as never, { dryRun: true, now: new Date("2026-11-04T00:00:00.000Z") });
-    expect((database as Record<string, { findMany: ReturnType<typeof vi.fn> }>).task.findMany).not.toHaveBeenCalled();
-    const stage = (await runMonthlyCycle(database as never, { dryRun: true, now: new Date("2026-11-04T00:00:00.000Z") }))[0].stages.find(
-      (entry) => entry.stage === "outcome"
+  it("queues the bundle only once the month's research run has finished", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const results = await runSiteCycle(
+      dbFor(activeSite(), { id: "run-1", status: "COMPLETED" }) as never,
+      { now: new Date("2026-11-04T00:00:00.000Z") }
     );
-    expect(stage?.detail).toContain("would sweep");
+    const bundle = results[0].stages.find((stage) => stage.stage === "bundle");
+    expect(bundle?.status).toBe("queued");
+    expect(store.enqueue).toHaveBeenCalledWith(expect.objectContaining({ kind: "BUNDLE" }));
+    // The taxonomy is refreshed and approved automatically, before the bundle is
+    // queued, and says so on the run.
+    expect(runTopicMap).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      approval: expect.stringMatching(/^auto:site-cycle:/),
+      mode: "execute",
+      refreshJobMap: true,
+    }));
+  });
+
+  it("runs the bundle from first-party demand when research is disabled", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const site = activeSite({ researchPolicy: { enabled: false, cadence: "weekly" } });
+    const results = await runSiteCycle(dbFor(site) as never, { now: new Date("2026-11-04T00:00:00.000Z") });
+    const stages = results[0].stages;
+    expect(stages.find((stage) => stage.stage === "research")?.status).toBe("skipped");
+    expect(stages.find((stage) => stage.stage === "research")?.detail).toContain("disabled");
+    expect(stages.find((stage) => stage.stage === "bundle")?.status).toBe("queued");
+  });
+});
+
+describe("failed research retry", () => {
+  it("retries a failed scheduled run once instead of ending research for the window", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const database = dbFor(activeSite(), { id: "run-failed", status: "FAILED" });
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T00:00:00.000Z") });
+
+    const research = results[0].stages.find((stage) => stage.stage === "research");
+    expect(research?.status).toBe("queued");
+    expect(research?.detail).toContain("retrying failed run run-failed");
+    expect(store.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "RESEARCH_RUN",
+      idempotencyKey: "research-run:run-failed:retry",
+      payload: { researchRunId: "run-failed" },
+    }));
+  });
+});
+
+describe("bundle job reporting", () => {
+  /**
+   * A bundle that is refused before it can claim a run (no market, no
+   * credentials, over cap) leaves no ResearchRun behind. The stage reported
+   * "queued" every tick because the job row already existed, so a month could
+   * look scheduled forever while nothing was measured and no reason was shown.
+   */
+  it("reports a refused bundle with its reason instead of queueing it again", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const database = dbFor(activeSite(), { id: "run-1", status: "COMPLETED" });
+    database.job.findUnique = vi.fn(async (args?: { where?: { siteId_kind_idempotencyKey?: { kind: string } } }) =>
+      args?.where?.siteId_kind_idempotencyKey?.kind === "BUNDLE"
+        ? { status: "FAILED", lastErrorCode: "BUNDLE_REFUSED_2: the site has no audience market or country" }
+        : null
+    ) as never;
+
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T00:00:00.000Z") });
+    const bundle = results[0].stages.find((stage) => stage.stage === "bundle");
+    expect(bundle?.status).toBe("failed");
+    expect(bundle?.detail).toContain("no audience market");
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "BUNDLE" }));
+  });
+
+  it("does not re-queue a bundle job that is still pending", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const database = dbFor(activeSite(), { id: "run-1", status: "COMPLETED" });
+    database.job.findUnique = vi.fn(async (args?: { where?: { siteId_kind_idempotencyKey?: { kind: string } } }) =>
+      args?.where?.siteId_kind_idempotencyKey?.kind === "BUNDLE" ? { status: "PENDING", lastErrorCode: null } : null
+    ) as never;
+
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T00:00:00.000Z") });
+    const bundle = results[0].stages.find((stage) => stage.stage === "bundle");
+    expect(bundle?.status).toBe("skipped");
+    expect(bundle?.detail).toContain("already pending");
   });
 });
