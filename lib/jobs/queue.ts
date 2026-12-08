@@ -112,7 +112,13 @@ export async function enqueueJob(input: EnqueueJobInput) {
 
 export async function claimNextJob(
   workerId: string,
-  leaseSeconds = DEFAULT_LEASE_SECONDS
+  leaseSeconds = DEFAULT_LEASE_SECONDS,
+  /**
+   * Claim this job id, and nothing else. The release smoke uses it so a probe
+   * cannot adopt a real crawl or research run that happens to be queued: that
+   * turned a 30-second gate into a second worker doing someone else's work.
+   */
+  jobId?: string | null
 ) {
   const lease = Math.max(15, Math.min(Math.floor(leaseSeconds), 900));
   // A worker may die after creating its audit row but before completing the
@@ -154,6 +160,7 @@ export async function claimNextJob(
         ("status" = 'RUNNING'::"JobStatus" AND "leaseExpiresAt" < NOW())
       )
       AND "attempts" < "maxAttempts"
+      AND (${jobId ?? null}::text IS NULL OR "id" = ${jobId ?? null}::text)
       ORDER BY "nextAttemptAt" ASC, "createdAt" ASC
       FOR UPDATE SKIP LOCKED
       LIMIT 1

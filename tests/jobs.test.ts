@@ -33,6 +33,23 @@ describe("durable job queue", () => {
     expect(mockDb.$queryRaw).toHaveBeenCalledTimes(1);
   });
 
+  it("claims only the named job when one is given", async () => {
+    mockDb.$queryRaw.mockResolvedValue([{ id: "job-7" }]);
+    mockDb.job.findUnique.mockResolvedValue({ id: "job-7", status: "RUNNING" });
+
+    await claimNextJob("smoke-1", 120, "job-7");
+    const [, ...values] = mockDb.$queryRaw.mock.calls[0];
+    expect(values).toContain("job-7");
+  });
+
+  it("leaves the filter open when no job id is given", async () => {
+    mockDb.$queryRaw.mockResolvedValue([]);
+
+    await claimNextJob("worker-1", 120);
+    const [, ...values] = mockDb.$queryRaw.mock.calls[0];
+    expect(values).toContain(null);
+  });
+
   it("heartbeats only the job owned by the worker", async () => {
     await expect(heartbeatJob("job-1", "worker-1", 120)).resolves.toBe(true);
     expect(mockDb.job.updateMany).toHaveBeenCalledWith(

@@ -335,8 +335,8 @@ async function executeJob(
   }
 }
 
-export async function processNextJob(): Promise<boolean> {
-  const job = await claimNextJob(workerId, leaseSeconds);
+export async function processNextJob(options: { jobId?: string } = {}): Promise<boolean> {
+  const job = await claimNextJob(workerId, leaseSeconds, options.jobId);
   if (!job) return false;
 
   let syncRun: Awaited<ReturnType<typeof createSyncRun>>;
