@@ -116,6 +116,31 @@ function analyticsPayload(value: unknown): Record<string, unknown> | null {
   return parsed.success ? parsed.data : null;
 }
 
+/**
+ * The same read for the platform's single app-to-app credential.
+ *
+ * The platform is one connection for every tenant: it names the project, and the project's
+ * oldest site is the one the board and briefs already use. Building the principal here keeps
+ * every ownership and binding rule in `getConnectorAnalytics` instead of copying them.
+ */
+export async function getPlatformAnalytics(projectId: string, requestedRange?: Partial<DateRange>) {
+  const project = await db.project.findUnique({ where: { id: projectId }, select: { id: true, workspaceId: true } });
+  if (!project) throw new ConnectorError("Project not found", 404);
+  const site = await db.site.findFirst({
+    where: { projectId },
+    orderBy: { createdAt: "asc" },
+    select: { id: true },
+  });
+  if (!site) throw new ConnectorError("Project has no site", 404);
+  return getConnectorAnalytics({
+    credentialId: "platform",
+    servicePrincipalId: "platform",
+    workspaceId: project.workspaceId,
+    projectId,
+    scopes: ["connector:read"],
+  }, site.id, requestedRange);
+}
+
 /** Read-only projection of persisted first-party Google observations. Never calls Google or starts a sync. */
 export async function getConnectorAnalytics(principal: ServicePrincipalContext, siteId: string, requestedRange?: Partial<DateRange>) {
   const site = await requireConnectorSite(principal, siteId);
