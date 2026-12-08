@@ -245,7 +245,7 @@ describe("crawl cadence", () => {
     const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T09:00:00.000Z") });
     const crawl = results[0].stages.find((stage) => stage.stage === "crawl");
     expect(crawl?.status).toBe("skipped");
-    expect(crawl?.detail).toContain("still running");
+    expect(crawl?.detail).toContain("queued or running");
     expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "CRAWL" }));
   });
 });

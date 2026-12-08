@@ -311,7 +311,7 @@ Rules:
   it is a declared policy state, not an inferred one.
 - One new enum value (`JobKind.BUNDLE`) and its worker handler. Weekly stages run
   inline like `runMonthlyCycle` does today; heavy async stages stay Jobs.
-- `scripts/monthly-cycle.ts`, `research-weekly.ts`, `research-bundle.ts` become
+- `scripts/site-cycle.ts`, `research-weekly.ts`, `research-bundle.ts` become
   thin `--site` wrappers over the same functions. `scripts/sync-research.ts`
   (and its `sync:research` npm entry) is retired once the cycle creates research
   runs for every site; if a host cron still calls it, make it a one-site wrapper
@@ -321,7 +321,7 @@ Rules:
 keyword research — and the weekly sweep are scripts someone must remember.
 
 **Verification.**
-- `npx tsx scripts/monthly-cycle.ts --dry-run --site <disposable>` prints the
+- `npx tsx scripts/site-cycle.ts --dry-run --site <disposable>` prints the
   stages in dependency order with `would queue` / `blocked: <dependency>`.
 - Running the cycle twice for the same day queues nothing new (idempotency keys).
 - Killing the worker between the research stage and the bundle resumes at the

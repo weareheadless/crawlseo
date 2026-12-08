@@ -157,7 +157,7 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
     if (crawlJob) {
       push("crawl", "daily", "skipped", `already ${crawlJob.status.toLowerCase()} today`);
     } else if (crawlRunning) {
-      push("crawl", "daily", "skipped", `crawl ${crawlRunning.id} still running`);
+      push("crawl", "daily", "skipped", `crawl ${crawlRunning.id} is queued or running`);
     } else if (opts.dryRun) {
       push("crawl", "daily", "queued", "would queue");
     } else {
