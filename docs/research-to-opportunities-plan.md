@@ -293,7 +293,7 @@ that already exists:
 | Cadence | Stage | Function | Paid |
 |---|---|---|---|
 | daily | knowledge presence / staleness, retry failed runs | `ensureBusinessKnowledge`, queue retry | no |
-| weekly | crawl | existing job | no |
+| daily | crawl | existing job | no |
 | weekly | GSC/GA4 | existing job | no |
 | weekly | news + timely | `runWeeklyRefresh` | no |
 | weekly | research run | `createResearchRun` + `RESEARCH_RUN` job | no (news/community only) |
@@ -461,7 +461,7 @@ does not mistake them for forgotten work.
 - **M4** — `lib/research/knowledge-proposal.ts`, called after the findings bridge.
   Advised, source-attributed, never over a confirmed field, one revision per run.
 - **M5** — `lib/jobs/site-cycle.ts` replaces `lib/jobs/monthly-cycle.ts`. Daily
-  knowledge, weekly crawl + Search Console + sweep, research at the owner's
+  knowledge and crawl, weekly Search Console + sweep, research at the owner's
   cadence, monthly topic map, monthly bundle behind `JobKind.BUNDLE` and
   dependent on the month's research. A failed scheduled research run is retried
   once per window instead of ending research until the next one.

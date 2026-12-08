@@ -23,8 +23,8 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
  * nothing, and a stage whose dependency has not finished reports `blocked` with
  * the dependency's name instead of being silently skipped:
  *
- *   daily    knowledge (extract once from the site's own pages when missing)
- *   weekly   crawl → search-console → weekly sweep → research (policy cadence)
+ *   daily    knowledge (extract once from the site's own pages when missing), crawl
+ *   weekly   search-console → weekly sweep → research (policy cadence)
  *   monthly  bundle, only after the month's research run has finished
  *
  * The bundle stays paid and capped; the cycle decides when it is allowed to run,
@@ -135,15 +135,31 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
     }
 
     // 1. Crawl. Page-level evidence has to be current before the funnel scores it.
-    const crawlKey = `cycle:${week}:crawl`;
+    // A crawl costs nothing at the provider, so it runs daily: a page that changed
+    // today is evidence the board cannot see tomorrow. The cap and the crawler's
+    // own delay are what keep a fleet affordable on one worker, not the cadence.
+    const day = researchCadenceWindow("daily", now, timeZone).key;
+    const crawlKey = `cycle:${day}:crawl`;
     const crawlJob = await db.job.findUnique({
       where: { siteId_kind_idempotencyKey: { siteId: site.id, kind: JobKind.CRAWL, idempotencyKey: crawlKey } },
       select: { id: true, status: true },
     });
+    // A crawl that started yesterday and has not finished is still the freshest
+    // evidence this site can have. Queueing another would only split the worker
+    // and the site's rate limit between two walks of the same pages.
+    const crawlRunning = crawlJob
+      ? null
+      : await db.crawl.findFirst({
+          where: { siteId: site.id, status: { in: ["PENDING", "RUNNING"] } },
+          orderBy: { startedAt: "desc" },
+          select: { id: true },
+        });
     if (crawlJob) {
-      push("crawl", "weekly", "skipped", `already ${crawlJob.status.toLowerCase()} this week`);
+      push("crawl", "daily", "skipped", `already ${crawlJob.status.toLowerCase()} today`);
+    } else if (crawlRunning) {
+      push("crawl", "daily", "skipped", `crawl ${crawlRunning.id} still running`);
     } else if (opts.dryRun) {
-      push("crawl", "weekly", "queued", "would queue");
+      push("crawl", "daily", "queued", "would queue");
     } else {
       try {
         const crawl = await db.crawl.create({ data: { siteId: site.id, status: "PENDING", maxPages: 500 }, select: { id: true } });
@@ -154,9 +170,9 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
           payload: { crawlId: crawl.id, maxPages: 500 },
           idempotencyKey: crawlKey,
         });
-        push("crawl", "weekly", "queued", `crawl ${crawl.id}`);
+        push("crawl", "daily", "queued", `crawl ${crawl.id}`);
       } catch (error) {
-        push("crawl", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
+        push("crawl", "daily", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
       }
     }
 

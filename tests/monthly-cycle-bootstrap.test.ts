@@ -215,3 +215,37 @@ describe("bundle job reporting", () => {
     expect(bundle?.detail).toContain("already pending");
   });
 });
+
+describe("crawl cadence", () => {
+  /**
+   * A crawl costs nothing at the provider, so freshness is the reason to run it,
+   * not price. The day is the key: the worker ticks every six hours and the
+   * crawl must still happen once.
+   */
+  it("queues one crawl per site per day, keyed to the day", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const database = dbFor(activeSite(), { id: "run-1", status: "COMPLETED" });
+    database.crawl.findFirst = vi.fn(async () => null) as never;
+
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T09:00:00.000Z") });
+    const crawl = results[0].stages.find((stage) => stage.stage === "crawl");
+    expect(crawl?.cadence).toBe("daily");
+    expect(crawl?.status).toBe("queued");
+    expect(store.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "CRAWL",
+      idempotencyKey: "cycle:daily:2026-11-04:crawl",
+    }));
+  });
+
+  it("does not queue a second crawl while one is still running", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const database = dbFor(activeSite(), { id: "run-1", status: "COMPLETED" });
+    database.crawl.findFirst = vi.fn(async () => ({ id: "crawl-running" })) as never;
+
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T09:00:00.000Z") });
+    const crawl = results[0].stages.find((stage) => stage.stage === "crawl");
+    expect(crawl?.status).toBe("skipped");
+    expect(crawl?.detail).toContain("still running");
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "CRAWL" }));
+  });
+});

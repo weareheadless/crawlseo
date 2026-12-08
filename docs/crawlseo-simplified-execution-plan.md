@@ -156,7 +156,8 @@ each with evidence refs.
 
 ## Operating rules
 
-- **Weekly:** crawl, GSC/GA4, opportunity refresh, business-update research.
+- **Daily:** crawl, one per site, rate-limited and capped.
+- **Weekly:** GSC/GA4, opportunity refresh, business-update research.
 - **Monthly:** one DataForSEO bundle per site; store and reuse.
 - **System proposes; human accepts.** Only acceptance creates a task.
 - **Lanes:** Timely, Content & business, AEO/GEO, Technical.

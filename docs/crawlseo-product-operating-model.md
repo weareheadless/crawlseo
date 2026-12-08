@@ -22,7 +22,8 @@ task, and measure the outcome.
 
 | Cadence | Runs | Produces |
 |---|---|---|
-| **Weekly** | Crawl, GSC/GA4 refresh, opportunity refresh, business-update research sweep | Technical/content changes and timely ideas |
+| **Daily** | Crawl, one per site, rate-limited and capped at 500 pages | Fresh page, technical and rank evidence |
+| **Weekly** | GSC/GA4 refresh, opportunity refresh, business-update research sweep | Technical/content changes and timely ideas |
 | **Monthly** | One DataForSEO bundle per site: keyword, SERP, AEO/GEO; deep research synthesis | Article ideas, business opportunities, AEO/GEO opportunities |
 | **Event-driven** | New-site bootstrap, accepted-work follow-up, action-triggered AEO re-ask | Targeted updates without a full monthly pull |
 
@@ -125,8 +126,8 @@ proposed → accepted → task → agent-prepared → human-confirmed → delive
 
 For an active site:
 
-1. The weekly cycle crawls, refreshes first-party evidence, updates the board and
-   runs a business-update research sweep.
+1. The daily cycle crawls; the weekly cycle refreshes first-party evidence, updates
+   the board and runs a business-update research sweep.
 2. A real event/news/regulation produces a sourced timely proposal with `whyNow`
    and an expiry.
 3. The monthly DataForSEO bundle runs once, is stored and reused.

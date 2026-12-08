@@ -6,8 +6,8 @@ Re-scopes in place: [DS-10 (site-agent#476)](https://github.com/weareheadless/si
 
 > **Product operating model — authoritative (2026-11-05).** Read
 > [`crawlseo-product-operating-model.md`](crawlseo-product-operating-model.md)
-> before this plan. The product model is: **weekly** crawl, first-party evidence,
-> opportunity refresh and a lightweight business-update research sweep; **monthly**
+> before this plan. The product model is: **daily** crawl, **weekly** first-party
+> evidence, opportunity refresh and a lightweight business-update research sweep; **monthly**
 > one DataForSEO bundle per site (keyword, SERP, AEO/GEO); the system proposes
 > opportunities, article ideas and technical work; the human accepts before any
 > task or execution. Where this historical plan says otherwise about cadence,

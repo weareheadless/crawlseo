@@ -17,6 +17,11 @@ export default defineConfig({
       "**/.next/**",
       "**/.agent-worktrees/**",
       "**/.agent-tools/**",
+      // Release slots and deploy checkouts are copies of this repository, each
+      // with its own tests/ and its own pinned paths. Running them here reports
+      // failures for code the checkout does not contain.
+      "**/.releases/**",
+      "**/deploy-*/**",
     ],
   },
 });
