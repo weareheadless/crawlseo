@@ -1,6 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { ExecutionError, withExecutions, type ExecutionRecord } from "@/lib/opportunities/external-execution";
+import { decisionReady } from "@/lib/platform/decision-ready";
 
 /**
  * The queries a page is actually seen for, from Search Console.
@@ -100,12 +101,27 @@ export async function readPageQueries(
  * https://…`; splitting that string to recover the URL is the guessing this project bans.
  */
 
+/** A recommendation field, or null when it is absent or blank. Never a default. */
+function text(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
 export type BoardFilters = {
   siteId: string;
   /** One workflow state, or every state when omitted. */
   status?: "detected" | "accepted" | "in_progress" | "delivered" | "parked" | "rejected" | "closed";
   /** Only rows whose evidence class matches. */
   evidenceClass?: "measured" | "estimated" | "technical" | "hypothesis";
+  /** Only one detector's rows (`O3_content_gap`, …). */
+  type?: string;
+  /** Only rows still on the board: detected, accepted or in progress. */
+  open?: boolean;
+  /**
+   * Only rows a person can act on now — the same contract check the product's own to-do list
+   * uses. It is a filter over the board's own order, not a re-sort: a measurement still comes
+   * before a projection.
+   */
+  ready?: boolean;
   limit: number;
   cursor?: string;
 };
@@ -121,19 +137,39 @@ export type BoardRow = {
   pageUrl: string | null;
   newPage: boolean | null;
   queries: string[];
+  /** The change the validated recommendation asks for, and how the owner will know it worked. */
+  action: string | null;
+  successMeasure: string | null;
+  /** Both of those present, on an open row, with a page: a contract check, not a judgement. */
+  decisionReady: boolean;
   executions: ExecutionRecord[];
   firstDetectedAt: string;
   updatedAt: string;
 };
 
+/**
+ * The whole board's shape, in one call.
+ *
+ * `counts` is the project, not the page and not the filter: a client shows "42 new, 827 set
+ * aside" beside a list of 25, and a count of the page would make those labels lie. `matched`
+ * is the number the current filter matches, so "showing 25 of 42" is arithmetic rather than a
+ * guess.
+ */
 export type Board = {
   schemaVersion: "1.0";
   projectId: string;
   siteId: string;
   domain: string;
   opportunities: BoardRow[];
-  /** Whole-project counts, so a client can show "13 to decide / 138 parked" from one call. */
-  counts: Record<string, number>;
+  counts: {
+    total: number;
+    /** Rows a person can act on now, across the whole project. */
+    ready: number;
+    byStatus: Record<string, number>;
+    byClass: Record<string, number>;
+    byType: Record<string, number>;
+  };
+  matched: number;
   nextCursor: string | null;
 };
 
@@ -146,8 +182,11 @@ export type Board = {
  */
 const CLASS_RANK: Record<string, number> = { measured: 0, estimated: 1, technical: 2, hypothesis: 3 };
 
+/** The statuses that are still work: everything except parked, rejected, delivered and closed. */
+const OPEN_STATUSES = ["detected", "accepted", "in_progress"];
+
 export async function readOpportunityBoard(
-  db: Pick<PrismaClient, "opportunity" | "site">,
+  db: Pick<PrismaClient, "opportunity" | "opportunityExecution" | "site">,
   projectId: string,
   filters: BoardFilters
 ): Promise<Board> {
@@ -157,17 +196,13 @@ export async function readOpportunityBoard(
   });
   if (!site) throw new ExecutionError("Project site not found", 404);
 
-  const where = {
-    projectId,
-    ...(filters.status ? { status: filters.status } : {}),
-    ...(filters.evidenceClass ? { evidenceClass: filters.evidenceClass } : {}),
-  };
-
   // Fetched whole and sorted in memory: the class ordering is a declared rank, not a
   // Postgres enum order, and the enum's own order is alphabetical rather than best-first.
-  // The cap is a page, and the page is small by construction.
+  // The filters are applied after the sort for the same reason — a filtered page must be a
+  // slice of the board's own order, never a re-sorted subset. The whole set is read so the
+  // counts and the "ready" tally are the project's, not the page's.
   const rows = await db.opportunity.findMany({
-    where,
+    where: { projectId },
     select: {
       id: true,
       title: true,
@@ -181,44 +216,24 @@ export async function readOpportunityBoard(
       recommendationDecision: true,
       firstDetectedAt: true,
       updatedAt: true,
-      opportunityExecutions: {
-        orderBy: { createdAt: "desc" },
-        take: 5,
-        select: {
-          id: true, executorKind: true, executorId: true, workKind: true,
-          commitSha: true, pullRequestUrl: true, deployedUrl: true,
-          note: true, resultingStatus: true, createdAt: true,
-        },
-      },
     },
   });
 
-  const sorted = rows.sort((a, b) => {
-    const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
-    if (classDelta !== 0) return classDelta;
-    const scoreDelta = (b.scoreValue ?? 0) - (a.scoreValue ?? 0);
-    if (scoreDelta !== 0) return scoreDelta;
-    return a.firstDetectedAt.getTime() - b.firstDetectedAt.getTime();
-  });
-
-  const start = filters.cursor ? sorted.findIndex((row) => row.id === filters.cursor) + 1 : 0;
-  if (filters.cursor && start === 0) throw new ExecutionError("Opportunity cursor does not belong to this project", 400);
-  const page = sorted.slice(start, start + filters.limit);
-
-  const grouped = new Map<string, number>();
-  for (const row of sorted) grouped.set(row.status, (grouped.get(row.status) ?? 0) + 1);
-
-  return {
-    schemaVersion: "1.0",
-    projectId,
-    siteId: site.id,
-    domain: site.domain,
-    opportunities: page.map((row) => {
-      const anchored = withExecutions(
-        row,
-        row.opportunityExecutions.map((execution) => ({ ...execution, createdAt: execution.createdAt.toISOString() }))
-      );
-      return {
+  const ordered = rows
+    .sort((a, b) => {
+      const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
+      if (classDelta !== 0) return classDelta;
+      const scoreDelta = (b.scoreValue ?? 0) - (a.scoreValue ?? 0);
+      if (scoreDelta !== 0) return scoreDelta;
+      return a.firstDetectedAt.getTime() - b.firstDetectedAt.getTime();
+    })
+    .map((row) => {
+      const anchored = withExecutions(row, []);
+      const decision = (row.recommendationDecision ?? {}) as Record<string, unknown>;
+      const worth = ((row.scoreInputs ?? {}) as { worth?: Record<string, unknown> }).worth ?? {};
+      const action = text(decision.action);
+      const successMeasure = text(decision.successMeasure) ?? text(worth.successMeasure);
+      const projected = {
         id: row.id,
         title: row.title,
         summary: row.summary,
@@ -229,13 +244,71 @@ export async function readOpportunityBoard(
         pageUrl: anchored.pageUrl,
         newPage: anchored.newPage,
         queries: anchored.queries,
+        action,
+        successMeasure,
         executions: anchored.executions,
         firstDetectedAt: row.firstDetectedAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
       };
-    }),
-    counts: { ...Object.fromEntries(grouped), total: sorted.length },
-    nextCursor: start + filters.limit < sorted.length ? page.at(-1)?.id ?? null : null,
+      return { ...projected, decisionReady: decisionReady(projected) };
+    });
+
+  const matched = ordered.filter(
+    (row) =>
+      (!filters.status || row.status === filters.status) &&
+      (!filters.open || OPEN_STATUSES.includes(row.status)) &&
+      (!filters.evidenceClass || row.evidenceClass === filters.evidenceClass) &&
+      (!filters.type || row.type === filters.type) &&
+      (!filters.ready || row.decisionReady)
+  );
+
+  const start = filters.cursor ? matched.findIndex((row) => row.id === filters.cursor) + 1 : 0;
+  if (filters.cursor && start === 0) throw new ExecutionError("Opportunity cursor does not belong to this project", 400);
+  const page = matched.slice(start, start + filters.limit);
+
+  // Delivery history is read for the page, not for the project. Reading it beside every row
+  // made the board take seconds on a project with a thousand findings; the list shows a page.
+  const deliveries = page.length
+    ? await db.opportunityExecution.findMany({
+        where: { opportunityId: { in: page.map((row) => row.id) } },
+        orderBy: { createdAt: "desc" },
+        select: {
+          id: true, opportunityId: true, executorKind: true, executorId: true, workKind: true,
+          commitSha: true, pullRequestUrl: true, deployedUrl: true,
+          note: true, resultingStatus: true, createdAt: true,
+        },
+      })
+    : [];
+  const deliveriesByRow = new Map<string, ExecutionRecord[]>();
+  for (const delivery of deliveries) {
+    const list = deliveriesByRow.get(delivery.opportunityId) ?? [];
+    if (list.length < 5) {
+      list.push({ ...delivery, createdAt: delivery.createdAt.toISOString() });
+      deliveriesByRow.set(delivery.opportunityId, list);
+    }
+  }
+
+  const tally = (key: "status" | "evidenceClass" | "type") => {
+    const grouped: Record<string, number> = {};
+    for (const row of ordered) grouped[row[key]] = (grouped[row[key]] ?? 0) + 1;
+    return grouped;
+  };
+
+  return {
+    schemaVersion: "1.0",
+    projectId,
+    siteId: site.id,
+    domain: site.domain,
+    opportunities: page.map((row) => ({ ...row, executions: deliveriesByRow.get(row.id) ?? [] })),
+    counts: {
+      total: ordered.length,
+      ready: ordered.filter((row) => row.decisionReady).length,
+      byStatus: tally("status"),
+      byClass: tally("evidenceClass"),
+      byType: tally("type"),
+    },
+    matched: matched.length,
+    nextCursor: start + filters.limit < matched.length ? page.at(-1)?.id ?? null : null,
   };
 }
 
@@ -313,9 +386,6 @@ export async function readWorkBrief(
     : { queries: [], windowDays: 28, totalQueries: 0 };
   const worth = ((row.scoreInputs ?? {}) as { worth?: Record<string, unknown> }).worth ?? {};
   const executions = await listExecutions(db, projectId, opportunityId);
-
-  const text = (value: unknown): string | null =>
-    typeof value === "string" && value.trim() ? value.trim() : null;
 
   return {
     schemaVersion: "1.0",

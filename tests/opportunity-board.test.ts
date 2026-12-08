@@ -36,11 +36,11 @@ function row(over: Partial<Record<string, unknown>> = {}) {
   };
 }
 
-function db(rows: unknown[], site: unknown = { id: "site-1", domain: "example.test" }) {
+function db(rows: unknown[], executions: unknown[] = [], site: unknown = { id: "site-1", domain: "example.test" }) {
   return {
     site: { findFirst: async () => site },
     opportunity: { findMany: async () => rows },
-    opportunityExecution: { findMany: async () => [] },
+    opportunityExecution: { findMany: async () => executions },
   } as never;
 }
 
@@ -94,23 +94,20 @@ describe("the board carries what a client needs to act", () => {
 
   it("attaches delivery history so 'done' is checkable", async () => {
     const board = await readOpportunityBoard(
-      db([
-        row({
-          opportunityExecutions: [
-            {
-              id: "e1",
-              executorKind: "external_agent",
-              executorId: "mcp:claude-code",
-              workKind: "code_change",
-              commitSha: "abc1234",
-              pullRequestUrl: null,
-              deployedUrl: null,
-              note: "Rewrote it.",
-              resultingStatus: "delivered",
-              createdAt: new Date("2026-11-25T10:00:00Z"),
-            },
-          ],
-        }),
+      db([row({ id: "op-1" })], [
+        {
+          id: "e1",
+          opportunityId: "op-1",
+          executorKind: "external_agent",
+          executorId: "mcp:claude-code",
+          workKind: "code_change",
+          commitSha: "abc1234",
+          pullRequestUrl: null,
+          deployedUrl: null,
+          note: "Rewrote it.",
+          resultingStatus: "delivered",
+          createdAt: new Date("2026-11-25T10:00:00Z"),
+        },
       ]),
       "p1",
       filters
@@ -127,8 +124,40 @@ describe("the board carries what a client needs to act", () => {
       "p1",
       { siteId: "site-1", status: "detected", limit: 1 }
     );
-    expect(board.counts).toEqual({ detected: 1, parked: 2, total: 3 });
+    expect(board.counts.total).toBe(3);
+    expect(board.counts.byStatus).toEqual({ detected: 1, parked: 2 });
+    expect(board.matched).toBe(1);
     expect(board.opportunities).toHaveLength(1);
+  });
+
+  it("keeps a projection out of the ready list, and says how many there are", async () => {
+    // Ready is a contract check over the whole project, not a status filter: a row whose
+    // recommendation never named an action is not something a person can decide on.
+    const board = await readOpportunityBoard(
+      db([
+        row({ id: "projection", evidenceClass: "estimated", scoreValue: 90, recommendationDecision: {} }),
+        row({ id: "measured", evidenceClass: "measured", scoreValue: 12 }),
+      ]),
+      "p1",
+      { siteId: "site-1", ready: true, limit: 10 }
+    );
+    expect(board.opportunities.map((o) => o.id)).toEqual(["measured"]);
+    expect(board.counts.ready).toBe(1);
+    expect(board.counts.total).toBe(2);
+    expect(board.matched).toBe(1);
+  });
+
+  it("narrows by one detector's kind without leaving the board's order", async () => {
+    const board = await readOpportunityBoard(
+      db([
+        row({ id: "gap", type: "O3_content_gap", scoreValue: 5 }),
+        row({ id: "tech", type: "O7_technical_defect", scoreValue: 90 }),
+      ]),
+      "p1",
+      { siteId: "site-1", type: "O3_content_gap", limit: 10 }
+    );
+    expect(board.opportunities.map((o) => o.id)).toEqual(["gap"]);
+    expect(board.counts.byType).toEqual({ O3_content_gap: 1, O7_technical_defect: 1 });
   });
 
   it("pages without repeating a row", async () => {
@@ -143,7 +172,7 @@ describe("the board carries what a client needs to act", () => {
   });
 
   it("refuses a site that is not this project's", async () => {
-    const board = readOpportunityBoard(db([], null), "p1", filters);
+    const board = readOpportunityBoard(db([], [], null), "p1", filters);
     await expect(board).rejects.toThrow(/site not found/i);
   });
 });
