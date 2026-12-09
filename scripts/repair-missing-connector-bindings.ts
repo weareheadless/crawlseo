@@ -41,8 +41,15 @@ async function main(): Promise<void> {
       orderBy: { createdAt: "asc" },
     });
 
-    const repairable = sites.filter((site) => site.integrationGrants.length > 0);
-    const skipped = sites.filter((site) => site.integrationGrants.length === 0);
+    // A site row may exist before it is assigned to a project; those are not measurable and are
+    // not this repair's business, so they are dropped rather than guessed at.
+    const assigned = sites.flatMap((site) => (site.projectId && site.project
+      ? [{ id: site.id, domain: site.domain, projectId: site.projectId, projectName: site.project.name,
+          grants: site.integrationGrants.map((grant) => grant.provider) }]
+      : []));
+
+    const repairable = assigned.filter((site) => site.grants.length > 0);
+    const skipped = assigned.filter((site) => site.grants.length === 0);
 
     console.log(JSON.stringify({
       mode: apply ? "apply" : "report",
@@ -50,11 +57,11 @@ async function main(): Promise<void> {
       repairable: repairable.map((site) => ({
         siteId: site.id,
         domain: site.domain,
-        project: site.project.name,
-        grants: site.integrationGrants.map((grant) => grant.provider),
+        project: site.projectName,
+        grants: site.grants,
       })),
       // Live, but nothing to measure yet: a binding would enrol a site with no grant.
-      withoutGrants: skipped.map((site) => ({ siteId: site.id, domain: site.domain, project: site.project.name })),
+      withoutGrants: skipped.map((site) => ({ siteId: site.id, domain: site.domain, project: site.projectName })),
     }, null, 2));
 
     if (!apply) return;
@@ -68,8 +75,7 @@ async function main(): Promise<void> {
         update: {},
       });
       console.log(`binding written: ${site.domain} (${site.id}) → ${EXECUTOR} generation 1 ACTIVE`);
-    }
-  } finally {
+    }  } finally {
     await db.$disconnect();
   }
 }

@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   analyticsSnapshot: { findFirst: vi.fn() },
   keyword: { findMany: vi.fn(), count: vi.fn() },
   page: { findMany: vi.fn(), count: vi.fn() },
+  $queryRaw: vi.fn(),
   syncRun: { findFirst: vi.fn() },
 }));
 
@@ -42,6 +43,13 @@ describe("platform analytics read", () => {
     mocks.keyword.count.mockResolvedValue(0);
     mocks.page.findMany.mockResolvedValue([]);
     mocks.page.count.mockResolvedValue(0);
+    // Every aggregate answers with an empty window unless a test says otherwise.
+    mocks.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+      const sql = strings.join(" ");
+      if (sql.includes("COUNT(DISTINCT")) return Promise.resolve([{ count: 0 }]);
+      if (sql.includes("GROUP BY")) return Promise.resolve([]);
+      return Promise.resolve([{ clicks: 0, impressions: 0, position: null }]);
+    });
     mocks.syncRun.findFirst.mockResolvedValue(null);
   });
 

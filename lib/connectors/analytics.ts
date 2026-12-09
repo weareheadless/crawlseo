@@ -1,10 +1,14 @@
-import { IntegrationProvider } from "@prisma/client";
+import { IntegrationProvider, Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ConnectorError, requireConnectorSite } from "@/lib/connectors/service";
 import type { ServicePrincipalContext } from "@/lib/auth/service-credentials";
 import { z } from "zod";
 
-const ROW_LIMIT = 500;
+/**
+ * How many terms a list carries. The list is a ranking, never the source of a total: totals and
+ * the daily series are aggregated over every row in the window (see `windowTotals`).
+ */
+const TOP_LIMIT = 100;
 const MAX_RANGE_DAYS = 366;
 type DateRange = { startDate: string; endDate: string };
 
@@ -26,6 +30,95 @@ function dateRange(input?: Partial<DateRange>): DateRange {
   const start = new Date(end);
   start.setUTCDate(start.getUTCDate() - 89);
   return { startDate: start.toISOString().slice(0, 10), endDate: end.toISOString().slice(0, 10) };
+}
+
+type WindowTotals = { clicks: number; impressions: number; position: number | null };
+type WindowDay = { date: Date; clicks: number; impressions: number };
+type TermRow = { label: string; clicks: number; impressions: number; position: number | null };
+type DimensionRow = { label: string; clicks: number; impressions: number };
+
+const EMPTY_TOTALS: WindowTotals = { clicks: 0, impressions: 0, position: null };
+
+/**
+ * Sums over the whole window, never over a bounded list.
+ *
+ * The read used to take the newest 500 rows and let the caller add them up. A 28-day window then
+ * reported the last two days of clicks as the month's total — a site with 216 clicks in 28 days
+ * showed 32 — and the "top queries" table was the newest day's rows in alphabetical order, not a
+ * ranking. A list may be bounded; a total may not.
+ *
+ * Clicks and impressions are summed over the page dimension, which Google reports completely.
+ * The query dimension omits queries Google withholds, so a query total is always smaller than the
+ * page total for the same window and is never used as the site's number.
+ *
+ * `position` is the impression-weighted average, which is the number Google reports as average
+ * position; an unweighted mean over page-days would let a page with two impressions move it.
+ */
+async function windowTotals(siteId: string, start: Date, end: Date, source: "Page" | "Keyword") {
+  const table = Prisma.raw(`"${source}"`);
+  const [row] = await db.$queryRaw<WindowTotals[]>`
+    SELECT COALESCE(SUM("clicks"), 0)::int AS "clicks",
+           COALESCE(SUM("impressions"), 0)::int AS "impressions",
+           CASE WHEN SUM("impressions") > 0
+             THEN SUM("position" * "impressions") / SUM("impressions")
+             ELSE NULL END AS "position"
+    FROM ${table}
+    WHERE "siteId" = ${siteId} AND "date" >= ${start} AND "date" <= ${end}`;
+  return row ?? EMPTY_TOTALS;
+}
+
+async function windowDaily(siteId: string, start: Date, end: Date, source: "Page" | "Keyword") {
+  const table = Prisma.raw(`"${source}"`);
+  return db.$queryRaw<WindowDay[]>`
+    SELECT "date",
+           SUM("clicks")::int AS "clicks",
+           SUM("impressions")::int AS "impressions"
+    FROM ${table}
+    WHERE "siteId" = ${siteId} AND "date" >= ${start} AND "date" <= ${end}
+    GROUP BY "date"
+    ORDER BY "date" ASC`;
+}
+
+/** The ranking, aggregated over the window: one row per term, ordered by the clicks it earned. */
+async function topTerms(siteId: string, start: Date, end: Date, source: "Page" | "Keyword") {
+  const table = Prisma.raw(`"${source}"`);
+  const column = Prisma.raw(source === "Page" ? '"url"' : '"query"');
+  return db.$queryRaw<TermRow[]>`
+    SELECT ${column} AS "label",
+           SUM("clicks")::int AS "clicks",
+           COALESCE(SUM("impressions"), 0)::int AS "impressions",
+           CASE WHEN SUM("impressions") > 0
+             THEN SUM("position" * "impressions") / SUM("impressions")
+             ELSE NULL END AS "position"
+    FROM ${table}
+    WHERE "siteId" = ${siteId} AND "date" >= ${start} AND "date" <= ${end}
+    GROUP BY ${column}
+    ORDER BY "clicks" DESC, "impressions" DESC, "label" ASC
+    LIMIT ${TOP_LIMIT}`;
+}
+
+/** Clicks per device or country over the window; the query dimension carries both. */
+async function dimensionClicks(siteId: string, start: Date, end: Date, column: "device" | "country") {
+  const field = Prisma.raw(`"${column}"`);
+  return db.$queryRaw<DimensionRow[]>`
+    SELECT ${field} AS "label",
+           SUM("clicks")::int AS "clicks",
+           COALESCE(SUM("impressions"), 0)::int AS "impressions"
+    FROM "Keyword"
+    WHERE "siteId" = ${siteId} AND "date" >= ${start} AND "date" <= ${end}
+    GROUP BY ${field}
+    ORDER BY "clicks" DESC, "label" ASC`;
+}
+
+/** How many distinct terms the window holds, so a bounded list can say what it left out. */
+async function termCount(siteId: string, start: Date, end: Date, source: "Page" | "Keyword") {
+  const table = Prisma.raw(`"${source}"`);
+  const column = Prisma.raw(source === "Page" ? '"url"' : '"query"');
+  const [row] = await db.$queryRaw<{ count: number }[]>`
+    SELECT COUNT(DISTINCT ${column})::int AS "count"
+    FROM ${table}
+    WHERE "siteId" = ${siteId} AND "date" >= ${start} AND "date" <= ${end}`;
+  return row?.count ?? 0;
 }
 
 type SyncRun = { status: string; finishedAt: Date | null; createdAt: Date; errorCode: string | null; metadata: unknown };
@@ -148,7 +241,7 @@ export async function getConnectorAnalytics(principal: ServicePrincipalContext, 
   const range = dateRange(requestedRange);
   const start = new Date(`${range.startDate}T00:00:00.000Z`);
   const end = new Date(`${range.endDate}T23:59:59.999Z`);
-  const [grants, ga4, queryCount, queries, pageCount, pages, latestGscSync, latestGa4Sync, latestCompletedGscSync] = await Promise.all([
+  const [grants, ga4, queryCount, pageCount, latestGscSync, latestGa4Sync, latestCompletedGscSync] = await Promise.all([
     db.integrationGrant.findMany({ where: { projectId: principal.projectId, siteId: site.id,
       provider: { in: [IntegrationProvider.GOOGLE_ANALYTICS, IntegrationProvider.GOOGLE_SEARCH_CONSOLE] } },
       orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
@@ -156,12 +249,8 @@ export async function getConnectorAnalytics(principal: ServicePrincipalContext, 
         connection: { select: { status: true } } } }),
     db.analyticsSnapshot.findFirst({ where: { siteId: site.id, source: "GA4", periodStart: { lte: end }, periodEnd: { gte: start } },
       orderBy: { capturedAt: "desc" }, select: { id: true, data: true, capturedAt: true, periodStart: true, periodEnd: true } }),
-    db.keyword.count({ where: { siteId: site.id, date: { gte: start, lte: end } } }),
-    db.keyword.findMany({ where: { siteId: site.id, date: { gte: start, lte: end } }, orderBy: [{ date: "desc" }, { query: "asc" }], take: ROW_LIMIT,
-      select: { query: true, date: true, clicks: true, impressions: true, ctr: true, position: true, page: true, device: true, country: true } }),
-    db.page.count({ where: { siteId: site.id, date: { gte: start, lte: end } } }),
-    db.page.findMany({ where: { siteId: site.id, date: { gte: start, lte: end } }, orderBy: [{ date: "desc" }, { url: "asc" }], take: ROW_LIMIT,
-      select: { url: true, date: true, clicks: true, impressions: true, ctr: true, position: true } }),
+    termCount(site.id, start, end, "Keyword"),
+    termCount(site.id, start, end, "Page"),
     db.syncRun.findFirst({ where: { siteId: site.id, source: "GSC", status: { in: ["COMPLETED", "FAILED"] } },
       orderBy: [{ finishedAt: { sort: "desc", nulls: "last" } }, { createdAt: "desc" }],
       select: { status: true, finishedAt: true, createdAt: true, errorCode: true, metadata: true } }),
@@ -171,6 +260,17 @@ export async function getConnectorAnalytics(principal: ServicePrincipalContext, 
     db.syncRun.findFirst({ where: { siteId: site.id, source: "GSC", status: "COMPLETED" },
       orderBy: [{ finishedAt: { sort: "desc", nulls: "last" } }, { createdAt: "desc" }],
       select: { status: true, finishedAt: true, createdAt: true, errorCode: true, metadata: true } }),
+  ]);
+  // The page dimension is the complete one; a property that only ever stored query rows still
+  // gets a total, from the rows it has.
+  const totalsSource = pageCount > 0 ? "Page" : "Keyword";
+  const [totals, daily, topQueries, topPages, devices, countries] = await Promise.all([
+    windowTotals(site.id, start, end, totalsSource),
+    windowDaily(site.id, start, end, totalsSource),
+    topTerms(site.id, start, end, "Keyword"),
+    topTerms(site.id, start, end, "Page"),
+    dimensionClicks(site.id, start, end, "device"),
+    dimensionClicks(site.id, start, end, "country"),
   ]);
   const gscSelection = selectGrant(grants, IntegrationProvider.GOOGLE_SEARCH_CONSOLE);
   const ga4Selection = selectGrant(grants, IntegrationProvider.GOOGLE_ANALYTICS);
@@ -186,16 +286,25 @@ export async function getConnectorAnalytics(principal: ServicePrincipalContext, 
   const gscCoverage = runCoverage(latestCompletedGscSync);
   const gscConnection = connectionState(gscGrant, gscSelection.ambiguous);
   const ga4Connection = connectionState(ga4Grant, ga4Selection.ambiguous);
+  const rate = (clicks: number, impressions: number) => (impressions > 0 ? clicks / impressions : 0);
   return {
-    schemaVersion: "1.0", projectId: principal.projectId, siteId: site.id, requestedPeriod: range,
+    schemaVersion: "1.1", projectId: principal.projectId, siteId: site.id, requestedPeriod: range,
     ga4: { status: ga4Metrics ? "available" : ga4 ? "invalid" : "missing", propertyId: ga4Grant?.externalResourceId ?? null,
       observedAt: ga4?.capturedAt.toISOString() ?? null, coverage, data: ga4Metrics, history: ga4History,
       snapshotId: ga4?.id ?? null, connection: ga4Connection, latestSync: syncHealth(latestGa4Sync) },
     gsc: { status: gscHasRows ? "available" : "missing", propertyId: gscGrant?.externalResourceId ?? null,
       observedAt: gscHasRows ? latestCompletedGscSync?.finishedAt?.toISOString() ?? gscGrant?.lastSuccessfulAt?.toISOString() ?? null : null,
-      coverage: gscCoverage, queries: queries.map((row) => ({ ...row, date: row.date.toISOString().slice(0, 10) })),
-      pages: pages.map((row) => ({ ...row, date: row.date.toISOString().slice(0, 10) })),
-      rowCount: { queries: queryCount, pages: pageCount }, truncation: { queries: Math.max(0, queryCount - queries.length), pages: Math.max(0, pageCount - pages.length) },
+      coverage: gscCoverage,
+      // The window's own numbers, over every row it holds, beside the bounded ranking.
+      totals: { clicks: totals.clicks, impressions: totals.impressions, position: totals.position },
+      daily: daily.map((row) => ({ date: row.date.toISOString().slice(0, 10), clicks: row.clicks, impressions: row.impressions })),
+      queries: topQueries.map((row) => ({ query: row.label, clicks: row.clicks, impressions: row.impressions,
+        ctr: rate(row.clicks, row.impressions), position: row.position })),
+      pages: topPages.map((row) => ({ url: row.label, clicks: row.clicks, impressions: row.impressions,
+        ctr: rate(row.clicks, row.impressions), position: row.position })),
+      devices: devices.map((row) => ({ device: row.label, clicks: row.clicks, impressions: row.impressions })),
+      countries: countries.map((row) => ({ country: row.label, clicks: row.clicks, impressions: row.impressions })),
+      terms: { queries: { shown: topQueries.length, total: queryCount }, pages: { shown: topPages.length, total: pageCount } },
       connection: gscConnection, latestSync: syncHealth(latestGscSync) },
   };
 }
