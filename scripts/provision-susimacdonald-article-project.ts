@@ -116,9 +116,18 @@ async function main(): Promise<void> {
     const tokenMatch = /^(?:export\s+)?CRAWLSEO_SERVICE_TOKEN=(.*)$/m.exec(existingTokenText);
     const priorToken = tokenMatch?.[1]?.trim().replace(/^(['"])(.*)\1$/, "$2") || "";
     if (existingProject && priorToken) {
+      // A token that still works is not the whole configuration: the project also needs the
+      // site's connector binding, or Analytics and the board refuse with 409 while this script
+      // reports "already configured". A project registered before bindings existed looks fine
+      // here and is not; re-provisioning writes the binding provisioning has always written.
+      const binding = await db.connectorBinding.findFirst({
+        where: { projectId: existingProject.id, status: "ACTIVE" },
+        select: { id: true },
+      });
       try {
         const principal = await authenticateServiceToken(priorToken);
-        if (principal.projectId === existingProject.id
+        if (binding
+            && principal.projectId === existingProject.id
             && SCOPE.every((scope) => principal.scopes.includes(scope))) {
           console.log(JSON.stringify({
             status: "already_configured", project_name: projectName, workspace: workspace.name,
