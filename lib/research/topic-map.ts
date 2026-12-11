@@ -1285,7 +1285,7 @@ export async function synthesizeTopicMap(
       priorityTopics: [],
       weakTopics: [],
       marketExclusions: 0,
-      error: "CONTENT_LLM_API_KEY is not configured",
+      error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)",
     };
   }
 

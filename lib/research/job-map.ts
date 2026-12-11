@@ -501,7 +501,7 @@ export async function proposeJobMap(
   model: string | null;
 }> {
   const config = contentWriterConfig();
-  if (!config) return { jobMap: null, rejected: [], unassigned: [], error: "CONTENT_LLM_API_KEY is not configured", model: null };
+  if (!config) return { jobMap: null, rejected: [], unassigned: [], error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null };
   if (input.queries.length === 0) return { jobMap: null, rejected: [], unassigned: [], error: "no measured query to model", model: null };
 
   const now = new Date().toISOString();

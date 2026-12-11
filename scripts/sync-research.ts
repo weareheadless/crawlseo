@@ -1,3 +1,13 @@
+/**
+ * Manual all-site research backfill.
+ *
+ * The site cycle (`lib/jobs/site-cycle.ts`, run by the worker) is the only
+ * scheduler: it creates each site's research run at the owner's cadence. This
+ * script exists for an operator who wants to fill the current window for every
+ * site by hand, after an outage or when a new policy was just enabled. It is not
+ * on a timer and must not be put on one: a second scheduler would race the cycle
+ * for the same schedule key.
+ */
 import { loadEnvConfig } from "@next/env";
 import { db } from "@/lib/db";
 import { createResearchRun } from "@/lib/research/service";

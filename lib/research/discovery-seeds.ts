@@ -64,7 +64,7 @@ export async function proposeDiscoverySeeds(input: DiscoverySeedInput): Promise<
   const fallback = fallbackSeeds(input);
   const config = contentWriterConfig();
   if (!config) {
-    return { seeds: fallback, source: "fallback", model: null, error: "CONTENT_LLM_API_KEY is not configured" };
+    return { seeds: fallback, source: "fallback", model: null, error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)" };
   }
 
   const payload = {

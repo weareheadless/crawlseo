@@ -117,7 +117,7 @@ export async function assessRecommendation(
   opts: { maxAttempts?: number; ledger?: AnalysisLedger; now?: Date; round?: number; feedback?: string } = {}
 ): Promise<AssessmentOutcome> {
   const config = contentWriterConfig();
-  if (!config) throw new Error("No model is configured for recommendation assessment (CONTENT_LLM_API_KEY is missing)");
+  if (!config) throw new Error("No model account is configured for recommendation assessment (host LLM chain or CONTENT_LLM_API_KEY)");
 
   const ledger = opts.ledger ?? new AnalysisLedger();
   const round = opts.round ?? 0;

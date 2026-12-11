@@ -117,7 +117,7 @@ describe("DataForSEO grant resolution", () => {
                   keyword_difficulty: 18,
                   cpc: 0.4,
                   competition: 0.2,
-                  monthly_searches: [{ search_volume: 90 }, { search_volume: 110 }],
+                  monthly_searches: [{ year: 2026, month: 10, search_volume: 90 }, { year: 2026, month: 11, search_volume: 110 }],
                 },
               },
             }],
@@ -144,6 +144,7 @@ describe("DataForSEO grant resolution", () => {
         cpc: 0.4,
         competition: 0.2,
         trend: [90, 110],
+        trendMonths: [{ year: 2026, month: 10, volume: 90 }, { year: 2026, month: 11, volume: 110 }],
       }],
     });
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual([{
@@ -273,7 +274,7 @@ describe("DataForSEO candidate overview contract", () => {
                 competition: 0.63,
                 competition_level: "MEDIUM",
                 cpc: 0,
-                monthly_searches: [{ search_volume: 20 }, { search_volume: 30 }],
+                monthly_searches: [{ year: 2026, month: 10, search_volume: 20 }, { year: 2026, month: 11, search_volume: 30 }],
               },
               keyword_properties: { keyword_difficulty: 0 },
               search_intent_info: { main_intent: "informational" },
@@ -303,6 +304,7 @@ describe("DataForSEO candidate overview contract", () => {
         competitionLevel: "MEDIUM",
         intent: "informational",
         trend: [20, 30],
+        trendMonths: [{ year: 2026, month: 10, volume: 20 }, { year: 2026, month: 11, volume: 30 }],
       }],
     });
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual([{

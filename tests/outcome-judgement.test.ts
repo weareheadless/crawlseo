@@ -205,6 +205,9 @@ describe("no model is reported, not defaulted", () => {
     const saved = process.env.CONTENT_LLM_API_KEY;
     delete process.env.CONTENT_LLM_API_KEY;
     delete process.env.OPENAI_API_KEY;
+    // Without a host chain either, so the test proves the unconfigured path and
+    // not the balance of whichever account happens to answer today.
+    vi.stubEnv("LLM_ENV_FILE", "/nonexistent/llm.env");
     try {
       const judged = await judgeOutcome(evidence(), { minMove: 3 });
       expect(judged.unjudged).toBe(true);
@@ -212,6 +215,7 @@ describe("no model is reported, not defaulted", () => {
       expect(judged.model).toBeNull();
       expect(judged.reasoning).toContain("No judgement model is configured");
     } finally {
+      vi.unstubAllEnvs();
       if (saved != null) process.env.CONTENT_LLM_API_KEY = saved;
     }
   });

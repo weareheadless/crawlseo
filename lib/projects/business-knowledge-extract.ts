@@ -127,7 +127,7 @@ export async function extractBusinessKnowledgeFromPages(
   if (pages.length === 0) throw new Error("no page could be fetched");
 
   const config = contentWriterConfig();
-  if (!config) throw new Error("CONTENT_LLM_API_KEY is not configured");
+  if (!config) throw new Error("No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)");
 
   const userPrompt = pages
     .map((page, index) => `--- PAGE ${index + 1}: ${page.url}\nTITLE: ${page.title}\n${page.text}`)

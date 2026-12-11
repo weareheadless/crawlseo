@@ -1111,6 +1111,11 @@ model ResearchRun {
   status               ResearchRunStatus @default(QUEUED)
   title                String
   brief                Json
+  /// The decision plan the run collected against (`research-plan/1`).
+  plan                 Json?
+  planVersion          String?
+  /// Human-readable progress: planned, collecting, synthesizing, completed.
+  stage                String?
   topics               Json?
   recencyDays          Int               @default(90)
   policyRevision       Int?
@@ -1209,6 +1214,12 @@ model ResearchFinding {
   runId               String
   type                ResearchFindingType
   theme               String
+  /// The research lens that produced it, taken from its plan question.
+  lens                String?
+  /// The plan question it answers.
+  questionId          String?
+  /// What the finding means for this tenant, in one sentence.
+  implication         String?
   /// The search phrase the finding wants validated (synthesizer `primary_query`).
   primaryQuery        String?
   /// The forms buyers actually type for this need (synthesizer `demand_queries`).

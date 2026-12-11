@@ -34,12 +34,41 @@ import { runJoinFollowUps } from "@/lib/funnel/join-runner";
 import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
 import { runSiteCycle } from "@/lib/jobs/site-cycle";
 import { BundleError, runMonthlyBundle } from "@/lib/research/monthly-bundle";
+import { reapStaleResearchRuns } from "@/lib/research/recovery";
 
 loadEnvConfig(process.cwd());
 
 const workerId = `${hostname()}:${process.pid}:${randomUUID()}`;
 const pollMs = Math.max(250, Number(process.env.JOB_WORKER_POLL_MS ?? 1000));
 const leaseSeconds = Math.max(30, Number(process.env.JOB_WORKER_LEASE_SECONDS ?? 120));
+
+// Startup recovers whatever the previous worker died holding. The periodic pass
+// is a repair, not a scheduler: ten minutes is long enough that it never adds
+// work to a healthy claim loop, and short enough that a run orphaned by this
+// process is cleared well inside its own grace period.
+const RESEARCH_RECOVERY_INTERVAL_MS = 10 * 60 * 1000;
+let lastResearchRecoveryAt = 0;
+
+async function recoverResearchRuns(moment: "startup" | "periodic"): Promise<void> {
+  // Stamped before the await so one slow pass cannot stack another behind it.
+  lastResearchRecoveryAt = Date.now();
+  try {
+    const result = await reapStaleResearchRuns(db);
+    const changed = result.reconciled + result.failed;
+    // A healthy fleet has nothing to report every ten minutes; startup always
+    // states the counts so a restart says what it inherited.
+    if (moment === "startup" || changed > 0 || result.claimsReleased > 0) {
+      console.log(
+        `[CrawlSEO worker] research recovery (${moment}): ${result.examined} examined, ${result.reconciled} reconciled, ${result.failed} failed, ${result.claimsReleased} claim(s) released`
+      );
+    }
+    if (result.details.length > 0) {
+      console.log(`[CrawlSEO worker] research recovery details`, JSON.stringify(result.details));
+    }
+  } catch (error) {
+    console.error("[CrawlSEO worker] research recovery failed", error instanceof Error ? error.message : "unknown");
+  }
+}
 
 function payloadOf(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -382,6 +411,10 @@ export async function main(): Promise<void> {
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
 
+  // Recover first, then schedule: the runs a dead worker left behind are what
+  // would otherwise keep their windows from ever being queued again.
+  await recoverResearchRuns("startup");
+
   // The site cycle runs from the worker, not from a script someone remembers to
   // run. Every site gets the same stages: daily knowledge, weekly crawl/search
   // console/sweep, research at the owner's cadence, and the monthly bundle once
@@ -409,6 +442,9 @@ export async function main(): Promise<void> {
   cycleTimer.unref?.();
 
   while (!stopping) {
+    if (Date.now() - lastResearchRecoveryAt >= RESEARCH_RECOVERY_INTERVAL_MS) {
+      await recoverResearchRuns("periodic");
+    }
     const worked = await processNextJob();
     if (!worked) await new Promise((resolve) => setTimeout(resolve, pollMs));
   }

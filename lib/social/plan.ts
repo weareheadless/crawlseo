@@ -57,6 +57,11 @@ export type PlannerFinding = {
   summary: string;
   confidence: number;
   sourceUrl: string;
+  /** The plan lens and question behind the finding, when the run had a plan. */
+  lens?: string | null;
+  questionId?: string | null;
+  /** What the finding means for the business: the angle or action to take. */
+  implication?: string | null;
   /** Every source behind this finding, with the passage it contributes. */
   evidence?: Array<{ url: string; title: string; excerpt: string }>;
 };
@@ -124,6 +129,10 @@ read_page because a catalogue is quicker.
 
 The brand's mark always sits on the cover. Art direction is about the photograph
 and the words; it does not need to place the logo and must not forbid it.
+
+A finding's "implication" is the angle or action the business should take: when
+you choose what to post, prefer it to the "summary" alone. Never invent an
+implication when it is null; a finding without one carries only what it says.
 
 Answer, when you are done, with a single JSON object and nothing else. Either:
 

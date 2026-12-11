@@ -11,7 +11,7 @@ import { db as defaultDb } from "@/lib/db";
 import { createCiceroClient } from "@/lib/social/cicero";
 import { opportunityOrder } from "@/lib/funnel/opportunity-order";
 import { parseSiteBrand, parseSiteRepresentation, readSiteBrand } from "@/lib/site/brand";
-import type { PlannerInput } from "@/lib/social/plan";
+import type { PlannerFinding, PlannerInput } from "@/lib/social/plan";
 
 type Db = typeof defaultDb;
 
@@ -143,6 +143,64 @@ function rankFindings<T extends { evidenceStrength: number }>(findings: T[]): T[
   return [...findings].sort((a, b) => b.evidenceStrength - a.evidenceStrength);
 }
 
+/** The finding columns the planner payload is built from. */
+export type PlannerFindingRow = {
+  theme: string;
+  summary: string;
+  confidence: number;
+  evidenceSourceIds: unknown;
+  /** The plan lens and question behind the finding, and what it means. */
+  lens: string | null;
+  questionId: string | null;
+  implication: string | null;
+};
+
+export type PlannerEvidenceSource = {
+  id: string;
+  url: string;
+  title: string | null;
+  excerpt: string | null;
+};
+
+/**
+ * Stored findings as the planner sees them, with their ranked evidence.
+ *
+ * Pure and exported so the handoff can be checked without a database: the
+ * lens, question and implication are the research brief, not decoration, and a
+ * finding without an implication must keep it absent rather than guess one.
+ */
+export function plannerFindings(
+  rows: PlannerFindingRow[],
+  byId: Map<string, PlannerEvidenceSource>,
+  passages: Map<string, string>,
+): PlannerFinding[] {
+  return rankFindings(rows.map((row) => {
+    const ids = Array.isArray(row.evidenceSourceIds) ? row.evidenceSourceIds.map(String) : [];
+    const cited = ids.map((id) => byId.get(id)).filter(Boolean) as PlannerEvidenceSource[];
+    return {
+      theme: row.theme,
+      summary: row.summary,
+      lens: row.lens,
+      questionId: row.questionId,
+      implication: row.implication,
+      // What the synthesizer reported, kept for reference. It is often absent,
+      // and an absent field arrives as 0 or 1 — see evidenceStrength for the
+      // ranking that is actually used.
+      confidence: row.confidence,
+      evidenceStrength: strength(cited, row.summary),
+      // The first source is the one a claim defaults to; `evidence` carries all
+      // of them with the text, so the planner can cite something a claim can be
+      // checked against and editorial can verify it.
+      sourceUrl: cited[0]?.url ?? "",
+      evidence: cited.map((source) => ({
+        url: source.url,
+        title: source.title ?? "",
+        excerpt: (passages.get(source.id) ?? source.excerpt ?? "").slice(0, 900),
+      })),
+    };
+  }));
+}
+
 export async function bundle(
   db: Db,
   siteId: string,
@@ -186,6 +244,9 @@ export async function bundle(
       theme: true,
       summary: true,
       confidence: true,
+      lens: true,
+      questionId: true,
+      implication: true,
       // The sources this finding was drawn from. Picking "the newest source in the
       // run" instead was a guess that gave a finding about closing costs a Reddit
       // thread about condos as its evidence.
@@ -265,33 +326,7 @@ export async function bundle(
       score: row.scoreValue,
     })),
     crawl,
-    research: rankFindings(findings.map((row) => {
-      const ids = Array.isArray(row.evidenceSourceIds) ? row.evidenceSourceIds.map(String) : [];
-      const cited = ids.map((id) => byId.get(id)).filter(Boolean) as Array<{
-        id: string;
-        url: string;
-        title: string | null;
-        excerpt: string | null;
-      }>;
-      return {
-        theme: row.theme,
-        summary: row.summary,
-        // What the synthesizer reported, kept for reference. It is often absent,
-        // and an absent field arrives as 0 or 1 — see evidenceStrength for the
-        // ranking that is actually used.
-        confidence: row.confidence,
-        evidenceStrength: strength(cited, row.summary),
-        // The first source is the one a claim defaults to; `evidence` carries all
-        // of them with the text, so the planner can cite something a claim can be
-        // checked against and editorial can verify it.
-        sourceUrl: cited[0]?.url ?? "",
-        evidence: cited.map((source) => ({
-          url: source.url,
-          title: source.title ?? "",
-          excerpt: (passages.get(source.id) ?? source.excerpt ?? "").slice(0, 900),
-        })),
-      };
-    })),
+    research: plannerFindings(findings, byId, passages),
     photos: photosCatalog(photoDir),
     locales: ["en", "es"],
     today: new Date().toISOString().slice(0, 10),

@@ -20,6 +20,9 @@ const localeCatalogInFlight = new Map<string, Promise<DataForSeoLocaleCatalogEnt
 // Types
 // ---------------------------------------------------------------------------
 
+/** One dated point of a keyword's monthly volume series. */
+export type KeywordTrendMonth = { year: number; month: number; volume: number };
+
 export type KeywordResult = {
   keyword: string;
   volume: number | null;
@@ -27,6 +30,13 @@ export type KeywordResult = {
   cpc: number | null;
   competition: number | null;
   trend: number[] | null; // monthly search volume trend
+  /**
+   * The same series with its dates. `trend` cannot be turned into a period (it is
+   * a positional list, and the provider's window moves), so a delta between two
+   * periods is only possible from this. Null when the provider gave no dated
+   * months, which keeps an older stored payload honest about what it can prove.
+   */
+  trendMonths: KeywordTrendMonth[] | null;
 };
 
 export type DomainOverviewResult = {
@@ -118,6 +128,8 @@ export type KeywordOverviewMetric = {
   competitionLevel: string | null;
   intent: string | null;
   trend: number[] | null;
+  /** The dated series; see `KeywordResult.trendMonths`. */
+  trendMonths: KeywordTrendMonth[] | null;
 };
 
 export type OrganicSerpResult = {
@@ -208,6 +220,35 @@ function asNumber(value: unknown): number | null {
   if (typeof value !== "string" || !value.trim()) return null;
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
+}
+
+/**
+ * The provider's `monthly_searches` with its dates kept.
+ *
+ * `trend` keeps only the volumes, which is enough for a chart and useless for a
+ * delta: without the month a value cannot be placed in a period. Rows without a
+ * finite year, month and volume are dropped (they cannot be placed), the list is
+ * ordered oldest first, and a repeated month keeps its last value. Null means the
+ * provider gave no dated row at all.
+ */
+function trendMonthsOf(monthlySearches: unknown[] | null): KeywordTrendMonth[] | null {
+  if (!monthlySearches) return null;
+  const months = new Map<string, KeywordTrendMonth>();
+  for (const raw of monthlySearches) {
+    const row = asObject(raw);
+    if (!row) continue;
+    const year = asNumber(row.year);
+    const month = asNumber(row.month);
+    const volume = asNumber(row.search_volume);
+    if (year === null || month === null || volume === null) continue;
+    if (!Number.isInteger(year) || !Number.isInteger(month)) continue;
+    if (month < 1 || month > 12 || volume < 0) continue;
+    months.set(`${year}-${month}`, { year, month, volume });
+  }
+  if (months.size === 0) return null;
+  return [...months.values()]
+    .sort((a, b) => a.year - b.year || a.month - b.month)
+    .slice(0, 24);
 }
 
 async function dataforseoPostWithMeta(
@@ -306,6 +347,7 @@ function normalizeKeywordResults(data: unknown): KeywordResult[] {
       trend: monthlySearches
         ? monthlySearches.slice(0, 24).map((month) => asNumber(asObject(month)?.search_volume) ?? 0)
         : null,
+      trendMonths: trendMonthsOf(monthlySearches),
     }];
   });
 }
@@ -339,6 +381,7 @@ function normalizeKeywordOverview(data: unknown): KeywordOverviewMetric[] {
       trend: monthlySearches
         ? monthlySearches.slice(0, 24).map((month) => asNumber(asObject(month)?.search_volume) ?? 0)
         : null,
+      trendMonths: trendMonthsOf(monthlySearches),
     }];
   });
 }

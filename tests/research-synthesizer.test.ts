@@ -276,3 +276,105 @@ describe("demand forms on a finding", () => {
     expect(result.droppedDemandQueries).toBe(3);
   });
 });
+
+describe("research synthesis against a plan", () => {
+  const planQuestions = [
+    { id: "q1", lens: "voice", question: "What stops owners hiring an agency?", decision: "Pick the objection to answer first" },
+    { id: "q2", lens: "competitor", question: "What do competitors charge?", decision: "Set the entry offer" },
+  ];
+
+  it("copies the lens from the plan question and keeps the implication", async () => {
+    vi.stubEnv("CONTENT_LLM_API_KEY", "test-key");
+    vi.stubEnv("CONTENT_LLM_BASE_URL", "https://llm.test/v1");
+    vi.stubEnv("CONTENT_LLM_MODEL", "test-model");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(completion({
+      findings: [{
+        type: "OBJECTION",
+        theme: "Agency trust",
+        question_id: "q1",
+        implication: "The first section should answer the trust objection before the price.",
+        summary: "Owners say an agency disappears after launch and nobody fixes the site.",
+        confidence: 70,
+        source_indexes: [0],
+      }],
+      actions: [{
+        finding_index: 0,
+        source: "market_research",
+        kind: "add_faq",
+        format: "page_update",
+        title: "Answer the care objection",
+        recommendation: "Add a care-plan FAQ to the services page.",
+        priority: 60,
+        automation_mode: "MANUAL",
+      }],
+    })));
+
+    const result = await synthesizeResearch({
+      brief: brief({ topics: ["web design"] }),
+      title: "Buyer objections",
+      questions: planQuestions.map((question) => question.question),
+      planQuestions,
+      sources,
+      candidatePages: [],
+    });
+
+    expect(result.findings[0]).toMatchObject({
+      questionId: "q1",
+      lens: "voice",
+      implication: "The first section should answer the trust objection before the price.",
+    });
+    expect(result.unplannedFindings).toBe(0);
+  });
+
+  it("counts a finding that names no plan question instead of attaching it", async () => {
+    vi.stubEnv("CONTENT_LLM_API_KEY", "test-key");
+    vi.stubEnv("CONTENT_LLM_BASE_URL", "https://llm.test/v1");
+    vi.stubEnv("CONTENT_LLM_MODEL", "test-model");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(completion({
+      findings: [
+        {
+          type: "TREND",
+          theme: "Out of scope",
+          question_id: "q9",
+          implication: "This answers a question the run never asked.",
+          summary: "A valid-looking finding that answers no plan question at all.",
+          confidence: 60,
+          source_indexes: [0],
+        },
+        {
+          type: "QUESTION",
+          theme: "Competitor pricing",
+          question_id: "q2",
+          implication: "Price the entry offer below the two named competitors.",
+          summary: "Competitors publish a monthly care fee while the site publishes none.",
+          confidence: 60,
+          source_indexes: [0],
+        },
+        {
+          type: "CONCERN",
+          theme: "Plan question without implication",
+          question_id: "q1",
+          summary: "A finding that answers a real question but never says what it means for the business.",
+          confidence: 60,
+          source_indexes: [0],
+        },
+      ],
+      actions: [],
+    })));
+
+    const result = await synthesizeResearch({
+      brief: brief({ topics: ["web design"] }),
+      title: "Buyer objections",
+      questions: planQuestions.map((question) => question.question),
+      planQuestions,
+      sources,
+      candidatePages: [],
+    });
+
+    expect(result.findings).toHaveLength(1);
+    expect(result.findings[0]).toMatchObject({ questionId: "q2", lens: "competitor" });
+    // The out-of-scope finding and the one with no implication are counted, not
+    // attached to the nearest question.
+    expect(result.unplannedFindings).toBe(2);
+  });
+});

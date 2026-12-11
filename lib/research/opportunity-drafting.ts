@@ -796,7 +796,7 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
   const config = contentWriterConfig();
   if (!config) {
     return {
-      proposals: [], errors: ["CONTENT_LLM_API_KEY is not configured"], rejected: [],
+      proposals: [], errors: ["No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)"], rejected: [],
       truncations: [], summary: null, model: null, pageDecisions: [], undecided: [],
     };
   }
@@ -991,7 +991,7 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
   const config = contentWriterConfig();
   if (!config) {
     return {
-      proposals: [], errors: ["CONTENT_LLM_API_KEY is not configured"], rejected: [],
+      proposals: [], errors: ["No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)"], rejected: [],
       truncations: [], summary: null, model: null, pageDecisions: [], undecided: [],
     };
   }
@@ -1122,7 +1122,7 @@ export async function draftTechnicalProposals(input: DraftInput): Promise<DraftR
   const config = contentWriterConfig();
   if (!config) {
     return {
-      proposals: [], errors: ["CONTENT_LLM_API_KEY is not configured"], rejected: [],
+      proposals: [], errors: ["No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)"], rejected: [],
       truncations: [], summary: null, model: null, pageDecisions: [], undecided: [],
     };
   }

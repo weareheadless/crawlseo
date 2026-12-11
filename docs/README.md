@@ -23,6 +23,14 @@ requirements.
   — the active implementation plan for making knowledge present at run time,
   feeding it to every model call, turning research findings into paid keyword
   candidates, and automating the daily/weekly/monthly cycle.
+- **[Unified research pipeline](unified-research-pipeline.md)** — the research
+  side: a tenant charter, a decision plan, research lenses, one evidence ledger
+  and the Reddit-free source strategy. Read this before adding a research
+  provider, a finding type or a second research scheduler.
+- **[Research pipeline plan](research-pipeline-plan.md)** — the active delivery
+  plan: trend deltas from the bundle, first-party voice, the three-charter
+  smoke, output handoff and the operations cleanup. Start here when picking up
+  the research work.
 
 ## Active operating docs
 

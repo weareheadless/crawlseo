@@ -283,6 +283,9 @@ export const EVIDENCE_REGISTRY: Record<EvidenceRecordKind, EvidenceKindSpec> = {
         "recommendationDependenciesJson", "recommendationInitialPacketHash", "recommendationModel",
         "recommendationVersion", "recommendationFingerprint", "recommendationDecisionJson",
         "recommendationPromptVersion", "sourceUrl", "demandQueries",
+        // Research plan provenance: which lens and decision question produced
+        // the finding, and the one-sentence implication the board shows.
+        "lens", "questionId", "implication",
       ],
     },
     metrics: ["first_party:confidence"],

@@ -8,6 +8,7 @@
  * `Retry-After`, and serialises calls in-process so a run does not open several
  * requests at once.
  */
+import { llmChainConfigs } from "@/lib/ai/provider-chain";
 
 export type ChatConfig = { apiKey: string; baseUrl: string; model: string };
 
@@ -17,10 +18,19 @@ export type ChatAttemptRecord = {
   error?: string;
   /** Raw provider text when one was available, even for a failed attempt. */
   responseText?: string | null;
+  /** The model that actually answered or refused this attempt. */
+  model?: string;
 };
 
 export type ChatJsonInput = {
   config: ChatConfig;
+  /**
+   * The ordered accounts to try. Defaults to `config` followed by the host
+   * chain in `/SOCIAL/configs/llm.env` (commandcode → openrouter → opencode).
+   * An account that refuses for billing, an expired key or an unusable model
+   * moves to the next one; a bad request does not.
+   */
+  chain?: ChatConfig[];
   system: string;
   user: string;
   maxTokens?: number;
@@ -86,7 +96,7 @@ function backoffMs(attempt: number, retryAfterMs?: number): number {
 }
 
 /** One chat completion that returns parsed JSON, retrying transient failures. */
-export async function chatJson(input: ChatJsonInput): Promise<unknown> {
+async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<unknown> {
   const attempts = Math.max(1, Math.min(input.attempts ?? 5, 6));
   let lastError: Error = new ChatError("The model could not be reached");
 
@@ -100,7 +110,7 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
     let attemptRecorded = false;
     const record = (entry: ChatAttemptRecord): void => {
       attemptRecorded = true;
-      input.onAttempt?.(entry);
+      input.onAttempt?.({ model: config.model, ...entry });
     };
     try {
       return await serialise(async () => {
@@ -110,11 +120,11 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
         input.beforeAttempt?.();
         const remaining = deadlineAt != null ? Math.max(1, deadlineAt - Date.now()) : (input.timeoutMs ?? 120_000);
         const timeoutMs = Math.max(1, Math.min(input.timeoutMs ?? 120_000, remaining));
-        const response = await fetch(`${input.config.baseUrl}/chat/completions`, {
+        const response = await fetch(`${config.baseUrl}/chat/completions`, {
           method: "POST",
-          headers: { Authorization: `Bearer ${input.config.apiKey}`, "Content-Type": "application/json" },
+          headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify({
-            model: input.config.model,
+            model: config.model,
             temperature: input.temperature ?? 0.2,
             max_tokens: tokenBudget,
             ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
@@ -126,28 +136,51 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
           signal: AbortSignal.timeout(timeoutMs),
         });
 
-        if (response.status === 429 || response.status >= 500) {
+        if (response.status === 401 || response.status === 402 || response.status === 403 || response.status === 404 || response.status === 429 || response.status >= 500) {
           const retryAfter = Number(response.headers.get("retry-after"));
           const body = (await response.text().catch(() => "")).slice(0, 500);
           // A 429 is not always a rate limit. An exhausted balance arrives as 429
           // with `code: "credit_balance_exhausted"`, and retrying it spends four
           // minutes and then reports a failure the operator can do nothing about
           // from this side. Measured 2026-11-25: the OpenRouter key returned
-          // exactly this, and it read as a model stall.
-          const billing = /credit_balance_exhausted|insufficient_quota|no credits remaining|exceeded your current quota/i.test(body);
+          // exactly this, and it read as a model stall. A 402 is the same story
+          // with a status the provider chose on purpose. 401/403/404 are account
+          // failures too: an expired key or a model the account cannot use is not
+          // fixed by retrying the same account.
+          //
+          // One 402 is different: OpenRouter reserves the completion budget
+          // against the balance and, when another request is holding the rest,
+          // answers `in_flight_budget_exhausted`. That account is not empty; it
+          // is temporarily unaffordable, and the request is worth retrying after
+          // the in-flight requests settle. Measured 2026-12-11: the same account
+          // answered the next request once the reservation cleared.
+          const inFlight = /in_flight_budget_exhausted|in-flight requests settle/i.test(body);
+          const accountFailure = response.status === 401 || response.status === 403 || response.status === 404;
+          const outOfCredit = !inFlight && (response.status === 402 || /credit_balance_exhausted|insufficient_quota|no credits remaining|exceeded your current quota/i.test(body));
+          const fallbackEligible = accountFailure || outOfCredit;
           record({
             attempt: attempt + 1,
             status: "error",
-            error: `HTTP ${response.status}${billing ? " (out of credit)" : ""}`,
+            error: `HTTP ${response.status}${outOfCredit ? " (out of credit)" : accountFailure ? " (account refused)" : inFlight ? " (in-flight budget)" : ""}`,
             responseText: body,
           });
+          if (inFlight) {
+            throw new ChatError(
+              `${config.model} is temporarily unaffordable while its other requests settle (HTTP ${response.status})`,
+              429,
+              Math.max(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1_000 : 0, 15_000),
+              false,
+            );
+          }
           throw new ChatError(
-            billing
-              ? `The model provider has no credit for this key (HTTP ${response.status}): ${body}`
-              : `The model is ${response.status === 429 ? "rate-limited" : "unavailable"} (HTTP ${response.status})${body ? `: ${body}` : ""}`,
+            outOfCredit
+              ? `${config.model} has no credit for this account (HTTP ${response.status}): ${body}`
+              : accountFailure
+                ? `${config.model} refused the request for this account (HTTP ${response.status}): ${body}`
+                : `${config.model} is ${response.status === 429 ? "rate-limited" : "unavailable"} (HTTP ${response.status})${body ? `: ${body}` : ""}`,
             response.status,
             Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1_000 : undefined,
-            billing
+            fallbackEligible
           );
         }
         if (!response.ok) {
@@ -221,6 +254,70 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
     }
   }
   throw lastError;
+}
+
+function configKey(config: ChatConfig): string {
+  return `${config.baseUrl}\u0000${config.apiKey}\u0000${config.model}`;
+}
+
+/**
+ * The account that answered last in this process.
+ *
+ * An account that refused for credit a minute ago is usually still empty, and
+ * paying a 429 round-trip on every model call adds seconds to a research run
+ * that makes many. The declared order is still the fallback: a remembered
+ * account that now refuses is dropped for the rest of this call.
+ */
+let lastGoodAccount: string | null = null;
+
+/**
+ * One JSON completion over the host's ordered accounts. `config` is the
+ * caller's explicit choice; the host chain from `/SOCIAL/configs/llm.env`
+ * follows it. A bad request stops immediately: it is the request that is wrong,
+ * not the account, and retrying it on three accounts would produce three copies
+ * of the same error.
+ */
+export async function chatJson(input: ChatJsonInput): Promise<unknown> {
+  const seen = new Set<string>();
+  const candidates = (input.chain ?? [input.config, ...llmChainConfigs()]).filter((config) => {
+    const key = configKey(config);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (candidates.length === 0) {
+    throw new ChatError("No model account is configured: set CONTENT_LLM_API_KEY or the host LLM chain");
+  }
+  const remembered = lastGoodAccount
+    ? candidates.find((config) => configKey(config) === lastGoodAccount)
+    : undefined;
+  const chain = remembered
+    ? [remembered, ...candidates.filter((config) => config !== remembered)]
+    : candidates;
+  const failures: string[] = [];
+  for (const config of chain) {
+    try {
+      const result = await chatJsonOnce(input, config);
+      lastGoodAccount = configKey(config);
+      return result;
+    } catch (error) {
+      // A bad request is the request, not the account: repeating it on three
+      // accounts produces three copies of the same error and spends two more
+      // accounts' quota for nothing.
+      if (!(error instanceof ChatError) || !error.billing) throw error;
+      failures.push(`${config.baseUrl}: ${error.message.slice(0, 300)}`);
+    }
+  }
+  // Name every account that refused, not only the last one. A single message
+  // from the last account hid a working router behind a dead account's error.
+  throw new ChatError(
+    failures.length === 1
+      ? failures[0]
+      : `Every model account refused. ${failures.join(" | ")}`,
+    402,
+    undefined,
+    true,
+  );
 }
 
 /** JSON with fences or trailing prose is common; take the balanced object. */

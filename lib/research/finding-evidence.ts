@@ -28,6 +28,9 @@ type StoredFinding = {
   runId: string;
   type: string;
   theme: string;
+  lens?: string | null;
+  questionId?: string | null;
+  implication?: string | null;
   primaryQuery?: string | null;
   demandQueries?: string[] | null;
   summary: string;
@@ -81,6 +84,12 @@ export function findingDimensions(finding: StoredFinding): Record<string, string
     findingType: finding.type,
     theme: finding.theme,
     title: findingTitle(finding),
+    // The lens and question are the plan's provenance: an opportunity that says
+    // "buyer voice" or "competitor motion" can be traced to the decision it
+    // answered, and the implication is the one-sentence "so what" the board shows.
+    lens: finding.lens ?? null,
+    questionId: finding.questionId ?? null,
+    implication: finding.implication ?? null,
     // The phrase to validate; the join runner collects on this, not on the theme.
     query: finding.primaryQuery ?? null,
     // The other forms buyers type for the same need, so a paid measurement can
@@ -169,6 +178,9 @@ export async function bridgeFindingsToEvidence(
       runId: true,
       type: true,
       theme: true,
+      lens: true,
+      questionId: true,
+      implication: true,
       primaryQuery: true,
       demandQueries: true,
       summary: true,

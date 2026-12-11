@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { db } from "@/lib/db";
-import { fetchRedditSerpSources } from "@/lib/research/providers/reddit-serp";
+import { fetchBuyerVoiceSources } from "@/lib/research/providers/buyer-voice";
+import type { ResearchProviderSource } from "@/lib/research/providers/types";
 import { fetchGoogleNewsRssSearch } from "@/lib/research/providers/google-news-rss";
 import { fetchDataForSeoCompetitorSources } from "@/lib/research/providers/dataforseo-competitor";
 import { resolveDataForSeoLocale } from "@/lib/dataforseo/client";
@@ -20,6 +21,15 @@ import { isWixBlogTarget } from "@/lib/agent-tasks/targets";
 import { autoAgentDecision } from "@/lib/research/automation";
 import { reclassifyUnstableActionTargets } from "@/lib/editorial/action-policy";
 import { synthesizeResearch } from "@/lib/research/synthesizer";
+import {
+  buildResearchPlan,
+  plannedQueries,
+  readStoredResearchPlan,
+  RESEARCH_PLAN_SCHEMA_VERSION,
+  type ResearchPlanSignals,
+} from "@/lib/research/plan";
+import { loadResearchPlanInput } from "@/lib/research/plan-context";
+import { summarisePlanSignals } from "@/lib/research/trend-delta";
 import { ensureBusinessKnowledge } from "@/lib/projects/business-knowledge-extract";
 import { buildSiteBrief } from "@/lib/site/brief";
 import { proposeKnowledgeFromResearch, type KnowledgeProposalResult } from "@/lib/research/knowledge-proposal";
@@ -42,35 +52,6 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
     : [];
-}
-
-export function boundedQueryPlan(input: { topics: string[]; questions: string[]; exclusions: string[]; limit: number; language?: string }) {
-  const clean = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
-  const candidates = [
-    // The intent expansion is English ("… problems"); applying it to a French
-    // topic produces phrases nobody searches for, so it only runs in English.
-    ...input.topics.flatMap((value) => [
-      { query: value, basis: "configured_topic" },
-      ...((input.language ?? "en").toLowerCase().startsWith("en")
-        ? [{ query: `${value} problems`, basis: "topic_intent" }]
-        : []),
-    ]),
-    ...input.questions.flatMap((value) => [
-      { query: value, basis: "audience_question" },
-      { query: value.replace(/^(how|what|why|when|where|which|who)\s+/i, ""), basis: "question_topic" },
-    ]),
-  ];
-  const seen = new Set<string>();
-  return candidates.filter(({ query }) => {
-    const normalized = clean(query);
-    if (!normalized || query.length > 180 || seen.has(normalized)) return false;
-    if (input.exclusions.some((excluded) => {
-      const term = clean(excluded);
-      return term.length > 0 && ` ${normalized} `.includes(` ${term} `);
-    })) return false;
-    seen.add(normalized);
-    return true;
-  }).slice(0, input.limit);
 }
 
 export function researchCompletionStatus(sourceErrors: string[], savedSourceCount: number): "COMPLETED" | "PARTIAL" {
@@ -337,12 +318,16 @@ export async function runResearchRun(runId: string) {
     if (effectiveTopics.length === 0) throw new Error("Research run has no topics");
 
     const providers = stringList(run.providerSet);
-    const useReddit = providers.length === 0 || providers.includes("reddit");
     const useNews = providers.includes("news");
     const useCompetitor = providers.includes("competitor");
-    const unsupportedProviders = providers.filter((provider) => provider !== "reddit" && provider !== "news" && provider !== "competitor");
-    const collected = new Map<string, Awaited<ReturnType<typeof fetchRedditSerpSources>>[number]>();
-    const addCollected = (source: Awaited<ReturnType<typeof fetchRedditSerpSources>>[number]) => {
+    // `reddit` and `voice` are accepted names for the buyer-voice provider: a
+    // policy written before the replacement must not become an unsupported
+    // provider just because the provider behind it got better.
+    const unsupportedProviders = providers.filter((provider) =>
+      provider !== "reddit" && provider !== "voice" && provider !== "buyer_voice"
+      && provider !== "news" && provider !== "competitor");
+    const collected = new Map<string, ResearchProviderSource>();
+    const addCollected = (source: ResearchProviderSource) => {
       const previous = collected.get(source.contentHash);
       const oldMeta = previous?.metadata ?? {};
       const newMeta = source.metadata ?? {};
@@ -371,29 +356,88 @@ export async function runResearchRun(runId: string) {
       ? site.siteProfile.constraints as Record<string, unknown> : {};
     const exclusions = stringList(constraints.exclusions ?? constraints.excludedTopics).slice(0, 100);
     const excludedDomains = stringList(constraints.excludedDomains).slice(0, 100);
-    const queryPlan = boundedQueryPlan({ topics: effectiveTopics, questions: stringList(brief.questions), exclusions, limit: 5, language });
-    if (!queryPlan.length) throw new Error("Research policy exclusions removed all bounded query candidates");
+    // The plan is the run's first stage: it decides the questions and the query
+    // set before any paid source is called. It is stored on the run, so a retry
+    // reuses it instead of paying for a second plan, and an operator can read
+    // what the run intended to learn. A plan that cannot be produced fails the
+    // run before collection; there is no topic-expansion fallback.
+    const requiredQuestions = stringList(brief.questions);
+    const storedPlan = readStoredResearchPlan(run.plan);
+    let plan = storedPlan;
+    let planModel: string | null = null;
+    let planDropped: string[] = [];
+    // The signals the plan was built from, kept for the run report: a run whose
+    // plan saw no trend or no first-party voice says so instead of reading like a
+    // plan that had both.
+    let planSignals: ResearchPlanSignals | null = null;
+    if (!plan) {
+      try {
+        const planInput = await loadResearchPlanInput(site.id, {
+          brief: siteBrief,
+          requiredQuestions,
+        });
+        planSignals = planInput.signals;
+        const planned = await buildResearchPlan(planInput);
+        plan = planned.plan;
+        planModel = planned.model;
+        planDropped = planned.dropped;
+        await db.researchRun.update({
+          where: { id: run.id },
+          data: {
+            plan: json(plan),
+            planVersion: RESEARCH_PLAN_SCHEMA_VERSION,
+            stage: "planned",
+            model: planned.model,
+          },
+        });
+      } catch (error) {
+        throw new Error(`RESEARCH_PLAN_FAILED: ${error instanceof Error ? error.message : "the plan could not be produced"}`);
+      }
+    } else {
+      await db.researchRun.update({ where: { id: run.id }, data: { stage: "planned" } });
+    }
+
+    const planned = plannedQueries(plan, exclusions);
+    const queryPlan = planned.queries;
+    if (!queryPlan.length) throw new Error("RESEARCH_PLAN_NO_QUERIES: every planned query was removed by an exclusion");
+    const voiceQuestions = plan.questions.filter((question) =>
+      question.lens === "voice" || question.sources.includes("community"));
+    const newsQueries = queryPlan.filter((item) => item.sources.includes("news"));
+    const competitorQueries = queryPlan.filter((item) => item.sources.includes("competitor"));
+    // The plan decides which questions use which source. A provider the policy
+    // enables runs only where the plan asks for it; a skip is recorded rather
+    // than spending a call on a question the plan gave to another source.
+    const providerNotes: string[] = [];
+    // What the plan itself was given, in one line each: the trend comparison it
+    // could use and whether the site's own words were there. Both are already
+    // counted by the readers; the report repeats the count, not the content.
+    if (planSignals) providerNotes.push(...summarisePlanSignals(planSignals));
+    if (useNews && newsQueries.length === 0) {
+      providerNotes.push("news: no plan question names the news source; no news queries were dispatched");
+    }
+    if (useCompetitor && competitorQueries.length === 0) {
+      providerNotes.push("competitor: no plan question names the competitor source; no competitor queries were dispatched");
+    }
     // `web` is explicitly reported unsupported above; never relabel news RSS
     // results as general web research.
-    // Only the news feed is dispatched per topic; reddit and competitor are one
-    // paid collection each for the whole plan.
-    const requestCount = queryPlan.length * (useNews ? 1 : 0);
+    // Only the news feed is dispatched per query; buyer voice and competitor are
+    // one collection each for the whole plan.
+    const requestCount = useNews ? newsQueries.length : 0;
+    // Buyer voice does not need a SERP locale; competitor evidence does.
+    const needsSerpLocale = useCompetitor;
     // Competitor evidence is location-specific, so the locale is resolved once.
-    // Reddit is read through the search index now, so it needs the locale too.
-    const needsSerpLocale = useCompetitor || useReddit;
     const competitorLocale = needsSerpLocale && run.projectId
       ? await resolveDataForSeoLocale(run.projectId, language, country).catch(() => null)
       : null;
     const recencyDays = Math.max(1, Math.min(run.recencyDays, site.researchPolicy?.recencyDays ?? run.recencyDays, 730));
     const cached = run.projectId ? await Promise.all([
-      ...(useReddit ? [reusableResearchSources({ projectId: run.projectId, provider: "reddit_serp", queries: queryPlan.map((item) => item.query), recencyDays, excludedDomains })] : []),
-      ...(useNews ? [reusableResearchSources({ projectId: run.projectId, provider: "google_news_rss", queries: queryPlan.map((item) => item.query), recencyDays, excludedDomains })] : []),
+      ...(useNews && newsQueries.length > 0 ? [reusableResearchSources({ projectId: run.projectId, provider: "google_news_rss", queries: newsQueries.map((item) => item.query), recencyDays, excludedDomains })] : []),
     ]) : [];
     const reusable = cached.flat();
     const reusedQueries = new Set(reusable.map((source) => `${source.provider}:${String(source.metadata?.query ?? "").toLowerCase()}`));
     for (const source of reusable) addCollected(source);
     const heldClaims: Array<{ provider: string; query: string; owner: string }> = [];
-    const dispatchClaimed = async (provider: string, topic: string, fetchSources: () => Promise<Awaited<ReturnType<typeof fetchRedditSerpSources>>>) => {
+    const dispatchClaimed = async (provider: string, topic: string, fetchSources: () => Promise<ResearchProviderSource[]>) => {
       if (!run.projectId || reusedQueries.has(`${provider}:${topic.toLowerCase()}`)) return null;
       const deadline = Date.now() + 30_000;
       while (Date.now() < deadline) {
@@ -424,16 +468,15 @@ export async function runResearchRun(runId: string) {
     // next query too. Record it once and stop calling it, instead of filling the
     // run report with five copies of the same failure.
     const unavailable = new Set<string>();
-    /** Non-fatal: a provider that ran and found nothing, which is not a failure. */
-    const providerNotes: string[] = [];
     const recordProviderError = (provider: string, error: unknown, fallback: string) => {
       const message = error instanceof Error ? error.message : fallback;
       sourceErrors.push(`${provider}: ${message}`);
       if (/\b(403|429)\b/.test(message)) unavailable.add(provider);
     };
 
-    for (const plan of queryPlan) {
-      const topic = plan.query;
+    await db.researchRun.update({ where: { id: run.id }, data: { stage: "collecting" } }).catch(() => undefined);
+    for (const item of newsQueries) {
+      const topic = item.query;
       if (providers.includes("news") && !unavailable.has("news") && !reusedQueries.has(`google_news_rss:${topic.toLowerCase()}`)) {
         try {
           const sources = await dispatchClaimed("google_news_rss", topic, () => fetchGoogleNewsRssSearch({
@@ -444,7 +487,13 @@ export async function runResearchRun(runId: string) {
             limit: 10,
           }));
           for (const source of sources ?? []) addCollected({ ...source,
-            metadata: { ...source.metadata, query: topic, query_basis: plan.basis, retrieved_at: new Date().toISOString() } });
+            metadata: {
+              ...source.metadata,
+              query: topic,
+              question_id: item.questionId,
+              lens: item.lens,
+              retrieved_at: new Date().toISOString(),
+            } });
         } catch (error) {
           recordProviderError("news", error, "Google News RSS failed");
         }
@@ -453,48 +502,47 @@ export async function runResearchRun(runId: string) {
       }
     }
 
-    // Community evidence comes from the search index, not from Reddit: its
-    // robots.txt disallows every crawler and its Data API needs a commercial
-    // licence. What arrives is a URL and the engine's snippet — citable, not
-    // quotable — and the provider marks it as such.
-    if (useReddit) {
-      if (!competitorLocale) {
-        sourceErrors.push("reddit: DataForSEO locale could not be resolved; no community evidence was collected");
-      } else {
-        try {
-          const sources = await fetchRedditSerpSources({
-            projectId: run.projectId!,
-            queries: queryPlan
-              .filter((plan) => plan.basis === "configured_topic" || plan.basis === "audience_question")
-              .map((plan) => plan.query),
-            languageCode: competitorLocale.languageCode,
-            locationCode: competitorLocale.locationCode,
-            db: db as never,
-          });
-          for (const source of sources) addCollected(source);
-          // Zero is a real answer, and a silent one would read as "nobody is
-          // discussing this" when it means "no citable thread ranked".
-          if (sources.length === 0) providerNotes.push("reddit: no citable reddit.com result ranked for these queries");
-        } catch (error) {
-          recordProviderError("reddit", error, "Reddit search lookup failed");
+    // Buyer voice comes from review sites, Q&A, trade forums and Reddit through
+    // the host's DeepSeek research account. A Reddit result is a pointer, never
+    // a thread; every other source records whether it was search text or a page
+    // read, so the synthesizer can tell a citation from a quote.
+    if (voiceQuestions.length > 0) {
+      try {
+        const voice = await fetchBuyerVoiceSources({
+          questions: voiceQuestions.map((question) => ({
+            id: question.id,
+            lens: question.lens,
+            question: question.question,
+            sources: question.sources,
+            queries: question.queries,
+          })),
+          language,
+          market: market || null,
+          ownDomain: site.domain,
+          excludedDomains,
+        });
+        for (const source of voice.sources) addCollected(source);
+        providerNotes.push(...voice.notes);
+        // Zero is a real answer: no citable buyer voice ranked, not proof that
+        // nobody has the problem.
+        if (voice.sources.length === 0) {
+          providerNotes.push("buyer_voice: no review, Q&A or forum page ranked for these questions");
         }
+      } catch (error) {
+        recordProviderError("buyer_voice", error, "Buyer-voice search failed");
       }
     }
 
     // Competitor evidence is collected once for the whole query plan: Labs needs
     // several keywords to return anyone, and one call covers the run.
-    if (useCompetitor) {
+    if (useCompetitor && competitorQueries.length > 0) {
       if (!competitorLocale) {
         sourceErrors.push("competitor: DataForSEO locale could not be resolved; no competitor evidence was collected");
       } else {
         try {
           const sources = await fetchDataForSeoCompetitorSources({
             projectId: run.projectId!,
-            // Only real topics/questions: the intent expansion is for source search,
-            // not a keyword set to validate.
-            queries: queryPlan
-              .filter((plan) => plan.basis === "configured_topic" || plan.basis === "audience_question")
-              .map((plan) => plan.query),
+            queries: competitorQueries.map((item) => item.query),
             domain: site.domain,
             languageCode: competitorLocale.languageCode,
             locationCode: competitorLocale.locationCode,
@@ -519,7 +567,13 @@ export async function runResearchRun(runId: string) {
     const freshFiltered = qualityFiltered.filter((_, index) => recencyIssues[index] === null);
     // Competitor evidence is why the run asked DataForSEO: it must not be crowded
     // out of the source cap by social/news volume.
-    const PROVIDER_PRIORITY: Record<string, number> = { dataforseo_labs: 0, dataforseo_serp: 1, google_news_rss: 2, reddit_serp: 3 };
+    const PROVIDER_PRIORITY: Record<string, number> = {
+      dataforseo_labs: 0,
+      dataforseo_serp: 1,
+      buyer_voice: 2,
+      google_news_rss: 3,
+      reddit_serp: 4,
+    };
     const prioritised = freshFiltered
       .map((source, index) => ({ source, index }))
       .sort((a, b) => (PROVIDER_PRIORITY[a.source.provider] ?? 9) - (PROVIDER_PRIORITY[b.source.provider] ?? 9) || a.index - b.index)
@@ -607,6 +661,7 @@ export async function runResearchRun(runId: string) {
         return assessed;
       };
 
+      await db.researchRun.update({ where: { id: run.id }, data: { stage: "synthesizing" } }).catch(() => undefined);
       synthesis = await synthesizeResearch({
         // The run may narrow the market or the audience; the facts and goals come
         // from the same site read every other analysis path uses.
@@ -619,7 +674,15 @@ export async function runResearchRun(runId: string) {
           goals: stringList(brief.goals).length > 0 ? stringList(brief.goals) : siteBrief.goals,
         },
         title: run.title,
-        questions: stringList(brief.questions),
+        // The plan is the question set. The run's own questions were folded into
+        // the plan prompt, so passing them again would give the model two sets.
+        questions: plan.questions.map((question) => question.question),
+        planQuestions: plan.questions.map((question) => ({
+          id: question.id,
+          lens: question.lens,
+          question: question.question,
+          decision: question.decision,
+        })),
         sources: savedSources,
         candidatePages: inventory?.sampled ?? [],
         pageTypes: inventory?.groups.map((group) => ({ type: group.type, pages: group.pages, sample: group.samples[0] })) ?? [],
@@ -657,7 +720,14 @@ export async function runResearchRun(runId: string) {
         const actionQuery = synthesis.actions.find((action) => action.findingIndex === index)?.primaryQuery;
         const savedFinding = await createResearchFinding(
           run.id,
-          { ...finding, primaryQuery: finding.primaryQuery ?? actionQuery, verification: finding.verification ?? null },
+          {
+            ...finding,
+            primaryQuery: finding.primaryQuery ?? actionQuery,
+            verification: finding.verification ?? null,
+            questionId: finding.questionId,
+            lens: finding.lens,
+            implication: finding.implication,
+          },
           sourceIds
         );
         findingIdByIndex.set(index, savedFinding.id);
@@ -792,7 +862,7 @@ export async function runResearchRun(runId: string) {
         withheld_fact_fields: siteBrief.withheldFields,
       },
       providers: [
-        ...(useReddit ? ["reddit_serp"] : []),
+        ...(voiceQuestions.length > 0 ? ["buyer_voice"] : []),
         ...(providers.includes("news") ? ["google_news_rss"] : []),
       ],
       requested_providers: providers,
@@ -804,6 +874,23 @@ export async function runResearchRun(runId: string) {
         ? { languageCode: competitorLocale.languageCode, locationCode: competitorLocale.locationCode, fallback: competitorLocale.fallback ?? null }
         : null,
       query_plan: queryPlan,
+      plan: {
+        version: RESEARCH_PLAN_SCHEMA_VERSION,
+        origin: storedPlan ? "stored" : "generated",
+        generated_at: plan.generatedAt,
+        model: planModel,
+        questions: plan.questions.map((question) => ({
+          id: question.id,
+          lens: question.lens,
+          question: question.question,
+          decision: question.decision,
+          horizon: question.horizon,
+        })),
+        required_questions: requiredQuestions,
+        // Caps and rejections the plan stage applied, counted rather than hidden.
+        dropped_by_model: planDropped,
+        dropped_queries: planned.dropped,
+      },
       exclusions_applied: { topics: exclusions, domains: excludedDomains },
       recency_days: effectiveRecencyDays,
       max_sources: maxSources,
@@ -827,6 +914,9 @@ export async function runResearchRun(runId: string) {
             // Demand forms the shape bound discarded, so a silently narrowed
             // keyword plan is visible in the run.
             demand_queries_dropped: synthesis.droppedDemandQueries,
+            // Findings that named no plan question or no implication. With a
+            // plan, they are out of scope and stand here as a count.
+            unplanned_findings: synthesis.unplannedFindings,
             // Claims the crawl contradicted, kept so the overreach is visible in
             // the run rather than disappearing silently.
             rejected_findings: synthesis.rejected,
@@ -844,6 +934,7 @@ export async function runResearchRun(runId: string) {
         status,
         report: json(report),
         completedAt: new Date(),
+        stage: "completed",
         // Name the providers: "PARTIAL_SOURCE_FAILURES" alone sent us reading the
         // database to find out that Reddit had been returning 403 for weeks.
         errorCode: status === "PARTIAL" ? `PARTIAL_SOURCE_FAILURES:${[...new Set(sourceErrors.map((error) => error.split(":")[0]))].join(",")}` : null,
@@ -855,6 +946,7 @@ export async function runResearchRun(runId: string) {
       data: {
         status: "FAILED",
         completedAt: new Date(),
+        stage: "failed",
         errorCode: error instanceof Error ? error.message.slice(0, 120) : "RESEARCH_RUN_FAILED",
       },
     }).catch(() => undefined);

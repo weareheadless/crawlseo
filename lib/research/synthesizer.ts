@@ -24,6 +24,12 @@ export type SynthesisSource = {
 export type SynthesizedFinding = {
   type: ResearchFindingType;
   theme: string;
+  /** The plan question this finding answers, when the run has a plan. */
+  questionId?: string;
+  /** The lens of that question, copied from the plan by code, never the model. */
+  lens?: string;
+  /** What the finding means for this tenant, in one sentence. */
+  implication?: string;
   /** The search phrase the finding wants validated, when it names one. */
   primaryQuery?: string;
   /** The forms buyers actually type for this need, in the market's language. */
@@ -61,6 +67,11 @@ export type ResearchSynthesis = {
   provider: string;
   /** Proposed demand forms the shape bound discarded, counted rather than hidden. */
   droppedDemandQueries: number;
+  /**
+   * Findings discarded because they named no plan question or no implication.
+   * Zero when the caller supplied no plan (a legacy call).
+   */
+  unplannedFindings: number;
 };
 
 const FINDING_TYPES = new Set<ResearchFindingType>([
@@ -143,23 +154,18 @@ export function parseDemandQueries(value: unknown): { queries: string[]; dropped
   return { queries, dropped };
 }
 
-function extractJson(content: string): unknown {
-  const trimmed = content.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start >= 0 && end > start) return JSON.parse(trimmed.slice(start, end + 1));
-    throw new ResearchSynthesisError("The research model returned unreadable JSON");
-  }
-}
-
 export async function synthesizeResearch(input: {
   /** Business context and facts the findings may reason from. */
   brief: SiteBrief;
   title: string;
   questions: string[];
+  /**
+   * The run's plan questions. When present, every finding must name one by id
+   * and state its implication; `lens` is copied from the question, so the model
+   * cannot relabel a finding. A legacy caller without a plan keeps the old
+   * shape and is not forced into fields it cannot know.
+   */
+  planQuestions?: Array<{ id: string; lens: string; question: string; decision: string }>;
   sources: SynthesisSource[];
   candidatePages: string[];
   /** Every page type the crawl found and how many pages it has. */
@@ -175,7 +181,7 @@ export async function synthesizeResearch(input: {
   const config = contentWriterConfig();
   if (!config) {
     throw new ResearchSynthesisError(
-      "Research synthesis is not configured. Set CONTENT_LLM_API_KEY (or OPENAI_API_KEY).",
+      "Research synthesis is not configured. Set the host LLM chain (LLM_ENV_FILE) or CONTENT_LLM_API_KEY.",
     );
   }
   if (input.sources.length === 0) {
@@ -214,6 +220,12 @@ export async function synthesizeResearch(input: {
     "Before saying the site does not have something (a city page, a comparison page, a format, a listing view), check PAGE TYPES. If that type of page exists, the gap is in how it is framed, linked or worded, not that it is missing. Do not claim a page type is absent when PAGE TYPES lists it.",
     "PAGE SUMMARIES shows the title, headings and description of sampled pages. A page whose title or headings already cover a need is not a content gap: check them before asserting that an answer is missing.",
     "Every claim that the site lacks a page type, an answer or an offering must be declared in site_claim. A claim is verified against the crawl; a contradicted one is discarded and its actions with it. Do not assert absence you cannot point to in PAGE TYPES or PAGE SUMMARIES.",
+    ...(input.planQuestions && input.planQuestions.length > 0
+      ? [
+          "PLAN QUESTIONS are the only questions this run answers. Every finding must set question_id to exactly one of their ids; a finding that answers none is out of scope and must be omitted rather than attached to an unrelated question.",
+          "For every finding, set implication to one sentence saying what the answer means for this business and which decision it changes. Do not repeat the summary.",
+        ]
+      : []),
     "Return exactly one JSON object and no prose outside it.",
     "Return at most 6 findings and at most 6 actions, so the object stays within the output limit.",
     "",
@@ -228,6 +240,9 @@ export async function synthesizeResearch(input: {
     // hypothesis but is not something the business has confirmed.
     `BUSINESS FACTS (field, value, provenance status): ${JSON.stringify(input.brief.facts.map((fact) => [fact.field, fact.value, fact.status]))}`,
     `QUESTIONS: ${JSON.stringify(input.questions)}`,
+    ...(input.planQuestions && input.planQuestions.length > 0
+      ? [`PLAN QUESTIONS: ${JSON.stringify(input.planQuestions)}`]
+      : []),
     `PAGE TYPES: ${JSON.stringify(input.pageTypes ?? [])}`,
     `CANDIDATE PAGES: ${JSON.stringify(input.candidatePages.slice(0, 30))}`,
     `PAGE SUMMARIES: ${JSON.stringify((input.pageSummaries ?? []).slice(0, 20))}`,
@@ -240,6 +255,8 @@ export async function synthesizeResearch(input: {
       findings: [{
         type: "THEME|QUESTION|CONCERN|OBJECTION|TREND|MISCONCEPTION|CONTENT_GAP|POSITIONING_GAP|COMPETITOR_GAP",
         theme: "short label",
+        question_id: "one PLAN QUESTIONS id, or null when PLAN QUESTIONS is absent",
+        implication: "one sentence: what this means for the business and which decision it changes, or null when PLAN QUESTIONS is absent",
         primary_query: "2-6 word search phrase, or null",
         demand_queries: ["short phrase a buyer types", "another form"],
         summary: "evidence-grounded synthesis",
@@ -290,6 +307,8 @@ export async function synthesizeResearch(input: {
 
   const findings: SynthesizedFinding[] = [];
   let droppedDemandQueries = 0;
+  let unplannedFindings = 0;
+  const planQuestions = new Map((input.planQuestions ?? []).map((question) => [question.id, question]));
   // Actions reference the model's original finding indexes, which survive both
   // type validation and claim verification only through this map.
   const originalIndexes: number[] = [];
@@ -305,12 +324,24 @@ export async function synthesizeResearch(input: {
         .filter((value) => value >= 0 && value < sourcePayload.length)
       : [];
     if (!FINDING_TYPES.has(type) || !theme || summary.length < 20 || sourceIndexes.length === 0) continue;
+    // With a plan, a finding without a question and an implication is out of
+    // scope. It is counted, not attached to the nearest question.
+    const questionId = text(row.question_id, 40);
+    const planQuestion = planQuestions.size > 0 ? planQuestions.get(questionId) : undefined;
+    const implication = text(row.implication, 800);
+    if (planQuestions.size > 0 && (!planQuestion || !implication)) {
+      unplannedFindings += 1;
+      continue;
+    }
     const demand = parseDemandQueries(row.demand_queries);
     droppedDemandQueries += demand.dropped;
     originalIndexes.push(originalIndex);
     findings.push({
       type,
       theme,
+      questionId: planQuestion?.id,
+      lens: planQuestion?.lens,
+      implication: implication || undefined,
       primaryQuery: text(row.primary_query, 300) || undefined,
       demandQueries: demand.queries.length > 0 ? demand.queries : undefined,
       summary,
@@ -386,5 +417,5 @@ export async function synthesizeResearch(input: {
     });
   }
 
-  return { findings: keptFindings, actions, rejected, model: config.model, provider: config.baseUrl, droppedDemandQueries };
+  return { findings: keptFindings, actions, rejected, model: config.model, provider: config.baseUrl, droppedDemandQueries, unplannedFindings };
 }

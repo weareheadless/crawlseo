@@ -18,6 +18,8 @@ export type WriterConfig = {
   model: string;
 };
 
+import { llmChainConfigs } from "@/lib/ai/provider-chain";
+
 export class ContentWriterError extends Error {
   constructor(message: string) {
     super(message);
@@ -27,11 +29,14 @@ export class ContentWriterError extends Error {
 
 export function contentWriterConfig(): WriterConfig | null {
   const apiKey = (process.env.CONTENT_LLM_API_KEY || process.env.OPENAI_API_KEY || "").trim();
-  if (!apiKey) return null;
-  const baseUrl = (process.env.CONTENT_LLM_BASE_URL || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
-  const model = (process.env.CONTENT_LLM_MODEL || "gpt-4.1-mini").trim();
-  if (!baseUrl || !model) return null;
-  return { apiKey, baseUrl, model };
+  if (apiKey) {
+    const baseUrl = (process.env.CONTENT_LLM_BASE_URL || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
+    const model = (process.env.CONTENT_LLM_MODEL || "gpt-4.1-mini").trim();
+    if (baseUrl && model) return { apiKey, baseUrl, model };
+  }
+  // No explicit override: the host chain is the router. `chatJson` walks the
+  // rest of the chain when this account refuses for billing or an expired key.
+  return llmChainConfigs()[0] ?? null;
 }
 
 export function contentWriterConfigured(): boolean {
@@ -214,7 +219,7 @@ export async function generateContentDraft(input: {
   const config = contentWriterConfig();
   if (!config) {
     throw new ContentWriterError(
-      "Content writer is not configured. Set CONTENT_LLM_API_KEY (or OPENAI_API_KEY) and optionally CONTENT_LLM_BASE_URL / CONTENT_LLM_MODEL.",
+      "No model account is configured. Set the host LLM chain (LLM_ENV_FILE, default /SOCIAL/configs/llm.env) or CONTENT_LLM_API_KEY (optionally CONTENT_LLM_BASE_URL / CONTENT_LLM_MODEL).",
     );
   }
 

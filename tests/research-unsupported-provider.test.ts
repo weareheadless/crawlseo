@@ -22,7 +22,6 @@ vi.mock("@/lib/db", () => ({ db: {
   auditPage: { findMany: vi.fn() },
   site: { findUnique: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]) },
 } }));
-vi.mock("@/lib/research/providers/reddit-serp", () => ({ fetchRedditSerpSources: vi.fn() }));
 vi.mock("@/lib/research/providers/google-news-rss", () => ({ fetchGoogleNewsRssSearch: mocks.fetchGoogleNewsRssSearch }));
 vi.mock("@/lib/research/service", () => ({
   createResearchAction: vi.fn(),
@@ -63,6 +62,24 @@ describe("research provider capability reporting", () => {
     mocks.researchRun.findUnique.mockResolvedValue({
       id: "run-web-only", status: "QUEUED", siteId: "site-1", policyRevision: 4,
       providerSet: ["web", "competitor"], recencyDays: 30, topics: ["topic"], brief: { language: "en" },
+      // A stored plan skips the plan model call: this test is about how a run
+      // reports the providers it was given, not about planning.
+      plan: {
+        schemaVersion: "research-plan/1", siteId: "site-1", domain: "example.com",
+        generatedAt: "2026-12-01T00:00:00.000Z", language: "en", market: null, audience: null,
+        questions: [
+          { id: "q1", lens: "demand", question: "Where is demand moving?", whyNow: "High season starts",
+            segment: null, horizon: "90d", sources: ["first_party"], queries: ["topic"], competitors: [],
+            decision: "Publish the pre-season page", successMeasure: "Page live in December" },
+          { id: "q2", lens: "competitor", question: "Who ranks for the query set?", whyNow: "Competitors moved",
+            segment: null, horizon: "90d", sources: ["competitor"], queries: ["competitor query"], competitors: [],
+            decision: "Choose the gap to close", successMeasure: "One gap page published" },
+          { id: "q3", lens: "offer", question: "Which offer fits the demand?", whyNow: "Buying season starts",
+            segment: null, horizon: "90d", sources: ["first_party"], queries: ["who fixes my site"], competitors: [],
+            decision: "Answer the first objection", successMeasure: "Objection answered on the page" },
+        ],
+        exclusions: [], notes: null,
+      },
       site: { id: "site-1", domain: "example.com", projectId: "project-1",
         project: { researchBudgetTimeZone: "UTC" }, connectorBinding: null,
         siteProfile: { constraints: {} },

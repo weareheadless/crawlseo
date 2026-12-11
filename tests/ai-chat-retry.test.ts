@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { chatJson, ChatError } from "@/lib/ai/chat";
 
@@ -8,7 +8,15 @@ const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 describe("chat client backoff", () => {
-  afterEach(() => vi.restoreAllMocks());
+  beforeEach(() => {
+    // This file tests one account's retry policy, not the host router. A missing
+    // chain file keeps the account under test as the only one.
+    vi.stubEnv("LLM_ENV_FILE", "/nonexistent/llm.env");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
 
   it("retries a 429 and returns the parsed object", async () => {
     const fetchMock = vi

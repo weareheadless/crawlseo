@@ -32,6 +32,8 @@
     "sync:all": "npx tsx scripts/sync-all-sites.ts",
     "sync:seo-actions": "npx tsx scripts/sync-seo-actions.ts",
     "sync:research": "npx tsx scripts/sync-research.ts",
+    "research:plan": "npx tsx scripts/research-plan.ts",
+    "research:smoke": "npx tsx scripts/research-smoke.ts",
     "inventory:delivery": "npx tsx scripts/inventory-wix-delivery.ts",
     "repair:wix-page": "npx tsx scripts/repair-wix-page.ts",
     "measure:outcomes": "npx tsx scripts/measure-delivery-outcomes.ts",

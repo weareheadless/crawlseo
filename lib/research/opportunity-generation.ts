@@ -668,7 +668,7 @@ export async function critiqueProposals(
 }> {
   const config = contentWriterConfig();
   if (!config) {
-    return { available: false, model: null, summary: null, error: "CONTENT_LLM_API_KEY is not configured", decisions: new Map() };
+    return { available: false, model: null, summary: null, error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", decisions: new Map() };
   }
   if (proposals.length === 0) {
     return { available: false, model: config.model, summary: null, error: "no proposals to critique", decisions: new Map() };

@@ -445,6 +445,10 @@ export async function createResearchFinding(
   input: {
     type: IngestResearchFindingInput["type"];
     theme: string;
+    /** The plan question and lens the finding answers, when the run has a plan. */
+    questionId?: string;
+    lens?: string;
+    implication?: string;
     primaryQuery?: string;
     demandQueries?: string[];
     summary: string;
@@ -465,13 +469,18 @@ export async function createResearchFinding(
   });
   if (existing) {
     // A retried run re-synthesizes its findings against the same run row. When
-    // the earlier row predates demand forms (or the model supplied none that
-    // time), the retry would silently keep the gap; keep the row and fill it.
+    // the earlier row predates demand forms, a plan question, or the model
+    // supplied none that time, the retry would silently keep the gap; keep the
+    // row and fill what is missing.
+    const fill: Prisma.ResearchFindingUpdateInput = {};
     if (existing.demandQueries.length === 0 && input.demandQueries && input.demandQueries.length > 0) {
-      return db.researchFinding.update({
-        where: { id: existing.id },
-        data: { demandQueries: input.demandQueries },
-      });
+      fill.demandQueries = input.demandQueries;
+    }
+    if (!existing.questionId && input.questionId) fill.questionId = input.questionId;
+    if (!existing.lens && input.lens) fill.lens = input.lens;
+    if (!existing.implication && input.implication) fill.implication = input.implication;
+    if (Object.keys(fill).length > 0) {
+      return db.researchFinding.update({ where: { id: existing.id }, data: fill });
     }
     return existing;
   }
@@ -482,6 +491,9 @@ export async function createResearchFinding(
         runId,
         type: input.type,
         theme: input.theme,
+        lens: input.lens ?? null,
+        questionId: input.questionId ?? null,
+        implication: input.implication ?? null,
         primaryQuery: input.primaryQuery ?? null,
         demandQueries: input.demandQueries ?? [],
         summary: input.summary,
@@ -582,6 +594,9 @@ export async function createResearchAction(
           type: true,
           summary: true,
           confidence: true,
+          lens: true,
+          questionId: true,
+          implication: true,
           evidenceSourceIds: true,
           runId: true,
         },
@@ -687,6 +702,9 @@ export async function createResearchAction(
         finding_id: finding.id,
         theme: finding.theme,
         summary: finding.summary,
+        lens: finding.lens,
+        question_id: finding.questionId,
+        implication: finding.implication,
         confidence: finding.confidence,
         source_ids: finding.evidenceSourceIds,
       }
@@ -695,8 +713,9 @@ export async function createResearchAction(
     ...(rawEvidence && typeof rawEvidence === "object" && !Array.isArray(rawEvidence)
       ? rawEvidence as Record<string, unknown> : {}),
     ...(finding ? { finding_refs: [{ id: finding.id, run_id: finding.runId, type: finding.type,
-      theme: finding.theme, summary: finding.summary, confidence: finding.confidence,
-      source_ids: finding.evidenceSourceIds }] } : {}),
+      theme: finding.theme, summary: finding.summary, lens: finding.lens,
+      question_id: finding.questionId, implication: finding.implication,
+      confidence: finding.confidence, source_ids: finding.evidenceSourceIds }] } : {}),
   } : undefined;
 
   const action = await db.$transaction(async (tx) => {
