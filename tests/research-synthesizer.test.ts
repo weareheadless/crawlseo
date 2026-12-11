@@ -233,6 +233,11 @@ describe("research synthesis business context", () => {
     expect(bodies[0]).toContain("assumed");
     expect(bodies[0]).toContain("owner_confirmed");
     expect(bodies[0]).not.toContain("prohibitedClaims");
+    // The contract used to show `confidence: 0`, so the model answered on a 0/1
+    // scale and a "1" was later read as 100%. The scale is stated and exemplified.
+    expect(bodies[0]).toContain("CONFIDENCE is an integer from 0 to 100");
+    expect(bodies[0]).toContain('\\"confidence\\": 70');
+    expect(bodies[0]).not.toContain('\\"confidence\\": 0');
   });
 });
 

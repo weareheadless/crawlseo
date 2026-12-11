@@ -251,6 +251,7 @@ export async function synthesizeResearch(input: {
     JSON.stringify(sourcePayload, null, 2),
     "",
     "OUTPUT CONTRACT:",
+    "CONFIDENCE is an integer from 0 to 100 — 70 is a well-sourced finding, 40 is directional, 10 is a hypothesis.",
     JSON.stringify({
       findings: [{
         type: "THEME|QUESTION|CONCERN|OBJECTION|TREND|MISCONCEPTION|CONTENT_GAP|POSITIONING_GAP|COMPETITOR_GAP",
@@ -260,7 +261,7 @@ export async function synthesizeResearch(input: {
         primary_query: "2-6 word search phrase, or null",
         demand_queries: ["short phrase a buyer types", "another form"],
         summary: "evidence-grounded synthesis",
-        confidence: 0,
+        confidence: 70,
         sentiment: "neutral|positive|negative|mixed",
         urgency: "low|medium|high",
         suggested_action_kind: "add_faq|create_article|update_page|add_section|rewrite_metadata",
