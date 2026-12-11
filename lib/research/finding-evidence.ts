@@ -167,12 +167,17 @@ export async function bridgeFindingsToEvidence(
     assess?: typeof assessRecommendation;
     /** Bounded attempts, including failures. Reuse does not consume an attempt. */
     maxAssessments?: number;
+    /** Retry only these findings, by id; the whole run when omitted. */
+    findingIds?: string[];
     /** Shared across new findings and reassessment in one run. */
     ledger?: AnalysisLedger;
   }
 ): Promise<FindingBridgeResult> {
   const findings = (await db.researchFinding.findMany({
-    where: { runId: opts.runId },
+    where: {
+      runId: opts.runId,
+      ...(opts.findingIds && opts.findingIds.length > 0 ? { id: { in: opts.findingIds } } : {}),
+    },
     select: {
       id: true,
       runId: true,
