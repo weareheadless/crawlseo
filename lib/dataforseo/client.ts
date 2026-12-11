@@ -246,9 +246,15 @@ function trendMonthsOf(monthlySearches: unknown[] | null): KeywordTrendMonth[] |
     months.set(`${year}-${month}`, { year, month, volume });
   }
   if (months.size === 0) return null;
+  // The provider returns every month it holds, newest first — up to eight years
+  // for a common phrase. Keeping the first 24 after sorting ascending kept the
+  // *oldest* window, so every demand trend was computed on 2018–2020 volumes and
+  // presented as current. Keep the newest 24 and hand them back in chronological
+  // order, which is what every reader of `trendMonths` assumes.
   return [...months.values()]
-    .sort((a, b) => a.year - b.year || a.month - b.month)
-    .slice(0, 24);
+    .sort((a, b) => b.year - a.year || b.month - a.month)
+    .slice(0, 24)
+    .sort((a, b) => a.year - b.year || a.month - b.month);
 }
 
 async function dataforseoPostWithMeta(

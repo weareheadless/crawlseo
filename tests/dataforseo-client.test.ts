@@ -315,6 +315,42 @@ describe("DataForSEO candidate overview contract", () => {
       include_clickstream_data: false,
     }]);
   });
+
+  it("keeps the newest 24 months when the provider returns years of history", async () => {
+    // DataForSEO returns every month it holds, newest first — 96 months for a
+    // common phrase. The dated series must be the newest window, in
+    // chronological order, or every trend is computed on years-old demand.
+    const newestIndex = 2026 * 12 + 9; // October 2026
+    const monthly_searches = Array.from({ length: 30 }, (_, offset) => {
+      const index = newestIndex - offset;
+      return { year: Math.floor(index / 12), month: (index % 12) + 1, search_volume: 100 + offset };
+    });
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        status_code: 20000,
+        tasks: [{
+          id: "provider-overview-2",
+          status_code: 20000,
+          cost: 0.002,
+          result: [{ items: [{ keyword: "furnace tune up", keyword_info: { search_volume: 100, monthly_searches } }] }],
+        }],
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await executeDataForSeoKeywordOverview({
+      projectId: "project-1",
+      keywords: ["furnace tune up"],
+      languageCode: "en",
+      locationCode: 2840,
+    });
+
+    const months = result.result[0].trendMonths ?? [];
+    expect(months).toHaveLength(24);
+    expect(months[0]).toEqual({ year: 2024, month: 11, volume: 123 });
+    expect(months[months.length - 1]).toEqual({ year: 2026, month: 10, volume: 100 });
+  });
 });
 
 describe("DataForSEO organic SERP contract", () => {
