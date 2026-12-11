@@ -414,6 +414,9 @@ Plan validation now trims instead of dropping: a `whyNow` over 300 characters is
 cut at a sentence boundary, and an over-budget plan keeps every decision question
 while trimming the queries that do not fit, naming each one it left out.
 
-Next: a live run report that shows a rising and a falling form once a tenant has
-dated keyword months. The plan is the contract they fill; no second scheduler and
-no second board.
+The live proof ran on 2026-12-11 on a disposable tenant: a completed run over 17
+sources stored `8 demand forms examined, 4 rising, 4 falling, 0 with no history`
+on 2026 windows, with the four forms' implications carried into findings. It also
+exposed that `trendMonthsOf` kept the provider's oldest 24 months; it now keeps
+the newest. The plan is the contract they fill; no second scheduler and no second
+board.

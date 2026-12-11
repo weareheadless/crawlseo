@@ -57,12 +57,15 @@ Done:
 
 Open:
 
-- A live trend with both directions needs a tenant whose keyword payload has
-  dated months. Payloads written before `trendMonths` existed count as no
-  history until the next monthly bundle buys those keywords again.
-- Worker release and restart: the worker runs from `.releases/worker/current`,
-  which needs a committed SHA. The code in this tree is not committed yet.
-- Remove the legacy `ResearchAction` producer and keep one research page.
+- A live trend on a second tenant, and the monthly bundle writing dated months
+  into payloads. The 2026-12-11 disposable run proved the read on freshly bought
+  `keyword_overview` data: 4 rising and 4 falling forms on 2026 windows. Payloads
+  written before `trendMonths` existed still count as no history until the next
+  bundle buys those keywords again.
+- Remove the legacy `ResearchAction` producer and keep one research page. The
+  disposable run proved findings reach `Opportunity` (3 rows, 0 `ResearchAction`),
+  but `ResearchAction` still feeds agent tasks and editorial delivery, so removal
+  is a migration rather than a deletion.
 
 ## Phase 1 — finish the sources
 
@@ -222,14 +225,19 @@ largest.
 2. First-party voice from the crawl — done.
 3. Three-charter smoke and the handoff fields — done; live smoke run on
    2026-12-11.
-4. Worker recovery and scheduler cleanup — code and cron done; release/restart
-   and the legacy producer remain.
+4. Worker recovery and scheduler cleanup — done; the worker runs release
+   `006151f` from `.releases/worker/current` (SHA-verified, release smoke passed)
+   and the Monday research cron is gone. The legacy producer remains.
 
 Phases 1 and 2 are the research product. Phase 4 is what makes it run without an
 operator watching it. Phase 3 is small and landed with Phase 2.
 
-The next live proof is a research run on a disposable tenant whose bundle has
-dated keyword months, so the run report shows a rising and a falling form. Plan
-validation no longer loses a decision question to a field budget: a `whyNow` over
-300 characters is cut at a sentence boundary, and an over-budget plan keeps every
-question while trimming the queries that do not fit, naming each one it left out.
+The live proof ran on 2026-12-11 on a disposable tenant (`harborview-plumbing.
+example`): a completed run over 17 sources stored `8 demand forms examined, 4
+rising, 4 falling, 0 with no history` — christmas lights +803%, heated blanket
++274%, furnace tune-up +119%, gift baskets +30% against pool cleaning −53%, lawn
+mowing −45%, mosquito control −32%, air-conditioner repair −32% on 2026 windows.
+The first attempt exposed that `trendMonthsOf` kept the provider's oldest 24
+months; it now keeps the newest. Plan validation also no longer loses a decision
+question to a field budget, and the synthesis contract states the 0–100
+confidence scale instead of exemplifying `0`.
