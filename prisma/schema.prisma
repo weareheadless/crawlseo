@@ -1200,6 +1200,13 @@ model ResearchSource {
   language    String?
   metadata    Json?
   identityId  String?
+  /// One sentence the model wrote for the business owner: why this item matters
+  /// to them. Written only for news rows the run links to a finding or a plan
+  /// question; null on every other row and on rows written before the field.
+  takeaway    String?
+  /// The model's label for the item: news, opinion, competitor, regulation or
+  /// data. Null when the model named none or named one outside that set.
+  kind        String?
   createdAt   DateTime  @default(now())
 
   run      ResearchRun             @relation(fields: [runId], references: [id], onDelete: Cascade)
@@ -1227,6 +1234,10 @@ model ResearchFinding {
   /// is real demand. Code validates shape only (count, length, duplicates).
   demandQueries       String[]
   summary             String
+  /// One or two plain sentences for the business owner, written by the model
+  /// for the research feed. Null on findings written before the field; the feed
+  /// then falls back to the implication, never to prose derived from `summary`.
+  brief               String?
   confidence          Int                 @default(50)
   sentiment           String?
   urgency             String?

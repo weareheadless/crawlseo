@@ -70,12 +70,15 @@ const run = {
 const findingRows = [
   {
     id: "f1", runId: "run-1", type: "THEME", theme: "No reusable yield test", summary: "Sources converge on checkable inputs.",
+    brief: "Buyers want one checkable yield test, and the sources agree on its inputs.",
     implication: "One block replaces case-by-case answers.", lens: "voice", questionId: "q1", primaryQuery: "rental yield",
     demandQueries: ["rental yield"], confidence: 72, sentiment: "neutral", urgency: "medium",
     suggestedActionKind: "UPDATE_PAGE", evidenceSourceIds: ["s1", "s2"], createdAt: new Date("2026-12-11T10:20:00Z"),
   },
   {
+    // A finding written before the feed fields existed: no brief stored.
     id: "f2", runId: "run-1", type: "CONTENT_GAP", theme: "No permits checklist", summary: "The documents are publicly describable.",
+    brief: null,
     implication: "Publish a linked checklist.", lens: "risk", questionId: "q2", primaryQuery: "tulum permits",
     demandQueries: [], confidence: 70, sentiment: null, urgency: null,
     suggestedActionKind: null, evidenceSourceIds: ["s3"], createdAt: new Date("2026-12-11T10:21:00Z"),
@@ -83,9 +86,9 @@ const findingRows = [
 ];
 
 const runSources = [
-  { id: "s1", runId: "run-1", provider: "web", url: "https://example.com/yield", title: "Yield guide", excerpt: "A", publishedAt: null, retrievedAt: new Date("2026-12-11T10:10:00Z"), metadata: {} },
-  { id: "s2", runId: "run-1", provider: "google_news_rss", url: "https://news.example/a", title: "Arena permit", excerpt: "B", publishedAt: new Date("2026-12-01T00:00:00Z"), retrievedAt: new Date("2026-12-11T10:10:00Z"), metadata: { publisher: "El Pais", query: "tulum permits" } },
-  { id: "s3", runId: "run-1", provider: "google_news_rss", url: "https://news.example/b", title: "Tulum documents", excerpt: "C", publishedAt: new Date("2026-11-20T00:00:00Z"), retrievedAt: new Date("2026-12-11T10:10:00Z"), metadata: { publisher: "Reforma" } },
+  { id: "s1", runId: "run-1", provider: "web", url: "https://example.com/yield", title: "Yield guide", excerpt: "A", takeaway: null, kind: null, publishedAt: null, retrievedAt: new Date("2026-12-11T10:10:00Z"), metadata: {} },
+  { id: "s2", runId: "run-1", provider: "google_news_rss", url: "https://news.example/a", title: "Arena permit", excerpt: "B", takeaway: "A new permit queue changes how fast a project can start.", kind: "regulation", publishedAt: new Date("2026-12-01T00:00:00Z"), retrievedAt: new Date("2026-12-11T10:10:00Z"), metadata: { publisher: "El Pais", query: "tulum permits" } },
+  { id: "s3", runId: "run-1", provider: "google_news_rss", url: "https://news.example/b", title: "Tulum documents", excerpt: "C", takeaway: null, kind: null, publishedAt: new Date("2026-11-20T00:00:00Z"), retrievedAt: new Date("2026-12-11T10:10:00Z"), metadata: { publisher: "Reforma" } },
 ];
 
 const newsRows = [
@@ -164,7 +167,18 @@ describe("platform market research endpoint", () => {
 
     // The duplicate URL and the out-of-window item are excluded and counted.
     expect(body.news).toHaveLength(2);
-    expect(body.news[0]).toMatchObject({ url: "https://news.example/a", publisher: "El Pais", findingIds: ["f1"], opportunity: { id: "o1" } });
+    expect(body.news[0]).toMatchObject({
+      url: "https://news.example/a",
+      publisher: "El Pais",
+      takeaway: "A new permit queue changes how fast a project can start.",
+      kind: "regulation",
+      findingIds: ["f1"],
+      opportunity: { id: "o1" },
+    });
+    // A row written before the feed fields existed returns null, not a substitute.
+    expect(body.news[1]).toMatchObject({ takeaway: null, kind: null });
+    expect(body.findings[0].brief).toBe("Buyers want one checkable yield test, and the sources agree on its inputs.");
+    expect(body.findings[1].brief).toBeNull();
     expect(body.notes.join(" ")).toContain("failed assessment");
     expect(body.notes.join(" ")).toContain("older, duplicate or over-cap");
   });

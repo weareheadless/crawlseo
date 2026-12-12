@@ -449,6 +449,8 @@ export async function createResearchFinding(
     questionId?: string;
     lens?: string;
     implication?: string;
+    /** Owner-facing sentences for the research feed, written by the model. */
+    brief?: string | null;
     primaryQuery?: string;
     demandQueries?: string[];
     summary: string;
@@ -479,6 +481,7 @@ export async function createResearchFinding(
     if (!existing.questionId && input.questionId) fill.questionId = input.questionId;
     if (!existing.lens && input.lens) fill.lens = input.lens;
     if (!existing.implication && input.implication) fill.implication = input.implication;
+    if (!existing.brief && input.brief) fill.brief = input.brief;
     if (Object.keys(fill).length > 0) {
       return db.researchFinding.update({ where: { id: existing.id }, data: fill });
     }
@@ -494,6 +497,7 @@ export async function createResearchFinding(
         lens: input.lens ?? null,
         questionId: input.questionId ?? null,
         implication: input.implication ?? null,
+        brief: input.brief ?? null,
         primaryQuery: input.primaryQuery ?? null,
         demandQueries: input.demandQueries ?? [],
         summary: input.summary,

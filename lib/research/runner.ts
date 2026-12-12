@@ -21,6 +21,7 @@ import { isWixBlogTarget } from "@/lib/agent-tasks/targets";
 import { autoAgentDecision } from "@/lib/research/automation";
 import { reclassifyUnstableActionTargets } from "@/lib/editorial/action-policy";
 import { synthesizeResearch } from "@/lib/research/synthesizer";
+import { synthesizeNewsTakes, collectNewsTakeCandidates, type NewsTakesOutcome } from "@/lib/research/news-takes";
 import {
   buildResearchPlan,
   plannedQueries,
@@ -722,6 +723,7 @@ export async function runResearchRun(runId: string) {
           run.id,
           {
             ...finding,
+            brief: finding.brief ?? null,
             primaryQuery: finding.primaryQuery ?? actionQuery,
             verification: finding.verification ?? null,
             questionId: finding.questionId,
@@ -782,6 +784,73 @@ export async function runResearchRun(runId: string) {
         );
         actionIds.push(result.action.id);
       }
+    }
+
+    // Owner-facing news takes: one bounded pass over the news rows this run
+    // links to a finding or a plan question. The model writes one sentence and a
+    // kind per item; a row that already has a takeaway is left alone, so a
+    // retried run does not pay for the same sentence twice. The cap is named in
+    // `news-takes.ts` and the rows it kept out are counted in the run report.
+    let newsTakes:
+      | (NewsTakesOutcome & { persisted: number; alreadyWritten: number })
+      | { error: string }
+      | null = null;
+    try {
+      const newsRows = await db.researchSource.findMany({
+        where: { runId: run.id, provider: "google_news_rss" },
+        select: { id: true, url: true, title: true, excerpt: true, publishedAt: true, metadata: true, takeaway: true },
+      });
+      if (newsRows.length > 0) {
+        const questionTitles = new Map(plan.questions.map((question) => [question.id, question.question]));
+        const runFindings = await db.researchFinding.findMany({
+          where: { runId: run.id },
+          select: { theme: true, evidenceSourceIds: true },
+        });
+        const findingsBySource = new Map<string, string[]>();
+        for (const finding of runFindings) {
+          for (const sourceId of stringList(finding.evidenceSourceIds)) {
+            const themes = findingsBySource.get(sourceId) ?? [];
+            themes.push(finding.theme);
+            findingsBySource.set(sourceId, themes);
+          }
+        }
+        const { candidates, alreadyWritten } = collectNewsTakeCandidates({
+          rows: newsRows,
+          findingsBySource,
+          questionTitles,
+          plannedQueries: queryPlan.map((item) => item.query),
+        });
+        if (candidates.length === 0) {
+          newsTakes = null;
+          if (alreadyWritten > 0) providerNotes.push(`news takes: ${alreadyWritten} linked item(s) already had a takeaway`);
+        } else {
+          const outcome = await synthesizeNewsTakes({
+            context: {
+              domain: siteBrief.domain,
+              language,
+              audience: siteBrief.audience ?? null,
+              market: market || null,
+              topics: effectiveTopics,
+              goals: siteBrief.goals,
+            },
+            candidates,
+          });
+          let persisted = 0;
+          for (const take of outcome.takes) {
+            await db.researchSource.update({
+              where: { id: take.sourceId },
+              data: { takeaway: take.takeaway, kind: take.kind },
+            });
+            persisted += 1;
+          }
+          newsTakes = { ...outcome, persisted, alreadyWritten };
+        }
+      }
+    } catch (error) {
+      // No fallback sentence: the news rows keep a null takeaway and the reason
+      // stands in the report.
+      newsTakes = { error: error instanceof Error ? error.message : "the news takeaway pass failed" };
+      console.error("[research] news takeaway pass failed", error);
     }
 
     // A run can be resumed after findings were saved but before they were bridged.
@@ -914,6 +983,9 @@ export async function runResearchRun(runId: string) {
             // Demand forms the shape bound discarded, so a silently narrowed
             // keyword plan is visible in the run.
             demand_queries_dropped: synthesis.droppedDemandQueries,
+            // What the owner-facing brief bound did: a missing, long or
+            // source-numbered brief is counted here, and the finding is kept.
+            briefs: synthesis.briefs,
             // Findings that named no plan question or no implication. With a
             // plan, they are out of scope and stand here as a count.
             unplanned_findings: synthesis.unplannedFindings,
@@ -922,6 +994,9 @@ export async function runResearchRun(runId: string) {
             rejected_findings: synthesis.rejected,
           }
         : null,
+      // The bounded news pass, with its cap and every rejection. Null means the
+      // run collected no linked news row to write about.
+      news_takes: newsTakes,
       action_ids: actionIds,
       knowledge_proposal: knowledgeProposal,
       reclassified,

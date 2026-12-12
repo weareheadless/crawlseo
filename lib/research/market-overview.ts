@@ -51,6 +51,8 @@ export type MarketFinding = {
   type: string;
   theme: string;
   summary: string;
+  /** Owner-facing sentences written by the model; null on rows written before the field. */
+  brief: string | null;
   implication: string | null;
   lens: string | null;
   questionId: string | null;
@@ -84,6 +86,10 @@ export type MarketNewsItem = {
   url: string;
   title: string | null;
   publisher: string | null;
+  /** Why this item matters to this business, written by the model; null when none was written. */
+  takeaway: string | null;
+  /** One of news, opinion, competitor, regulation, data; null when none was written. */
+  kind: string | null;
   publishedAt: string | null;
   query: string | null;
   questionId: string | null;
@@ -157,6 +163,7 @@ type FindingRow = {
   type: string;
   theme: string;
   summary: string;
+  brief: string | null;
   implication: string | null;
   lens: string | null;
   questionId: string | null;
@@ -177,6 +184,8 @@ type SourceRow = {
   url: string;
   title: string | null;
   excerpt: string | null;
+  takeaway: string | null;
+  kind: string | null;
   publishedAt: Date | null;
   retrievedAt: Date;
   metadata: unknown;
@@ -379,6 +388,7 @@ export async function readMarketResearchOverview(
         type: true,
         theme: true,
         summary: true,
+        brief: true,
         implication: true,
         lens: true,
         questionId: true,
@@ -407,6 +417,8 @@ export async function readMarketResearchOverview(
       url: true,
       title: true,
       excerpt: true,
+      takeaway: true,
+      kind: true,
       publishedAt: true,
       retrievedAt: true,
       metadata: true,
@@ -504,6 +516,7 @@ export async function readMarketResearchOverview(
       type: row.type,
       theme: row.theme,
       summary: row.summary,
+      brief: row.brief ?? null,
       implication: row.implication,
       lens: row.lens,
       questionId: row.questionId,
@@ -563,6 +576,8 @@ export async function readMarketResearchOverview(
       url: true,
       title: true,
       excerpt: true,
+      takeaway: true,
+      kind: true,
       publishedAt: true,
       retrievedAt: true,
       metadata: true,
@@ -618,6 +633,8 @@ export async function readMarketResearchOverview(
       url: source.url,
       title: source.title,
       publisher: asString(metadata?.publisher),
+      takeaway: source.takeaway ?? null,
+      kind: source.kind ?? null,
       publishedAt: iso(source.publishedAt),
       query: asString(metadata?.query),
       questionId: firstWithOpportunity?.questionId ?? linkedFindings[0]?.questionId ?? null,
