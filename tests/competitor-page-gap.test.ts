@@ -221,6 +221,7 @@ describe("CMP-006 reading a crawler snapshot", () => {
         redirectUrl: null,
         images: [],
         title: "A page",
+        titles: ["A page"],
         description: null,
         h1s: ["One", "Two"],
         canonical: null,
