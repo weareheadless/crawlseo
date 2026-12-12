@@ -146,8 +146,9 @@ const MAX_DEMAND_QUERY_CHARS = 70;
 /**
  * The owner-facing brief: one or two plain sentences. A parenthetical citation
  * or a sentence that names a source index is removed, because the owner never
- * sees the index list; a brief longer than the bound is cut at a word boundary.
- * Neither outcome drops the finding, and both are counted by the caller.
+ * sees the index list. A brief longer than the bound keeps its whole leading
+ * sentences when any fit, and only falls back to a word-boundary cut when not
+ * one does. Neither outcome drops the finding, and both are counted.
  */
 export const MAX_BRIEF_CHARS = 280;
 
@@ -156,6 +157,8 @@ const SOURCE_REFERENCE = /\bsources?\s*(?:#|no\.?)?\s*\d+/i;
 /** A bracketed citation such as "(source 0)" or "(sources 0, 2)". */
 const PARENTHETICAL_SOURCE_REFERENCE =
   /\(\s*sources?\s*(?:#|no\.?)?\s*[\d,\s\u2013-]+\)/gi;
+/** A unit ends a sentence only when it carries its own terminal punctuation. */
+const SENTENCE_END = /[.!?\u2026]$/u;
 
 function splitSentences(value: string): string[] {
   return value
@@ -189,10 +192,26 @@ export function parseBrief(value: unknown): {
 
   let trimmed = false;
   if (brief.length > MAX_BRIEF_CHARS) {
-    const cut = brief.slice(0, MAX_BRIEF_CHARS - 1);
-    const boundary = cut.lastIndexOf(" ");
-    brief = `${(boundary > MAX_BRIEF_CHARS / 2 ? cut.slice(0, boundary) : cut).replace(/[\s,;:\u2013-]+$/u, "")}\u2026`;
     trimmed = true;
+    // Prefer a whole-sentence cut: the owner should read a finished thought, not
+    // a dangling ellipsis. Keep the longest run of leading sentences that fits,
+    // and stop at a unit without terminal punctuation — that is not a sentence.
+    let whole = "";
+    for (const sentence of kept) {
+      if (!SENTENCE_END.test(sentence)) break;
+      const candidate = whole ? `${whole} ${sentence}` : sentence;
+      if (candidate.length > MAX_BRIEF_CHARS) break;
+      whole = candidate;
+    }
+    if (whole) {
+      brief = whole;
+    } else {
+      // No sentence fits whole (the first one alone is over the bound): cut at a
+      // word boundary inside it and show that the text continues.
+      const cut = brief.slice(0, MAX_BRIEF_CHARS - 1);
+      const boundary = cut.lastIndexOf(" ");
+      brief = `${(boundary > MAX_BRIEF_CHARS / 2 ? cut.slice(0, boundary) : cut).replace(/[\s,;:\u2013-]+$/u, "")}\u2026`;
+    }
   }
   return { brief, trimmed, sourceReferencesRemoved };
 }

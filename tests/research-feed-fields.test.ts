@@ -61,12 +61,16 @@ afterEach(() => {
 });
 
 describe("finding brief", () => {
-  it("trims a brief over the character bound and reports the trim, keeping the finding", async () => {
+  it("keeps whole leading sentences of an over-long brief, ending on a full stop without an ellipsis", async () => {
     vi.stubEnv("CONTENT_LLM_API_KEY", "test-key");
     vi.stubEnv("CONTENT_LLM_BASE_URL", "https://llm.test/v1");
     vi.stubEnv("CONTENT_LLM_MODEL", "test-model");
-    const long = `${"Freezing nights in January and February send homeowners looking for a plumber before the ice thaws. ".repeat(5)}Book the truck capacity now.`;
+    const first = "Freezing nights in January send homeowners looking for a plumber before the ice thaws and the morning queue starts.";
+    const second = "Most of those calls arrive in the first two days, so the businesses that answer early win the job and the follow-up work.";
+    const third = "A page that says same-day arrival inside Austin and a written price before work starts is what turns that spike into booked calls.";
+    const long = `${first} ${second} ${third}`;
     expect(long.length).toBeGreaterThan(280);
+    expect(`${first} ${second}`.length).toBeLessThanOrEqual(280);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(completion({
       findings: [finding(long)],
       actions: [],
@@ -81,11 +85,31 @@ describe("finding brief", () => {
     });
 
     expect(result.findings).toHaveLength(1);
-    expect(result.findings[0].brief).toBeTruthy();
-    expect(result.findings[0].brief!.length).toBeLessThanOrEqual(280);
-    expect(result.findings[0].brief!.endsWith("\u2026")).toBe(true);
+    expect(result.findings[0].brief).toBe(`${first} ${second}`);
+    expect(result.findings[0].brief!.endsWith(".")).toBe(true);
+    expect(result.findings[0].brief).not.toContain("\u2026");
     expect(result.briefs.trimmed).toBe(1);
     expect(result.briefs.missing).toBe(0);
+  });
+
+  it("falls back to a word-boundary cut with an ellipsis when no single sentence fits", () => {
+    const sentence = "Freezing nights send homeowners looking for a plumber before the ice thaws, and the queue of burst-pipe calls that follows is the single busiest week of the winter for every plumbing business in the city, which is why the phone has to be answered before the ice melts and why the first two days decide the season.";
+    expect(sentence.length).toBeGreaterThan(280);
+    const parsed = parseBrief(sentence);
+
+    expect(parsed.trimmed).toBe(true);
+    expect(parsed.brief!.length).toBeLessThanOrEqual(280);
+    expect(parsed.brief!.endsWith("\u2026")).toBe(true);
+    expect(parsed.brief).not.toBe(sentence);
+  });
+
+  it("leaves a brief that fits untouched and does not count a trim", () => {
+    const sentence = "Freeze warnings drive a burst of burst-pipe calls. Owners book within a day.";
+    const parsed = parseBrief(sentence);
+
+    expect(parsed.brief).toBe(sentence);
+    expect(parsed.trimmed).toBe(false);
+    expect(parsed.brief).not.toContain("\u2026");
   });
 
   it("removes a source-number citation instead of passing it to the owner", async () => {
