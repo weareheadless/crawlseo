@@ -68,6 +68,8 @@ export type PageSnapshot = {
   statusCode: number;
   redirectUrl: string | null;
   title: string | null;
+  /** Every title tag in document order, not only the first. */
+  titles: string[];
   description: string | null;
   h1s: string[];
   canonical: string | null;
@@ -525,10 +527,14 @@ export function parseHtml(
   redirectUrl: string | null,
   seedUrl: string
 ): PageSnapshot {
-  const titleRaw = extractTag(html, /<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleRaw
-    ? decodeEntities(titleRaw.replace(/\s+/g, " ").trim())
-    : null;
+  /* Count every title, not only the first. A platform can add a second title
+     to every page (Wix's html-embeds SEO injection did exactly that on Susi's
+     site), and a first-title-only crawler cannot see it. `title` stays the
+     first tag so duplicate-title comparison keeps its meaning. */
+  const titles = [...html.matchAll(/<title(?:\s[^>]*)?\s*>([\s\S]*?)<\/title>/gi)].map(
+    (match) => decodeEntities(match[1].replace(/\s+/g, " ").trim())
+  );
+  const title = titles[0] || null;
 
   const description =
     extractTag(
@@ -689,6 +695,7 @@ export function parseHtml(
     statusCode,
     redirectUrl,
     title,
+    titles,
     description,
     h1s,
     canonical: canonical ? normalizeUrl(canonical, url) : null,
@@ -1155,7 +1162,8 @@ export async function collectSitemapUrls(
 /*  Issue detection per page                                          */
 /* ------------------------------------------------------------------ */
 
-function issuesFromPage(page: PageSnapshot): IssueInput[] {
+/* Exported for the crawler tests; the crawl loop is the only runtime caller. */
+export function issuesFromPage(page: PageSnapshot): IssueInput[] {
   const issues: IssueInput[] = [];
   const { url } = page;
 
@@ -1182,6 +1190,23 @@ function issuesFromPage(page: PageSnapshot): IssueInput[] {
       severity: "CRITICAL",
       message: "Missing <title> tag",
       details: rem("MISSING_TITLE"),
+    });
+  } else if (page.titles.length > 1) {
+    /* More than one title on a page is not missing or duplicated across pages:
+       it is two competing titles. Search engines pick one, and every SEO audit
+       reports it as "multiple title tags". Use DUPLICATE_TITLE so the existing
+       health weight and remediation apply; the count and all values are in the
+       issue so a fix can identify the injected tag. */
+    issues.push({
+      url,
+      type: "DUPLICATE_TITLE",
+      severity: "WARNING",
+      message: `${page.titles.length} <title> tags on this page`,
+      details: {
+        titleCount: page.titles.length,
+        titles: page.titles,
+        ...rem("DUPLICATE_TITLE"),
+      },
     });
   }
 
@@ -1638,7 +1663,9 @@ async function executeCrawl(
   const byTitle = new Map<string, string[]>();
   const byDesc = new Map<string, string[]>();
   for (const p of successfulPages) {
-    if (p.title) {
+    if (p.title && p.titles.length <= 1) {
+      /* A page with several titles was already flagged above; comparing its
+         first title with another page would report the same defect twice. */
       const list = byTitle.get(p.title) || [];
       list.push(p.url);
       byTitle.set(p.title, list);
