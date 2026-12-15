@@ -17,15 +17,10 @@ for env_file in .env.local .env; do
     break
   fi
 done
-for env_file in .env.local .env; do
-  if [ -f "$env_file" ]; then
-    set -a
-    # shellcheck disable=SC1090
-    source "$env_file"
-    set +a
-    break
-  fi
-done
+if [[ -z "${DATABASE_URL:-}" || "${DATABASE_URL}" =~ ^[[:space:]]*$ ]]; then
+  echo "DATABASE_URL is missing from the worker release environment; refusing to start without a database" >&2
+  exit 1
+fi
 
 if [[ "${1:-}" == "--smoke" ]]; then
   exec node_modules/.bin/tsx scripts/smoke-worker-release.ts

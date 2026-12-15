@@ -98,17 +98,29 @@ isolated checkout matching the web release SHA after `npm ci` and
 
 ```bash
 SHA="$(git rev-parse HEAD)"
-node scripts/stage-production-worker.mjs "$PWD" "/SEO/.releases/worker/$SHA" "$SHA"
+node scripts/stage-production-worker.mjs "$PWD" "/SEO/.releases/worker/$SHA" "$SHA" --env-file "/SEO/.env.local"
 ln -s "/SEO/.releases/worker/$SHA" /SEO/.releases/worker/current.next
 mv -Tf /SEO/.releases/worker/current.next /SEO/.releases/worker/current
 CRAWLSEO_WORKER_EXPECTED_SHA="$SHA" pm2 reload deploy/ecosystem.config.cjs --only crawlseo-worker,crawlseo-mcp
 CRAWLSEO_WORKER_RELEASE_DIR=/SEO/.releases/worker/current CRAWLSEO_WORKER_EXPECTED_SHA="$SHA" /SEO/scripts/start-worker-production.sh --smoke
 ```
 
+Worker staging requires an explicit `--env-file` whose file defines a non-empty
+`DATABASE_URL`; a missing env file or an empty database URL fails staging. The
+stager writes the runtime env as the release's `.env` with mode `0600` created
+before any secret is written, appends only keys missing from the explicit file
+from a sibling `.env.local` (the release file wins and `NODE_ENV` is never
+imported), and never prints env contents. A release without `.env` must not be
+promoted: startup refuses to launch the worker or smoke check when
+`DATABASE_URL` is missing after sourcing the release env once.
+
 The deploy/release automation must set `CRAWLSEO_WORKER_EXPECTED_SHA` to the
 exact staged source SHA in the PM2 environment, run this smoke command after
 reload, and treat its nonzero exit as release failure. The web release steps
-above are unchanged.
+above are unchanged. The nightly systemd worker unit uses the same start script
+and immutable slot contract: it resolves `CRAWLSEO_WORKER_RELEASE_DIR` and
+`CRAWLSEO_WORKER_EXPECTED_SHA`, verifies the release before sourcing its `.env`,
+and does not require changes to the live unit or env files.
 
 The PM2 release identity is the full `CRAWLSEO_WORKER_EXPECTED_SHA`; both
 processes resolve `CRAWLSEO_WORKER_RELEASE_DIR` and refuse to run from `/SEO`.
