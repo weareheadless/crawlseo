@@ -68,12 +68,31 @@ export type DraftNews = {
   excerpt: string | null;
 };
 
+/**
+ * A model-written statement from the weekly market research, kept apart from
+ * the literal title/excerpt of each source. Its cited source ids are already
+ * bound to supplied sources; `sources` resolves them for the timely draft.
+ */
+export type DraftMarketFinding = {
+  findingId: string;
+  statement: string;
+  sourceIds: string[];
+  sources: Array<{
+    sourceId: string;
+    url: string;
+    title: string | null;
+    publishedAt: string | null;
+  }>;
+};
+
 export type DraftInput = {
   map: TopicMap;
   marketScope: MarketScopeConfig;
   evidenceByCluster: Map<string, DraftEvidence[]>;
   aeoQuestions: DraftAeoQuestion[];
   news: DraftNews[];
+  /** Weekly market-research findings, separate from literal source quotes. */
+  marketFindings?: DraftMarketFinding[];
   /** Evidence that describes the business itself, used as the "why" leg. */
   knowledgeEvidenceIds: string[];
   /** Every indexable path the site already has, so the model never proposes
@@ -1032,12 +1051,33 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
     evidence.set(id, { id, kind: "knowledge_fact", query: null, position: null, impressions: null, volume: null, url: null });
   }
 
+  const currentUrls = new Set(current.map((item) => item.url));
+  // Findings never make an undated or old source new: every cited source must
+  // resolve to a current news item in this payload. They stay a separate list
+  // of model findings, not literal source quotes.
+  const marketFindings = (input.marketFindings ?? []).filter((finding) =>
+    finding.statement.trim().length > 0 &&
+    finding.sourceIds.length > 0 &&
+    finding.sources.length > 0 &&
+    finding.sourceIds.every((id) => finding.sources.some((source) => source.sourceId === id && currentUrls.has(source.url)))
+  );
   const payload = {
     ...businessPayload(input),
     // No `id` on a news item: its id is a URL, not a stored evidence id, and
     // offering one invited the model to cite something the catalogue rejects.
     // The story is cited through sourceUrl instead.
     news: current.map(({ id: _id, ...item }) => item),
+    marketFindings: marketFindings.map((finding) => ({
+      findingId: finding.findingId,
+      statement: finding.statement,
+      sourceIds: finding.sourceIds,
+      sources: finding.sources.map((source) => ({
+        sourceId: source.sourceId,
+        url: source.url,
+        title: source.title,
+        publishedAt: source.publishedAt,
+      })),
+    })),
     knowledgeEvidence: input.knowledgeEvidenceIds,
     localClusters: evidenceClusters.slice(0, 3).map((cluster) => ({
       slug: cluster.slug,
@@ -1054,6 +1094,7 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
     "Decide whether any item is a real, current opportunity for this business. A local news item that does not concern the business's market, trade or customers is not an opportunity: propose nothing.",
     "Use the business location and service area to judge whether the story is in the business's market. Judge the place the story names; do not use a fixed list of cities.",
     "A story older than 21 days is not current: do not propose it. A timely proposal must expire; set expiresAt to the date the story stops being current, at most 30 days from today.",
+    "marketFindings are model-written statements from the weekly market research, not literal quotes. news items carry each source's literal title and excerpt. Keep the two separate: never present a finding's statement as a quotation from a source, and never treat a finding as a dated source on its own. A finding's cited sources are listed with sourceIds and URLs; only cite a sourceUrl that appears in news.",
     "Use only the supplied evidence ids in evidenceIds; never put a URL there. The story goes in sourceUrl. Return exactly one JSON object: { summary: string, proposals: [{ lane, kind, title, summary, whyNow, topicSlug, target: { url, newAsset, section }, action, expectedOutcome, effort, confidence, confidenceReason, evidenceIds: string[], expiresAt, sourceUrl }] }.",
     "lane must be timely. kind is article, update or business. Every proposal needs at least one evidenceId and one sourceUrl from the supplied news.",
   ].join("\n");

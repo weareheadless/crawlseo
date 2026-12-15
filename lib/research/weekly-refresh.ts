@@ -12,10 +12,15 @@ import {
   bridgeQuestionCoverageToEvidence,
   type QuestionCoverageResult,
 } from "@/lib/research/question-coverage-evidence";
+import { normalizeResearchSourceUrl } from "@/lib/research/evidence";
 import { buildNewsQueriesForSite } from "@/lib/research/monthly-bundle";
 import { storeProposals, type Proposal } from "@/lib/research/opportunity-generation";
 import { buildClusterEvidenceCatalogue, selectClusterEvidence } from "@/lib/research/opportunity-evidence";
-import { draftTimelyProposals, TIMELY_WINDOW_DAYS } from "@/lib/research/opportunity-drafting";
+import {
+  draftTimelyProposals,
+  TIMELY_WINDOW_DAYS,
+  type DraftMarketFinding,
+} from "@/lib/research/opportunity-drafting";
 import { fetchGoogleNewsRssSearch } from "@/lib/research/providers/google-news-rss";
 import type { ResearchProviderSource } from "@/lib/research/providers/types";
 import { saveResearchSources } from "@/lib/research/service";
@@ -48,6 +53,72 @@ export type WeeklyNewsItem = {
 
 export type WeeklyTimelyProposal = Proposal;
 
+/** The platform's weekly market research run, as served by its read-only endpoint. */
+export const MARKET_RESEARCH_FRESH_DAYS = 8;
+const MARKET_RESEARCH_FRESH_MS = MARKET_RESEARCH_FRESH_DAYS * 24 * 60 * 60 * 1000;
+/** A stalled platform call is a reported gap, not a hung weekly sweep. */
+export const MARKET_RESEARCH_TIMEOUT_MS = 10_000;
+/** One bound for both the timely inputs and the ResearchSource rows of a weekly run. */
+export const WEEKLY_SOURCE_LIMIT = 20;
+/** Findings are separate from sources; keep their model-written text bounded too. */
+export const WEEKLY_MARKET_FINDING_LIMIT = 12;
+export const MARKET_RESEARCH_PROVIDER = "market_research";
+
+export type PlatformMarketResearchSource = {
+  sourceId: string;
+  url: string;
+  title: string | null;
+  excerpt: string | null;
+  publishedAt: string | null;
+  contentHash: string | null;
+};
+
+export type PlatformMarketResearchFinding = {
+  findingId: string;
+  statement: string;
+  sourceIds: string[];
+};
+
+export type PlatformMarketResearchResponse = {
+  siteId: string;
+  runId: string;
+  finishedAt: string;
+  status: "completed" | "completed_with_gaps";
+  sources: PlatformMarketResearchSource[];
+  findings: PlatformMarketResearchFinding[];
+};
+
+export type WeeklyMarketFeed = {
+  runId: string;
+  finishedAt: string;
+  status: "completed" | "completed_with_gaps";
+  sources: PlatformMarketResearchSource[];
+  findings: PlatformMarketResearchFinding[];
+  rejectedSources: number;
+  rejectedFindings: number;
+};
+
+export type WeeklyMarketFeedResult =
+  | { ok: true; feed: WeeklyMarketFeed }
+  | { ok: false; gap: string };
+
+export type WeeklyMarketEvidence = {
+  status: "completed" | "completed_with_gaps" | "unavailable" | "skipped";
+  runId: string | null;
+  finishedAt: string | null;
+  /** Valid sources and findings the platform feed returned. */
+  sourceCount: number;
+  findingCount: number;
+  /** What fitted the weekly bound and was passed on to drafting. */
+  usedSourceCount: number;
+  usedFindingCount: number;
+  /** Why the feed could not be used; null when it was read successfully or skipped. */
+  gap: string | null;
+  /** Bound findings, with their cited sources resolved for the drafting call. */
+  findings: DraftMarketFinding[];
+  notes: string[];
+};
+
 export type WeeklyRefreshResult = {
   status: "planned" | "completed" | "existing";
   runId: string | null;
@@ -62,8 +133,12 @@ export type WeeklyRefreshResult = {
   news: {
     fetched: number;
     stored: number;
+    omitted: number;
     items: WeeklyNewsItem[];
   };
+  market: WeeklyMarketEvidence;
+  /** Explicit input gaps (for example a missing or failed weekly market feed). */
+  gaps: string[];
   timely: {
     proposals: WeeklyTimelyProposal[];
     stored: number;
@@ -73,6 +148,11 @@ export type WeeklyRefreshResult = {
     reason: string | null;
   };
 };
+
+export type WeeklyMarketResearchFetcher = (input: {
+  siteId: string;
+  now: Date;
+}) => Promise<WeeklyMarketFeedResult>;
 
 export type WeeklyDeps = {
   backfill: (db: WeeklyRefreshDb, siteId: string, opts: { projectId: string }) => Promise<BackfillResult>;
@@ -91,6 +171,8 @@ export type WeeklyDeps = {
     country?: string;
     recencyDays?: number;
   }) => Promise<ResearchProviderSource[]>;
+  /** Optional test/alternative reader for the platform's finished weekly market run. */
+  fetchMarketResearch?: WeeklyMarketResearchFetcher;
   saveNews: (runId: string, sources: ResearchProviderSource[]) => Promise<Array<{ id: string }>>;
   storeProposals: typeof storeProposals;
   draftTimely: typeof draftTimelyProposals;
@@ -101,6 +183,7 @@ export const defaultWeeklyDeps: WeeklyDeps = {
   bridgeKnowledge: bridgeBusinessKnowledgeToEvidence,
   bridgeCoverage: bridgeQuestionCoverageToEvidence,
   fetchNews: fetchGoogleNewsRssSearch,
+  fetchMarketResearch: fetchPlatformWeeklyMarketResearch,
   saveNews: saveResearchSources,
   storeProposals,
   draftTimely: draftTimelyProposals,
@@ -119,6 +202,251 @@ export function weeklyKey(siteId: string, week: string): string {
   return `weekly:${siteId}:${week}`;
 }
 
+function emptyMarketEvidence(
+  status: "skipped" | "unavailable" = "skipped",
+  gap: string | null = null
+): WeeklyMarketEvidence {
+  return {
+    status,
+    runId: null,
+    finishedAt: null,
+    sourceCount: 0,
+    findingCount: 0,
+    usedSourceCount: 0,
+    usedFindingCount: 0,
+    gap,
+    findings: [],
+    notes: [],
+  };
+}
+
+function recordOrNull(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function cleanText(value: unknown, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.replace(/\s+/g, " ").trim();
+  return trimmed ? trimmed.slice(0, max) : null;
+}
+
+/**
+ * A publication date is a fact supplied by the source or it is absent. Never
+ * substitute the retrieval or run time: that would turn an undated page into
+ * this week's news.
+ */
+function preservedDate(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const trimmed = value.trim();
+  return Number.isFinite(Date.parse(trimmed)) ? trimmed : null;
+}
+
+function safeSourceUrl(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const trimmed = value.trim();
+  return normalizeResearchSourceUrl(trimmed) ? trimmed : null;
+}
+
+/**
+ * Read the platform's existing weekly market research for one site.
+ *
+ * This is a read of evidence the platform already collected: it starts no
+ * research and does not replay the platform's paid sweep. The platform bearer
+ * is the one credential, redirects are refused so the bearer cannot be forwarded
+ * to another host, and the call is bounded by a timeout.
+ */
+export async function fetchPlatformWeeklyMarketResearch(input: {
+  siteId: string;
+  now: Date;
+  baseUrl?: string;
+  token?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<WeeklyMarketFeedResult> {
+  const baseUrl = (input.baseUrl ?? process.env.HEADLESS_PLATFORM_URL ?? "").trim().replace(/\/+$/, "");
+  const token = (input.token ?? process.env.PLATFORM_INTERNAL_TOKEN ?? "").trim();
+  if (!baseUrl || !token) {
+    return {
+      ok: false,
+      gap: "weekly market research feed is not configured (HEADLESS_PLATFORM_URL or PLATFORM_INTERNAL_TOKEN is missing)",
+    };
+  }
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const url = `${baseUrl}/api/internal/platform/sites/${encodeURIComponent(input.siteId)}/market-research`;
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+      },
+      redirect: "manual",
+      signal: AbortSignal.timeout(input.timeoutMs ?? MARKET_RESEARCH_TIMEOUT_MS),
+    });
+  } catch (error) {
+    const name = error && typeof error === "object" ? String((error as { name?: unknown }).name ?? "") : "";
+    if (name === "TimeoutError" || name === "AbortError") {
+      return { ok: false, gap: "weekly market research feed timed out" };
+    }
+    const detail = error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200);
+    return { ok: false, gap: `weekly market research feed failed: ${detail}` };
+  }
+  if (response.redirected) {
+    return { ok: false, gap: "weekly market research feed redirected; redirects are not followed" };
+  }
+  if (response.status >= 300 && response.status < 400) {
+    return { ok: false, gap: `weekly market research feed redirected (HTTP ${response.status}); redirects are not followed` };
+  }
+  if (!response.ok) {
+    return { ok: false, gap: `weekly market research feed returned HTTP ${response.status}` };
+  }
+
+  let raw: unknown;
+  try {
+    raw = await response.json();
+  } catch {
+    return { ok: false, gap: "weekly market research feed returned invalid JSON" };
+  }
+  const body = recordOrNull(raw);
+  if (!body) return { ok: false, gap: "weekly market research feed returned an invalid response" };
+
+  if (typeof body.siteId !== "string" || !body.siteId.trim() || body.siteId !== input.siteId) {
+    return { ok: false, gap: `weekly market research feed is for site ${String(body.siteId ?? "none")}, not ${input.siteId}` };
+  }
+  if (body.status !== "completed" && body.status !== "completed_with_gaps") {
+    return { ok: false, gap: `weekly market research feed is not completed (status ${String(body.status ?? "missing")})` };
+  }
+  const runId = cleanText(body.runId, 120);
+  if (!runId) return { ok: false, gap: "weekly market research feed has no runId" };
+  const finishedAt = preservedDate(body.finishedAt);
+  if (!finishedAt) return { ok: false, gap: "weekly market research feed has no valid finishedAt" };
+  if (input.now.getTime() - Date.parse(finishedAt) > MARKET_RESEARCH_FRESH_MS) {
+    return {
+      ok: false,
+      gap: `weekly market research feed finished more than ${MARKET_RESEARCH_FRESH_DAYS} days ago (${finishedAt})`,
+    };
+  }
+  if (!Array.isArray(body.sources) || !Array.isArray(body.findings)) {
+    return { ok: false, gap: "weekly market research feed is missing sources or findings" };
+  }
+
+  const sources: PlatformMarketResearchSource[] = [];
+  const sourceIds = new Set<string>();
+  let rejectedSources = 0;
+  for (const entry of body.sources) {
+    const row = recordOrNull(entry);
+    const sourceId = row ? cleanText(row.sourceId, 120) : null;
+    const sourceUrl = row ? safeSourceUrl(row.url) : null;
+    if (!row || !sourceId || !sourceUrl || sourceIds.has(sourceId)) {
+      rejectedSources += 1;
+      continue;
+    }
+    sourceIds.add(sourceId);
+    const publishedAt = preservedDate(row.publishedAt);
+    const contentHash = typeof row.contentHash === "string" && row.contentHash.trim()
+      ? row.contentHash.trim().slice(0, 128)
+      : null;
+    sources.push({
+      sourceId,
+      url: sourceUrl,
+      title: cleanText(row.title, 500),
+      excerpt: cleanText(row.excerpt, 4_000),
+      publishedAt,
+      contentHash,
+    });
+  }
+
+  const findings: PlatformMarketResearchFinding[] = [];
+  const findingIds = new Set<string>();
+  let rejectedFindings = 0;
+  for (const entry of body.findings) {
+    const row = recordOrNull(entry);
+    const findingId = row ? cleanText(row.findingId, 120) : null;
+    const statement = row ? cleanText(row.statement, 2_000) : null;
+    const cited = row && Array.isArray(row.sourceIds)
+      ? [...new Set(row.sourceIds
+          .map((id) => cleanText(id, 120))
+          .filter((id): id is string => Boolean(id)))]
+      : [];
+    // Bind every cited source id to a source in this response. A finding that
+    // cites a source nobody supplied is not evidence and is dropped.
+    if (
+      !row || !findingId || !statement || cited.length === 0 ||
+      findingIds.has(findingId) || cited.some((id) => !sourceIds.has(id))
+    ) {
+      rejectedFindings += 1;
+      continue;
+    }
+    findingIds.add(findingId);
+    findings.push({ findingId, statement, sourceIds: cited });
+  }
+
+  return {
+    ok: true,
+    feed: {
+      runId,
+      finishedAt,
+      status: body.status,
+      sources,
+      findings,
+      rejectedSources,
+      rejectedFindings,
+    },
+  };
+}
+
+function researchContentHash(source: PlatformMarketResearchSource): string {
+  if (source.contentHash) return source.contentHash;
+  return createHash("sha256")
+    .update([
+      MARKET_RESEARCH_PROVIDER,
+      source.sourceId,
+      source.url,
+      source.title ?? "",
+      source.publishedAt ?? "",
+      source.excerpt ?? "",
+    ].join("\n"), "utf8")
+    .digest("hex");
+}
+
+function marketProviderSource(
+  source: PlatformMarketResearchSource,
+  input: { siteId: string; feed: WeeklyMarketFeed; findingIds: string[] }
+): ResearchProviderSource {
+  const metadata: Record<string, unknown> = {
+    source_id: source.sourceId,
+    sourceId: source.sourceId,
+    origin: "platform_market_research",
+    siteId: input.siteId,
+    runId: input.feed.runId,
+    finishedAt: input.feed.finishedAt,
+    status: input.feed.status,
+    finding_ids: input.findingIds,
+  };
+  return {
+    provider: MARKET_RESEARCH_PROVIDER,
+    url: source.url,
+    title: source.title ?? "",
+    ...(source.excerpt ? { excerpt: source.excerpt } : {}),
+    ...(source.publishedAt ? { publishedAt: source.publishedAt } : {}),
+    contentHash: researchContentHash(source),
+    metadata,
+  };
+}
+
+function dedupeKeys(source: { url: string; contentHash?: string | null }): {
+  url: string;
+  hash: string | null;
+} {
+  const normalized = normalizeResearchSourceUrl(source.url);
+  const hash = typeof source.contentHash === "string" && source.contentHash.trim()
+    ? source.contentHash.trim()
+    : null;
+  return { url: normalized ?? source.url.trim(), hash };
+}
 
 export async function runWeeklyRefresh(
   db: WeeklyRefreshDb,
@@ -162,7 +490,9 @@ export async function runWeeklyRefresh(
   if (existing?.status === "COMPLETED" && !input.refresh) {
     const report = existing.report as {
       evidence?: WeeklyRefreshResult["evidence"];
-      news?: WeeklyRefreshResult["news"];
+      news?: Partial<WeeklyRefreshResult["news"]>;
+      market?: WeeklyMarketEvidence;
+      gaps?: string[];
       timely?: WeeklyRefreshResult["timely"];
     } | null;
     return {
@@ -171,7 +501,14 @@ export async function runWeeklyRefresh(
       week,
       queries,
       evidence: report?.evidence ?? { crawl: 0, gsc: 0, knowledge: 0, questionCoverage: 0 },
-      news: report?.news ?? { fetched: 0, stored: 0, items: [] },
+      news: {
+        fetched: report?.news?.fetched ?? 0,
+        stored: report?.news?.stored ?? 0,
+        omitted: report?.news?.omitted ?? 0,
+        items: report?.news?.items ?? [],
+      },
+      market: report?.market ?? emptyMarketEvidence(),
+      gaps: report?.gaps ?? [],
       timely: report?.timely ?? { proposals: [], stored: 0, dropped: [], rejected: [], expired: 0, reason: "existing run" },
     };
   }
@@ -183,7 +520,9 @@ export async function runWeeklyRefresh(
       week,
       queries,
       evidence: { crawl: 0, gsc: 0, knowledge: 0, questionCoverage: 0 },
-      news: { fetched: 0, stored: 0, items: [] },
+      news: { fetched: 0, stored: 0, omitted: 0, items: [] },
+      market: emptyMarketEvidence(),
+      gaps: [],
       timely: { proposals: [], stored: 0, dropped: [], rejected: [], expired: 0, reason: "dry run" },
     };
   }
@@ -221,7 +560,73 @@ export async function runWeeklyRefresh(
     const knowledge = await deps.bridgeKnowledge(db, { projectId: site.projectId, siteId: site.id });
     const coverage = await deps.bridgeCoverage(db, { projectId: site.projectId, siteId: site.id });
 
-    const fetched: ResearchProviderSource[] = [];
+    // Weekly market evidence is read from the platform before the RSS sweep so
+    // its sources take their place first under the one weekly bound. A missing
+    // or failed feed is an explicit gap, never a failed weekly run: the free
+    // first-party refresh and RSS sweep still run.
+    const gaps: string[] = [];
+    const marketNotes: string[] = [];
+    let feed: WeeklyMarketFeed | null = null;
+    let market = emptyMarketEvidence();
+    try {
+      const readMarket = deps.fetchMarketResearch
+        ?? defaultWeeklyDeps.fetchMarketResearch
+        ?? fetchPlatformWeeklyMarketResearch;
+      const result = await readMarket({ siteId: site.id, now });
+      if (!result.ok) {
+        market = emptyMarketEvidence("unavailable", result.gap);
+        gaps.push(result.gap);
+      } else {
+        feed = result.feed;
+        market = {
+          status: feed.status,
+          runId: feed.runId,
+          finishedAt: feed.finishedAt,
+          sourceCount: feed.sources.length,
+          findingCount: feed.findings.length,
+          usedSourceCount: 0,
+          usedFindingCount: 0,
+          gap: null,
+          findings: [],
+          notes: [],
+        };
+        if (feed.rejectedSources > 0) {
+          marketNotes.push(`${feed.rejectedSources} market research source(s) were invalid and skipped`);
+        }
+        if (feed.rejectedFindings > 0) {
+          marketNotes.push(`${feed.rejectedFindings} market research finding(s) were invalid or cited no supplied source and were skipped`);
+        }
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200);
+      const gap = `weekly market research feed failed: ${detail}`;
+      market = emptyMarketEvidence("unavailable", gap);
+      gaps.push(gap);
+    }
+
+    const selected: Array<{ source: ResearchProviderSource; market?: PlatformMarketResearchSource }> = [];
+    const seenUrls = new Set<string>();
+    const seenHashes = new Set<string>();
+    const addSelected = (source: ResearchProviderSource, marketSource?: PlatformMarketResearchSource): boolean => {
+      const keys = dedupeKeys(source);
+      if (seenUrls.has(keys.url) || (keys.hash !== null && seenHashes.has(keys.hash))) return false;
+      if (selected.length >= WEEKLY_SOURCE_LIMIT) return false;
+      seenUrls.add(keys.url);
+      if (keys.hash !== null) seenHashes.add(keys.hash);
+      selected.push({ source, market: marketSource });
+      return true;
+    };
+
+    let marketCandidateCount = 0;
+    if (feed) {
+      for (const source of feed.sources) {
+        marketCandidateCount += 1;
+        const providerSource = marketProviderSource(source, { siteId: site.id, feed, findingIds: [] });
+        addSelected(providerSource, source);
+      }
+    }
+
+    const rssFetched: ResearchProviderSource[] = [];
     for (const query of queries) {
       try {
         const items = await deps.fetchNews({
@@ -232,22 +637,81 @@ export async function runWeeklyRefresh(
           recencyDays: TIMELY_WINDOW_DAYS,
         });
         for (const item of items) {
-          if (fetched.some((existingItem) => existingItem.contentHash === item.contentHash || existingItem.url === item.url)) continue;
-          fetched.push({ ...item, metadata: { ...(item.metadata ?? {}), query } });
+          const keys = dedupeKeys(item);
+          const duplicate = rssFetched.some((existingItem) => {
+            const existingKeys = dedupeKeys(existingItem);
+            return existingKeys.url === keys.url || (keys.hash !== null && existingKeys.hash === keys.hash);
+          });
+          if (duplicate) continue;
+          rssFetched.push({ ...item, metadata: { ...(item.metadata ?? {}), query } });
         }
       } catch {
         // A single failed feed is a partial sweep, not a failed run.
       }
     }
-    const saved = fetched.length > 0 ? await deps.saveNews(run.id, fetched.slice(0, 20)) : [];
-    const newsItems: WeeklyNewsItem[] = fetched.slice(0, 20).map((item) => ({
-      provider: item.provider,
-      title: item.title,
-      url: item.url,
-      publishedAt: item.publishedAt ?? null,
-      excerpt: item.excerpt ?? null,
-      contentHash: item.contentHash ?? null,
-    })).sort((a, b) => Date.parse(b.publishedAt ?? "") - Date.parse(a.publishedAt ?? ""));
+    for (const item of rssFetched) addSelected(item);
+
+    const fetchedCount = marketCandidateCount + rssFetched.length;
+    const omitted = Math.max(0, fetchedCount - selected.length);
+
+    const selectedMarketEntries = selected.flatMap((entry) =>
+      entry.market ? [{ providerSource: entry.source, marketSource: entry.market }] : []
+    );
+    const selectedMarketById = new Map(
+      selectedMarketEntries.map((entry) => [entry.marketSource.sourceId, entry.marketSource])
+    );
+    // Only findings whose cited source ids all survived into the bounded input
+    // are passed on: a citation to a dropped or unknown source is not bound
+    // evidence. Model statements stay separate from each source's literal text.
+    const boundFeedFindings = feed
+      ? feed.findings.filter((finding) => finding.sourceIds.every((id) => selectedMarketById.has(id)))
+      : [];
+    const omittedFindings = feed ? feed.findings.length - boundFeedFindings.length : 0;
+    const boundedFindings = boundFeedFindings.slice(0, WEEKLY_MARKET_FINDING_LIMIT);
+    if (feed && omittedFindings > 0) {
+      marketNotes.push(`${omittedFindings} market research finding(s) cited sources outside the weekly bound and were omitted`);
+    }
+    if (boundFeedFindings.length > boundedFindings.length) {
+      marketNotes.push(`${boundFeedFindings.length - boundedFindings.length} market research finding(s) were omitted at the ${WEEKLY_MARKET_FINDING_LIMIT}-finding bound`);
+    }
+    const draftFindings: DraftMarketFinding[] = boundedFindings.map((finding) => ({
+      findingId: finding.findingId,
+      statement: finding.statement,
+      sourceIds: [...finding.sourceIds],
+      sources: finding.sourceIds.map((id) => {
+        const source = selectedMarketById.get(id)!;
+        return { sourceId: source.sourceId, url: source.url, title: source.title, publishedAt: source.publishedAt };
+      }),
+    }));
+    for (const entry of selectedMarketEntries) {
+      const findingIds = boundedFindings
+        .filter((finding) => finding.sourceIds.includes(entry.marketSource.sourceId))
+        .map((finding) => finding.findingId);
+      entry.providerSource.metadata = {
+        ...(entry.providerSource.metadata ?? {}),
+        finding_ids: findingIds,
+      };
+    }
+    if (feed) {
+      market = {
+        ...market,
+        usedSourceCount: selectedMarketEntries.length,
+        usedFindingCount: draftFindings.length,
+        findings: draftFindings,
+        notes: marketNotes,
+      };
+    }
+
+    const toSave = selected.map((entry) => entry.source);
+    const saved = toSave.length > 0 ? await deps.saveNews(run.id, toSave) : [];
+    const newsItems: WeeklyNewsItem[] = selected.map((entry) => ({
+      provider: entry.source.provider,
+      title: entry.source.title,
+      url: entry.source.url,
+      publishedAt: entry.source.publishedAt ?? null,
+      excerpt: entry.source.excerpt ?? null,
+      contentHash: entry.source.contentHash ?? null,
+    }));
 
     const topicRun = await db.researchRun.findFirst({
       where: { siteId: site.id, idempotencyKey: topicMapKey(site.id, now.toISOString().slice(0, 7)) },
@@ -325,6 +789,7 @@ export async function runWeeklyRefresh(
             publishedAt: item.publishedAt,
             excerpt: item.excerpt,
           })),
+          marketFindings: draftFindings,
           knowledgeEvidenceIds: knowledgeEvidence.map((row) => row.id),
           now,
         })
@@ -378,7 +843,9 @@ export async function runWeeklyRefresh(
       week,
       site: { id: site.id, domain: site.domain },
       evidence,
-      news: { fetched: fetched.length, stored: saved.length, items: newsItems },
+      news: { fetched: fetchedCount, stored: saved.length, omitted, items: newsItems },
+      market,
+      gaps,
       timely: {
         proposals: timely.proposals,
         stored,
@@ -391,8 +858,11 @@ export async function runWeeklyRefresh(
       generatedAt: new Date().toISOString(),
       counts: {
         queries: queries.length,
-        newsFetched: fetched.length,
+        newsFetched: fetchedCount,
         newsStored: saved.length,
+        newsOmitted: omitted,
+        marketSources: market.usedSourceCount,
+        marketFindings: market.usedFindingCount,
         timelyProposals: timely.proposals.length,
         timelyStored: stored,
       },
@@ -415,7 +885,9 @@ export async function runWeeklyRefresh(
       week,
       queries,
       evidence,
-      news: { fetched: fetched.length, stored: saved.length, items: newsItems },
+      news: { fetched: fetchedCount, stored: saved.length, omitted, items: newsItems },
+      market,
+      gaps,
       timely: { proposals: timely.proposals, stored, dropped, rejected: timely.rejected, expired: expiredIds.length, reason: timely.errors.length > 0 ? timely.errors.join("; ") : timely.summary },
     };
   } catch (error) {
@@ -448,7 +920,7 @@ export function renderWeeklyReport(result: WeeklyRefreshResult, domain: string):
   lines.push("## News sweep");
   lines.push("");
   lines.push(`- Queries: ${result.queries.length}`);
-  lines.push(`- Sources fetched: ${result.news.fetched}; stored: ${result.news.stored}`);
+  lines.push(`- Sources fetched: ${result.news.fetched}; stored: ${result.news.stored}; omitted: ${result.news.omitted}`);
   lines.push("");
   if (result.news.items.length > 0) {
     lines.push("| Published | Source |");
@@ -458,6 +930,18 @@ export function renderWeeklyReport(result: WeeklyRefreshResult, domain: string):
     }
     lines.push("");
   }
+  lines.push("## Weekly market evidence");
+  lines.push("");
+  if (result.market.gap) {
+    lines.push(`- Gap: ${result.market.gap}`);
+  } else if (result.market.status === "skipped") {
+    lines.push("- Skipped (no platform read in this mode/run).");
+  } else {
+    lines.push(`- Run ${result.market.runId ?? "—"} · ${result.market.status} · finished ${result.market.finishedAt ?? "—"}`);
+    lines.push(`- Sources used: ${result.market.usedSourceCount} of ${result.market.sourceCount}; findings used: ${result.market.usedFindingCount} of ${result.market.findingCount}`);
+  }
+  for (const note of result.market.notes ?? []) lines.push(`- Note: ${note}`);
+  lines.push("");
   lines.push("## Timely proposals");
   lines.push("");
   if (result.timely.expired > 0) lines.push(`- Expired timely items parked: ${result.timely.expired}`);
