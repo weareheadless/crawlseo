@@ -448,6 +448,17 @@ function dedupeKeys(source: { url: string; contentHash?: string | null }): {
   return { url: normalized ?? source.url.trim(), hash };
 }
 
+function instantMs(value: string | null | undefined): number | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isoWeekOfInstant(value: string | null | undefined): string | null {
+  const ms = instantMs(value);
+  return ms === null ? null : isoWeekKey(new Date(ms));
+}
+
 export async function runWeeklyRefresh(
   db: WeeklyRefreshDb,
   input: {
@@ -487,6 +498,7 @@ export async function runWeeklyRefresh(
     where: { siteId: site.id, idempotencyKey: weeklyKey(site.id, week) },
     orderBy: { createdAt: "desc" },
   });
+  let prefetchedMarket: WeeklyMarketFeedResult | null = null;
   if (existing?.status === "COMPLETED" && !input.refresh) {
     const report = existing.report as {
       evidence?: WeeklyRefreshResult["evidence"];
@@ -495,7 +507,7 @@ export async function runWeeklyRefresh(
       gaps?: string[];
       timely?: WeeklyRefreshResult["timely"];
     } | null;
-    return {
+    const existingResult = (): WeeklyRefreshResult => ({
       status: "existing",
       runId: existing.id,
       week,
@@ -510,7 +522,47 @@ export async function runWeeklyRefresh(
       market: report?.market ?? emptyMarketEvidence(),
       gaps: report?.gaps ?? [],
       timely: report?.timely ?? { proposals: [], stored: 0, dropped: [], rejected: [], expired: 0, reason: "existing run" },
-    };
+    });
+
+    const currentWeek = isoWeekKey(now);
+    const existingMarket = report?.market;
+    const existingMarketRunId = typeof existingMarket?.runId === "string" && existingMarket.runId.trim()
+      ? existingMarket.runId.trim()
+      : null;
+    const existingMarketWeek = isoWeekOfInstant(existingMarket?.finishedAt);
+    const hasCurrentWeekMarket = Boolean(existingMarketRunId && existingMarketWeek && existingMarketWeek >= currentWeek);
+
+    // A completed sweep is final unless this is an execute invocation and its
+    // stored market evidence is absent or from an earlier ISO week. In that
+    // case the platform's read-only feed is rechecked once; a dry run, or a
+    // report already carrying this week's market run, never touches the network.
+    if (hasCurrentWeekMarket || input.mode !== "execute") return existingResult();
+
+    const readMarket = deps.fetchMarketResearch
+      ?? defaultWeeklyDeps.fetchMarketResearch
+      ?? fetchPlatformWeeklyMarketResearch;
+    let checked: WeeklyMarketFeedResult;
+    try {
+      checked = await readMarket({ siteId: site.id, now });
+    } catch {
+      return existingResult();
+    }
+    if (!checked.ok) return existingResult();
+
+    const feed = checked.feed;
+    const feedWeek = isoWeekOfInstant(feed.finishedAt);
+    const feedFinishedMs = instantMs(feed.finishedAt);
+    const existingFinishedMs = instantMs(existingMarket?.finishedAt);
+    const sameRun = existingMarketRunId !== null && feed.runId === existingMarketRunId;
+    const fromCurrentWeek = feedWeek !== null && feedWeek >= currentWeek;
+    const newerThanExisting = existingMarketRunId === null
+      || existingFinishedMs === null
+      || (feedFinishedMs !== null && feedFinishedMs > existingFinishedMs);
+    if (sameRun || !fromCurrentWeek || !newerThanExisting) return existingResult();
+
+    // Reuse the existing completed run and the normal refresh path below,
+    // carrying the feed already read so it is not requested a second time.
+    prefetchedMarket = checked;
   }
 
   if (input.mode === "dry-run") {
@@ -572,7 +624,7 @@ export async function runWeeklyRefresh(
       const readMarket = deps.fetchMarketResearch
         ?? defaultWeeklyDeps.fetchMarketResearch
         ?? fetchPlatformWeeklyMarketResearch;
-      const result = await readMarket({ siteId: site.id, now });
+      const result = prefetchedMarket ?? await readMarket({ siteId: site.id, now });
       if (!result.ok) {
         market = emptyMarketEvidence("unavailable", result.gap);
         gaps.push(result.gap);

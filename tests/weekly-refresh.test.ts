@@ -57,6 +57,35 @@ function emptyResult() {
   };
 }
 
+function completedWeeklyRun(market?: Record<string, unknown>) {
+  const news = recentNews();
+  return {
+    id: "weekly-run-1",
+    status: "COMPLETED",
+    report: {
+      version: 1,
+      week: "2026-W45",
+      evidence: { crawl: 1, gsc: 2, knowledge: 3, questionCoverage: 4 },
+      news: {
+        fetched: 1,
+        stored: 1,
+        omitted: 0,
+        items: [{
+          provider: news.provider,
+          title: news.title,
+          url: news.url,
+          publishedAt: news.publishedAt,
+          excerpt: news.excerpt,
+          contentHash: news.contentHash,
+        }],
+      },
+      ...(market ? { market } : {}),
+      gaps: [],
+      timely: { proposals: [], stored: 0, dropped: [], rejected: [], expired: 0, reason: "existing run" },
+    },
+  };
+}
+
 function recentNews(daysAgo = 5) {
   return {
     provider: "google_news_rss",
@@ -838,5 +867,175 @@ describe("weekly refresh", () => {
     });
     expect(rejected.ok).toBe(false);
     if (!rejected.ok) expect(rejected.gap).toMatch(/8 days/);
+  });
+
+  it("rechecks a completed run once for a late current-week market feed and reuses that run", async () => {
+    const { db, state } = makeDb();
+    state.runs.push(completedWeeklyRun());
+    const feed = platformFeed();
+    const marketReader = vi.fn(async () => ({ ok: true as const, feed: {
+      runId: feed.runId,
+      finishedAt: feed.finishedAt,
+      status: feed.status,
+      sources: feed.sources.map((source) => ({
+        sourceId: source.sourceId,
+        url: source.url,
+        title: source.title,
+        excerpt: source.excerpt,
+        publishedAt: source.publishedAt,
+        contentHash: source.contentHash,
+      })),
+      findings: feed.findings,
+      rejectedSources: 0,
+      rejectedFindings: 0,
+    } }));
+    const fetchNews = vi.fn(async () => [recentNews()]);
+    const saveNews = vi.fn(async (_runId: string, sources: Array<{ url: string; provider: string }>) =>
+      sources.map((_source, index) => ({ id: `source-${index + 1}` }))
+    );
+    const base = makeDeps();
+    type DraftCall = Parameters<WeeklyDeps["draftTimely"]>[0];
+    const captured: { draft: DraftCall | null } = { draft: null };
+    const deps = makeDeps({
+      fetchMarketResearch: marketReader,
+      fetchNews,
+      saveNews,
+      draftTimely: async (input) => {
+        captured.draft = input;
+        return base.draftTimely(input);
+      },
+    });
+
+    const result = await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", approval: "weekly-retry", now },
+      deps
+    );
+
+    expect(marketReader).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe("completed");
+    expect(result.runId).toBe("weekly-run-1");
+    expect(state.created).toBe(0);
+    expect(state.updated).toBeGreaterThan(0);
+    expect(state.runs[0]).toMatchObject({ id: "weekly-run-1", status: "COMPLETED" });
+    expect((state.runs[0].report as { market?: { runId?: string } }).market?.runId).toBe("market-run-1");
+    expect(saveNews).toHaveBeenCalledTimes(1);
+    const savedSources = saveNews.mock.calls[0][1] as Array<{ url: string; provider: string; contentHash?: string }>;
+    expect(new Set(savedSources.map((source) => source.url)).size).toBe(savedSources.length);
+    expect(new Set(savedSources.map((source) => source.contentHash)).size).toBe(savedSources.length);
+    expect(savedSources[0]).toMatchObject({
+      provider: "market_research",
+      url: "https://market.example/prices-rise",
+    });
+    expect(captured.draft?.news[0].url).toBe("https://market.example/prices-rise");
+    expect(captured.draft?.marketFindings).toHaveLength(1);
+
+    // The refreshed report now carries this week's market run, so a second
+    // execute reads it back without touching the feed again.
+    const marketCalls = marketReader.mock.calls.length;
+    const newsCalls = fetchNews.mock.calls.length;
+    const again = await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", approval: "weekly-retry", now },
+      deps
+    );
+    expect(again.status).toBe("existing");
+    expect(again.runId).toBe("weekly-run-1");
+    expect(marketReader.mock.calls.length).toBe(marketCalls);
+    expect(fetchNews.mock.calls.length).toBe(newsCalls);
+  });
+
+  it("leaves a completed run unchanged when the rechecked feed is missing, same, or older", async () => {
+    for (const scenario of ["missing", "same", "older"] as const) {
+      const { db, state } = makeDb();
+      const existingMarket = scenario === "missing"
+        ? undefined
+        : {
+            status: "completed",
+            runId: "old-run",
+            finishedAt: new Date(now.getTime() - 4 * 86_400_000).toISOString(), // previous ISO week
+            sourceCount: 1,
+            findingCount: 0,
+            usedSourceCount: 1,
+            usedFindingCount: 0,
+            gap: null,
+            findings: [],
+            notes: [],
+          };
+      state.runs.push(completedWeeklyRun(existingMarket));
+      const marketReader = vi.fn(async () => {
+        if (scenario === "missing") return { ok: false as const, gap: "platform down" };
+        const feed = platformFeed({
+          runId: scenario === "same" ? "old-run" : "older-run",
+          finishedAt: scenario === "same"
+            ? new Date(now.getTime() - 1 * 86_400_000).toISOString()
+            : new Date(now.getTime() - 5 * 86_400_000).toISOString(),
+        });
+        return { ok: true as const, feed: {
+          runId: feed.runId,
+          finishedAt: feed.finishedAt,
+          status: feed.status,
+          sources: feed.sources,
+          findings: feed.findings,
+          rejectedSources: 0,
+          rejectedFindings: 0,
+        } };
+      });
+      const fetchNews = vi.fn(async () => [recentNews()]);
+      const saveNews = vi.fn(async () => [{ id: "source-1" }]);
+      const result = await runWeeklyRefresh(
+        db as never,
+        { siteId: "site-1", mode: "execute", approval: "weekly-retry", now },
+        makeDeps({ fetchMarketResearch: marketReader, fetchNews, saveNews })
+      );
+
+      expect(marketReader).toHaveBeenCalledTimes(1);
+      expect(result.status).toBe("existing");
+      expect(result.runId).toBe("weekly-run-1");
+      expect(result.evidence.crawl).toBe(1);
+      expect(result.news.items).toHaveLength(1);
+      expect(state.created).toBe(0);
+      expect(state.updated).toBe(0);
+      expect(fetchNews).not.toHaveBeenCalled();
+      expect(saveNews).not.toHaveBeenCalled();
+    }
+  });
+
+  it("does no market read on dry run or when the completed report already has this week's feed", async () => {
+    const currentMarket = {
+      status: "completed",
+      runId: "market-run-1",
+      finishedAt: new Date(now.getTime() - 1 * 86_400_000).toISOString(),
+      sourceCount: 1,
+      findingCount: 1,
+      usedSourceCount: 1,
+      usedFindingCount: 1,
+      gap: null,
+      findings: [],
+      notes: [],
+    };
+    const stored = makeDb();
+    stored.state.runs.push(completedWeeklyRun(currentMarket));
+    const storedReader = vi.fn(async () => ({ ok: false as const, gap: "must not be called" }));
+    const storedResult = await runWeeklyRefresh(
+      stored.db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({ fetchMarketResearch: storedReader })
+    );
+    expect(storedResult.status).toBe("existing");
+    expect(storedReader).not.toHaveBeenCalled();
+    expect(stored.state.updated).toBe(0);
+
+    const dry = makeDb();
+    dry.state.runs.push(completedWeeklyRun());
+    const dryReader = vi.fn(async () => ({ ok: false as const, gap: "must not be called" }));
+    const dryResult = await runWeeklyRefresh(
+      dry.db as never,
+      { siteId: "site-1", mode: "dry-run", now },
+      makeDeps({ fetchMarketResearch: dryReader })
+    );
+    expect(dryResult.status).toBe("existing");
+    expect(dryReader).not.toHaveBeenCalled();
+    expect(dry.state.updated).toBe(0);
   });
 });
