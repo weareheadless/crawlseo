@@ -51,7 +51,7 @@ describe("worker release guard", () => {
     expect((await readFile(path.join(release, "RELEASE_SHA"), "utf8")).trim()).toBe(actualSha);
     expect(await readFile(path.join(release, ".env"), "utf8")).toBe("DATABASE_URL=postgresql://user:pass@localhost/db\nSECRET=value\n");
     expect((await stat(path.join(release, ".env"))).mode & 0o777).toBe(0o600);
-    await expect(stageWorker({ source, releaseDir: path.join(temp, "bad"), sha })).rejects.toThrow("SHA mismatch");
+    await expect(stageWorker({ source, releaseDir: path.join(temp, "bad"), sha, envFile: env })).rejects.toThrow("SHA mismatch");
   });
 
   it("requires an explicit env file with a non-empty DATABASE_URL", async () => {
@@ -59,6 +59,7 @@ describe("worker release guard", () => {
     const { source, actualSha } = await makeWorkerSource();
     const releaseBase = path.join(temp, "releases");
 
+    // @ts-expect-error -- envFile is required; this negative fixture intentionally omits it.
     await expect(stageWorker({ source, releaseDir: path.join(releaseBase, "missing"), sha: actualSha }))
       .rejects.toThrow(/env file|--env-file/i);
 
