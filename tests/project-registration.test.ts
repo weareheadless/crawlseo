@@ -1,8 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import Ajv from "ajv";
 
 const state = vi.hoisted(() => ({
   workspaces: new Map<string, { id: string; externalOrganizationId: string; name: string }>(),
@@ -91,9 +87,6 @@ vi.mock("@/lib/auth/service-credentials", () => ({
 }));
 
 import { registerProject, ProjectRegistrationError } from "@/lib/projects/register-project";
-import { createProjectRegistrationProof, ProjectRegistrationProofError, verifyProjectRegistrationProof } from "@/lib/auth/project-registration-proof";
-import { POST as registerPost } from "@/app/api/projects/register/route";
-import { POST as recoverPost } from "@/app/api/projects/registration-credential/route";
 import { GET as identityGet } from "@/app/api/projects/identity/route";
 
 const input = {
@@ -108,8 +101,6 @@ const input = {
   requestedCredentialScope: { audience: "business-knowledge" as const,
     requestedPermissions: ["project:read", "document:read", "document:write"] },
 };
-const businessKnowledgeSchema = JSON.parse(readFileSync(resolve(process.cwd(), "contracts/business-knowledge-v1.schema.json"), "utf8"));
-const validateBusinessKnowledge = new Ajv({ allErrors: true }).compile(businessKnowledgeSchema);
 
 describe("domainless project registration", () => {
   beforeEach(() => {
@@ -121,7 +112,6 @@ describe("domainless project registration", () => {
     state.authScopes = ["project:read", "document:read", "document:write"];
     state.nextId = 0;
     state.lock = Promise.resolve();
-    vi.stubEnv("PLATFORM_INTERNAL_TOKEN", "a-secret-used-only-by-the-existing-provisioning-path");
     vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", "a-separate-key-used-only-for-encrypted-project-tokens");
   });
 
@@ -173,51 +163,6 @@ describe("domainless project registration", () => {
       .rejects.toBeInstanceOf(ProjectRegistrationError);
   });
 
-  it("returns schema-shaped registration JSON and sends the one-time credential out of band", async () => {
-    const proof = createProjectRegistrationProof(input.externalOrganizationId);
-    const response = await registerPost(new Request("https://example.test/api/projects/register", {
-      method: "POST",
-      headers: { authorization: `Bearer ${proof}`, "content-type": "application/json" },
-      body: JSON.stringify(input),
-    }));
-    expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(response.headers.get("x-crawlseo-service-credential")).toBe("cseo_registration_secret");
-    const result = await response.json();
-    expect(result).toMatchObject({ schemaVersion: "business-knowledge/1", kind: "project_registration_result" });
-    expect(result).not.toHaveProperty("credentialToken");
-    expect(validateBusinessKnowledge(result), JSON.stringify(validateBusinessKnowledge.errors)).toBe(true);
-
-    const retry = await registerPost(new Request("https://example.test/api/projects/register", {
-      method: "POST",
-      headers: { authorization: `Bearer ${proof}`, "content-type": "application/json" },
-      body: JSON.stringify(input),
-    }));
-    expect(await retry.json()).toEqual(result);
-    expect(retry.headers.get("x-crawlseo-service-credential")).toBeNull();
-  });
-
-  it("blocks a proof from another organization before creating a project", async () => {
-    const proof = createProjectRegistrationProof("org-other");
-    const response = await registerPost(new Request("https://example.test/api/projects/register", {
-      method: "POST", headers: { authorization: `Bearer ${proof}`, "content-type": "application/json" },
-      body: JSON.stringify(input),
-    }));
-    expect(response.status).toBe(403);
-    expect(await response.json()).toMatchObject({ schemaVersion: "business-knowledge/1", kind: "error", code: "FORBIDDEN", retryable: false });
-    expect(state.projects.size).toBe(0);
-  });
-
-  it("rejects malformed credential-recovery JSON with the canonical validation envelope", async () => {
-    const response = await recoverPost(new Request("https://example.test/api/projects/registration-credential", {
-      method: "POST", headers: { "content-type": "application/json" }, body: "null",
-    }));
-    expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({
-      schemaVersion: "business-knowledge/1", kind: "error", code: "VALIDATION_FAILED", retryable: false,
-    });
-  });
-
   it("reads the canonical project identity under its project-scoped credential without requiring a Site", async () => {
     const registered = await registerProject(input);
     state.authBinding = { workspaceId: registered.identity.workspaceId, projectId: registered.identity.projectId };
@@ -232,70 +177,4 @@ describe("domainless project registration", () => {
     expect(wrongProject.status).toBe(404);
   });
 
-  it("recovers a lost credential only for the organization that owns the persisted project", async () => {
-    const registered = await registerProject(input);
-    const receipt = [...state.receipts.values()][0]!;
-    const proof = createProjectRegistrationProof(input.externalOrganizationId);
-    const body = { externalOrganizationId: input.externalOrganizationId,
-      registrationIdempotencyKey: input.idempotencyKey, recoveryIdempotencyKey: "recover-credential-1" };
-    const response = await recoverPost(new Request("https://example.test/api/projects/registration-credential", {
-      method: "POST", headers: { authorization: `Bearer ${proof}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }));
-    expect(response.status).toBe(200);
-    expect(response.headers.get("x-crawlseo-service-credential")).toBe("cseo_recovered_secret_2");
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(receipt.result).toMatchObject({ projectId: registered.identity.projectId });
-
-    const retry = await recoverPost(new Request("https://example.test/api/projects/registration-credential", {
-      method: "POST", headers: { authorization: `Bearer ${proof}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }));
-    expect(await retry.json()).toEqual(await response.clone().json());
-    expect(retry.headers.get("x-crawlseo-service-credential")).toBeNull();
-
-    const freshRecovery = await recoverPost(new Request("https://example.test/api/projects/registration-credential", {
-      method: "POST", headers: { authorization: `Bearer ${proof}`, "content-type": "application/json" },
-      body: JSON.stringify({ ...body, recoveryIdempotencyKey: "recover-credential-2" }),
-    }));
-    expect(freshRecovery.headers.get("x-crawlseo-service-credential")).toBe("cseo_recovered_secret_3");
-
-    const wrongOrgReceiptKey = `org-2:register_project_v1:${input.idempotencyKey}`;
-    state.receipts.set(wrongOrgReceiptKey, receipt);
-    const wrongOrgProof = createProjectRegistrationProof("org-2");
-    const denied = await recoverPost(new Request("https://example.test/api/projects/registration-credential", {
-      method: "POST", headers: { authorization: `Bearer ${wrongOrgProof}`, "content-type": "application/json" },
-      body: JSON.stringify({ ...body, externalOrganizationId: "org-2" }),
-    }));
-    expect(denied.status).toBe(404);
-  });
-});
-
-describe("project registration proof", () => {
-  beforeEach(() => vi.stubEnv("PLATFORM_INTERNAL_TOKEN", "a-secret-used-only-by-the-existing-provisioning-path"));
-
-  it("binds a short-lived proof to organization, audience, and registration purpose", () => {
-    const proof = createProjectRegistrationProof("org-1", { now: 1_000_000, ttlSeconds: 60 });
-    expect(verifyProjectRegistrationProof(proof, "org-1", 1_030_000)).toBe("org-1");
-    expect(() => verifyProjectRegistrationProof(proof, "org-2", 1_030_000)).toThrow(ProjectRegistrationProofError);
-    expect(() => verifyProjectRegistrationProof(proof, "org-1", 1_060_000)).toThrow(ProjectRegistrationProofError);
-    vi.stubEnv("PLATFORM_INTERNAL_TOKEN", "a-different-existing-secret");
-    expect(() => verifyProjectRegistrationProof(proof, "org-1", 1_030_000)).toThrow(ProjectRegistrationProofError);
-  });
-
-  it("rejects malformed and tampered proofs", () => {
-    const proof = createProjectRegistrationProof("org-1");
-    expect(() => verifyProjectRegistrationProof(`${proof}x`, "org-1")).toThrow(ProjectRegistrationProofError);
-    expect(() => verifyProjectRegistrationProof("not-a-token", "org-1")).toThrow(ProjectRegistrationProofError);
-  });
-
-  it("rejects a validly signed proof issued for another purpose", () => {
-    const claims = Buffer.from(JSON.stringify({
-      iss: "helloada", aud: "crawlseo-project-registration", purpose: "project:admin",
-      externalOrganizationId: "org-1", issuedAt: 1000, expiresAt: 1060,
-    })).toString("base64url");
-    const signature = createHmac("sha256", process.env.PLATFORM_INTERNAL_TOKEN!).update(claims).digest("base64url");
-    expect(() => verifyProjectRegistrationProof(`${claims}.${signature}`, "org-1", 1_010_000))
-      .toThrow(ProjectRegistrationProofError);
-  });
 });

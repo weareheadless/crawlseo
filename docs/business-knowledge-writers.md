@@ -17,6 +17,6 @@ Compatibility projection is intentionally narrow and one-way for consumers: `Sit
 
 ## Acceptance authority
 
-Project document writes require an existing project credential carrying `document:write`, bound to the exact workspace and project. Acceptance additionally requires a short lived HelloAda proof minted after the trusted owner check. The project organization must equal `helloada:<owner user id>`; the proof pins that organization, project, document and expected revision. The contract `actor` field must match the signed owner ID, and the signed actor is stored while the authenticated service principal is stored separately as `serviceCaller`. Caller JSON cannot claim owner authority. The project API returns `FORBIDDEN` for an unverified `workspace_admin` actor. No workspace admin mapping exists in CrawlSEO's project model; UI-008 can add the existing signed-in single-operator dashboard context as a verified admin actor through this acceptance service seam, without adding RBAC.
+Project document writes require an existing project credential carrying `document:write`, bound to the exact workspace and project. The legacy HelloAda owner-proof `document_accept` operation was removed with the retired proof issuer; the project API accepts only service-credential reads and writes.
 
 Historical reads select a concrete immutable revision. Accepted view additionally checks the append-only acceptance history and returns the selected historical accepted pin.
