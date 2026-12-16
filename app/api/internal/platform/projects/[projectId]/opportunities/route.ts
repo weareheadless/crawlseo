@@ -1,5 +1,5 @@
 import { db } from "@/lib/db";
-import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
+import { authorizePlatformCaller, noStore } from "@/lib/platform/internal-auth";
 import { decisionView } from "@/lib/opportunities/decision-view";
 import { decisionReady } from "@/lib/platform/decision-ready";
 
@@ -26,9 +26,16 @@ export async function GET(
   req: Request,
   { params }: { params: Promise<{ projectId: string }> },
 ): Promise<Response> {
-  if (!authorizedPlatformRequest(req)) return unauthorized();
+  const caller = await authorizePlatformCaller(req);
+  if (caller instanceof Response) return caller;
 
   const { projectId } = await params;
+  if (
+    caller.actor === "workspace-gateway" &&
+    !caller.claims.crawlseo_projects.includes(projectId)
+  ) {
+    return noStore({ error: "Forbidden" }, 403);
+  }
   const url = new URL(req.url);
   const status = url.searchParams.get("status");
   const type = url.searchParams.get("type");
@@ -45,6 +52,12 @@ export async function GET(
     orderBy: { createdAt: "asc" },
   });
   if (!site) return noStore({ error: "Project has no site" }, 404);
+  if (
+    caller.actor === "workspace-gateway" &&
+    !caller.claims.crawlseo_sites.includes(site.id)
+  ) {
+    return noStore({ error: "Forbidden" }, 403);
+  }
 
   // The board owns the order (evidence class, then score, then oldest), its cursor and the
   // decision-ready check; the platform must not re-sort, or a projection would outrank a

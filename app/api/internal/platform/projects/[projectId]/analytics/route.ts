@@ -1,6 +1,7 @@
-import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
+import { authorizePlatformCaller, noStore } from "@/lib/platform/internal-auth";
 import { ConnectorError } from "@/lib/connectors/service";
 import { getPlatformAnalytics } from "@/lib/connectors/analytics";
+import { db } from "@/lib/db";
 
 /**
  * Search and on-site measurements for the platform, from the observations CrawlSEO already
@@ -14,7 +15,8 @@ export async function GET(
   req: Request,
   { params }: { params: Promise<{ projectId: string }> },
 ): Promise<Response> {
-  if (!authorizedPlatformRequest(req)) return unauthorized();
+  const caller = await authorizePlatformCaller(req);
+  if (caller instanceof Response) return caller;
   const url = new URL(req.url);
   if ([...url.searchParams.keys()].some((key) => !["startDate", "endDate"].includes(key))) {
     return noStore({ error: "Unsupported analytics query parameter" }, 400);
@@ -23,6 +25,19 @@ export async function GET(
   const endDate = url.searchParams.get("endDate") ?? undefined;
   try {
     const { projectId } = await params;
+    if (caller.actor === "workspace-gateway") {
+      if (!caller.claims.crawlseo_projects.includes(projectId)) {
+        return noStore({ error: "Forbidden" }, 403);
+      }
+      const site = await db.site.findFirst({
+        where: { projectId },
+        orderBy: { createdAt: "asc" },
+        select: { id: true },
+      });
+      if (site && !caller.claims.crawlseo_sites.includes(site.id)) {
+        return noStore({ error: "Forbidden" }, 403);
+      }
+    }
     return noStore(await getPlatformAnalytics(projectId, { startDate, endDate }));
   } catch (error) {
     return noStore(
