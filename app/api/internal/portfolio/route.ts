@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { db } from "@/lib/db";
+import { authorizedPlatformRequest } from "@/lib/platform/internal-auth";
 
 /**
  * The public portfolio projection.
@@ -15,7 +16,7 @@ import { db } from "@/lib/db";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 
-function authorized(req: Request): boolean {
+function authorizedLegacy(req: Request): boolean {
   const configured = process.env.HELLOADA_PROVISIONING_TOKEN;
   const supplied = req.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
   if (!configured || !supplied) return false;
@@ -23,6 +24,11 @@ function authorized(req: Request): boolean {
     createHash("sha256").update(configured).digest(),
     createHash("sha256").update(supplied).digest()
   );
+}
+
+function authorized(req: Request): boolean {
+  // Legacy site-agent token; remove once legacy site-agent is stopped.
+  return authorizedPlatformRequest(req) || authorizedLegacy(req);
 }
 
 /** `https://www.Example.com/path/` and `example.com` are one site. */
