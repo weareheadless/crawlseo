@@ -1,4 +1,3 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { db } from "@/lib/db";
 import { authorizedPlatformRequest } from "@/lib/platform/internal-auth";
 
@@ -7,7 +6,7 @@ import { authorizedPlatformRequest } from "@/lib/platform/internal-auth";
  *
  * This is the only CrawlSEO read built for a marketing page: it answers with
  * percentages and dated series, never with traffic volumes, queries, page URLs
- * or revenue. Site-Agent calls it with the provisioning token, merges the
+ * or revenue. The platform calls it with its internal token, merges the
  * declared package for each site, and serves the result publicly.
  *
  * A site with no completed crawl is `new`: the caller draws a flatline and the
@@ -16,19 +15,8 @@ import { authorizedPlatformRequest } from "@/lib/platform/internal-auth";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 
-function authorizedLegacy(req: Request): boolean {
-  const configured = process.env.HELLOADA_PROVISIONING_TOKEN;
-  const supplied = req.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
-  if (!configured || !supplied) return false;
-  return timingSafeEqual(
-    createHash("sha256").update(configured).digest(),
-    createHash("sha256").update(supplied).digest()
-  );
-}
-
 function authorized(req: Request): boolean {
-  // Legacy site-agent token; remove once legacy site-agent is stopped.
-  return authorizedPlatformRequest(req) || authorizedLegacy(req);
+  return authorizedPlatformRequest(req);
 }
 
 /** `https://www.Example.com/path/` and `example.com` are one site. */

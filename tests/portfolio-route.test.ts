@@ -36,10 +36,11 @@ describe("portfolio endpoint auth", () => {
     expect(mockDb.site.findFirst).toHaveBeenCalled();
   });
 
-  it("still accepts the legacy provisioning token", async () => {
+  it("refuses the legacy provisioning token", async () => {
     const response = await portfolio(request("Bearer legacy-secret"));
-    expect(response.status).toBe(200);
-    expect(mockDb.site.findFirst).toHaveBeenCalled();
+    expect(response.status).toBe(401);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(mockDb.site.findFirst).not.toHaveBeenCalled();
   });
 
   it("refuses a wrong token", async () => {
