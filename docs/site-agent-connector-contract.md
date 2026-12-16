@@ -40,24 +40,6 @@ write carries that generation so a transferred or stale executor is rejected.
 | GET, PUT | `/budget` | Read the project allowance or compare-and-swap its monetary cap, currency and IANA timezone. |
 | POST | `/budget/reservations` | Reserve a bounded amount before billable provider dispatch. |
 | POST | `/budget/reservations/{reservationId}` | Settle actual cost, release a proven pre-dispatch reservation, or hold an uncertain outcome. |
-| POST | `/api/internal/sites/{siteId}/connector-transfer` | Operator-only, idempotent executor transfer after event, spending and owner-decision reconciliation; increments the binding generation. |
-| POST | `/api/internal/sites/{siteId}/connector-credentials` | Provisioning-token-only, additive `connector:read` credential for migration inventory and read-only comparison. |
-
-The migration credential operation is deliberately separate from project
-provisioning: it requires an already-existing project site, creates a distinct
-`helloada-migration-read` principal, grants only `connector:read`, and never
-revokes the site's legacy MCP credential or enqueues provider work. The
-credential expires after 30 days. Its body
-contains only an idempotency key; the generated token is returned once. A
-retry with the same key returns the credential identity without reprinting
-the token. The token is project-scoped and must remain in the private
-HelloAda control plane. It does not activate an executor, enable research,
-transfer budget authority, or permit acknowledgements or execution writes.
-
-Use this credential to capture and compare a read-only migration inventory.
-Issue a separate write-capable runtime credential only through the reviewed
-provisioning and cutover process after outstanding legacy work and spending
-have been reconciled.
 
 Connector reads and writes are project- and site-scoped. Finding and Action
 cursors are bound to the authenticated project, selected site and filters;
@@ -80,13 +62,6 @@ not a timestamp for the latest policy. `currentResearchPolicy` reports the
 current revision separately, and each evidence row's `recencyLimitDays` is
 the stricter of the run and current policy limits so a queued preparation can
 recheck freshness immediately before candidate creation.
-
-The transfer endpoint uses the separate provisioning control token; project
-service credentials cannot change executor ownership. It requires the expected
-executor and generation, a reason and idempotency key, no unacknowledged events,
-no reserved or uncertain research spend, and no exact candidate waiting for an
-owner decision. A successful transfer creates an immutable audit record and
-outbox event while incrementing the generation fence in one transaction.
 
 ## Execution state
 
@@ -275,8 +250,8 @@ freshness. The connector resolves each reference against the selected site's
 database rows before returning it as complete. Legacy crawl Actions are never
 backfilled by matching titles, URLs, or dates.
 
-**Retired in wave 6.** The protected provisioning endpoint
-`POST /api/internal/sites/{siteId}/technical-actions/reassess` answers `410 Gone`.
+**Removed in wave 6.** The legacy
+`POST /api/internal/sites/{siteId}/technical-actions/reassess` endpoint was removed.
 Technical reassessment now happens in the funnel: a crawl refreshes the evidence
 store and the O7/O8 detectors raise or re-score the opportunity themselves, so no
 legacy Action is created or revised. The paragraph below is kept as the record of

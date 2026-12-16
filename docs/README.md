@@ -67,8 +67,6 @@ requirements.
   finds work, does it in a site's own repository, and reports back without pretending a
   person confirmed it.
 - [Site-agent connector contract](site-agent-connector-contract.md)
-- [Runtime connector credential issuance](runtime-connector-credential-issuance.md)
-- [Legacy budget import](legacy-budget-import.md)
 
 ## Superseded by the opportunity board architecture
 

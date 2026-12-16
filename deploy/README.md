@@ -45,11 +45,8 @@ needed. To roll back, atomically point `current` at the prior release and
 reload only `crawlseo` again.
 
 Required environment values include `DATABASE_URL`, `CREDENTIAL_ENCRYPTION_KEY`,
-and the existing application/auth configuration. For zero-touch DataForSEO
-project provisioning, also set `CRAWLSEO_DATAFORSEO_LOGIN` and
-`CRAWLSEO_DATAFORSEO_PASSWORD` from the account's API Access page; the
-authenticated HelloAda provisioning endpoint fails closed if neither these
-variables nor a legacy operator key is available. The MCP process listens only on
+and the existing application/auth configuration. For project provisioning, also set `CRAWLSEO_DATAFORSEO_LOGIN` and
+`CRAWLSEO_DATAFORSEO_PASSWORD` from the account's API Access page. The MCP process listens only on
 `127.0.0.1:3006` in this deployment (ports `3004` and `3005` are used by other
 local services); Nginx publishes it at `/mcp` and forwards the bearer header.
 
@@ -79,9 +76,7 @@ CrawlSEO database with a stored Google OAuth refresh token and have access to th
 GSC and GA4 resources. This OAuth-only mode needs no Workspace delegation or
 service-account JSON.
 
-Before the MCP process accepts traffic, configure the remote provisioning secret
-(`HELLOADA_PROVISIONING_TOKEN`) only if the internal provisioning endpoint is
-enabled. Do not put service credentials, Google JSON, or generated tokens in this
+Do not put service credentials, Google JSON, or generated tokens in this
 file or in the repository.
 
 The worker claims PostgreSQL jobs with leases. Run exactly one PM2 worker unless

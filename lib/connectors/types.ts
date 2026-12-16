@@ -164,15 +164,6 @@ export const budgetPolicyUpdateSchema = z.object({
   timeZone: z.string().trim().min(1).max(100),
 });
 
-export const bindingTransferSchema = z.object({
-  siteId: z.string().trim().min(1).max(120),
-  expectedGeneration: z.number().int().positive(),
-  expectedExecutor: z.enum(["helloada", "crawlseo-agent", "wix", "webflow"]),
-  nextExecutor: z.enum(["helloada", "crawlseo-agent", "wix", "webflow"]),
-  idempotencyKey: z.string().trim().min(1).max(240),
-  reason: z.string().trim().min(8).max(1000),
-});
-
 export const connectorResearchPolicySchema = z.object({
   siteId: z.string().trim().min(1).max(120),
   expectedRevision: z.number().int().min(0),

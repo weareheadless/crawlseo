@@ -22,7 +22,7 @@ export class ProjectRegistrationProofError extends Error {
 }
 
 function signingKey(): string {
-  const secret = process.env.HELLOADA_PROVISIONING_TOKEN;
+  const secret = process.env.PLATFORM_INTERNAL_TOKEN;
   if (!secret) throw new ProjectRegistrationProofError("Project registration issuer is not configured");
   return secret;
 }
@@ -32,8 +32,8 @@ function signature(payload: string, secret: string): Buffer {
 }
 
 /**
- * Sign this same compact payload in the trusted HelloAda/Site-Agent server
- * after owner authentication, using HELLOADA_PROVISIONING_TOKEN.
+ * Sign this same compact payload in the trusted platform server after owner
+ * authentication, using PLATFORM_INTERNAL_TOKEN.
  */
 export function createProjectRegistrationProof(
   externalOrganizationId: string,

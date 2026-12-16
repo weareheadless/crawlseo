@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createBusinessKnowledgeOwnerProof, verifyBusinessKnowledgeOwnerProof } from "@/lib/auth/business-knowledge-owner-proof";
 
 describe("HelloAda owner acceptance proof", () => {
-  beforeEach(() => vi.stubEnv("HELLOADA_PROVISIONING_TOKEN", "shared-provisioning-secret-for-tests"));
+  beforeEach(() => vi.stubEnv("PLATFORM_INTERNAL_TOKEN", "shared-provisioning-secret-for-tests"));
 
   it("binds owner, organization, project, document and exact revision", () => {
     const proof = createBusinessKnowledgeOwnerProof("helloada:owner-1", "project-1", "document-1", 4, "owner-1", { now: 1_800_000_000_000 });

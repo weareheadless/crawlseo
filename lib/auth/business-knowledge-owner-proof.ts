@@ -24,12 +24,12 @@ export class BusinessKnowledgeOwnerProofError extends Error {
 }
 
 function sign(payload: string): Buffer {
-  const secret = process.env.HELLOADA_PROVISIONING_TOKEN;
+  const secret = process.env.PLATFORM_INTERNAL_TOKEN;
   if (!secret) throw new BusinessKnowledgeOwnerProofError("HelloAda owner proof issuer is not configured");
   return createHmac("sha256", secret).update(payload).digest();
 }
 
-/** Called by the trusted HelloAda server after authenticating the owner. */
+/** Called by the trusted platform server after authenticating the owner. */
 export function createBusinessKnowledgeOwnerProof(
   externalOrganizationId: string,
   projectId: string,

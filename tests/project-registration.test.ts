@@ -121,7 +121,7 @@ describe("domainless project registration", () => {
     state.authScopes = ["project:read", "document:read", "document:write"];
     state.nextId = 0;
     state.lock = Promise.resolve();
-    vi.stubEnv("HELLOADA_PROVISIONING_TOKEN", "a-secret-used-only-by-the-existing-provisioning-path");
+    vi.stubEnv("PLATFORM_INTERNAL_TOKEN", "a-secret-used-only-by-the-existing-provisioning-path");
     vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", "a-separate-key-used-only-for-encrypted-project-tokens");
   });
 
@@ -272,14 +272,14 @@ describe("domainless project registration", () => {
 });
 
 describe("project registration proof", () => {
-  beforeEach(() => vi.stubEnv("HELLOADA_PROVISIONING_TOKEN", "a-secret-used-only-by-the-existing-provisioning-path"));
+  beforeEach(() => vi.stubEnv("PLATFORM_INTERNAL_TOKEN", "a-secret-used-only-by-the-existing-provisioning-path"));
 
   it("binds a short-lived proof to organization, audience, and registration purpose", () => {
     const proof = createProjectRegistrationProof("org-1", { now: 1_000_000, ttlSeconds: 60 });
     expect(verifyProjectRegistrationProof(proof, "org-1", 1_030_000)).toBe("org-1");
     expect(() => verifyProjectRegistrationProof(proof, "org-2", 1_030_000)).toThrow(ProjectRegistrationProofError);
     expect(() => verifyProjectRegistrationProof(proof, "org-1", 1_060_000)).toThrow(ProjectRegistrationProofError);
-    vi.stubEnv("HELLOADA_PROVISIONING_TOKEN", "a-different-existing-secret");
+    vi.stubEnv("PLATFORM_INTERNAL_TOKEN", "a-different-existing-secret");
     expect(() => verifyProjectRegistrationProof(proof, "org-1", 1_030_000)).toThrow(ProjectRegistrationProofError);
   });
 
@@ -294,7 +294,7 @@ describe("project registration proof", () => {
       iss: "helloada", aud: "crawlseo-project-registration", purpose: "project:admin",
       externalOrganizationId: "org-1", issuedAt: 1000, expiresAt: 1060,
     })).toString("base64url");
-    const signature = createHmac("sha256", process.env.HELLOADA_PROVISIONING_TOKEN!).update(claims).digest("base64url");
+    const signature = createHmac("sha256", process.env.PLATFORM_INTERNAL_TOKEN!).update(claims).digest("base64url");
     expect(() => verifyProjectRegistrationProof(`${claims}.${signature}`, "org-1", 1_010_000))
       .toThrow(ProjectRegistrationProofError);
   });

@@ -15,7 +15,6 @@ vi.mock("@/lib/db", () => ({ db: mockDb }));
 
 import {
   authenticateServiceToken,
-  createMigrationReadCredential,
   createServiceCredential,
   hashServiceToken,
   requireProjectScope,
@@ -50,38 +49,6 @@ describe("service credentials", () => {
     expect(stored?.tokenHash).toBe(hashServiceToken(result.token as string));
     expect(JSON.stringify(stored)).not.toContain(result.token as string);
     expect(stored?.scopes).toEqual(["seo:read", "crawl:run"]);
-  });
-
-  it("issues a read-only migration credential additively without revoking the existing MCP credential", async () => {
-    mockDb.site.findUnique.mockResolvedValue({
-      projectId: "project-1",
-      project: { id: "project-1", status: "ACTIVE", workspace: { status: "ACTIVE" } },
-    });
-    mockDb.servicePrincipal.upsert.mockResolvedValue({ id: "migration-principal", status: "ACTIVE" });
-    mockDb.serviceCredential.findUnique.mockResolvedValue(null);
-    mockDb.serviceCredential.create.mockResolvedValue({ id: "migration-credential" });
-
-    const result = await createMigrationReadCredential("site-1", "oceanic-inventory-2026-10-25");
-
-    expect(result.token).toMatch(/^cseo_/);
-    expect(mockDb.servicePrincipal.upsert).toHaveBeenCalledWith(expect.objectContaining({
-      where: { projectId_name: { projectId: "project-1", name: "helloada-migration-read" } },
-    }));
-    expect(mockDb.serviceCredential.create).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ scopes: ["connector:read"], issuanceIdempotencyKey: "oceanic-inventory-2026-10-25",
-        expiresAt: expect.any(Date) }),
-    }));
-    expect(mockDb.serviceCredential.updateMany).not.toHaveBeenCalled();
-  });
-
-  it("does not issue a migration credential for an inactive project", async () => {
-    mockDb.site.findUnique.mockResolvedValue({
-      projectId: "project-1",
-      project: { id: "project-1", status: "INACTIVE", workspace: { status: "ACTIVE" } },
-    });
-    await expect(createMigrationReadCredential("site-1", "inventory-inactive"))
-      .rejects.toThrow("Project is not active");
-    expect(mockDb.servicePrincipal.upsert).not.toHaveBeenCalled();
   });
 
   it("does not issue a second plaintext token for an idempotent retry", async () => {

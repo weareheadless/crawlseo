@@ -5,7 +5,7 @@ import type { ServicePrincipalContext } from "@/lib/auth/service-credentials";
 import type { ConnectorResearchProfileInput } from "@/lib/connectors/types";
 import { db } from "@/lib/db";
 import { emitConnectorEvent } from "@/lib/connectors/events";
-import { technicalEvidenceSchema, type bindingTransferSchema, type connectorResearchPolicySchema } from "@/lib/connectors/types";
+import { technicalEvidenceSchema, type connectorResearchPolicySchema } from "@/lib/connectors/types";
 import type { z } from "zod";
 
 export class ConnectorError extends Error {
@@ -32,7 +32,6 @@ function assertExecutionAdapter(binding: { executor?: string } | null | undefine
   }
 }
 
-type BindingTransferInput = z.infer<typeof bindingTransferSchema>;
 type ConnectorResearchPolicyInput = z.infer<typeof connectorResearchPolicySchema>;
 
 export async function getConnectorResearchPolicy(principal: ServicePrincipalContext, siteId: string) {
@@ -231,61 +230,6 @@ export async function updateConnectorResearchProfile(
     if (error instanceof ConnectorError) throw error;
     if ((error as { code?: string }).code === "P2034") {
       throw new ConnectorError("Research profile changed concurrently; refresh and retry", 409);
-    }
-    throw error;
-  }
-}
-
-export async function transferConnectorBinding(principal: ServicePrincipalContext, input: BindingTransferInput) {
-  if (input.expectedExecutor === input.nextExecutor) throw new ConnectorError("Transfer must select a different executor");
-  if (input.nextExecutor !== "helloada" && input.nextExecutor !== "crawlseo-agent") {
-    throw new ConnectorError(`The ${input.nextExecutor} execution adapter is not implemented and cannot be activated`, 409);
-  }
-  const requestHash = sha({ siteId: input.siteId, expectedGeneration: input.expectedGeneration,
-    expectedExecutor: input.expectedExecutor, nextExecutor: input.nextExecutor, reason: input.reason });
-  try {
-    return await db.$transaction(async (tx) => {
-      const prior = await tx.connectorBindingTransfer.findUnique({
-        where: { projectId_idempotencyKey: { projectId: principal.projectId, idempotencyKey: input.idempotencyKey } },
-      });
-      if (prior) {
-        if (prior.requestHash !== requestHash) throw new ConnectorError("Idempotency key was reused for a different transfer", 409);
-        return prior;
-      }
-      const site = await tx.site.findFirst({ where: { id: input.siteId, projectId: principal.projectId }, select: { id: true } });
-      if (!site) throw new ConnectorError("Project site not found", 404);
-      await tx.$queryRaw`SELECT id FROM "ConnectorBinding" WHERE "siteId" = ${site.id} FOR UPDATE`;
-      const binding = await tx.connectorBinding.findUnique({ where: { siteId: site.id } });
-      if (!binding || binding.status !== "ACTIVE" || binding.executor !== input.expectedExecutor || binding.generation !== input.expectedGeneration) {
-        throw new ConnectorError("Connector binding changed; refresh before transferring", 409);
-      }
-      const [unacked, unresolvedBudget, unresolvedExecution] = await Promise.all([
-        tx.connectorEvent.count({ where: { projectId: principal.projectId, siteId: site.id, acknowledgedAt: null } }),
-        tx.researchBudgetReservation.count({ where: { projectId: principal.projectId, siteId: site.id, status: { in: ["RESERVED", "UNCERTAIN"] } } }),
-        tx.connectorExecutionState.count({ where: { projectId: principal.projectId, siteId: site.id, status: { in: ["preparation_ready", "owner_decision"] } } }),
-      ]);
-      if (unacked || unresolvedBudget || unresolvedExecution) throw new ConnectorError("Transfer requires acknowledged events, reconciled budget reservations, and no candidate awaiting an owner decision", 409);
-      const updated = await tx.connectorBinding.updateMany({
-        where: { id: binding.id, generation: input.expectedGeneration, executor: input.expectedExecutor, status: "ACTIVE" },
-        data: { executor: input.nextExecutor, generation: { increment: 1 } },
-      });
-      if (updated.count !== 1) throw new ConnectorError("Connector binding changed during transfer", 409);
-      const transfer = await tx.connectorBindingTransfer.create({ data: {
-        projectId: principal.projectId, siteId: site.id, idempotencyKey: input.idempotencyKey, requestHash,
-        fromExecutor: input.expectedExecutor, toExecutor: input.nextExecutor,
-        fromGeneration: input.expectedGeneration, toGeneration: input.expectedGeneration + 1, reason: input.reason,
-      } });
-      await emitConnectorEvent(tx, { projectId: principal.projectId, siteId: site.id, type: "binding.transferred",
-        payload: { fromExecutor: input.expectedExecutor, toExecutor: input.nextExecutor, fromGeneration: input.expectedGeneration,
-          toGeneration: input.expectedGeneration + 1, reason: input.reason } });
-      return transfer;
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-  } catch (error) {
-    if (error instanceof ConnectorError) throw error;
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-      const prior = await db.connectorBindingTransfer.findUnique({ where: { projectId_idempotencyKey: { projectId: principal.projectId, idempotencyKey: input.idempotencyKey } } });
-      if (prior?.requestHash === requestHash) return prior;
-      if (prior) throw new ConnectorError("Idempotency key was reused for a different transfer", 409);
     }
     throw error;
   }

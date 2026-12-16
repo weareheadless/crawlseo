@@ -105,7 +105,7 @@ describe("the legacy freeze is honest about its writers", () => {
     // data moved. If this list shrinks, the freeze may be enabled for the rest.
     expect(live.sort()).toMatchInlineSnapshot(`
       [
-        "articleKeywordResearchRun:3",
+        "articleKeywordResearchRun:2",
         "prelaunchResearchRequest:1",
         "researchAction:10",
         "researchDispatchClaim:2",
