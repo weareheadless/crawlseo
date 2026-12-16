@@ -40,9 +40,63 @@ export type TenantAssertionClaims = {
   crawlseo_sites: string[];
 };
 
+export type PlatformTokenCaller = "dashboard" | "collector" | "evidence";
+
 export type PlatformCaller =
-  | { actor: "platform" }
-  | { actor: "workspace-gateway"; claims: TenantAssertionClaims };
+  | { actor: "platform"; caller: PlatformTokenCaller }
+  | { actor: "workspace-gateway"; caller: "workspace-gateway"; claims: TenantAssertionClaims };
+
+/**
+ * Every platform token has one caller:
+ * - `dashboard` (PLATFORM_INTERNAL_TOKEN) reads every platform route.
+ * - `collector` (COLLECTOR_CRAWLSEO_TOKEN) reads only the job list.
+ * - `evidence` (EVIDENCE_CRAWLSEO_TOKEN) reads only the project registry, a
+ *   site's context and a site's crawl pages.
+ *
+ * Each caller token is its own setting; the route each caller may use is part
+ * of the credential's purpose, so a leaked collector token cannot read a
+ * tenant's opportunities or analytics.
+ */
+const PLATFORM_TOKEN_CALLERS: ReadonlyArray<{ caller: PlatformTokenCaller; env: string }> = [
+  { caller: "dashboard", env: "PLATFORM_INTERNAL_TOKEN" },
+  { caller: "collector", env: "COLLECTOR_CRAWLSEO_TOKEN" },
+  { caller: "evidence", env: "EVIDENCE_CRAWLSEO_TOKEN" },
+];
+
+/** Match a bearer against each named token; a token that is unset never matches. */
+function platformTokenCaller(token: string): PlatformTokenCaller | null {
+  for (const { caller, env } of PLATFORM_TOKEN_CALLERS) {
+    if (tokenMatches(token, process.env[env])) {
+      console.info(`[platform-auth] caller=${caller}`);
+      return caller;
+    }
+  }
+  return null;
+}
+
+/** Path below the Next.js basePath, so route matching works with or without `/crawlseo`. */
+function routePath(req: Request): string {
+  const pathname = new URL(req.url).pathname;
+  const marker = "/api/internal/";
+  const index = pathname.indexOf(marker);
+  const path = index >= 0 ? pathname.slice(index) : pathname;
+  return path.length > 1 ? path.replace(/\/+$/, "") : path;
+}
+
+function callerMayUseRoute(caller: PlatformTokenCaller, req: Request): boolean {
+  if (caller === "dashboard") return true;
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  const path = routePath(req);
+  if (caller === "collector") return path === "/api/internal/platform/jobs";
+  if (caller === "evidence") {
+    return (
+      path === "/api/internal/platform/projects" ||
+      /^\/api\/internal\/platform\/sites\/[^/]+\/context$/.test(path) ||
+      /^\/api\/internal\/platform\/sites\/[^/]+\/pages$/.test(path)
+    );
+  }
+  return false;
+}
 
 const jwksCache = new Map<string, { at: number; keys: PublicJwk[] }>();
 
@@ -66,7 +120,13 @@ function bearer(req: Request): string | null {
 export function authorizedPlatformRequest(req: Request): boolean {
   const header = bearer(req);
   if (!header) return false;
-  return tokenMatches(header, process.env.PLATFORM_INTERNAL_TOKEN);
+  const caller = platformTokenCaller(header);
+  if (!caller) return false;
+  if (!callerMayUseRoute(caller, req)) {
+    console.warn(`[platform-auth] denied caller=${caller} route=${routePath(req)}`);
+    return false;
+  }
+  return true;
 }
 
 export function unauthorized(): Response {
@@ -221,7 +281,14 @@ export function scopeCovers(scope: string, required: string): boolean {
 export async function authorizePlatformCaller(req: Request): Promise<PlatformCaller | Response> {
   const token = bearer(req);
   if (!token) return unauthorized();
-  if (tokenMatches(token, process.env.PLATFORM_INTERNAL_TOKEN)) return { actor: "platform" };
+  const tokenCaller = platformTokenCaller(token);
+  if (tokenCaller) {
+    if (!callerMayUseRoute(tokenCaller, req)) {
+      console.warn(`[platform-auth] denied caller=${tokenCaller} route=${routePath(req)}`);
+      return unauthorized();
+    }
+    return { actor: "platform", caller: tokenCaller };
+  }
   if (!tokenMatches(token, process.env.WORKSPACE_GATEWAY_TOKEN)) return unauthorized();
 
   const assertion = req.headers.get("x-tenant-assertion");
@@ -232,5 +299,6 @@ export async function authorizePlatformCaller(req: Request): Promise<PlatformCal
     return unauthorized();
   }
   if (!scopeCovers(result.claims.scope, "read")) return forbidden();
-  return { actor: "workspace-gateway", claims: result.claims };
+  console.info("[platform-auth] caller=workspace-gateway");
+  return { actor: "workspace-gateway", caller: "workspace-gateway", claims: result.claims };
 }

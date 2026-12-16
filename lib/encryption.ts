@@ -3,8 +3,25 @@ import { createCipheriv, createDecipheriv, randomBytes, createHash } from "crypt
 const ALGORITHM = "aes-256-gcm";
 const IV_LENGTH = 12;
 
-function getKey(secretName = "NEXTAUTH_SECRET"): Buffer {
-  const secret = process.env[secretName];
+/**
+ * One name for the application secret: AUTH_SECRET. The older names are read
+ * only while they are still set in the environment, so the rollout can add
+ * AUTH_SECRET and remove NEXTAUTH_SECRET / APP_SECRET without re-encrypting in
+ * the same step. NextAuth's own env loader (if it is ever mounted) already
+ * prefers AUTH_SECRET and falls back to NEXTAUTH_SECRET.
+ */
+const SESSION_SECRET_NAMES = ["AUTH_SECRET", "NEXTAUTH_SECRET", "APP_SECRET"] as const;
+
+function sessionSecret(): string {
+  for (const name of SESSION_SECRET_NAMES) {
+    const value = process.env[name];
+    if (value) return value;
+  }
+  throw new Error("AUTH_SECRET is required for encryption");
+}
+
+function getKey(secretName?: string): Buffer {
+  const secret = secretName ? process.env[secretName] : sessionSecret();
   if (!secret) throw new Error(`${secretName} is required for encryption`);
   return createHash("sha256").update(secret).digest();
 }
