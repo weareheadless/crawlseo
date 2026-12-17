@@ -241,4 +241,136 @@ dbDescribe("platform tenant provisioning on disposable PostgreSQL", () => {
     });
     expect(other.created).toBe(true);
   }, 60_000);
+
+  it("adopts a legacy project in place and resolves it by externalProjectId", async () => {
+    vi.stubEnv("CREDENTIAL_ENCRYPTION_KEY", "platform-postgres-adoption-only-key");
+    const suffix = randomUUID().replaceAll("-", "");
+    const customerId = `cust_adopt_${suffix}`;
+    const legacyWorkspace = await db.workspace.create({
+      data: { externalOrganizationId: `legacy_${suffix}`, name: "Legacy Workspace" },
+    });
+    ownedOrganizations.add(legacyWorkspace.externalOrganizationId);
+    const legacyProject = await db.project.create({
+      data: {
+        workspaceId: legacyWorkspace.id,
+        externalProjectId: `helloada:legacy_${suffix}`,
+        name: "Legacy Project",
+      },
+    });
+    const legacySite = await db.site.create({
+      data: {
+        projectId: legacyProject.id,
+        domain: "adopt.example",
+        gscProperty: "sc-domain:adopt.example",
+      },
+    });
+
+    const adopted = await ensurePlatformTenant({
+      customerId,
+      name: "Adopted Tenant",
+      adoptProjectId: legacyProject.id,
+    });
+    expect(adopted).toEqual({
+      projectId: legacyProject.id,
+      workspaceId: legacyWorkspace.id,
+      created: false,
+      adopted: true,
+    });
+    const adoptedRow = await db.project.findUniqueOrThrow({
+      where: { id: legacyProject.id },
+      include: { workspace: true },
+    });
+    expect(adoptedRow.externalProjectId).toBe(`platform:${customerId}`);
+    expect(adoptedRow.adoptedFromExternalProjectId).toBe(`helloada:legacy_${suffix}`);
+    expect(adoptedRow.adoptedAt).toBeInstanceOf(Date);
+    expect(adoptedRow.workspaceId).toBe(legacyWorkspace.id);
+    expect(adoptedRow.workspace.externalOrganizationId).toBe(`legacy_${suffix}`);
+    expect(adoptedRow.workspace.name).toBe("Legacy Workspace");
+
+    const replay = await ensurePlatformTenant({
+      customerId,
+      name: "Adopted Tenant",
+      adoptProjectId: legacyProject.id,
+    });
+    expect(replay).toMatchObject({
+      projectId: legacyProject.id,
+      workspaceId: legacyWorkspace.id,
+      created: false,
+    });
+    expect(replay.credential).toBeUndefined();
+    await expect(ensurePlatformTenant({
+      customerId,
+      name: "Adopted Tenant",
+      adoptProjectId: "project_missing_or_other",
+    })).rejects.toMatchObject({ status: 409 });
+
+    const reissued = await ensurePlatformTenant({ customerId, name: "Adopted Tenant", reissue: true });
+    expect(reissued.credential).toBeDefined();
+    await expect(authenticateServiceToken(reissued.credential!.token)).resolves.toMatchObject({
+      projectId: legacyProject.id,
+      workspaceId: legacyWorkspace.id,
+    });
+
+    const site = await upsertPlatformSite({
+      customerId,
+      siteRef: "dash_adopted_site",
+      url: "https://ADOPT.example/",
+    });
+    expect(site).toEqual({
+      siteId: legacySite.id,
+      created: false,
+      crawlQueued: false,
+      vitalsQueued: false,
+    });
+    expect(await db.site.findUniqueOrThrow({ where: { id: legacySite.id }, select: { siteRef: true } }))
+      .toEqual({ siteRef: "dash_adopted_site" });
+    expect(await db.job.count({ where: { siteId: legacySite.id } })).toBe(0);
+
+    const platformWorkspace = await db.workspace.upsert({
+      where: { externalOrganizationId: "platform" },
+      create: { externalOrganizationId: "platform", name: "Platform" },
+      update: {},
+      select: { id: true },
+    });
+    ownedOrganizations.add("platform");
+    await db.googleConnection.create({
+      data: {
+        workspaceId: platformWorkspace.id,
+        type: "SERVICE_ACCOUNT",
+        label: `platform-google-adopt-${suffix}`,
+        encryptedCredentials: encryptCredential(JSON.stringify({
+          client_email: "platform@example.iam.gserviceaccount.com",
+          private_key: "-----BEGIN PRIVATE KEY-----\nfake-key\n-----END PRIVATE KEY-----",
+        })),
+        scopes: [],
+        metadata: {},
+      },
+    });
+    const granted = await connectPlatformSiteGoogle({
+      customerId,
+      siteRef: "dash_adopted_site",
+      gscProperty: "sc-domain:adopt.example",
+    }, {
+      api: {
+        searchConsoleSiteReadable: vi.fn(async () => ({ ok: true as const })),
+        analyticsPropertyReadable: vi.fn(async () => ({ ok: true as const })),
+        analyticsWebStreamUrls: vi.fn(async () => ({ ok: true as const, urls: [] })),
+      },
+    });
+    expect(granted).toEqual({ gsc: { status: "granted" } });
+    expect(await db.integrationGrant.count({ where: { projectId: legacyProject.id } })).toBe(1);
+    expect(await db.job.count({ where: { siteId: legacySite.id, kind: JobKind.GSC_SYNC } })).toBe(1);
+
+    const deleted = await retirePlatformTenant(customerId);
+    expect(deleted).toEqual({
+      retired: { project: 1, sites: 1, credentials: 1, grants: 1 },
+    });
+    expect(await db.workspace.findUniqueOrThrow({
+      where: { id: legacyWorkspace.id },
+      select: { externalOrganizationId: true },
+    })).toEqual({ externalOrganizationId: `legacy_${suffix}` });
+    expect(await retirePlatformTenant(customerId)).toEqual({
+      retired: { project: 0, sites: 0, credentials: 0, grants: 0 },
+    });
+  }, 60_000);
 });

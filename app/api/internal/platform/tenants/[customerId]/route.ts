@@ -38,13 +38,22 @@ export async function PUT(
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return noStore({ error: "Body must be a JSON object" }, 400);
   }
-  const name = (body as Record<string, unknown>).name;
+  const values = body as Record<string, unknown>;
+  const name = values.name;
   if (typeof name !== "string" || !name.trim()) {
     return noStore({ error: "A non-empty name is required" }, 400);
   }
+  if (values.adoptProjectId !== undefined && typeof values.adoptProjectId !== "string") {
+    return noStore({ error: "adoptProjectId must be a string" }, 400);
+  }
   const reissue = new URL(req.url).searchParams.get("reissue") === "1";
   try {
-    const result = await ensurePlatformTenant({ customerId, name, reissue });
+    const result = await ensurePlatformTenant({
+      customerId,
+      name,
+      reissue,
+      ...(typeof values.adoptProjectId === "string" ? { adoptProjectId: values.adoptProjectId } : {}),
+    });
     return noStore(result);
   } catch (error) {
     return failure(error);

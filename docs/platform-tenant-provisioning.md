@@ -12,7 +12,7 @@ Base path: `/crawlseo/api/internal/platform` (Next.js `basePath`).
 
 | Route | Body | Response |
 |---|---|---|
-| `PUT /tenants/{customerId}` | `{ name: string }` | `{ projectId, workspaceId, created, credential?: { token, prefix, scopes } }` |
+| `PUT /tenants/{customerId}` | `{ name: string, adoptProjectId?: string }` | `{ projectId, workspaceId, created, adopted?: true, credential?: { token, prefix, scopes } }` |
 | `DELETE /tenants/{customerId}` | — | `{ retired: { project, sites, credentials, grants } }` |
 | `PUT /tenants/{customerId}/sites/{siteRef}` | `{ url: string, name?: string }` | `{ siteId, created, crawlQueued, vitalsQueued }` |
 | `DELETE /tenants/{customerId}/sites/{siteRef}` | — | `{ siteId, retired }` |
@@ -32,6 +32,31 @@ with scopes `project:read document:read document:write`, prefix `token.slice(0, 
 It is returned only when the project is created, or with `?reissue=1`; a
 reissue revokes the previous active platform credential first.
 
+Every tenant lookup — PUT tenant replay, sites, Google connect and DELETE —
+resolves the project by `externalProjectId = platform:<customerId>`; it never
+assumes the workspace's `externalOrganizationId` is `platform:<customerId>`,
+because an adopted project keeps its legacy workspace.
+
+### Adopting an existing project
+
+`adoptProjectId` maps an existing legacy project to the customer once, so old
+tenants reach the same state as newly provisioned ones:
+
+- If no project with `externalProjectId = platform:<customerId>` exists and
+  `adoptProjectId` names an existing, non-retired project whose
+  `externalProjectId` does not start with `platform:`, that project's
+  `externalProjectId` becomes `platform:<customerId>`, its workspace is kept as
+  is, and the previous id plus timestamp are recorded on
+  `Project.adoptedFromExternalProjectId` / `Project.adoptedAt`. The response is
+  `{ projectId, workspaceId, created: false, adopted: true }`, with no
+  credential unless `?reissue=1` (which issues the platform credential).
+- Missing adopted project → 404; retired target or a target already under
+  another `platform:*` id → 409.
+- If a `platform:<customerId>` project already exists, `adoptProjectId` equal
+  to that project's id is ignored; a different id is 409.
+- The legacy workspace name and id stay unchanged (only the dedicated
+  `platform:<customerId>` workspace follows the tenant name).
+
 `DELETE /tenants/{customerId}` marks `Project.retiredAt` and every active
 `Site.retiredAt`, revokes every non-revoked project credential and
 `IntegrationGrant`, and cancels `PENDING`/`RUNNING` jobs. The returned counts
@@ -46,6 +71,12 @@ host queues `CRAWL` (first crawl) and `VITALS_SYNC` (the project-scoped vitals
 path in the job worker, with `{ limit: 5 }` and no `userId`). A host that is an
 active (`retiredAt IS NULL`) site of another project is refused with 409. A
 repeat PUT with the same host changes nothing and queues nothing.
+
+If the project has an existing legacy site with no `siteRef` whose host equals
+the requested URL host, PUT adopts it: it sets `siteRef` on that site and
+returns `{ siteId, created: false, crawlQueued: false, vitalsQueued: false }`
+without creating a duplicate or queueing a crawl (a retired legacy site is
+un-retired).
 
 `DELETE /tenants/{customerId}/sites/{siteRef}` sets `Site.retiredAt`.
 
@@ -87,6 +118,12 @@ Migration `20261217120000_platform_tenant_provisioning`:
 
 - `Project.retiredAt TIMESTAMP(3) NULL`
 - `Site.siteRef TEXT NULL` with unique index `(projectId, siteRef)`
+
+Migration `20261217130000_platform_tenant_adoption`:
+
+- `Project.adoptedFromExternalProjectId TEXT NULL` (previous external id of an
+  adopted project)
+- `Project.adoptedAt TIMESTAMP(3) NULL`
 
 ## Tests
 

@@ -26,6 +26,8 @@ export type EnsurePlatformTenantResult = {
   projectId: string;
   workspaceId: string;
   created: boolean;
+  /** True only when an existing legacy project was mapped to this customer. */
+  adopted?: boolean;
   credential?: PlatformCredential;
 };
 
@@ -111,24 +113,140 @@ async function serializable<T>(
   throw new Error("Platform tenant transaction retry exhausted");
 }
 
+async function reissuePlatformCredential(
+  tx: Prisma.TransactionClient,
+  projectId: string
+): Promise<PlatformCredential | undefined> {
+  const principal = await tx.servicePrincipal.findUnique({
+    where: { projectId_name: { projectId, name: PLATFORM_CREDENTIAL_PRINCIPAL } },
+    select: { id: true, status: true },
+  });
+  if (principal) {
+    if (principal.status !== "ACTIVE") {
+      await tx.servicePrincipal.update({
+        where: { id: principal.id },
+        data: { status: "ACTIVE" },
+      });
+    }
+    await tx.serviceCredential.updateMany({
+      where: { servicePrincipalId: principal.id, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+  }
+  const issued = await createServiceCredential(projectId, [...PLATFORM_CREDENTIAL_SCOPES], {
+    idempotencyKey: `platform-tenant-reissue:${projectId}:${randomUUID()}`,
+    principalName: PLATFORM_CREDENTIAL_PRINCIPAL,
+    revokeExisting: false,
+    transaction: tx,
+  });
+  return issued.token ? credentialValue(issued.token) : undefined;
+}
+
 /**
- * Create or resolve one tenant's workspace and project. The returned credential
- * exists only when the project was created on this call, or when `reissue` is
- * set; a reissue revokes the previous platform-issued credential first.
+ * Create or resolve one tenant's project. The credential exists only when the
+ * project was created on this call, or when `reissue` is set; a reissue revokes
+ * the previous platform-issued credential first.
+ *
+ * An existing legacy project can be mapped to the customer once with
+ * `adoptProjectId`. It keeps its workspace, gets `platform:<customerId>` as its
+ * external id, and records the previous id for audit. Re-running with the same
+ * adoptProjectId is a no-op; a conflicting one is refused.
  */
 export async function ensurePlatformTenant(input: {
   customerId: string;
   name: string;
   reissue?: boolean;
+  adoptProjectId?: string;
 }): Promise<EnsurePlatformTenantResult> {
   const customerId = normalizedCustomerId(input.customerId);
   const name = input.name.trim();
   if (!name || name.length > 500) {
     throw new PlatformHttpError(400, "A non-empty name is required");
   }
+  const adoptProjectId = input.adoptProjectId === undefined ? undefined : input.adoptProjectId.trim();
+  if (input.adoptProjectId !== undefined && !adoptProjectId) {
+    throw new PlatformHttpError(400, "Invalid adoptProjectId");
+  }
   const externalId = platformExternalId(customerId);
 
   return serializable(async (tx) => {
+    const existingProject = await tx.project.findFirst({
+      where: { externalProjectId: externalId },
+      select: {
+        id: true,
+        workspaceId: true,
+        name: true,
+        status: true,
+        retiredAt: true,
+        workspace: { select: { externalOrganizationId: true, name: true } },
+      },
+    });
+    if (existingProject) {
+      if (adoptProjectId && adoptProjectId !== existingProject.id) {
+        throw new PlatformHttpError(409, "A platform project already exists for this customer");
+      }
+      if (
+        existingProject.name !== name ||
+        existingProject.status !== "ACTIVE" ||
+        existingProject.retiredAt !== null
+      ) {
+        await tx.project.update({
+          where: { id: existingProject.id },
+          data: { name, status: "ACTIVE", retiredAt: null },
+        });
+      }
+      // A legacy shared workspace stays as it is; only the dedicated platform
+      // workspace follows the tenant name.
+      if (
+        existingProject.workspace.externalOrganizationId === externalId &&
+        existingProject.workspace.name !== name
+      ) {
+        await tx.workspace.update({ where: { id: existingProject.workspaceId }, data: { name } });
+      }
+      const credential = input.reissue === true
+        ? await reissuePlatformCredential(tx, existingProject.id)
+        : undefined;
+      return {
+        projectId: existingProject.id,
+        workspaceId: existingProject.workspaceId,
+        created: false,
+        ...(credential ? { credential } : {}),
+      };
+    }
+
+    if (adoptProjectId) {
+      const target = await tx.project.findUnique({
+        where: { id: adoptProjectId },
+        select: { id: true, workspaceId: true, externalProjectId: true, retiredAt: true },
+      });
+      if (!target) throw new PlatformHttpError(404, "Project to adopt was not found");
+      if (target.retiredAt) throw new PlatformHttpError(409, "Project to adopt is retired");
+      if (target.externalProjectId.startsWith(`${PLATFORM_ORIGIN}:`)) {
+        throw new PlatformHttpError(409, "Project already belongs to a platform tenant");
+      }
+      await tx.project.update({
+        where: { id: target.id },
+        data: {
+          externalProjectId: externalId,
+          name,
+          status: "ACTIVE",
+          retiredAt: null,
+          adoptedFromExternalProjectId: target.externalProjectId,
+          adoptedAt: new Date(),
+        },
+      });
+      const credential = input.reissue === true
+        ? await reissuePlatformCredential(tx, target.id)
+        : undefined;
+      return {
+        projectId: target.id,
+        workspaceId: target.workspaceId,
+        created: false,
+        adopted: true,
+        ...(credential ? { credential } : {}),
+      };
+    }
+
     const existingWorkspace = await tx.workspace.findUnique({
       where: { externalOrganizationId: externalId },
       select: { id: true, name: true },
@@ -147,77 +265,27 @@ export async function ensurePlatformTenant(input: {
       workspaceId = workspace.id;
     }
 
-    const existingProject = await tx.project.findFirst({
-      where: { workspaceId, externalProjectId: externalId },
-      select: { id: true, name: true, status: true, retiredAt: true },
+    const project = await tx.project.create({
+      data: {
+        workspaceId,
+        externalProjectId: externalId,
+        name,
+        status: "ACTIVE",
+      },
+      select: { id: true },
     });
-    let projectId: string;
-    let created = false;
-    if (existingProject) {
-      projectId = existingProject.id;
-      if (
-        existingProject.name !== name ||
-        existingProject.status !== "ACTIVE" ||
-        existingProject.retiredAt !== null
-      ) {
-        await tx.project.update({
-          where: { id: projectId },
-          data: { name, status: "ACTIVE", retiredAt: null },
-        });
-      }
-    } else {
-      const project = await tx.project.create({
-        data: {
-          workspaceId,
-          externalProjectId: externalId,
-          name,
-          status: "ACTIVE",
-        },
-        select: { id: true },
-      });
-      projectId = project.id;
-      created = true;
-    }
-
-    let credential: PlatformCredential | undefined;
-    if (created) {
-      const issued = await createServiceCredential(projectId, [...PLATFORM_CREDENTIAL_SCOPES], {
-        idempotencyKey: `platform-tenant:${projectId}`,
-        principalName: PLATFORM_CREDENTIAL_PRINCIPAL,
-        revokeExisting: false,
-        transaction: tx,
-      });
-      if (issued.token) credential = credentialValue(issued.token);
-    } else if (input.reissue === true) {
-      const principal = await tx.servicePrincipal.findUnique({
-        where: { projectId_name: { projectId, name: PLATFORM_CREDENTIAL_PRINCIPAL } },
-        select: { id: true, status: true },
-      });
-      if (principal) {
-        if (principal.status !== "ACTIVE") {
-          await tx.servicePrincipal.update({
-            where: { id: principal.id },
-            data: { status: "ACTIVE" },
-          });
-        }
-        await tx.serviceCredential.updateMany({
-          where: { servicePrincipalId: principal.id, revokedAt: null },
-          data: { revokedAt: new Date() },
-        });
-      }
-      const issued = await createServiceCredential(projectId, [...PLATFORM_CREDENTIAL_SCOPES], {
-        idempotencyKey: `platform-tenant-reissue:${projectId}:${randomUUID()}`,
-        principalName: PLATFORM_CREDENTIAL_PRINCIPAL,
-        revokeExisting: false,
-        transaction: tx,
-      });
-      if (issued.token) credential = credentialValue(issued.token);
-    }
+    const issued = await createServiceCredential(project.id, [...PLATFORM_CREDENTIAL_SCOPES], {
+      idempotencyKey: `platform-tenant:${project.id}`,
+      principalName: PLATFORM_CREDENTIAL_PRINCIPAL,
+      revokeExisting: false,
+      transaction: tx,
+    });
+    const credential = issued.token ? credentialValue(issued.token) : undefined;
 
     return {
-      projectId,
+      projectId: project.id,
       workspaceId,
-      created,
+      created: true,
       ...(credential ? { credential } : {}),
     };
   });
@@ -227,10 +295,7 @@ export async function ensurePlatformTenant(input: {
 export async function findPlatformProject(customerId: string): Promise<{ id: string }> {
   const externalId = platformExternalId(customerId);
   const project = await db.project.findFirst({
-    where: {
-      externalProjectId: externalId,
-      workspace: { externalOrganizationId: externalId },
-    },
+    where: { externalProjectId: externalId },
     select: { id: true },
   });
   if (!project) throw new PlatformHttpError(404, "Tenant not found");
@@ -250,15 +315,11 @@ export async function retirePlatformTenant(customerIdInput: string): Promise<{
   const retired: RetiredTenantCounts = { project: 0, sites: 0, credentials: 0, grants: 0 };
 
   await db.$transaction(async (tx) => {
-    const workspace = await tx.workspace.findUnique({
-      where: { externalOrganizationId: externalId },
-      select: { id: true },
-    });
-    if (!workspace) return;
     const projects = await tx.project.findMany({
-      where: { workspaceId: workspace.id, externalProjectId: externalId },
+      where: { externalProjectId: externalId },
       select: { id: true },
     });
+    if (projects.length === 0) return;
     const now = new Date();
     for (const project of projects) {
       const projectResult = await tx.project.updateMany({
@@ -329,7 +390,7 @@ export async function upsertPlatformSite(input: {
   }
   const project = await findPlatformProject(customerId);
 
-  const existing = await db.site.findFirst({
+  let existing = await db.site.findFirst({
     where: { projectId: project.id, siteRef },
     select: { id: true, domain: true, retiredAt: true },
   });
@@ -344,6 +405,26 @@ export async function upsertPlatformSite(input: {
   });
   if (foreignConflict) {
     throw new PlatformHttpError(409, `Host ${domain} is already an active site of another project`);
+  }
+
+  let adoptedLegacySite = false;
+  if (!existing) {
+    const legacy = await db.site.findFirst({
+      where: {
+        projectId: project.id,
+        siteRef: null,
+        domain: { equals: domain, mode: "insensitive" },
+      },
+      select: { id: true, retiredAt: true },
+    });
+    if (legacy) {
+      await db.site.update({
+        where: { id: legacy.id },
+        data: { siteRef, ...(legacy.retiredAt ? { retiredAt: null } : {}) },
+      });
+      existing = { id: legacy.id, domain, retiredAt: null };
+      adoptedLegacySite = true;
+    }
   }
 
   const localConflict = await db.site.findFirst({
@@ -363,8 +444,8 @@ export async function upsertPlatformSite(input: {
   let hostChanged = false;
   if (existing) {
     siteId = existing.id;
-    hostChanged = normalizeHost(existing.domain) !== domain;
-    if (hostChanged || existing.retiredAt) {
+    hostChanged = !adoptedLegacySite && normalizeHost(existing.domain) !== domain;
+    if (!adoptedLegacySite && (hostChanged || existing.retiredAt)) {
       await db.site.update({
         where: { id: siteId },
         data: { domain, retiredAt: null },

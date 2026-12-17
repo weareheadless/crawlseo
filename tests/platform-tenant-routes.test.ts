@@ -130,7 +130,18 @@ const state = vi.hoisted(() => {
       }),
     },
     project: {
-      findFirst: vi.fn(async ({ where }: Row) => rows.projects.find((p) => matchProject(p, where)) ?? null),
+      findFirst: vi.fn(async ({ where }: Row) => {
+        const row = rows.projects.find((p) => matchProject(p, where));
+        if (!row) return null;
+        const workspace = rows.workspaces.find((w) => w.id === row.workspaceId);
+        return {
+          ...row,
+          workspace: workspace
+            ? { externalOrganizationId: workspace.externalOrganizationId, name: workspace.name }
+            : null,
+        };
+      }),
+      findUnique: vi.fn(async ({ where }: Row) => rows.projects.find((p) => p.id === where.id) ?? null),
       findMany: vi.fn(async ({ where }: Row) => rows.projects.filter((p) => matchProject(p, where))),
       update: vi.fn(async ({ where, data }: Row) => {
         const row = rows.projects.find((p) => p.id === where.id)!;
@@ -343,6 +354,7 @@ function reset() {
   state.client.workspace.update.mockClear();
   state.client.workspace.create.mockClear();
   state.client.project.findFirst.mockClear();
+  state.client.project.findUnique.mockClear();
   state.client.project.findMany.mockClear();
   state.client.project.update.mockClear();
   state.client.project.updateMany.mockClear();
@@ -601,6 +613,216 @@ describe("PUT/DELETE platform tenant", () => {
     expect(await second.json()).toEqual({
       retired: { project: 0, sites: 0, credentials: 0, grants: 0 },
     });
+  });
+});
+
+describe("platform tenant adoption", () => {
+  function seedLegacyTenant(customerId: string, suffix: string, options: { retired?: boolean; externalProjectId?: string } = {}) {
+    const legacyWorkspace = {
+      id: `workspace_legacy_${suffix}`,
+      externalOrganizationId: `helloada_${suffix}`,
+      name: `Legacy workspace ${suffix}`,
+      status: "ACTIVE",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const legacyProject = {
+      id: `project_legacy_${suffix}`,
+      workspaceId: legacyWorkspace.id,
+      externalProjectId: options.externalProjectId ?? `helloada:legacy_${suffix}`,
+      name: `Old Project ${suffix}`,
+      status: "ACTIVE",
+      retiredAt: options.retired ? new Date() : null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    state.rows.workspaces.push(legacyWorkspace);
+    state.rows.projects.push(legacyProject);
+    return { legacyWorkspace, legacyProject };
+  }
+
+  it("adopts a legacy project, keeps its workspace, records the old id and is idempotent", async () => {
+    const { legacyWorkspace, legacyProject } = seedLegacyTenant("cust_adopt", "a");
+    const legacySite = {
+      id: "site_legacy",
+      projectId: legacyProject.id,
+      userId: null,
+      domain: "legacy.example",
+      gscProperty: "sc-domain:legacy.example",
+      domainVerificationMethod: null,
+      siteRef: null,
+      retiredAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    state.rows.sites.push(legacySite);
+
+    const response = await putTenant(
+      req("PUT", "tenants/cust_adopt", { name: "Adopted Tenant", adoptProjectId: legacyProject.id }),
+      tenantParams("cust_adopt")
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      projectId: string;
+      workspaceId: string;
+      created: boolean;
+      adopted: boolean;
+      credential?: unknown;
+    };
+    expect(body).toEqual({
+      projectId: legacyProject.id,
+      workspaceId: legacyWorkspace.id,
+      created: false,
+      adopted: true,
+    });
+    expect(body.credential).toBeUndefined();
+    const project = state.rows.projects.find((p) => p.id === legacyProject.id)!;
+    expect(project.externalProjectId).toBe("platform:cust_adopt");
+    expect(project.adoptedFromExternalProjectId).toBe("helloada:legacy_a");
+    expect(project.adoptedAt).toBeInstanceOf(Date);
+    expect(project.name).toBe("Adopted Tenant");
+    expect(project.workspaceId).toBe(legacyWorkspace.id);
+    expect(state.rows.workspaces.find((w) => w.id === legacyWorkspace.id)!.externalOrganizationId).toBe("helloada_a");
+    expect(state.rows.workspaces.find((w) => w.id === legacyWorkspace.id)!.name).toBe("Legacy workspace a");
+    expect(state.rows.workspaces.some((w) => w.externalOrganizationId === "platform:cust_adopt")).toBe(false);
+
+    // Repeating the same adoptProjectId against the now-existing platform project is ignored.
+    const replay = await putTenant(
+      req("PUT", "tenants/cust_adopt", { name: "Adopted Tenant", adoptProjectId: legacyProject.id }),
+      tenantParams("cust_adopt")
+    );
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({
+      projectId: legacyProject.id,
+      workspaceId: legacyWorkspace.id,
+      created: false,
+    });
+    // A different adoptProjectId is a conflict.
+    const conflict = await putTenant(
+      req("PUT", "tenants/cust_adopt", { name: "Adopted Tenant", adoptProjectId: "project_other" }),
+      tenantParams("cust_adopt")
+    );
+    expect(conflict.status).toBe(409);
+
+    // Sites find the adopted tenant by externalProjectId in its legacy workspace
+    // and adopt a legacy site of that host instead of creating a duplicate.
+    const siteResponse = await putSite(
+      req("PUT", "tenants/cust_adopt/sites/dash_legacy", { url: "https://LEGACY.example/path" }),
+      siteParams("cust_adopt", "dash_legacy")
+    );
+    expect(siteResponse.status).toBe(200);
+    expect(await siteResponse.json()).toEqual({
+      siteId: "site_legacy",
+      created: false,
+      crawlQueued: false,
+      vitalsQueued: false,
+    });
+    expect(state.rows.sites.find((s) => s.id === "site_legacy")!.siteRef).toBe("dash_legacy");
+    expect(state.rows.jobs).toHaveLength(0);
+  });
+
+  it("reissues on adoption only with ?reissue=1", async () => {
+    const { legacyProject } = seedLegacyTenant("cust_adopt_reissue", "r");
+    const response = await putTenant(
+      req("PUT", "tenants/cust_adopt_reissue?reissue=1", {
+        name: "Adopted Reissue",
+        adoptProjectId: legacyProject.id,
+      }),
+      tenantParams("cust_adopt_reissue")
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      projectId: string;
+      created: boolean;
+      adopted: boolean;
+      credential?: { token: string; prefix: string; scopes: string[] };
+    };
+    expect(body.created).toBe(false);
+    expect(body.adopted).toBe(true);
+    expect(body.credential).toBeDefined();
+    expect(body.credential!.token.startsWith("cseo_")).toBe(true);
+    expect(body.credential!.scopes).toEqual(["project:read", "document:read", "document:write"]);
+    expect(state.rows.credentials).toHaveLength(1);
+  });
+
+  it("refuses adoption of missing, retired, conflicting or already-platform projects", async () => {
+    const { legacyProject } = seedLegacyTenant("cust_adopt_bad", "b", { retired: true });
+    const retired = await putTenant(
+      req("PUT", "tenants/cust_adopt_bad", { name: "Bad", adoptProjectId: legacyProject.id }),
+      tenantParams("cust_adopt_bad")
+    );
+    expect(retired.status).toBe(409);
+
+    const missing = await putTenant(
+      req("PUT", "tenants/cust_adopt_bad", { name: "Bad", adoptProjectId: "project_missing" }),
+      tenantParams("cust_adopt_bad")
+    );
+    expect(missing.status).toBe(404);
+
+    const otherPlatform = seedLegacyTenant("cust_adopt_bad2", "c", {
+      externalProjectId: "platform:cust_elsewhere",
+    });
+    const alreadyPlatform = await putTenant(
+      req("PUT", "tenants/cust_adopt_bad2", { name: "Bad", adoptProjectId: otherPlatform.legacyProject.id }),
+      tenantParams("cust_adopt_bad2")
+    );
+    expect(alreadyPlatform.status).toBe(409);
+
+    const nonString = await putTenant(
+      req("PUT", "tenants/cust_adopt_bad", { name: "Bad", adoptProjectId: 123 }),
+      tenantParams("cust_adopt_bad")
+    );
+    expect(nonString.status).toBe(400);
+  });
+
+  it("runs google connect and delete against an adopted project in a legacy workspace", async () => {
+    const { legacyProject } = seedLegacyTenant("cust_adopt_ops", "o");
+    state.rows.sites.push({
+      id: "site_adopt_ops",
+      projectId: legacyProject.id,
+      userId: null,
+      domain: "ops.example",
+      gscProperty: null,
+      domainVerificationMethod: null,
+      siteRef: null,
+      retiredAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const adopt = await putTenant(
+      req("PUT", "tenants/cust_adopt_ops", { name: "Adopt Ops", adoptProjectId: legacyProject.id }),
+      tenantParams("cust_adopt_ops")
+    );
+    expect(adopt.status).toBe(200);
+    await putSite(
+      req("PUT", "tenants/cust_adopt_ops/sites/site_ops", { url: "https://ops.example/" }),
+      siteParams("cust_adopt_ops", "site_ops")
+    );
+    seedPlatformGoogleConnection();
+    state.googleApi.analyticsWebStreamUrls.mockResolvedValue({ ok: true, urls: ["https://ops.example/"] });
+    const google = await connectGoogle(
+      req("POST", "tenants/cust_adopt_ops/sites/site_ops/google", {
+        gscProperty: "sc-domain:ops.example",
+        ga4Property: "12345678",
+      }),
+      siteParams("cust_adopt_ops", "site_ops")
+    );
+    expect(google.status).toBe(200);
+    expect(await google.json()).toEqual({
+      gsc: { status: "granted" },
+      ga4: { status: "granted" },
+    });
+    expect(state.rows.grants.filter((g) => g.projectId === legacyProject.id)).toHaveLength(2);
+
+    const deleted = await deleteTenant(
+      req("DELETE", "tenants/cust_adopt_ops"),
+      tenantParams("cust_adopt_ops")
+    );
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toEqual({
+      retired: { project: 1, sites: 1, credentials: 0, grants: 2 },
+    });
+    expect(state.rows.projects.find((p) => p.id === legacyProject.id)!.retiredAt).toBeInstanceOf(Date);
   });
 });
 

@@ -51,6 +51,10 @@ model Project {
   createdAt                      DateTime      @default(now())
   /// Set when the project is retired (tenant deprovision). It stays for audit.
   retiredAt                      DateTime?
+  /// Audit trail for platform tenant adoption: the project's external id before
+  /// it was mapped to `platform:<customerId>`. Null unless adopted.
+  adoptedFromExternalProjectId   String?
+  adoptedAt                      DateTime?
   updatedAt                      DateTime      @updatedAt
   monthlyResearchAllowanceMicros BigInt?
   maxResearchOperationMicros     BigInt?
