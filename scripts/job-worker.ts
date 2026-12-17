@@ -403,7 +403,11 @@ export async function processNextJob(options: { jobId?: string } = {}): Promise<
 }
 
 export async function main(): Promise<void> {
-  console.error(`[CrawlSEO worker] ${workerId} started`);
+  // Drain-only: wake timers start the worker to pick up due jobs and exit as
+  // soon as the queue is empty. No startup recovery, no site cycle schedule and
+  // no periodic repair: the scheduled worker owns all of those.
+  const drainOnly = process.env.CRAWLSEO_WORKER_DRAIN_ONLY === "1";
+  console.error(`[CrawlSEO worker] ${workerId} started${drainOnly ? " (drain-only)" : ""}`);
   let stopping = false;
   const stop = () => {
     stopping = true;
@@ -413,7 +417,7 @@ export async function main(): Promise<void> {
 
   // Recover first, then schedule: the runs a dead worker left behind are what
   // would otherwise keep their windows from ever being queued again.
-  await recoverResearchRuns("startup");
+  if (!drainOnly) await recoverResearchRuns("startup");
 
   // The site cycle runs from the worker, not from a script someone remembers to
   // run. Every site gets the same stages: daily knowledge, weekly crawl/search
@@ -437,18 +441,24 @@ export async function main(): Promise<void> {
       cycleRunning = false;
     }
   };
-  void runCycle();
-  const cycleTimer = setInterval(() => void runCycle(), Math.max(60_000, cycleEveryMs));
-  cycleTimer.unref?.();
+  let cycleTimer: ReturnType<typeof setInterval> | undefined;
+  if (!drainOnly) {
+    void runCycle();
+    cycleTimer = setInterval(() => void runCycle(), Math.max(60_000, cycleEveryMs));
+    cycleTimer.unref?.();
+  }
 
   while (!stopping) {
-    if (Date.now() - lastResearchRecoveryAt >= RESEARCH_RECOVERY_INTERVAL_MS) {
+    if (!drainOnly && Date.now() - lastResearchRecoveryAt >= RESEARCH_RECOVERY_INTERVAL_MS) {
       await recoverResearchRuns("periodic");
     }
     const worked = await processNextJob();
-    if (!worked) await new Promise((resolve) => setTimeout(resolve, pollMs));
+    if (!worked) {
+      if (drainOnly) break;
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
   }
-  clearInterval(cycleTimer);
+  if (cycleTimer) clearInterval(cycleTimer);
   await db.$disconnect();
   console.error(`[CrawlSEO worker] ${workerId} stopped`);
 }
