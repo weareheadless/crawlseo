@@ -124,7 +124,7 @@ function siteUrlFor(domain: string): string {
   return `https://${domain}/`;
 }
 
-function gscPropertyCoversDomain(property: string, domain: string): boolean {
+export function gscPropertyCoversDomain(property: string, domain: string): boolean {
   const normalized = property.trim().toLowerCase();
   if (normalized.startsWith("sc-domain:")) {
     const propertyDomain = normalized.slice("sc-domain:".length).replace(/\.$/, "");

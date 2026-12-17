@@ -91,12 +91,22 @@ export async function getGoogleGrant(
   return grant;
 }
 
-export async function credentialProviderForGrant(
-  grant: ActiveGoogleGrant
+export type GoogleConnectionCredentialRow = {
+  id: string;
+  type: string;
+  status: string;
+  encryptedCredentials: string;
+  metadata: unknown;
+};
+
+/** Build a Google credential provider for any connection row, grant or platform. */
+export async function credentialProviderForConnection(
+  connection: GoogleConnectionCredentialRow,
+  provider: IntegrationProvider
 ): Promise<GoogleCredentialProvider> {
-  if (grant.connection.type === "OAUTH") {
+  if (connection.type === "OAUTH") {
     try {
-      const credentials = JSON.parse(decryptCredential(grant.connection.encryptedCredentials)) as {
+      const credentials = JSON.parse(decryptCredential(connection.encryptedCredentials)) as {
         userId?: unknown;
       };
       if (typeof credentials.userId !== "string" || !credentials.userId.trim()) {
@@ -115,7 +125,7 @@ export async function credentialProviderForGrant(
     }
   }
 
-  if (grant.connection.type !== "SERVICE_ACCOUNT" && grant.connection.type !== "PLATFORM_MANAGED") {
+  if (connection.type !== "SERVICE_ACCOUNT" && connection.type !== "PLATFORM_MANAGED") {
     throw new GoogleIntegrationError(
       "This Google connection type is not enabled yet",
       "GOOGLE_CONNECTION_TYPE_UNSUPPORTED"
@@ -123,8 +133,8 @@ export async function credentialProviderForGrant(
   }
 
   const metadata =
-    grant.connection.metadata && typeof grant.connection.metadata === "object"
-      ? grant.connection.metadata as Record<string, unknown>
+    connection.metadata && typeof connection.metadata === "object"
+      ? connection.metadata as Record<string, unknown>
       : {};
   const impersonatedUserEmail =
     typeof metadata.impersonatedUserEmail === "string"
@@ -137,10 +147,10 @@ export async function credentialProviderForGrant(
   // used as the impersonation subject for legacy connections.
 
   try {
-    const credentials = JSON.parse(decryptCredential(grant.connection.encryptedCredentials));
+    const credentials = JSON.parse(decryptCredential(connection.encryptedCredentials));
     return new ServiceAccountCredentialProvider(credentials, {
       subject:
-        grant.provider === IntegrationProvider.GOOGLE_SEARCH_CONSOLE
+        provider === IntegrationProvider.GOOGLE_SEARCH_CONSOLE
           ? impersonatedUserEmail || undefined
           : undefined,
     });
@@ -151,6 +161,12 @@ export async function credentialProviderForGrant(
       "GOOGLE_CREDENTIALS_INVALID"
     );
   }
+}
+
+export async function credentialProviderForGrant(
+  grant: ActiveGoogleGrant
+): Promise<GoogleCredentialProvider> {
+  return credentialProviderForConnection(grant.connection, grant.provider);
 }
 
 export async function getProjectGoogleProvider(

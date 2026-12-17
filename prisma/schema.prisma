@@ -49,6 +49,8 @@ model Project {
   name                           String
   status                         ProjectStatus @default(ACTIVE)
   createdAt                      DateTime      @default(now())
+  /// Set when the project is retired (tenant deprovision). It stays for audit.
+  retiredAt                      DateTime?
   updatedAt                      DateTime      @updatedAt
   monthlyResearchAllowanceMicros BigInt?
   maxResearchOperationMicros     BigInt?
@@ -1769,6 +1771,8 @@ model Site {
   domain                   String // e.g. "brandson.digital"
   gscProperty              String? // e.g. "sc-domain:brandson.digital"
   domainVerificationMethod String?
+  /// The platform's own site id, unique within the project. Legacy sites have none.
+  siteRef                  String?
   createdAt                DateTime  @default(now())
   /// Set when the record must stay for audit but must no longer be analysed.
   retiredAt                DateTime?
@@ -1814,6 +1818,7 @@ model Site {
 
   @@unique([userId, domain])
   @@unique([projectId, domain])
+  @@unique([projectId, siteRef])
   @@index([projectId])
 }
 

@@ -94,9 +94,9 @@ const input = {
   kind: "project_registration" as const,
   externalOrganizationId: "org-1",
   workspaceName: "Acme",
-  externalProjectId: "helloada:record:42",
+  externalProjectId: "platform:record:42",
   displayName: "Prelaunch",
-  origin: { system: "helloada", externalId: "record:42" },
+  origin: { system: "platform", externalId: "record:42" },
   idempotencyKey: "request-1",
   requestedCredentialScope: { audience: "business-knowledge" as const,
     requestedPermissions: ["project:read", "document:read", "document:write"] },
@@ -121,7 +121,7 @@ describe("domainless project registration", () => {
     expect([first.credentialToken, concurrent.credentialToken].filter(Boolean)).toHaveLength(1);
     expect(state.projects.size).toBe(1);
     expect(state.receipts.size).toBe(1);
-    expect(first.identity.externalProjectId).toBe("helloada:record:42");
+    expect(first.identity.externalProjectId).toBe("platform:record:42");
     expect(first.identity.credentialScope.permissions).toEqual(["document:read", "document:write", "project:read"]);
     expect(first.credentialToken).toBe("cseo_registration_secret");
     expect([...state.receipts.values()][0]!.result).not.toHaveProperty("credentialToken");
@@ -141,7 +141,7 @@ describe("domainless project registration", () => {
       .rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
   });
 
-  it("limits non-HelloAda origin profiles to read permissions even when write is requested", async () => {
+  it("limits non-platform origin profiles to read permissions even when write is requested", async () => {
     const result = await registerProject({
       ...input,
       externalProjectId: "partner:record:42",
@@ -157,9 +157,9 @@ describe("domainless project registration", () => {
   });
 
   it("rejects ambiguous origin namespaces and empty external IDs", async () => {
-    await expect(registerProject({ ...input, externalProjectId: "helloada:tenant:x", origin: { system: "helloada:tenant", externalId: "x" } }))
+    await expect(registerProject({ ...input, externalProjectId: "platform:tenant:x", origin: { system: "platform:tenant", externalId: "x" } }))
       .rejects.toBeInstanceOf(ProjectRegistrationError);
-    await expect(registerProject({ ...input, origin: { system: "helloada", externalId: " " } }))
+    await expect(registerProject({ ...input, origin: { system: "platform", externalId: " " } }))
       .rejects.toBeInstanceOf(ProjectRegistrationError);
   });
 

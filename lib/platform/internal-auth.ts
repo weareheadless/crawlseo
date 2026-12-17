@@ -133,13 +133,30 @@ export function unauthorized(): Response {
   return Response.json({ error: "Unauthorized" }, { status: 401 });
 }
 
-/** Every platform endpoint is read-only and must never be cached. */
+/** Every platform endpoint must never be cached. */
 export function noStore(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } });
 }
 
 function forbidden(): Response {
   return noStore({ error: "Forbidden" }, 403);
+}
+
+/**
+ * Provisioning routes accept only the dashboard's platform token
+ * (`PLATFORM_INTERNAL_TOKEN`). An unknown or missing token is 401; a caller
+ * that holds a different valid platform or gateway token is 403.
+ */
+export function authorizePlatformDashboard(req: Request): Response | null {
+  const token = bearer(req);
+  if (!token) return unauthorized();
+  const caller = platformTokenCaller(token);
+  if (!caller) {
+    if (tokenMatches(token, process.env.WORKSPACE_GATEWAY_TOKEN)) return forbidden();
+    return unauthorized();
+  }
+  if (caller !== "dashboard") return forbidden();
+  return null;
 }
 
 type JwksResult = { ok: true; keys: PublicJwk[] } | { ok: false; unavailable: boolean };

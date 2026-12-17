@@ -47,7 +47,7 @@ const REGISTRATION_OPERATION = "register_project_v1";
 const MAX_KEY_LENGTH = 240;
 const REQUESTABLE_PERMISSIONS = new Set(["project:read", "document:read", "document:write"]);
 const READ_PERMISSIONS = new Set(["project:read", "document:read"]);
-const HELLOADA_INTAKE_PERMISSIONS = new Set(["project:read", "document:read", "document:write"]);
+const PLATFORM_INTAKE_PERMISSIONS = new Set(["project:read", "document:read", "document:write"]);
 
 function normalizeDomain(value: string | null | undefined): string | null {
   if (value == null) return null;
@@ -89,7 +89,7 @@ function normalizeInput(input: RegisterProjectInput) {
     domain,
     requestedPermissions,
   })).digest("hex");
-  const grantablePermissions = system === "helloada" ? HELLOADA_INTAKE_PERMISSIONS : READ_PERMISSIONS;
+  const grantablePermissions = system === "platform" ? PLATFORM_INTAKE_PERMISSIONS : READ_PERMISSIONS;
   return { externalOrganizationId, workspaceName, projectName, system, externalId, externalProjectId,
     domain, requestedPermissions, permissions: requestedPermissions.filter((permission) => grantablePermissions.has(permission)),
     idempotencyKey, requestHash };
