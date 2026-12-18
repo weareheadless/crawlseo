@@ -97,6 +97,20 @@ connector must speak each one. Do not remove or "generalize" that wiring as a
 universality cleanup: new tenants use the generic path, and the existing
 tenant connectors stay.
 
+## Release identity and deployment
+
+Release steps live in `deploy/README.md`. Worker and MCP slots are immutable
+`/SEO/.releases/worker/<full-sha>` directories selected by `current`.
+`scripts/start-mcp-production.sh` and `scripts/start-worker-production.sh`
+resolve `CRAWLSEO_WORKER_RELEASE_DIR`, unset any inherited
+`CRAWLSEO_WORKER_EXPECTED_SHA`, and let `check-worker-release.mjs` derive the
+expected SHA from the resolved slot name (like the nightly systemd unit) before
+verifying the slot and sourcing its env. Do not store or pass
+`CRAWLSEO_WORKER_EXPECTED_SHA` in PM2 ecosystem files, env files, deploy
+commands, or runtime environments. After advancing `/SEO/.releases/worker/current`,
+reload `crawlseo-mcp` so it starts the new slot and run the worker release smoke
+before calling the release done.
+
 ## Agent task coordination
 
 For UI/OPS implementation work, follow `docs/agent-coordination.md`: claim one

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { verifyWorkerRelease } from "../scripts/check-worker-release.mjs";
@@ -26,6 +26,40 @@ async function makeWorkerSource() {
   execFileSync("git", ["-C", source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"]);
   const actualSha = execFileSync("git", ["-C", source, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   return { source, actualSha };
+}
+
+async function makeStartupSlot(slotName: string, releaseSha: string, envContent = "") {
+  const release = path.join(temp, "releases", slotName);
+  for (const dir of ["scripts", "mcp", "node_modules/.bin", "node_modules/.prisma/client", "prisma"]) {
+    await mkdir(path.join(release, dir), { recursive: true });
+  }
+  await copyFile(
+    path.join(__dirname, "..", "scripts", "check-worker-release.mjs"),
+    path.join(release, "scripts", "check-worker-release.mjs")
+  );
+  await writeFile(path.join(release, "scripts/job-worker.ts"), "fixture");
+  await writeFile(path.join(release, "mcp/http-server.ts"), "fixture");
+  await writeFile(
+    path.join(release, "node_modules/.bin/tsx"),
+    '#!/usr/bin/env bash\nif [[ -n "${CRAWLSEO_WORKER_EXPECTED_SHA+x}" ]]; then printf "envset|%s|%s\\n" "$CRAWLSEO_WORKER_EXPECTED_SHA" "$1"; else printf "unset|%s\\n" "$1"; fi\n'
+  );
+  await chmod(path.join(release, "node_modules/.bin/tsx"), 0o755);
+  await writeFile(path.join(release, "RELEASE_SHA"), `${releaseSha}\n`);
+  await writeFile(path.join(release, "prisma/schema.prisma"), "model Job { siteId String? }\n");
+  await writeFile(path.join(release, "node_modules/.prisma/client/schema.prisma"), "model Job { siteId String? }\n");
+  if (envContent) await writeFile(path.join(release, ".env"), envContent);
+  const link = path.join(temp, "current");
+  await symlink(release, link, "dir");
+  return { release, link };
+}
+
+function startupEnv(link: string, extra: Record<string, string> = {}) {
+  return {
+    PATH: `${path.dirname(process.execPath)}:${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}`,
+    HOME: os.homedir(),
+    CRAWLSEO_WORKER_RELEASE_DIR: link,
+    ...extra,
+  };
 }
 
 describe("worker release guard", () => {
@@ -111,13 +145,56 @@ describe("worker release guard", () => {
   it("startup sources the release env once and refuses a missing database before the worker", async () => {
     const startup = await readFile(path.join(__dirname, "..", "scripts", "start-worker-production.sh"), "utf8");
     expect(startup).toContain('readlink -f -- "$CRAWLSEO_WORKER_RELEASE_DIR"');
-    expect(startup).toContain('node "$release_dir/scripts/check-worker-release.mjs"');
+    expect(startup).toContain("unset CRAWLSEO_WORKER_EXPECTED_SHA");
+    expect(startup).toContain('node "$script_dir/check-worker-release.mjs"');
     expect(startup.match(/for env_file in \.env\.local \.env; do/g)).toHaveLength(1);
     expect(startup.match(/source "\$env_file"/g)).toHaveLength(1);
     const guard = startup.indexOf('if [[ -z "${DATABASE_URL:-}"');
     expect(guard).toBeGreaterThan(startup.indexOf('source "$env_file"'));
     expect(guard).toBeLessThan(startup.indexOf("scripts/job-worker.ts"));
     expect(guard).toBeLessThan(startup.indexOf("scripts/smoke-worker-release.ts"));
+  });
+
+  it("starts MCP and the worker from the resolved slot SHA without trusting an env SHA", async () => {
+    temp = await mkdtemp(path.join(os.tmpdir(), "crawlseo-startup-slot-"));
+    const actualSha = "c".repeat(40);
+    const { link } = await makeStartupSlot(actualSha, actualSha, "DATABASE_URL=postgresql://user:pass@localhost/db\n");
+    const { execFileSync } = await import("node:child_process");
+    const staleSha = "d".repeat(40);
+
+    const mcpOutput = execFileSync("/bin/bash", [path.join(__dirname, "..", "scripts", "start-mcp-production.sh")], {
+      env: startupEnv(link, { CRAWLSEO_WORKER_EXPECTED_SHA: staleSha }),
+      encoding: "utf8",
+    });
+    expect(mcpOutput).toContain(`Verified CrawlSEO worker release ${actualSha}`);
+    expect(mcpOutput).toContain("unset|mcp/http-server.ts");
+    expect(mcpOutput).not.toContain("envset|");
+
+    const workerOutput = execFileSync("/bin/bash", [path.join(__dirname, "..", "scripts", "start-worker-production.sh"), "--smoke"], {
+      env: startupEnv(link, { CRAWLSEO_WORKER_EXPECTED_SHA: staleSha }),
+      encoding: "utf8",
+    });
+    expect(workerOutput).toContain(`Verified CrawlSEO worker release ${actualSha}`);
+    expect(workerOutput).toContain("unset|scripts/smoke-worker-release.ts");
+    expect(workerOutput).not.toContain("envset|");
+  });
+
+  it("refuses startup when the resolved slot name does not match RELEASE_SHA", async () => {
+    temp = await mkdtemp(path.join(os.tmpdir(), "crawlseo-startup-bad-slot-"));
+    const slotSha = "e".repeat(40);
+    const { link } = await makeStartupSlot(slotSha, "f".repeat(40));
+    const { spawnSync } = await import("node:child_process");
+    const result = spawnSync("/bin/bash", [path.join(__dirname, "..", "scripts", "start-mcp-production.sh")], {
+      env: startupEnv(link),
+      encoding: "utf8",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`Worker release SHA mismatch: expected ${slotSha}`);
+  });
+
+  it("does not persist CRAWLSEO_WORKER_EXPECTED_SHA in the PM2 ecosystem", async () => {
+    const ecosystem = await readFile(path.join(__dirname, "..", "deploy", "ecosystem.config.cjs"), "utf8");
+    expect(ecosystem).not.toContain("CRAWLSEO_WORKER_EXPECTED_SHA");
   });
 
   it("keeps web release staging functional", async () => {
