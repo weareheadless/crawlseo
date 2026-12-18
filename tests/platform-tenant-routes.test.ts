@@ -853,6 +853,56 @@ describe("PUT/DELETE platform site", () => {
     expect(state.rows.jobs.filter((j) => j.siteId === first.siteId)).toHaveLength(4);
   });
 
+  it("re-points a legacy site that owns the host instead of failing or duplicating", async () => {
+    const tenant = await createTenant("cust_repoint", "Repoint");
+    state.rows.sites.push({
+      id: "site_repoint_legacy",
+      projectId: tenant.projectId,
+      userId: null,
+      domain: "legacy.example",
+      gscProperty: "sc-domain:legacy.example",
+      domainVerificationMethod: null,
+      siteRef: null,
+      retiredAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    state.rows.grants.push({
+      id: "grant_repoint",
+      projectId: tenant.projectId,
+      siteId: "site_repoint_legacy",
+      provider: "GOOGLE_SEARCH_CONSOLE",
+      status: "ACTIVE",
+      externalResourceId: "sc-domain:legacy.example",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const placeholder = await createSite("cust_repoint", "site_repoint", "https://site-repoint.weareheadless.site/");
+    expect(placeholder.created).toBe(true);
+    const jobsBefore = state.rows.jobs.length;
+    const response = await putSite(
+      req("PUT", "tenants/cust_repoint/sites/site_repoint", { url: "https://LEGACY.example/home" }),
+      siteParams("cust_repoint", "site_repoint")
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      siteId: "site_repoint_legacy",
+      created: false,
+      crawlQueued: false,
+      vitalsQueued: false,
+    });
+    const legacy = state.rows.sites.find((s) => s.id === "site_repoint_legacy")!;
+    expect(legacy.siteRef).toBe("site_repoint");
+    expect(legacy.domain).toBe("legacy.example");
+    expect(legacy.retiredAt).toBeNull();
+    const duplicate = state.rows.sites.find((s) => s.id === placeholder.siteId)!;
+    expect(duplicate.siteRef).toBeNull();
+    expect(duplicate.retiredAt).toBeInstanceOf(Date);
+    expect(state.rows.jobs).toHaveLength(jobsBefore);
+    expect(state.rows.jobs.filter((j) => j.siteId === "site_repoint_legacy")).toHaveLength(0);
+    expect(state.rows.grants.filter((g) => g.siteId === "site_repoint_legacy")).toHaveLength(1);
+  });
+
   it("refuses (409) a host that is already an active site of another project", async () => {
     await createTenant("cust_a", "A");
     await createTenant("cust_b", "B");

@@ -78,6 +78,14 @@ returns `{ siteId, created: false, crawlQueued: false, vitalsQueued: false }`
 without creating a duplicate or queueing a crawl (a retired legacy site is
 un-retired).
 
+The same rule applies when a platform-created placeholder already holds that
+`siteRef` (for example the site was provisioned on its platform address before
+the custom domain was switched). The legacy site owning the host keeps its id,
+crawls, pages and Google grants and is re-pointed to the requested `siteRef`;
+the placeholder's `siteRef` is cleared and it is retired for audit, in one
+transaction. A host owned by another platform site with a different `siteRef`
+is still refused with 409.
+
 `DELETE /tenants/{customerId}/sites/{siteRef}` sets `Site.retiredAt`.
 
 ### Google connect

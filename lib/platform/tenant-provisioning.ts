@@ -407,24 +407,40 @@ export async function upsertPlatformSite(input: {
     throw new PlatformHttpError(409, `Host ${domain} is already an active site of another project`);
   }
 
+  // A host already owned by a legacy site of this tenant is that site's
+  // history — crawls, pages and Google grants. Re-point that record to the
+  // dashboard's siteRef instead of refusing or creating a duplicate; a
+  // platform-created placeholder that held the same siteRef is retired.
+  const hostSite = await db.site.findFirst({
+    where: {
+      projectId: project.id,
+      domain: { equals: domain, mode: "insensitive" },
+    },
+    select: { id: true, siteRef: true, retiredAt: true },
+  });
+
   let adoptedLegacySite = false;
-  if (!existing) {
-    const legacy = await db.site.findFirst({
-      where: {
-        projectId: project.id,
-        siteRef: null,
-        domain: { equals: domain, mode: "insensitive" },
-      },
-      select: { id: true, retiredAt: true },
-    });
-    if (legacy) {
-      await db.site.update({
-        where: { id: legacy.id },
-        data: { siteRef, ...(legacy.retiredAt ? { retiredAt: null } : {}) },
+  if (hostSite && hostSite.siteRef === null && hostSite.id !== existing?.id) {
+    const placeholder = existing;
+    if (placeholder) {
+      await db.$transaction(async (tx) => {
+        await tx.site.update({
+          where: { id: placeholder.id },
+          data: { siteRef: null, retiredAt: placeholder.retiredAt ?? new Date() },
+        });
+        await tx.site.update({
+          where: { id: hostSite.id },
+          data: { siteRef, ...(hostSite.retiredAt ? { retiredAt: null } : {}) },
+        });
       });
-      existing = { id: legacy.id, domain, retiredAt: null };
-      adoptedLegacySite = true;
+    } else {
+      await db.site.update({
+        where: { id: hostSite.id },
+        data: { siteRef, ...(hostSite.retiredAt ? { retiredAt: null } : {}) },
+      });
     }
+    existing = { id: hostSite.id, domain, retiredAt: null };
+    adoptedLegacySite = true;
   }
 
   const localConflict = await db.site.findFirst({
