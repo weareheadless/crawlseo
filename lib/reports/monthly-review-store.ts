@@ -5,10 +5,16 @@
  * after the site has changed. A failed review is stored too: the pack is the
  * expensive part and the failure reason is what the next prompt is tuned from.
  * `status` gates publication, not retention.
+ *
+ * The review also decides where the open cards belong (§3). Placements are
+ * written as facts on the card — an attachment id, or the reason it closed — so
+ * the board is a projection of the database rather than a second reading of the
+ * model's JSON. Placements only touch an undecided card: an owner who already
+ * accepted, parked or rejected a card is not overruled by a later review.
  */
 import { createHash } from "node:crypto";
-import type { PrismaClient } from "@prisma/client";
 import { Prisma } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
 import { db as defaultDb } from "@/lib/db";
 import type { MonthlyReviewRunResult } from "@/lib/reports/monthly-review-analyst";
 
@@ -17,7 +23,7 @@ export function monthlyReviewPackHash(pack: unknown): string {
 }
 
 export type SaveMonthlyReviewInput = {
-  db?: Pick<PrismaClient, "monthlySiteReview">;
+  db?: Pick<PrismaClient, "monthlySiteReview" | "monthlyInitiative" | "opportunity">;
   projectId: string;
   siteId: string;
   cutoff: Date;
@@ -26,9 +32,36 @@ export type SaveMonthlyReviewInput = {
   run: MonthlyReviewRunResult;
 };
 
+export type PlacementResult = {
+  attached: number;
+  closed: number;
+  kept: number;
+  /** Placements whose card was already decided by a person, and so left alone. */
+  skipped: number;
+  /** Attachments naming an initiative key the stored review does not have. */
+  unplaced: number;
+};
+
+function initiativeData(
+  initiative: NonNullable<MonthlyReviewRunResult["review"]>["initiatives"][number],
+) {
+  return {
+    title: initiative.title,
+    outcome: initiative.outcome,
+    pages: initiative.pages as Prisma.InputJsonValue,
+    evidence: initiative.evidence as unknown as Prisma.InputJsonValue,
+    priority: initiative.priority ?? "",
+    doneWhen: initiative.done_when ?? "",
+    successMeasure: initiative.success_measure,
+    reviewDate: new Date(initiative.review_date),
+    size: initiative.size,
+  };
+}
+
 export async function saveMonthlyReview(input: SaveMonthlyReviewInput) {
   const client = input.db ?? defaultDb;
-  const valid = input.run.status === "valid" && input.run.review !== null;
+  const review = input.run.review;
+  const valid = input.run.status === "valid" && review !== null;
   /**
    * A site has one review per cutoff. Re-running the same cutoff (a prompt fix,
    * a provider retry, a replay) replaces that record rather than failing on the
@@ -44,30 +77,103 @@ export async function saveMonthlyReview(input: SaveMonthlyReviewInput) {
     status: valid ? ("valid" as const) : ("failed" as const),
     pack: input.pack as Prisma.InputJsonValue,
     packHash: monthlyReviewPackHash(input.pack),
-    review: (input.run.review ?? Prisma.DbNull) as unknown as Prisma.InputJsonValue,
+    review: (review ?? Prisma.DbNull) as unknown as Prisma.InputJsonValue,
     validationErrors: (valid ? Prisma.DbNull : input.run.issues) as unknown as Prisma.InputJsonValue,
     model: input.run.model,
     toolCalls: input.run.spend.toolCalls,
     paidCalls: input.run.spend.paidCalls,
     costMicros: BigInt(input.run.spend.costMicros),
   };
-  const initiatives = valid
-    ? (input.run.review?.initiatives ?? []).map((initiative) => ({
-        key: initiative.key,
-        title: initiative.title,
-        outcome: initiative.outcome,
-        pages: initiative.pages as Prisma.InputJsonValue,
-        evidence: initiative.evidence as unknown as Prisma.InputJsonValue,
-        successMeasure: initiative.success_measure,
-        reviewDate: new Date(initiative.review_date),
-        size: initiative.size,
-      }))
-    : [];
-  return client.monthlySiteReview.upsert({
+  const stored = await client.monthlySiteReview.upsert({
     where: { siteId_cutoff: { siteId: input.siteId, cutoff: input.cutoff } },
-    create: { ...data, initiatives: { create: initiatives } },
-    // A replaced review replaces its initiatives too; keeping the old rows would
-    // leave cards attached to an initiative the new review never proposed.
-    update: { ...data, initiatives: { deleteMany: {}, create: initiatives } },
+    create: {
+      ...data,
+      initiatives: {
+        create: (review?.initiatives ?? []).map((initiative) => ({
+          ...initiativeData(initiative),
+          key: initiative.key,
+        })),
+      },
+    },
+    // The review body is replaced on a re-run; its initiatives are reconciled
+    // below, one by one, because each carries the owner's decision.
+    update: data,
   });
+  if (!valid || !review) return stored;
+
+  // --- Initiatives: update or create by key, never delete a decision --------
+  const existing = (await client.monthlyInitiative.findMany({
+    where: { reviewId: stored.id },
+    select: { id: true, key: true },
+  })) as Array<{ id: string; key: string }>;
+  const idByKey = new Map(existing.map((entry) => [entry.key, entry.id]));
+  const kept: string[] = [];
+  for (let index = 0; index < review.initiatives.length; index += 1) {
+    const initiative = review.initiatives[index]!;
+    const fields = initiativeData(initiative);
+    const id = idByKey.get(initiative.key);
+    if (id) {
+      await client.monthlyInitiative.update({ where: { id }, data: fields });
+      kept.push(id);
+    } else {
+      const created = (await client.monthlyInitiative.create({
+        data: { ...fields, reviewId: stored.id, key: initiative.key },
+      })) as { id: string };
+      idByKey.set(initiative.key, created.id);
+      kept.push(created.id);
+    }
+  }
+  // A proposal this review no longer makes, that nobody decided and that no card
+  // points at, is removed. A decided one stays: its cards and task still name it.
+  await client.monthlyInitiative.deleteMany({
+    where: {
+      reviewId: stored.id,
+      id: { notIn: kept },
+      decision: "pending",
+      opportunities: { none: {} },
+    },
+  });
+
+  // --- Placements: attach, close or detach each open card ------------------
+  const result: PlacementResult = { attached: 0, closed: 0, kept: 0, skipped: 0, unplaced: 0 };
+  const decidedAt = new Date();
+  for (const placement of review.card_placements) {
+    const scope = { id: placement.card_id, projectId: input.projectId, status: "detected" as const };
+    const initiativeId = placement.initiative_key ? idByKey.get(placement.initiative_key) : undefined;
+    if (placement.placement === "attached") {
+      if (!initiativeId) {
+        result.unplaced += 1;
+        continue;
+      }
+      const written = await client.opportunity.updateMany({
+        where: scope,
+        data: { initiativeId },
+      });
+      result.attached += written.count;
+      result.skipped += written.count === 0 ? 1 : 0;
+    } else if (placement.placement === "closed") {
+      // A closed card keeps its initiative so "Not now" can say which proposed
+      // outcome it belonged to; the reason is what closes it, not detachment.
+      const written = await client.opportunity.updateMany({
+        where: scope,
+        data: {
+          status: "parked",
+          parkReason: placement.reason,
+          decidedBy: "monthly-review",
+          decidedAt,
+        },
+      });
+      result.closed += written.count;
+      result.skipped += written.count === 0 ? 1 : 0;
+    } else {
+      // Kept is "maintenance, not this month's work": it leaves any initiative
+      // it was attached to and stays on the board on its own.
+      const written = await client.opportunity.updateMany({
+        where: { ...scope, initiativeId: { not: null } },
+        data: { initiativeId: null },
+      });
+      result.kept += written.count;
+    }
+  }
+  return Object.assign(stored, { placements: result });
 }

@@ -16,6 +16,28 @@ export type PreparedOpportunityTask = {
   route: string | null;
 };
 
+/** A site-relative path for a page an initiative names, or null when it names none. */
+function routeFromPage(page: string): string | null {
+  const value = page.trim();
+  if (!value) return null;
+  if (value.startsWith("/")) {
+    return value === "/" ? null : value.replace(/\/+$/, "");
+  }
+  try {
+    const pathname = new URL(value).pathname;
+    return pathname && pathname !== "/" ? pathname.replace(/\/+$/, "") : null;
+  } catch {
+    return null;
+  }
+}
+
+function absolutePageUrl(page: string, domain: string): string | null {
+  if (/^https?:\/\//i.test(page.trim())) return page.trim();
+  const route = routeFromPage(page);
+  if (!route) return null;
+  return `https://${domain.replace(/^https?:\/\//i, "").replace(/\/+$/, "")}${route}`;
+}
+
 /**
  * Connect an accepted funnel opportunity to the delivery loop.
  *
@@ -32,7 +54,7 @@ export type PreparedOpportunityTask = {
 export async function prepareOpportunityWithAgent(
   opportunityId: string,
   siteId: string,
-  options: { route?: string | null } = {},
+  options: { route?: string | null; operatorInstructions?: string } = {},
 ): Promise<PreparedOpportunityTask> {
   const site = await db.site.findUnique({
     where: { id: siteId },
@@ -126,7 +148,8 @@ export async function prepareOpportunityWithAgent(
 
   const agentTask = await createAgentTaskForAction(
     action.id,
-    "Prepared from the accepted opportunity. Review the deliverable, then confirm delivery once.",
+    options.operatorInstructions?.trim()
+      || "Prepared from the accepted opportunity. Review the deliverable, then confirm delivery once.",
     { lane, route },
   );
 
@@ -143,6 +166,91 @@ export async function prepareOpportunityWithAgent(
       } as never,
     },
   });
+
+  return { id: agentTask.id, kind: agentTask.kind, status: agentTask.status, route: agentTask.route };
+}
+
+/**
+ * Connect an accepted monthly initiative to the delivery loop when no card
+ * represented it.
+ *
+ * An initiative is approved work, so it takes the same action shape an
+ * accepted opportunity does: `monthly-initiative:<id>` is its identity, and the
+ * first page it names is the route. A blog page takes the article lane; every
+ * other page takes the page lane, exactly as an accepted card would.
+ */
+export async function prepareInitiativeWithAgent(input: {
+  siteId: string;
+  projectId: string;
+  initiative: {
+    id: string;
+    title: string;
+    outcome: string;
+    pages: string[];
+    doneWhen: string;
+    successMeasure: string;
+    reviewDate: Date | string;
+    size: string;
+  };
+  operatorInstructions?: string;
+}): Promise<PreparedOpportunityTask> {
+  const site = await db.site.findUnique({
+    where: { id: input.siteId },
+    select: { id: true, projectId: true, domain: true },
+  });
+  if (!site) throw new ResearchServiceError("Site not found", 404);
+  if (site.projectId !== input.projectId) {
+    throw new ResearchServiceError("This initiative does not belong to the site's project", 409);
+  }
+
+  const page = input.initiative.pages.map((entry) => entry.trim()).find(Boolean) ?? null;
+  const route = page ? routeFromPage(page) : null;
+  const targetUrl = page ? absolutePageUrl(page, site.domain) : null;
+  const lane: "page" | "article" = targetUrl && isWixBlogTarget(targetUrl) ? "article" : "page";
+  const dedupeKey = `monthly-initiative:${input.initiative.id}`;
+
+  const action = await db.researchAction.upsert({
+    where: { siteId_dedupeKey: { siteId: site.id, dedupeKey } },
+    create: {
+      siteId: site.id,
+      projectId: input.projectId,
+      source: "monthly_review",
+      kind: lane === "article" ? "create_article" : "improve_page",
+      format: lane === "article" ? "article" : "page_update",
+      title: input.initiative.title,
+      recommendation: input.initiative.outcome,
+      targetUrl,
+      priority: 50,
+      evidence: {
+        initiativeId: input.initiative.id,
+        initiativeTitle: input.initiative.title,
+        outcome: input.initiative.outcome,
+        pages: input.initiative.pages,
+        doneWhen: input.initiative.doneWhen,
+        successMeasure: input.initiative.successMeasure,
+        reviewDate: new Date(input.initiative.reviewDate).toISOString(),
+        size: input.initiative.size,
+      } as never,
+      status: "APPROVED",
+      preparationStatus: "QUEUED",
+      automationMode: "ASSISTED",
+      dedupeKey,
+    },
+    update: {
+      status: "APPROVED",
+      preparationStatus: "QUEUED",
+      targetUrl,
+      recommendation: input.initiative.outcome,
+      title: input.initiative.title,
+    },
+  });
+
+  const agentTask = await createAgentTaskForAction(
+    action.id,
+    input.operatorInstructions?.trim()
+      || "Prepared from the accepted monthly initiative. Review the deliverable, then confirm delivery once.",
+    { lane, route },
+  );
 
   return { id: agentTask.id, kind: agentTask.kind, status: agentTask.status, route: agentTask.route };
 }

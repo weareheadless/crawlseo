@@ -3,6 +3,10 @@ import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
 
 import { backfillSiteEvidence, type BackfillResult } from "@/lib/funnel/backfill";
+import {
+  attachDetectedCardsToInitiatives,
+  type MonthlyInitiativeAttachResult,
+} from "@/lib/funnel/monthly-initiative-attach";
 import { parseOpportunityProposal } from "@/lib/funnel/proposal";
 import {
   bridgeBusinessKnowledgeToEvidence,
@@ -72,6 +76,11 @@ export type WeeklyRefreshResult = {
     expired: number;
     reason: string | null;
   };
+  /** New cards filed under an open initiative of the latest monthly review. */
+  initiatives: {
+    attached: number;
+    ambiguous: number;
+  };
 };
 
 export type WeeklyDeps = {
@@ -94,6 +103,11 @@ export type WeeklyDeps = {
   saveNews: (runId: string, sources: ResearchProviderSource[]) => Promise<Array<{ id: string }>>;
   storeProposals: typeof storeProposals;
   draftTimely: typeof draftTimelyProposals;
+  /** Place this week's cards under the open initiatives they are about. */
+  attachInitiatives: (
+    db: WeeklyRefreshDb,
+    input: { siteId: string; projectId: string }
+  ) => Promise<MonthlyInitiativeAttachResult>;
 };
 
 export const defaultWeeklyDeps: WeeklyDeps = {
@@ -104,6 +118,7 @@ export const defaultWeeklyDeps: WeeklyDeps = {
   saveNews: saveResearchSources,
   storeProposals,
   draftTimely: draftTimelyProposals,
+  attachInitiatives: attachDetectedCardsToInitiatives,
 };
 
 export function isoWeekKey(now: Date): string {
@@ -164,6 +179,7 @@ export async function runWeeklyRefresh(
       evidence?: WeeklyRefreshResult["evidence"];
       news?: WeeklyRefreshResult["news"];
       timely?: WeeklyRefreshResult["timely"];
+      initiatives?: WeeklyRefreshResult["initiatives"];
     } | null;
     return {
       status: "existing",
@@ -173,6 +189,7 @@ export async function runWeeklyRefresh(
       evidence: report?.evidence ?? { crawl: 0, gsc: 0, knowledge: 0, questionCoverage: 0 },
       news: report?.news ?? { fetched: 0, stored: 0, items: [] },
       timely: report?.timely ?? { proposals: [], stored: 0, dropped: [], rejected: [], expired: 0, reason: "existing run" },
+      initiatives: report?.initiatives ?? { attached: 0, ambiguous: 0 },
     };
   }
 
@@ -185,6 +202,7 @@ export async function runWeeklyRefresh(
       evidence: { crawl: 0, gsc: 0, knowledge: 0, questionCoverage: 0 },
       news: { fetched: 0, stored: 0, items: [] },
       timely: { proposals: [], stored: 0, dropped: [], rejected: [], expired: 0, reason: "dry run" },
+      initiatives: { attached: 0, ambiguous: 0 },
     };
   }
 
@@ -367,6 +385,15 @@ export async function runWeeklyRefresh(
       dropped = [{ title: "timely proposals", reason: "no topic map for this month; proposals were not stored" }];
     }
 
+    // The monthly review placed last month's cards; a card this sweep raised
+    // about a page an open initiative already covers is evidence for work in
+    // progress, so it joins that initiative instead of asking for a second
+    // acceptance. A card the review kept standalone is not touched.
+    const attachment = await deps.attachInitiatives(db, {
+      siteId: site.id,
+      projectId: site.projectId,
+    });
+
     const evidence = {
       crawl: backfill.crawlEvidence,
       gsc: backfill.rankEvidence + backfill.pageEvidence,
@@ -387,6 +414,7 @@ export async function runWeeklyRefresh(
         expired: expiredIds.length,
         reason: timely.errors.length > 0 ? timely.errors.join("; ") : timely.summary,
       },
+      initiatives: { attached: attachment.attached, ambiguous: attachment.ambiguous },
       approvalReference: input.approval ?? null,
       generatedAt: new Date().toISOString(),
       counts: {
@@ -395,6 +423,8 @@ export async function runWeeklyRefresh(
         newsStored: saved.length,
         timelyProposals: timely.proposals.length,
         timelyStored: stored,
+        initiativeAttached: attachment.attached,
+        initiativeAmbiguous: attachment.ambiguous,
       },
     };
     await db.researchRun.update({
@@ -417,6 +447,7 @@ export async function runWeeklyRefresh(
       evidence,
       news: { fetched: fetched.length, stored: saved.length, items: newsItems },
       timely: { proposals: timely.proposals, stored, dropped, rejected: timely.rejected, expired: expiredIds.length, reason: timely.errors.length > 0 ? timely.errors.join("; ") : timely.summary },
+      initiatives: { attached: attachment.attached, ambiguous: attachment.ambiguous },
     };
   } catch (error) {
     await db.researchRun.update({
@@ -461,6 +492,12 @@ export function renderWeeklyReport(result: WeeklyRefreshResult, domain: string):
   lines.push("## Timely proposals");
   lines.push("");
   if (result.timely.expired > 0) lines.push(`- Expired timely items parked: ${result.timely.expired}`);
+  if (result.initiatives.attached > 0) {
+    lines.push(`- Cards filed under an open monthly initiative: ${result.initiatives.attached}`);
+  }
+  if (result.initiatives.ambiguous > 0) {
+    lines.push(`- Cards left standalone because two open initiatives name their page: ${result.initiatives.ambiguous}`);
+  }
   if (result.timely.proposals.length === 0) {
     lines.push(`No timely proposal. ${result.timely.reason ?? ""}`);
   } else {

@@ -10,6 +10,11 @@ import { refreshFunnelForSite } from "@/lib/funnel/backfill";
 import { recordAgentPreparation, confirmHumanStep } from "@/lib/funnel/join";
 import { acceptOpportunityForSite } from "@/lib/funnel/accept";
 import { decideOpportunity } from "@/lib/funnel/opportunity";
+import {
+  acceptMonthlyInitiativeForSite,
+  decideMonthlyInitiativeForSite,
+  type MonthlyInitiativeAcceptResult,
+} from "@/lib/funnel/monthly-initiative-accept";
 import { prepareOpportunityWithAgent } from "@/lib/agent-tasks/opportunity-task";
 
 
@@ -71,6 +76,47 @@ export async function acceptOpportunityAction(
   revalidatePath(`/sites/${siteId}/opportunities/${opportunityId}`);
   revalidatePath(`/sites/${siteId}/work`);
   redirect(`/sites/${siteId}/opportunities/${opportunityId}?task=${taskId}`);
+}
+
+/**
+ * Accept a monthly initiative: its cards, and one task for the whole outcome.
+ *
+ * The decision is the owner's, so it records who made it. It does not throw
+ * when the agent task cannot be created — the decision and the cards are saved
+ * either way, and a site whose work is managed elsewhere says so in the result.
+ */
+export async function acceptMonthlyInitiativeAction(
+  siteId: string,
+  initiativeId: string,
+): Promise<MonthlyInitiativeAcceptResult> {
+  const userId = await getUserIdFromCookies();
+  if (!userId) redirect("/login");
+  await requireSiteAccess(siteId);
+  const user = await db.user.findUnique({ where: { id: userId }, select: { email: true, name: true } });
+  const decidedBy = user?.name || user?.email || userId;
+  const result = await acceptMonthlyInitiativeForSite(db as never, { siteId, initiativeId, decidedBy });
+  revalidatePath(`/sites/${siteId}/opportunities`);
+  revalidatePath(`/sites/${siteId}/work`);
+  return result;
+}
+
+/**
+ * Park or reject an initiative. This decides the proposal only: the cards the
+ * review attached keep their own state and stay on the board.
+ */
+export async function decideMonthlyInitiativeAction(
+  siteId: string,
+  initiativeId: string,
+  decision: "parked" | "rejected",
+  reason?: string,
+) {
+  const userId = await getUserIdFromCookies();
+  if (!userId) redirect("/login");
+  await requireSiteAccess(siteId);
+  const user = await db.user.findUnique({ where: { id: userId }, select: { email: true, name: true } });
+  const decidedBy = user?.name || user?.email || userId;
+  await decideMonthlyInitiativeForSite(db, { siteId, initiativeId, decision, decidedBy, reason });
+  revalidatePath(`/sites/${siteId}/opportunities`);
 }
 
 /**

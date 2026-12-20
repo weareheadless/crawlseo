@@ -47,8 +47,14 @@ describe("pipeline UI integration", () => {
 
   it("carries the opportunity board and evidence collection rules as the live surfaces", () => {
     const opportunities = readFileSync(path.join(app, "(dashboard)", "sites", "[siteId]", "opportunities", "page.tsx"), "utf8");
-    for (const feature of ["listOpportunities", "getFunnelCounts", "RefreshFunnelButton", "CompletenessChip", "ScoreBadge"]) {
+    for (const feature of ["listOpportunities", "getFunnelCounts", "RefreshFunnelButton", "OpportunityCard"]) {
       expect(opportunities).toContain(feature);
+    }
+    // The row itself is a shared component now, because the monthly review board
+    // and its attached cards render the same row; the labels stay on the row.
+    const card = readFileSync("components/funnel/opportunity-card.tsx", "utf8");
+    for (const feature of ["CompletenessChip", "ScoreBadge"]) {
+      expect(card).toContain(feature);
     }
     // Research configuration is collection rules for evidence, not a stage.
     const config = readFileSync(path.join(app, "(dashboard)", "sites", "[siteId]", "evidence", "config", "page.tsx"), "utf8");

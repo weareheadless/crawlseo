@@ -109,6 +109,12 @@ export type OpportunityRow = {
   lane: OpportunityLane;
   /** The minimal Phase 3 proposal, when this row has one. */
   proposal: OpportunityProposal | null;
+  /**
+   * The monthly initiative this card is attached to, when the review placed it
+   * there. Null is every standalone card, including one the owner keeps on
+   * maintenance.
+   */
+  initiativeId: string | null;
 };
 
 export type OpportunityDetail = OpportunityRow & {
@@ -292,6 +298,12 @@ export type OpportunityFilter = {
   search?: string;
   lane?: OpportunityLane;
   detectedBy?: string | string[];
+  /** Restrict to one initiative, or to standalone cards with `null`. */
+  initiativeId?: string | null;
+  /** Restrict to a set of initiative ids (the board's attachments). */
+  initiativeIds?: string[];
+  /** Restrict to exactly these rows. */
+  ids?: string[];
 };
 
 /**
@@ -469,6 +481,12 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       type: filter.types?.length ? { in: filter.types } : undefined,
       dimension: filter.dimensions?.length ? { in: filter.dimensions } : undefined,
       detectedBy: Array.isArray(filter.detectedBy) ? { in: filter.detectedBy } : filter.detectedBy,
+      initiativeId: filter.initiativeIds?.length
+        ? { in: filter.initiativeIds }
+        : filter.initiativeId === null
+          ? null
+          : filter.initiativeId,
+      id: filter.ids?.length ? { in: filter.ids } : undefined,
       evidenceCompleteness: filter.completeness?.length ? { in: filter.completeness as never } : undefined,
       OR: filter.search
         ? [{ title: { contains: filter.search, mode: "insensitive" } }, { summary: { contains: filter.search, mode: "insensitive" } }]
@@ -492,6 +510,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       dedupKey: true,
       scoreInputs: true,
       recommendationDecision: true,
+      initiativeId: true,
     },
   });
 
@@ -540,6 +559,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       winnability: winnabilityOf(row.scoreInputs),
       lane: proposal?.lane ?? fallbackLane(row.dimension),
       proposal,
+      initiativeId: row.initiativeId,
     };
   }).filter((row) => !filter.lane || row.lane === filter.lane);
 }
@@ -569,6 +589,7 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
       dedupKey: true,
       recommendationDecision: true,
       recommendationEvidenceId: true,
+      initiativeId: true,
     },
   });
   if (!row) return null;
@@ -661,6 +682,7 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
     recommendation: canonical,
     lane: parseOpportunityProposal(row.recommendationDecision)?.lane ?? fallbackLane(row.dimension),
     proposal: parseOpportunityProposal(row.recommendationDecision),
+    initiativeId: row.initiativeId,
     decisionChanged,
     decision: canonical ? decisionFromCanonical(canonical, references) : decisionFromScoreInputs(row.scoreInputs),
     completeness: row.evidenceCompleteness,

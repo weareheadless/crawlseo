@@ -11,9 +11,11 @@ import { describe, expect, it } from "vitest";
  * the UI showed all of them as a plain `20 /100`.
  *
  * These are source assertions because the label is a rendering decision; the
- * underlying value is covered by the views tests.
+ * underlying value is covered by the views tests. The row is rendered by
+ * `OpportunityCard`, which the board, the monthly review board and the attached
+ * cards all share, so that is where the labels have to live.
  */
-const PAGE = readFileSync("app/(dashboard)/sites/[siteId]/opportunities/page.tsx", "utf8");
+const PAGE = readFileSync("components/funnel/opportunity-card.tsx", "utf8");
 
 describe("the opportunities board states its demand basis", () => {
   it("labels unquantified demand as unmeasured", () => {

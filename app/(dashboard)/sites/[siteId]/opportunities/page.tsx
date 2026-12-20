@@ -5,19 +5,13 @@ import { db } from "@/lib/db";
 import { getUserIdFromCookies } from "@/lib/session-helper";
 import { listOpportunities, getFunnelCounts, type OpportunityRow } from "@/lib/funnel/views";
 import { OPPORTUNITY_LABELS } from "@/lib/funnel/labels";
-import { OPPORTUNITY_LANES, laneLabel } from "@/lib/funnel/proposal";
-import { READINESS_LABELS } from "@/lib/funnel/decision";
+import { OPPORTUNITY_LANES } from "@/lib/funnel/proposal";
 import { DETECTOR_REQUIRES, rankWindowComparison } from "@/lib/funnel/detectors";
+import { loadMonthlyReviewBoardForSite } from "@/lib/reports/monthly-review-board";
 import { PageHeader } from "@/components/ui/page-header";
 import { EmptyState } from "@/components/ui/empty-state";
-import {
-  CompletenessChip,
-  DimensionChip,
-  EvidenceClassBadge,
-  ScoreBadge,
-  StatusChip,
-  relativeTime,
-} from "@/components/funnel/badges";
+import { OpportunityCard } from "@/components/funnel/opportunity-card";
+import { MonthlyReviewBoardSection } from "@/components/funnel/monthly-review-board";
 import { RefreshFunnelButton } from "@/components/funnel/refresh-button";
 import { MapStalenessNotice } from "@/components/funnel/map-staleness-notice";
 import { readLatestTopicMapStaleness } from "@/lib/research/map-staleness";
@@ -161,7 +155,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
     bothLegs: proposalState.filter((row) => row.evidenceCompleteness === "both").length,
     parked: proposalState.filter((row) => row.status === "parked").length,
   };
-  const [rows, counts, mapStaleness] = await Promise.all([
+  const [rows, counts, mapStaleness, reviewBoard] = await Promise.all([
     listOpportunities(db, {
       projectId: site.projectId,
       statuses: tab.statuses,
@@ -182,7 +176,35 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
     // is a different statement from "this site has no demand", and the board has
     // to say which one it is.
     readLatestTopicMapStaleness(db, siteId),
+    // The monthly review the board is a projection of. A project with no review
+    // yet reads as an empty board, not as an error.
+    loadMonthlyReviewBoardForSite({ siteId, projectId: site.projectId }),
   ]);
+
+  // An attached card is shown under its initiative, so the flat list would be
+  // the same card twice. The initiative board is only on the open view: the
+  // other tabs are filters over the raw rows and stay complete.
+  const initiativeIds = new Set(reviewBoard.initiatives.map((initiative) => initiative.id));
+  const showReviewBoard = tab.key === "open" && reviewBoard.reviewId !== null;
+  // The review placed cards from every detector; the list's source filter
+  // describes the proposal board, so reading the attached cards through it
+  // would silently hide most of an initiative ("27 under it" shown as 2). The
+  // board reads its own cards whole, and the filters stay on the flat list.
+  const attachedRows = showReviewBoard && initiativeIds.size > 0
+    ? await listOpportunities(db, {
+        projectId: site.projectId,
+        statuses: tab.statuses,
+        initiativeIds: [...initiativeIds],
+      })
+    : [];
+  const attachedToReview = new Map<string, OpportunityRow[]>();
+  for (const row of attachedRows) {
+    if (!row.initiativeId) continue;
+    const bucket = attachedToReview.get(row.initiativeId) ?? [];
+    bucket.push(row);
+    attachedToReview.set(row.initiativeId, bucket);
+  }
+  const visibleRows = showReviewBoard ? rows.filter((row) => !row.initiativeId || !initiativeIds.has(row.initiativeId)) : rows;
 
   return (
     <div>
@@ -201,6 +223,11 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
           bundleIsPartial={mapStaleness.latestBundleStatus === "PARTIAL"}
           bundleCompleteness={mapStaleness.latestBundleCompleteness}
         />
+      ) : null}
+
+      {/* The review reads first: what happened, then the work it proposes. */}
+      {showReviewBoard ? (
+        <MonthlyReviewBoardSection siteId={siteId} board={reviewBoard} cardsByInitiative={attachedToReview} />
       ) : null}
 
       {/* Stage strip: the funnel in one line, every number a link. */}
@@ -302,7 +329,10 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
           ))}
         </div>
         <span className="text-xs text-muted-foreground">
-          {rows.length} {rows.length === 1 ? "opportunity" : "opportunities"}
+          {visibleRows.length} {visibleRows.length === 1 ? "opportunity" : "opportunities"}
+          {showReviewBoard && visibleRows.length !== rows.length
+            ? ` · ${rows.length - visibleRows.length} under an initiative above`
+            : ""}
         </span>
       </div>
 
@@ -355,7 +385,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
         </p>
       )}
 
-      {rows.length === 0 ? (
+      {visibleRows.length === 0 ? (
         <EmptyState
           title={counts.total === 0 ? "Nothing detected yet" : "Nothing matches this view"}
           description={
@@ -366,7 +396,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
         />
       ) : (
         <ul className="space-y-2">
-          {rows.map((row) => (
+          {visibleRows.map((row) => (
             <li key={row.id}>
               <OpportunityCard siteId={siteId} row={row} />
             </li>
@@ -374,134 +404,5 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
         </ul>
       )}
     </div>
-  );
-}
-
-function OpportunityCard({ siteId, row }: { siteId: string; row: OpportunityRow }) {
-  const label = OPPORTUNITY_LABELS[row.type];
-  return (
-    <Link
-      href={`/sites/${siteId}/opportunities/${row.id}`}
-      className="panel group block px-4 py-3 transition hover:border-primary/40"
-    >
-      <div className="flex items-start gap-4">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-[11px] font-semibold text-primary">{label.code}</span>
-            <h3 className="font-heading text-base font-semibold text-foreground group-hover:text-primary">{row.title}</h3>
-            <StatusChip status={row.status} />
-            <span className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-[11px] text-foreground">
-              {laneLabel(row.lane)}
-            </span>
-            {row.detectedBy === "phase3:topic-map" && (
-              <span className="rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-[11px] text-primary">
-                new proposal
-              </span>
-            )}
-            {row.readiness && (
-              <span
-                className={cn(
-                  "inline-flex items-center rounded-full border px-2 py-0.5 text-[11px]",
-                  row.readiness === "actionable" && "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
-                  row.readiness === "needs_investigation" && "border-amber-500/30 bg-amber-500/10 text-amber-300",
-                  row.readiness === "research_backlog" && "border-sky-500/30 bg-sky-500/10 text-sky-300",
-                  row.readiness === "no_action" && "border-border bg-background/60 text-muted-foreground",
-                  row.readiness === "rejected" && "border-red-500/30 bg-red-500/10 text-red-300"
-                )}
-                title={READINESS_LABELS[row.readiness as keyof typeof READINESS_LABELS]?.hint}
-              >
-                {READINESS_LABELS[row.readiness as keyof typeof READINESS_LABELS]?.label ?? row.readiness}
-              </span>
-            )}
-            {row.measurement === "unquantified" && (
-              <span className="text-[11px] text-muted-foreground">impact not quantified</span>
-            )}
-          </div>
-
-          {row.proposal && (
-            <p className="mt-1.5 text-xs text-muted-foreground">
-              Target: {row.proposal.target.url ?? (row.proposal.target.newAsset ? "new asset" : "no page")}
-              {row.proposal.target.section ? ` · ${row.proposal.target.section}` : ""}
-            </p>
-          )}
-
-          {/* The reason. Always visible, never behind a click. */}
-          <p className="mt-1.5 text-sm text-foreground/85">
-            {row.reason ? (
-              <>
-                <span className="text-muted-foreground">Because </span>
-                {row.reason}
-              </>
-            ) : (
-              <span className="text-[var(--a-warning-700)]">No supporting evidence recorded</span>
-            )}
-          </p>
-
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <DimensionChip dimension={row.dimension} />
-            <CompletenessChip completeness={row.completeness} />
-            {row.clusterSlug && <span className="text-[11px] text-muted-foreground">cluster · {row.clusterSlug}</span>}
-            <span className="text-[11px] text-muted-foreground">
-              {row.evidenceCount} evidence {row.evidenceCount === 1 ? "record" : "records"} · detected {relativeTime(row.firstDetectedAt)}
-            </span>
-          </div>
-        </div>
-
-        <div className="shrink-0 text-right">
-          <ScoreBadge score={row.score} />
-          {/* D1: the board is ordered by evidence class before score, so the class sits
-              beside the number. Without it the order looks arbitrary. */}
-          <div className="mt-1 flex flex-col items-end gap-1">
-            <EvidenceClassBadge evidenceClass={row.evidenceClass} />
-            {/* D3: a candidate's demand is market size, not reach. Without this label the
-                number beside it reads as an expected return. */}
-            {row.demandResolution === "candidate" && (
-              <span
-                className="text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground"
-                title="Market size, not measured reach: no page exists and no SERP has been bought for this topic. One SERP resolves it."
-              >
-                candidate
-              </span>
-            )}
-          </div>
-          {/* CMP-012: a score whose winnability was never looked at is not a fair fight.
-              Measured 2026-11-24: `pageStrength` and `serpCompetition` were the literal
-              0.5 on all 145 live rows, and the board gave no way to notice. */}
-          {row.winnability.lowConfidence && (
-            <p
-              className="mt-1 text-[10px] font-medium uppercase tracking-[0.12em] text-[var(--a-warning-700)]"
-              title="Nothing about this row's SERP has been measured: no difficulty, no referring-domain comparison and no crawled target page"
-            >
-              {`0/${row.winnability.measurable} winnability`}
-            </p>
-          )}
-          {!row.winnability.lowConfidence && row.winnability.measured < row.winnability.measurable && (
-            <p
-              className="mt-1 text-[10px] uppercase tracking-[0.12em] text-muted-foreground"
-              title="Some winnability inputs are measured; the rest are not, and are never substituted with a default"
-            >
-              {`${row.winnability.measured}/${row.winnability.measurable} winnability`}
-            </p>
-          )}
-          {/* CMP-011: a priority with unmeasured demand must say so. Showing a
-              score without this is handing an SEO a fake ranking. */}
-          {row.measurement === "unquantified" ? (
-            <p
-              className="mt-1 text-[10px] font-medium uppercase tracking-[0.12em] text-[var(--a-warning-700)]"
-              title="No first-party impressions and no provider volume: the demand behind this score is unmeasured"
-            >
-              unmeasured
-            </p>
-          ) : row.measurement === "observed_baseline" ? (
-            <p
-              className="mt-1 text-[10px] uppercase tracking-[0.12em] text-muted-foreground"
-              title="Demand comes from impressions this site already earned, not from purchased volume"
-            >
-              reach
-            </p>
-          ) : null}
-        </div>
-      </div>
-    </Link>
   );
 }

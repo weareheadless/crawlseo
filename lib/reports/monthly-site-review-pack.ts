@@ -186,6 +186,15 @@ function pathOf(url: string): string {
 }
 
 /**
+ * The comparison key for an initiative page: the path it names, without a
+ * trailing slash, in one case. The initiative stores paths and the Search
+ * Console rows are URLs; both reduce to this and nothing else is normalized.
+ */
+function initiativePageKey(path: string): string {
+  return path.trim().replace(/\/+$/, "").toLowerCase() || "/";
+}
+
+/**
  * The leading path segment, used only as a literal label for a section sum.
  * `/` is the root page; `/a/b/c` belongs to the group `/a`.
  */
@@ -1414,6 +1423,12 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   });
 
   // --- Last month: the initiatives the previous review proposed -----------
+  // The measure is why this section exists: the next review must be able to say
+  // whether an accepted outcome moved, with numbers it can cite. The pages are
+  // the initiative's own list, and the window starts at the month the owner
+  // accepted the work rather than the review cutoff, because acceptance is when
+  // delivery starts. `before` is the same number of months immediately
+  // preceding, so the verdict compares like with like.
   let lastMonth: Record<string, unknown> = {
     status: "empty",
     note: "No earlier monthly review exists, so there is no accepted initiative to measure. The verdict section must say so rather than invent progress.",
@@ -1433,25 +1448,102 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
               key: string;
               title: string;
               outcome: string;
+              pages: unknown;
+              doneWhen: string;
               successMeasure: string;
               reviewDate: Date;
+              size: string;
+              decision: string;
+              decidedAt: Date | null;
               opportunities: Array<{ id: string; status: string; decidedAt: Date | null }>;
             }>;
           }
         | null;
       if (previous) {
+        const rowsByPage = new Map<string, PageRow[]>();
+        for (const row of pageRows) {
+          const key = initiativePageKey(pathOf(row.url));
+          const bucket = rowsByPage.get(key) ?? [];
+          bucket.push(row);
+          rowsByPage.set(key, bucket);
+        }
+        const queriesByPage = new Map<string, KeywordRow[]>();
+        for (const row of keywordRows) {
+          if (!row.page) continue;
+          const key = initiativePageKey(pathOf(row.page));
+          const bucket = queriesByPage.get(key) ?? [];
+          bucket.push(row);
+          queriesByPage.set(key, bucket);
+        }
+
         lastMonth = {
           status: "available",
           review_cutoff: dayKey(previous.cutoff),
-          initiatives: previous.initiatives.map((initiative) => ({
-            key: initiative.key,
-            title: initiative.title,
-            outcome: initiative.outcome,
-            success_measure: initiative.successMeasure,
-            review_date: dayKey(initiative.reviewDate),
-            attached_cards: initiative.opportunities.length,
-            accepted_cards: initiative.opportunities.filter((card) => card.status === "accepted" || card.status === "in_progress" || card.status === "delivered").length,
-          })),
+          basis:
+            "a measured initiative counts Search Console clicks and impressions for its own page list, by calendar month, from the month the owner accepted it; `before` is the same number of months immediately preceding. A page with no rows contributes nothing and is counted in pages_with_rows, not read as zero traffic.",
+          initiatives: previous.initiatives.map((initiative) => {
+            const pages = Array.isArray(initiative.pages)
+              ? initiative.pages.filter((page): page is string => typeof page === "string")
+              : [];
+            const pageKeys = [...new Set(pages.map(initiativePageKey).filter(Boolean))];
+            const rowsFor = pageKeys.flatMap((key) => rowsByPage.get(key) ?? []);
+            const queriesFor = pageKeys.flatMap((key) => queriesByPage.get(key) ?? []);
+            const accepted = initiative.decision === "accepted";
+            const acceptedMonth = initiative.decidedAt ? monthKey(initiative.decidedAt) : monthKey(previous.cutoff);
+            const sinceMonths = accepted ? months.filter((month) => month >= acceptedMonth) : [];
+            const sinceIndex = sinceMonths.length > 0 ? months.indexOf(sinceMonths[0]!) : -1;
+            const beforeMonths =
+              sinceIndex > 0 ? months.slice(Math.max(0, sinceIndex - sinceMonths.length), sinceIndex) : [];
+            const series =
+              sinceMonths.length > 0
+                ? monthSeries(monthlyPageTotals(rowsFor, sinceMonths), monthlyTop10(queriesFor, sinceMonths), sinceMonths)
+                : [];
+            const beforeSeries =
+              beforeMonths.length > 0
+                ? monthSeries(monthlyPageTotals(rowsFor, beforeMonths), monthlyTop10(queriesFor, beforeMonths), beforeMonths)
+                : [];
+            return {
+              key: initiative.key,
+              title: initiative.title,
+              outcome: initiative.outcome,
+              done_when: initiative.doneWhen,
+              success_measure: initiative.successMeasure,
+              review_date: dayKey(initiative.reviewDate),
+              size: initiative.size,
+              decision: initiative.decision,
+              decided_at: initiative.decidedAt ? dayKey(initiative.decidedAt) : null,
+              pages: pages.length,
+              pages_with_rows: new Set(rowsFor.map((row) => row.url)).size,
+              attached_cards: initiative.opportunities.length,
+              accepted_cards: initiative.opportunities.filter(
+                (card) => card.status === "accepted" || card.status === "in_progress" || card.status === "delivered"
+              ).length,
+              measure: !accepted
+                ? null
+                : sinceMonths.length === 0
+                  ? {
+                      status: "not_yet_measurable",
+                      note: `the owner accepted it in ${acceptedMonth}, which is after the last month this pack reads (${monthKey(cutoff)}); there is no month to measure yet`,
+                    }
+                  : {
+                      status: "measured",
+                      from_month: sinceMonths[0],
+                      months_measured: sinceMonths.length,
+                      window_clipped: acceptedMonth < months[0]!,
+                      totals: seriesTotals(series),
+                      months: series,
+                      before:
+                        beforeSeries.length > 0
+                          ? {
+                              from_month: beforeMonths[0],
+                              months_measured: beforeMonths.length,
+                              totals: seriesTotals(beforeSeries),
+                              months: beforeSeries,
+                            }
+                          : null,
+                    },
+            };
+          }),
         };
       }
     } catch (error) {

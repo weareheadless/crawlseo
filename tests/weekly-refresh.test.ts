@@ -179,6 +179,9 @@ function makeDeps(overrides: Partial<WeeklyDeps> = {}): WeeklyDeps {
         undecided: [],
       };
     },
+    // The monthly review is not part of the weekly contract; auto-attach is
+    // exercised against its own fake in monthly-initiative-attach.test.ts.
+    attachInitiatives: async () => ({ attached: 0, scanned: 0, ambiguous: 0, initiatives: 0 }),
     ...overrides,
   };
 }

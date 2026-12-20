@@ -32,6 +32,12 @@ type KeywordRow = {
 
 type PageRow = { url: string; date: Date; clicks: number; impressions: number; position: number };
 
+/** A payload read loosely: these assertions poke at shapes the pack builds dynamically. */
+// Stored payloads are read loosely in these fixtures: the shapes are built
+// dynamically, and every field the test depends on is asserted by name.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Row = Record<string, any>;
+
 /**
  * Two November query rows for the same query prove the monthly totals sum the
  * daily rows (15 clicks is not two rows), and weighted position decides top10:
@@ -628,6 +634,139 @@ describe("buildMonthlyReviewPack", () => {
   it("leaves last month empty when no earlier review exists", async () => {
     const pack = await buildPack();
     expect(pack.last_month).toMatchObject({ status: "empty", initiatives: [] });
+  });
+
+  describe("last month", () => {
+    // A's rows bracket the acceptance month so the measured window and the
+    // window before it are both non-empty and comparable.
+    const LAST_MONTH_PAGE_ROWS: PageRow[] = [
+      { url: A, date: new Date("2026-10-05T00:00:00Z"), clicks: 5, impressions: 50, position: 8 },
+      { url: A, date: new Date("2026-11-10T00:00:00Z"), clicks: 2, impressions: 30, position: 9 },
+      { url: A, date: new Date("2026-12-05T00:00:00Z"), clicks: 3, impressions: 20, position: 7 },
+      { url: B, date: new Date("2026-11-15T00:00:00Z"), clicks: 5, impressions: 60, position: 6 },
+    ];
+
+    function previousReview(overrides: Partial<Row> = {}): Row {
+      return {
+        cutoff: new Date("2026-11-20T00:00:00Z"),
+        review: { card_placements: [] },
+        initiatives: [
+          {
+            key: "recover-commercial-pages",
+            title: "Recover the commercial pages",
+            outcome: "Each buying page answers its own query.",
+            pages: ["/blog/a"],
+            doneWhen: "The guide answers its query in the first two paragraphs.",
+            successMeasure: "Non-brand clicks to the guide rise.",
+            reviewDate: new Date("2027-01-15T00:00:00Z"),
+            size: "medium",
+            decision: "accepted",
+            decidedAt: new Date("2026-11-15T00:00:00Z"),
+            opportunities: [
+              { id: "card-1", status: "accepted", decidedAt: new Date("2026-11-15T00:00:00Z") },
+              { id: "card-2", status: "detected", decidedAt: null },
+            ],
+          },
+          {
+            key: "listing-truth",
+            title: "Make the listings tell the truth",
+            outcome: "Every listing states what is verified.",
+            pages: ["/blog/b"],
+            doneWhen: "No listing asserts an unverified figure.",
+            successMeasure: "Enquiries name a real listing.",
+            reviewDate: new Date("2027-01-15T00:00:00Z"),
+            size: "large",
+            decision: "pending",
+            decidedAt: null,
+            opportunities: [],
+          },
+        ],
+        ...overrides,
+      };
+    }
+
+    async function buildWith(review: Row) {
+      const db = makeDb();
+      return buildPack({
+        db: {
+          ...db,
+          page: {
+            findMany: async (args) =>
+              LAST_MONTH_PAGE_ROWS.filter((row) => inRange(row.date, (args as { where?: unknown }).where)),
+          },
+          monthlySiteReview: { findFirst: async () => review },
+        },
+      });
+    }
+
+    it("measures each accepted initiative from the month it was accepted", async () => {
+      const pack = await buildWith(previousReview());
+      const lastMonth = pack.last_month as Row;
+
+      expect(lastMonth).toMatchObject({ status: "available", review_cutoff: "2026-11-20" });
+      const measured = (lastMonth.initiatives as Row[]).find((row) => row.key === "recover-commercial-pages")!;
+      expect(measured).toMatchObject({
+        decision: "accepted",
+        decided_at: "2026-11-15",
+        pages: 1,
+        pages_with_rows: 1,
+        // Every card of the initiative is counted, accepted or not: the cards
+        // are the work, and how many the owner has accepted is the second fact.
+        attached_cards: 2,
+        accepted_cards: 1,
+      });
+      const measure = measured.measure as Row;
+      expect(measure).toMatchObject({
+        status: "measured",
+        from_month: "2026-11",
+        months_measured: 2,
+        window_clipped: false,
+      });
+      expect(measure.months.map((month: Row) => month.month)).toEqual(["2026-11", "2026-12"]);
+      expect(measure.totals).toEqual({ clicks: 5, impressions: 50 });
+      // The same number of months immediately preceding, so a verdict compares
+      // like with like instead of against the site's whole history.
+      expect(measure.before).toMatchObject({ from_month: "2026-09", months_measured: 2 });
+      expect(measure.before.totals).toEqual({ clicks: 5, impressions: 50 });
+    });
+
+    it("leaves an initiative the owner has not accepted without a measure", async () => {
+      const pack = await buildWith(previousReview());
+      const pending = ((pack.last_month as Row).initiatives as Row[]).find((row) => row.key === "listing-truth")!;
+
+      // It is still named, so the review can see what was proposed and never
+      // taken up; there is no delivery to measure.
+      expect(pending).toMatchObject({ decision: "pending", decided_at: null, measure: null });
+    });
+
+    it("measures the whole window when the acceptance predates it, and says the window was clipped", async () => {
+      const review = previousReview();
+      review.initiatives[0].decidedAt = new Date("2025-06-01T00:00:00Z");
+      const pack = await buildWith(review);
+      const measure = ((pack.last_month as Row).initiatives as Row[])[0].measure as Row;
+
+      expect(measure).toMatchObject({ status: "measured", from_month: "2025-09", months_measured: 16, window_clipped: true });
+      // October and November and December of A, which is all the pack holds.
+      expect(measure.totals).toEqual({ clicks: 10, impressions: 100 });
+      expect(measure.before).toBeNull();
+    });
+
+    it("says the measure is unavailable when the previous review cannot be read", async () => {
+      const db = makeDb();
+      const pack = await buildPack({
+        db: {
+          ...db,
+          monthlySiteReview: {
+            findFirst: async () => {
+              throw new Error("connection reset");
+            },
+          },
+        },
+      });
+
+      expect(pack.last_month).toMatchObject({ status: "unavailable", initiatives: [] });
+      expect((pack.last_month as Row).note).toContain("connection reset");
+    });
   });
 
   it("indexes its own numbers so a citation can be resolved exactly", async () => {

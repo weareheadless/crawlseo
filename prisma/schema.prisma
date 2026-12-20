@@ -399,6 +399,16 @@ model MonthlySiteReview {
   @@unique([siteId, cutoff])
 }
 
+/// Whether the owner has taken up an initiative. `pending` is the proposal as
+/// written; the other three are the owner's decision and survive a re-run of the
+/// same review, because re-running the analysis must not erase a decision.
+enum MonthlyInitiativeDecision {
+  pending
+  accepted
+  parked
+  rejected
+}
+
 /// One initiative a review proposed. It exists so an accepted card has something
 /// to attach to (§3), and so next month's pack can measure it (§4). It is not a
 /// task: accepting it is the existing propose → accept flow.
@@ -413,9 +423,21 @@ model MonthlyInitiative {
   pages          Json
   /// The cited claims behind the initiative, as written in the review.
   evidence       Json
+  /// Why this one comes before the others, as written in the review.
+  priority       String   @default("")
+  /// What "done" looks like, as written in the review.
+  doneWhen       String   @default("")
   successMeasure String
   reviewDate     DateTime
   size           String
+  decision       MonthlyInitiativeDecision @default(pending)
+  decidedAt      DateTime?
+  decidedBy      String?
+  /// Why the owner parked or rejected it; empty for accepted and pending.
+  decisionReason String?
+  /// The one agent task an acceptance dispatched. Null until accepted, and null
+  /// for an accepted initiative that had no card to start from.
+  agentTaskId    String?
   createdAt      DateTime @default(now())
 
   review        MonthlySiteReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)

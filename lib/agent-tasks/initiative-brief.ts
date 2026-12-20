@@ -1,0 +1,134 @@
+/**
+ * The operator instructions an accepted monthly initiative carries into its
+ * delivery task.
+ *
+ * The agent that builds the page reads a prompt about one URL. An initiative is
+ * bigger than that: it is an outcome across several pages, with a done-when, a
+ * measure and a date the review will look at it again. Without this block the
+ * agent builds the first page and the other pages of the initiative are never
+ * touched, and nothing in the task says what "done" means.
+ *
+ * The editorial rules come from the owner's own business knowledge, so they are
+ * the tenant's data rather than a rule in the code. A knowledge fact carries
+ * `publicationUse` for whether a *claim* may appear on the site; these
+ * instructions are not published copy — they tell the writer what to avoid and
+ * how to sound — so every stored fact of these three fields is forwarded as an
+ * instruction. `prohibitedClaims` is a list of claims not to make, so gating it
+ * on publication use would invert its meaning.
+ */
+import type { PrismaClient } from "@prisma/client";
+
+import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
+import { businessKnowledgeFields } from "@/lib/site/context";
+
+/** The initiative fields the brief needs; a superset of what the table stores is fine. */
+export type InitiativeBriefInput = {
+  title: string;
+  outcome: string;
+  pages: string[];
+  doneWhen: string;
+  successMeasure: string;
+  reviewDate: Date | string;
+  size?: string;
+};
+
+/** One date format for a brief that may be read in any language. */
+function dayKey(value: Date | string): string {
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) : date.toISOString().slice(0, 10);
+}
+
+/**
+ * Blank strings are separators and stay; absent sections are dropped so the
+ * block has no dangling heading or empty line at either end.
+ */
+function lines(...parts: Array<string | null | false>): string[] {
+  const kept = parts.filter((part): part is string => typeof part === "string");
+  while (kept.length > 0 && kept[0] === "") kept.shift();
+  while (kept.length > 0 && kept[kept.length - 1] === "") kept.pop();
+  return kept;
+}
+
+/**
+ * The rules every tenant gets, regardless of what its knowledge document holds.
+ * Each one answers a failure the review found in published copy, so they are
+ * defaults rather than per-site configuration.
+ */
+export const SHARED_WRITING_RULES = [
+  "Answer the question on the page. A reader who came for an answer must not be handed the research and told to work it out.",
+  "Do not write anything that creates doubt about the business. When a detail cannot be confirmed, say what the business does and invite the reader to ask rather than repeating the uncertainty as a claim.",
+  "Use a number only when a trusted source in the brief, the page or the business facts supports it. Never publish figures taken from unreleased catalogue or inventory data.",
+];
+
+/**
+ * The installed editorial rules: the owner's voice, the claims to avoid and,
+ * when stored, what the audience worries about.
+ */
+export function editorialRules(fields: Record<string, unknown> | null | undefined): string[] {
+  const voice = knowledgeFieldText(fields, "voice");
+  const prohibited = knowledgeFieldList(fields, "prohibitedClaims");
+  const concerns = knowledgeFieldList(fields, "concerns");
+  return [
+    voice ? `Write in the owner's voice: ${voice}` : null,
+    prohibited.length > 0 ? `Do not make these claims: ${prohibited.join("; ")}` : null,
+    concerns.length > 0 ? `The reader's own concerns, to answer rather than avoid: ${concerns.join("; ")}` : null,
+  ].filter((rule): rule is string => Boolean(rule));
+}
+
+/**
+ * The block the delivery prompt prints under `OPERATOR INSTRUCTIONS`.
+ *
+ * The header itself belongs to the prompt builder; this returns the body only,
+ * so a page, article and component lane all render it once.
+ */
+export function composeInitiativeInstructions(
+  initiative: InitiativeBriefInput,
+  fields: Record<string, unknown> | null | undefined,
+): string {
+  const pages = initiative.pages.map((page) => page.trim()).filter(Boolean);
+  const rules = editorialRules(fields);
+  return lines(
+    "This task delivers one accepted monthly initiative. Deliver the whole initiative, not only its first page.",
+    "",
+    "INITIATIVE",
+    initiative.title,
+    initiative.size ? `Size: ${initiative.size}` : null,
+    "",
+    "OUTCOME",
+    initiative.outcome,
+    "",
+    "PAGES",
+    ...(pages.length > 0
+      ? pages.map((page) => `- ${page}`)
+      : ["The review named no specific page. Choose the pages the outcome needs and say why in design-notes.md."]),
+    "",
+    "DONE WHEN",
+    initiative.doneWhen.trim() || "When the outcome above is true on every page listed.",
+    "",
+    "SUCCESS MEASURE",
+    initiative.successMeasure.trim() || "The review named no measure; report what evidence would show the outcome.",
+    "",
+    "REVIEW DATE",
+    dayKey(initiative.reviewDate),
+    "",
+    "EDITORIAL RULES",
+    ...(rules.length > 0 ? rules : ["No editorial rules are stored for this business; follow the rules below."]),
+    "",
+    "WRITING RULES",
+    ...SHARED_WRITING_RULES,
+  ).join("\n");
+}
+
+export type InitiativeBriefDb = Pick<PrismaClient, "businessKnowledgeDocument">;
+
+/**
+ * The same block, read from the project's accepted business knowledge.
+ */
+export async function initiativeOperatorInstructions(
+  db: InitiativeBriefDb,
+  projectId: string | null | undefined,
+  initiative: InitiativeBriefInput,
+): Promise<string> {
+  const fields = await businessKnowledgeFields(db, projectId);
+  return composeInitiativeInstructions(initiative, fields);
+}
