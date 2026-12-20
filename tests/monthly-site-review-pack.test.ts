@@ -622,6 +622,9 @@ describe("buildMonthlyReviewPack", () => {
     expect(readCitation(citations, "pages.inventory[path=/blog/a].clicks")).toBe(
       readCitation(citations, "pages.inventory.0.clicks")
     );
+    expect(readCitation(citations, "movers.losers[path=/blog/a].baseline_clicks")).toBe(10);
+    // `path` is the name even when `url` is unique: mixed preferences per list would make the address unpredictable.
+    expect(readCitation(citations, "movers.losers[url=https://example.com/blog/a].baseline_clicks")).toBeUndefined();
     expect(readCitation(citations, "trends[group=/blog].clicks")).toBeUndefined();
   });
 

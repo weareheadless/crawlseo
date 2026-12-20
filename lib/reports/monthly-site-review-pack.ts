@@ -349,19 +349,26 @@ function topQueriesForPage(
 }
 
 /**
- * The one field of an array element that names it: a string that every element
- * has, that no two elements share, and that is short enough to copy. `null` when
- * the array has no such field, in which case position is the only address.
+ * The naming preference order, most specific first. A reviewer copying an
+ * address should not have to know which field the list happened to pick, so the
+ * choice is fixed here rather than "the first key that looks unique": `path` for
+ * pages and movers, `group` for path groups, `segment` for segments, `month`
+ * for month rows. A field that is not unique in the list is skipped, so the rule
+ * is still "this names the element", never "this is always present".
  */
+const LABEL_FIELDS = ["path", "group", "segment", "month", "query", "url", "key", "id", "name"] as const;
+
 function labelField(entries: unknown[]): string | null {
   if (entries.length === 0) return null;
   const objects = entries.filter(
     (entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry)
   );
   if (objects.length !== entries.length) return null;
-  for (const key of Object.keys(objects[0]!)) {
+  const present = new Set(Object.keys(objects[0]!));
+  for (const key of LABEL_FIELDS) {
+    if (!present.has(key)) continue;
     const values = objects.map((entry) => entry[key]);
-    if (!values.every((value): value is string => typeof value === "string" && value.length > 0 && value.length <= 120)) continue;
+    if (!values.every((value): value is string => typeof value === "string" && value.length > 0 && value.length <= 200)) continue;
     if (new Set(values).size !== values.length) continue;
     return key;
   }
