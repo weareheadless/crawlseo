@@ -1,0 +1,311 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  ANALYST_MAX_PAID_CALLS,
+  ANALYST_MAX_TOOL_CALLS,
+  runTool,
+  validateMonthlyReview,
+  type AnalystToolDeps,
+  type ToolSpend,
+} from "@/lib/reports/monthly-review-analyst";
+
+/**
+ * The citation index the pack builds: dotted path to the exact number or string
+ * the pack holds. The validator only ever reads from this map, so a test can
+ * exercise it without building a whole pack.
+ */
+const CITATIONS: Record<string, number | string> = {
+  "trends.site.14.clicks": 21,
+  "trends.site.14.impressions": 270,
+  "trends.site.14.top10_queries": 2,
+  "page_text.pages.0.path": "/blog/a",
+};
+
+const OPEN_CARDS = ["card-1", "card-2"];
+
+/**
+ * The draft the model writes, before validation. Its fields are deliberately
+ * loose strings so a test can put an invalid word in them and watch the
+ * validator refuse it.
+ */
+type DraftClaim = { statement: string; cite: string; value: number | string };
+type DraftInitiative = {
+  key: string;
+  title: string;
+  outcome: string;
+  pages: string[];
+  evidence: DraftClaim[];
+  priority: string;
+  done_when: string;
+  success_measure: string;
+  review_date: string;
+  size: string;
+};
+type DraftPlacement = { card_id: string; placement: string; initiative_key?: string; reason: string };
+type DraftReview = {
+  diagnosis: { happened: string; year: string; cause: string; attribution: string; claims: DraftClaim[] };
+  initiatives: DraftInitiative[];
+  not_now: Array<{ idea: string; reason: string; cite?: DraftClaim }>;
+  last_month_verdict: string;
+  card_placements: DraftPlacement[];
+};
+
+function initiative(key: string, overrides: Record<string, unknown> = {}): DraftInitiative {
+  return {
+    key,
+    title: `Initiative ${key}`,
+    outcome: "Recover the safety post to position 1-3.",
+    pages: ["/blog/a"],
+    evidence: [{ statement: "The month had 21 clicks.", cite: "trends.site.14.clicks", value: 21 }],
+    priority: "It earns the most of any page and lost the most.",
+    done_when: "The post answers the safety question in the first screen.",
+    success_measure: "Position 1-3 for the safety query for 28 days.",
+    review_date: "2027-01-15",
+    size: "medium",
+    ...overrides,
+  };
+}
+
+function validReview(): DraftReview {
+  return {
+    diagnosis: {
+      happened: "Clicks fell from 21 to 3 between the two months.",
+      year: "The window holds 22 clicks across twelve months.",
+      cause: "The November core update rolled out while the fall happened.",
+      attribution: "Google's November core update, not a change of ours.",
+      claims: [{ statement: "November earned 21 clicks.", cite: "trends.site.14.clicks", value: 21 }],
+    },
+    initiatives: [initiative("safety-recovery"), initiative("rewrite-earners"), initiative("prune-archive")],
+    not_now: [{ idea: "Rebuild the whole site", reason: "The fall is concentrated in earned posts, not the shell." }],
+    last_month_verdict: "There is no earlier review, so there is nothing to measure.",
+    card_placements: [
+      { card_id: "card-1", placement: "attached", initiative_key: "safety-recovery", reason: "Same construction; widen the guide." },
+      { card_id: "card-2", placement: "closed", reason: "The hospitals idea tested badly and no query earns." },
+    ],
+  };
+}
+
+function validate(review: unknown) {
+  return validateMonthlyReview({
+    review,
+    citations: CITATIONS,
+    openCardIds: OPEN_CARDS,
+  });
+}
+
+describe("validateMonthlyReview", () => {
+  it("accepts a review whose every shape rule and citation holds", () => {
+    const result = validate(validReview());
+    expect(result.issues).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(result.review?.initiatives.map((entry) => entry.key)).toEqual([
+      "safety-recovery",
+      "rewrite-earners",
+      "prune-archive",
+    ]);
+    expect(result.review?.card_placements).toHaveLength(2);
+  });
+
+  it("rejects a number the pack does not hold at the cited path", () => {
+    const review = validReview();
+    review.diagnosis.claims[0].value = 22;
+    const result = validate(review);
+    expect(result.ok).toBe(false);
+    expect(result.issues[0]?.message).toContain("the pack has 21 at trends.site.14.clicks, not 22");
+  });
+
+  it("rejects a citation path that does not exist in the pack", () => {
+    const review = validReview();
+    review.initiatives[0].evidence[0].cite = "trends.site.14.clickss";
+    const result = validate(review);
+    expect(result.ok).toBe(false);
+    expect(result.issues.some((issue) => issue.message.includes("is not a path in the pack"))).toBe(true);
+  });
+
+  it("rejects a claim with nothing cited", () => {
+    const review = validReview();
+    review.diagnosis.claims = [];
+    const result = validate(review);
+    expect(result.ok).toBe(false);
+    expect(result.issues.some((issue) => issue.message === "at least one cited claim is required")).toBe(true);
+  });
+
+  it("requires 3 to 5 initiatives", () => {
+    const two = validReview();
+    two.initiatives = [initiative("a"), initiative("b")];
+    expect(validate(two).issues.some((issue) => issue.message.includes("3 to 5"))).toBe(true);
+
+    const six = validReview();
+    six.initiatives = ["a", "b", "c", "d", "e", "f"].map((key) => initiative(key));
+    expect(validate(six).issues.some((issue) => issue.message.includes("got 6"))).toBe(true);
+  });
+
+  it("rejects duplicate initiative keys", () => {
+    const review = validReview();
+    review.initiatives[1].key = "safety-recovery";
+    const result = validate(review);
+    expect(result.issues.some((issue) => issue.message.includes('duplicate key "safety-recovery"'))).toBe(true);
+  });
+
+  it("requires an initiative to name at least one page", () => {
+    const review = validReview();
+    review.initiatives[0].pages = [];
+    const result = validate(review);
+    expect(result.issues.some((issue) => issue.path === "initiatives.0.pages")).toBe(true);
+  });
+
+  it("requires a considered and rejected idea", () => {
+    const review = validReview();
+    review.not_now = [];
+    expect(validate(review).issues.some((issue) => issue.path === "not_now")).toBe(true);
+  });
+
+  it("places every open card exactly once", () => {
+    const missing = validReview();
+    missing.card_placements = missing.card_placements.slice(0, 1);
+    const missingResult = validate(missing);
+    expect(missingResult.issues.some((issue) => issue.message.includes('open card "card-2" is not placed'))).toBe(true);
+
+    const duplicate = validReview();
+    duplicate.card_placements = [
+      duplicate.card_placements[0],
+      { card_id: "card-1", placement: "kept", reason: "Also kept." },
+    ];
+    expect(validate(duplicate).issues.some((issue) => issue.message.includes("placed more than once"))).toBe(true);
+
+    const stranger = validReview();
+    stranger.card_placements.push({ card_id: "card-9", placement: "kept", reason: "Not open." });
+    expect(validate(stranger).issues.some((issue) => issue.message.includes('"card-9" is not an open card'))).toBe(true);
+  });
+
+  it("requires an attached card to name an initiative that exists", () => {
+    const noKey = validReview();
+    delete noKey.card_placements[0].initiative_key;
+    expect(validate(noKey).issues.some((issue) => issue.message.includes("must name its initiative_key"))).toBe(true);
+
+    const wrongKey = validReview();
+    wrongKey.card_placements[0].initiative_key = "no-such-initiative";
+    expect(validate(wrongKey).issues.some((issue) => issue.message.includes("is not an initiative key"))).toBe(true);
+  });
+
+  it("rejects an invalid placement word and an invalid size", () => {
+    const review = validReview();
+    review.card_placements[1].placement = "archived";
+    review.initiatives[0].size = "huge";
+    const result = validate(review);
+    expect(result.issues.some((issue) => issue.message.includes("attached, kept or closed"))).toBe(true);
+    expect(result.issues.some((issue) => issue.message.includes("small, medium or large"))).toBe(true);
+  });
+
+  it("rejects a review that is not an object", () => {
+    expect(validate("not a review")).toEqual({
+      ok: false,
+      issues: [{ path: "review", message: "the review must be an object" }],
+      review: null,
+    });
+  });
+
+  it("returns every issue, not just the first", () => {
+    const review = validReview();
+    review.diagnosis.cause = "";
+    review.initiatives = [];
+    review.last_month_verdict = "";
+    const result = validate(review);
+    expect(result.issues.length).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe("runTool budgets", () => {
+  function deps(overrides: Partial<AnalystToolDeps> = {}): AnalystToolDeps {
+    return {
+      db: {
+        keyword: { findMany: async () => [] },
+        crawl: { findFirst: async () => null },
+        auditPage: { findMany: async () => [] },
+        opportunity: { findMany: async () => [] },
+      },
+      projectId: "project-1",
+      siteId: "site-1",
+      cutoff: new Date("2026-12-17T00:00:00Z"),
+      languageCode: "en",
+      locationCode: 2840,
+      ...overrides,
+    };
+  }
+
+  function spend(overrides: Partial<ToolSpend> = {}): ToolSpend {
+    return { toolCalls: 0, paidCalls: 0, costMicros: 0, ...overrides };
+  }
+
+  it("refuses every call once the tool-call budget is spent", async () => {
+    const budget = spend({ toolCalls: ANALYST_MAX_TOOL_CALLS });
+    const note = await runTool("read_page", { url: "https://example.com/blog/a" }, deps(), budget);
+    expect(note).toContain("tool-call budget exhausted");
+    expect(budget.toolCalls).toBe(ANALYST_MAX_TOOL_CALLS);
+  });
+
+  it("runs a paid SERP call and records what it cost", async () => {
+    const budget = spend();
+    let asked = "";
+    const note = await runTool(
+      "serp",
+      { query: "is puerto aventuras safe" },
+      deps({
+        serp: async (query) => {
+          asked = query;
+          return { results: [{ position: 1, title: "Result", url: "https://example.com/blog/a" }], costMicros: 2_000 };
+        },
+      }),
+      budget
+    );
+    expect(asked).toBe("is puerto aventuras safe");
+    expect(note).toContain('"position":1');
+    expect(budget.paidCalls).toBe(1);
+    expect(budget.costMicros).toBe(2_000);
+    expect(budget.toolCalls).toBe(1);
+  });
+
+  it("refuses a paid call once the paid budget is spent, without counting it", async () => {
+    const budget = spend({ paidCalls: ANALYST_MAX_PAID_CALLS });
+    const note = await runTool(
+      "serp",
+      { query: "anything" },
+      deps({
+        serp: async () => {
+          throw new Error("must not be called");
+        },
+      }),
+      budget
+    );
+    expect(note).toContain("paid-call budget exhausted");
+    expect(budget.paidCalls).toBe(ANALYST_MAX_PAID_CALLS);
+    expect(budget.toolCalls).toBe(1);
+  });
+
+  it("reads page text from the stored crawl, not the live site", async () => {
+    const note = await runTool(
+      "read_page",
+      { url: "https://example.com/blog/a" },
+      deps({
+        db: {
+          keyword: { findMany: async () => [] },
+          crawl: { findFirst: async () => ({ id: "crawl-1", finishedAt: new Date("2026-12-16T00:00:00Z") }) },
+          auditPage: {
+            findMany: async () => [
+              { url: "https://example.com/blog/a", title: "Stored", h1s: ["H1"], wordCount: 300, contentText: "stored copy" },
+            ],
+          },
+          opportunity: { findMany: async () => [] },
+        },
+      }),
+      spend()
+    );
+    expect(note).toContain("stored copy");
+    expect(note).toContain('"status":"stored"');
+  });
+
+  it("reports an unknown tool rather than inventing a result", async () => {
+    const note = await runTool("sql", { query: "select 1" }, deps(), spend());
+    expect(note).toContain("unknown tool");
+  });
+});

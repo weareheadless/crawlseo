@@ -1,0 +1,856 @@
+/**
+ * The monthly analyst run (§2 of docs/opportunities-improvement-plan.md).
+ *
+ * One strong model reads the pack, the site brief and the business knowledge, may
+ * spend a fixed number of read-only tool calls, and writes a review with a fixed
+ * shape. Code validates the shape and every citation against the pack; a review
+ * that fails is stored as failed and never published to the owner.
+ *
+ * The model decides meaning — what this month was, which posts lost, what the
+ * business should do. Code decides arithmetic and transport: how many tool calls
+ * were spent, whether a number the review cites exists in the pack with the same
+ * value. That split is the whole design; a "quality" heuristic in this file would
+ * be the bandaid AGENTS.md warns about.
+ */
+import { chatJson } from "@/lib/ai/chat";
+import type { ChatAttemptRecord, ChatConfig } from "@/lib/ai/chat";
+import { fetchGoogleSerp } from "@/lib/dataforseo/serp";
+import { readCompetitorPage } from "@/lib/funnel/competitor-page-gap";
+import { readCitation } from "@/lib/reports/monthly-site-review-pack";
+import type { MonthlyReviewPack } from "@/lib/reports/monthly-site-review-pack";
+
+export const ANALYST_MAX_TOOL_CALLS = 40;
+export const ANALYST_MAX_PAID_CALLS = 6;
+/** Hard stop on model turns: a model that never writes the review must not bill forever. */
+export const ANALYST_MAX_TURNS = 24;
+/** One repair turn after a failed validation, then the review is stored as failed. */
+export const ANALYST_MAX_REPAIRS = 1;
+/**
+ * The whole first message — brief, cards and pack — in characters. JSON runs
+ * about four characters to the token, so 700k is roughly 175k tokens: it leaves
+ * room for the answer, the tool results and a provider that counts a little
+ * tighter than that. A pack that cannot fit is a pack whose bounds are wrong,
+ * and `runMonthlyReview` fails loudly rather than cutting the JSON.
+ */
+export const ANALYST_PROMPT_CHAR_LIMIT = 700_000;
+
+export type ReviewClaim = { statement: string; cite: string; value: number | string };
+
+export type ReviewInitiative = {
+  key: string;
+  title: string;
+  outcome: string;
+  /** Paths on our own site this initiative changes. */
+  pages: string[];
+  evidence: ReviewClaim[];
+  /** Why this one comes before the others. */
+  priority: string;
+  done_when: string;
+  success_measure: string;
+  /** ISO date the next review measures it. */
+  review_date: string;
+  size: "small" | "medium" | "large";
+};
+
+export type CardPlacement = {
+  card_id: string;
+  placement: "attached" | "kept" | "closed";
+  initiative_key?: string;
+  reason: string;
+};
+
+export type MonthlyReview = {
+  diagnosis: {
+    happened: string;
+    year: string;
+    cause: string;
+    /** "us", "google", "demand" or a combination the model explains. */
+    attribution: string;
+    claims: ReviewClaim[];
+  };
+  initiatives: ReviewInitiative[];
+  not_now: Array<{ idea: string; reason: string; cite?: ReviewClaim }>;
+  last_month_verdict: string;
+  card_placements: CardPlacement[];
+};
+
+export type OpenCard = {
+  id: string;
+  title: string;
+  summary: string;
+  type: string;
+  dimension: string;
+  status: string;
+  scoreValue: number | null;
+  detectedBy: string;
+  firstDetectedAt: string;
+};
+
+export type ValidationIssue = { path: string; message: string };
+
+const SIZES = new Set(["small", "medium", "large"]);
+const PLACEMENTS = new Set(["attached", "kept", "closed"]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isText(value: unknown, min = 1): value is string {
+  return typeof value === "string" && value.trim().length >= min;
+}
+
+function stringArray(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.every((entry) => typeof entry === "string") ? (value as string[]) : null;
+}
+
+function validateClaims(claims: unknown, path: string, citations: Record<string, number | string>, issues: ValidationIssue[]): ReviewClaim[] {
+  if (!Array.isArray(claims) || claims.length === 0) {
+    issues.push({ path, message: "at least one cited claim is required" });
+    return [];
+  }
+  const output: ReviewClaim[] = [];
+  claims.forEach((entry, index) => {
+    const claimPath = `${path}.${index}`;
+    if (!isRecord(entry)) {
+      issues.push({ path: claimPath, message: "claim must be an object" });
+      return;
+    }
+    if (!isText(entry.statement, 3)) {
+      issues.push({ path: `${claimPath}.statement`, message: "statement is required" });
+      return;
+    }
+    if (!isText(entry.cite, 1)) {
+      issues.push({ path: `${claimPath}.cite`, message: "cite must be a dotted path into the pack" });
+      return;
+    }
+    if (typeof entry.value !== "number" && typeof entry.value !== "string") {
+      issues.push({ path: `${claimPath}.value`, message: "value must be a number or string from the pack" });
+      return;
+    }
+    const found = readCitation(citations, entry.cite);
+    if (found === undefined) {
+      issues.push({ path: `${claimPath}.cite`, message: `"${entry.cite}" is not a path in the pack` });
+      return;
+    }
+    if (found !== entry.value) {
+      issues.push({
+        path: `${claimPath}.value`,
+        message: `the pack has ${JSON.stringify(found)} at ${entry.cite}, not ${JSON.stringify(entry.value)}`,
+      });
+      return;
+    }
+    output.push({ statement: entry.statement, cite: entry.cite, value: entry.value });
+  });
+  return output;
+}
+
+/**
+ * Shape and citation check. Pure: the same function validates a stored review in
+ * a test and a live run, and it returns every issue rather than the first one so
+ * the repair turn can fix them together.
+ */
+export function validateMonthlyReview(input: {
+  review: unknown;
+  citations: Record<string, number | string>;
+  openCardIds: string[];
+}): { ok: boolean; issues: ValidationIssue[]; review: MonthlyReview | null } {
+  const issues: ValidationIssue[] = [];
+  const review = input.review;
+  if (!isRecord(review)) return { ok: false, issues: [{ path: "review", message: "the review must be an object" }], review: null };
+
+  // --- Diagnosis -----------------------------------------------------------
+  let diagnosis: MonthlyReview["diagnosis"] | null = null;
+  if (!isRecord(review.diagnosis)) {
+    issues.push({ path: "diagnosis", message: "diagnosis is required" });
+  } else {
+    const raw = review.diagnosis;
+    for (const field of ["happened", "year", "cause", "attribution"] as const) {
+      if (!isText(raw[field], 10)) issues.push({ path: `diagnosis.${field}`, message: "a substantial sentence is required" });
+    }
+    const claims = validateClaims(raw.claims, "diagnosis.claims", input.citations, issues);
+    diagnosis = {
+      happened: typeof raw.happened === "string" ? raw.happened : "",
+      year: typeof raw.year === "string" ? raw.year : "",
+      cause: typeof raw.cause === "string" ? raw.cause : "",
+      attribution: typeof raw.attribution === "string" ? raw.attribution : "",
+      claims,
+    };
+  }
+
+  // --- Initiatives ---------------------------------------------------------
+  const initiatives: ReviewInitiative[] = [];
+  const keys = new Set<string>();
+  if (!Array.isArray(review.initiatives)) {
+    issues.push({ path: "initiatives", message: "initiatives must be an array" });
+  } else {
+    if (review.initiatives.length < 3 || review.initiatives.length > 5) {
+      issues.push({ path: "initiatives", message: `3 to 5 initiatives are required, got ${review.initiatives.length}` });
+    }
+    review.initiatives.forEach((entry, index) => {
+      const path = `initiatives.${index}`;
+      if (!isRecord(entry)) {
+        issues.push({ path, message: "initiative must be an object" });
+        return;
+      }
+      if (!isText(entry.key, 2)) issues.push({ path: `${path}.key`, message: "key is required" });
+      else if (keys.has(entry.key)) issues.push({ path: `${path}.key`, message: `duplicate key "${entry.key}"` });
+      else keys.add(entry.key);
+      for (const field of ["title", "outcome", "priority", "done_when", "success_measure"] as const) {
+        if (!isText(entry[field], 3)) issues.push({ path: `${path}.${field}`, message: `${field} is required` });
+      }
+      const pages = stringArray(entry.pages);
+      if (!pages || pages.length === 0) issues.push({ path: `${path}.pages`, message: "at least one page is required" });
+      if (typeof entry.review_date !== "string" || Number.isNaN(Date.parse(entry.review_date))) {
+        issues.push({ path: `${path}.review_date`, message: "review_date must be an ISO date" });
+      }
+      if (typeof entry.size !== "string" || !SIZES.has(entry.size)) {
+        issues.push({ path: `${path}.size`, message: "size must be small, medium or large" });
+      }
+      const evidence = validateClaims(entry.evidence, `${path}.evidence`, input.citations, issues);
+      initiatives.push({
+        key: typeof entry.key === "string" ? entry.key : "",
+        title: typeof entry.title === "string" ? entry.title : "",
+        outcome: typeof entry.outcome === "string" ? entry.outcome : "",
+        pages: pages ?? [],
+        evidence,
+        priority: typeof entry.priority === "string" ? entry.priority : "",
+        done_when: typeof entry.done_when === "string" ? entry.done_when : "",
+        success_measure: typeof entry.success_measure === "string" ? entry.success_measure : "",
+        review_date: typeof entry.review_date === "string" ? entry.review_date : "",
+        size: (typeof entry.size === "string" ? entry.size : "medium") as ReviewInitiative["size"],
+      });
+    });
+  }
+
+  // --- Not now -------------------------------------------------------------
+  const notNow: MonthlyReview["not_now"] = [];
+  if (!Array.isArray(review.not_now) || review.not_now.length === 0) {
+    issues.push({ path: "not_now", message: "at least one considered-and-rejected idea is required" });
+  } else {
+    review.not_now.forEach((entry, index) => {
+      const path = `not_now.${index}`;
+      if (!isRecord(entry)) {
+        issues.push({ path, message: "entry must be an object" });
+        return;
+      }
+      if (!isText(entry.idea, 3)) issues.push({ path: `${path}.idea`, message: "idea is required" });
+      if (!isText(entry.reason, 3)) issues.push({ path: `${path}.reason`, message: "reason is required" });
+      const cite = entry.cite === undefined ? undefined : validateClaims([entry.cite], `${path}.cite`, input.citations, issues)[0];
+      notNow.push({
+        idea: typeof entry.idea === "string" ? entry.idea : "",
+        reason: typeof entry.reason === "string" ? entry.reason : "",
+        ...(cite ? { cite } : {}),
+      });
+    });
+  }
+
+  if (!isText(review.last_month_verdict, 3)) {
+    issues.push({ path: "last_month_verdict", message: "last_month_verdict is required (say there is no earlier review if there is none)" });
+  }
+
+  // --- Every open card placed exactly once ---------------------------------
+  const placements: CardPlacement[] = [];
+  const seen = new Set<string>();
+  if (!Array.isArray(review.card_placements)) {
+    issues.push({ path: "card_placements", message: "card_placements must be an array" });
+  } else {
+    review.card_placements.forEach((entry, index) => {
+      const path = `card_placements.${index}`;
+      if (!isRecord(entry)) {
+        issues.push({ path, message: "placement must be an object" });
+        return;
+      }
+      const cardId = typeof entry.card_id === "string" ? entry.card_id : "";
+      if (!input.openCardIds.includes(cardId)) {
+        issues.push({ path: `${path}.card_id`, message: `"${cardId}" is not an open card` });
+        return;
+      }
+      if (seen.has(cardId)) {
+        issues.push({ path: `${path}.card_id`, message: `card "${cardId}" is placed more than once` });
+        return;
+      }
+      seen.add(cardId);
+      if (typeof entry.placement !== "string" || !PLACEMENTS.has(entry.placement)) {
+        issues.push({ path: `${path}.placement`, message: "placement must be attached, kept or closed" });
+        return;
+      }
+      if (!isText(entry.reason, 3)) issues.push({ path: `${path}.reason`, message: "a reason is required" });
+      if (entry.placement === "attached") {
+        if (!isText(entry.initiative_key, 1)) issues.push({ path: `${path}.initiative_key`, message: "an attached card must name its initiative_key" });
+        else if (!keys.has(entry.initiative_key)) issues.push({ path: `${path}.initiative_key`, message: `"${entry.initiative_key}" is not an initiative key` });
+      }
+      placements.push({
+        card_id: cardId,
+        placement: entry.placement as CardPlacement["placement"],
+        ...(typeof entry.initiative_key === "string" ? { initiative_key: entry.initiative_key } : {}),
+        reason: typeof entry.reason === "string" ? entry.reason : "",
+      });
+    });
+  }
+  for (const cardId of input.openCardIds) {
+    if (!seen.has(cardId)) issues.push({ path: "card_placements", message: `open card "${cardId}" is not placed` });
+  }
+
+  const ok = issues.length === 0 && diagnosis !== null;
+  return {
+    ok,
+    issues,
+    review: ok
+      ? {
+          diagnosis: diagnosis as MonthlyReview["diagnosis"],
+          initiatives,
+          not_now: notNow,
+          last_month_verdict: review.last_month_verdict as string,
+          card_placements: placements,
+        }
+      : null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+export type ToolSpend = { toolCalls: number; paidCalls: number; costMicros: number };
+
+type AnalystDb = {
+  keyword: { findMany: (args: unknown) => Promise<unknown> };
+  crawl: { findFirst: (args: unknown) => Promise<unknown> };
+  auditPage: { findMany: (args: unknown) => Promise<unknown> };
+  opportunity: { findMany: (args: unknown) => Promise<unknown> };
+};
+
+export type AnalystToolDeps = {
+  db: AnalystDb;
+  projectId: string;
+  siteId: string;
+  cutoff: Date;
+  languageCode: string;
+  locationCode: number;
+  /** Overridable in tests; defaults call the real stored data and providers. */
+  serp?: (query: string) => Promise<{ results: Array<{ position: number; title: string; url: string }>; costMicros: number }>;
+  competitorPage?: (url: string) => Promise<{ url: string; title: string | null; wordCount: number | null; headings: string[]; unreadable?: string }>;
+  /** Query rows over a window, live by default; injected by tests and the replay. */
+  gscQueries?: (range: { startDate: string; endDate: string }) => Promise<Array<{
+    query: string;
+    page: string;
+    date: Date;
+    clicks: number;
+    impressions: number;
+    position: number;
+  }>>;
+};
+
+const TOOL_DESCRIPTIONS = `
+Tools (read-only; call at most ${ANALYST_MAX_TOOL_CALLS} in total, at most ${ANALYST_MAX_PAID_CALLS} paid):
+- {"tool":"read_page","args":{"url":"https://…"}} — full stored text of one of our pages from the crawl at or before the cutoff. Use it to read the copy you are judging.
+- {"tool":"gsc_page_queries","args":{"url":"https://…"}} — our GSC queries for one page, last 90 days against the 90 before (live; says when it fell back to stored rows).
+- {"tool":"gsc_query_pages","args":{"query":"…"}} — our pages ranking for one query, last 90 days (live; same fallback).
+- {"tool":"serp","args":{"query":"…"}} — one live Google SERP (PAID). Top 10 organic results.
+- {"tool":"competitor_page","args":{"url":"https://…"}} — one live competitor page's title, word count and headings (PAID).
+- {"tool":"ga4_events","args":{"days":90}} — landing page × event rows with key events from GA4, ending at the cutoff.
+`;
+
+function toolNote(name: string, result: unknown): string {
+  return `TOOL RESULT ${name}: ${JSON.stringify(result).slice(0, 20_000)}`;
+}
+
+async function readPageTool(deps: AnalystToolDeps, url: string) {
+  const path = url.startsWith("http") ? new URL(url).pathname : url;
+  const crawl = (await deps.db.crawl.findFirst({
+    where: { siteId: deps.siteId, status: "COMPLETED", finishedAt: { lte: deps.cutoff } },
+    orderBy: { finishedAt: "desc" },
+    select: { id: true, finishedAt: true },
+  })) as { id: string; finishedAt: Date | null } | null;
+  if (!crawl) return { status: "no_crawl", url, note: "No completed crawl exists at or before the cutoff." };
+  const pages = (await deps.db.auditPage.findMany({
+    where: { crawlId: crawl.id, url: { endsWith: path } },
+    take: 3,
+    select: { url: true, title: true, h1s: true, wordCount: true, contentText: true },
+  })) as Array<{ url: string; title: string | null; h1s: unknown; wordCount: number; contentText: string | null }>;
+  if (pages.length === 0) return { status: "not_in_crawl", url, crawl_finished_at: crawl.finishedAt, note: "That page was not in the crawl; judge only what the pack shows." };
+  const page = pages[0]!;
+  return {
+    status: "stored",
+    url: page.url,
+    crawl_finished_at: crawl.finishedAt,
+    title: page.title,
+    h1s: Array.isArray(page.h1s) ? page.h1s : [],
+    word_count: page.wordCount,
+    text: (page.contentText ?? "").slice(0, 8_000),
+    truncated: (page.contentText ?? "").length > 8_000,
+  };
+}
+
+/** Search Console dates are calendar days; parse them as UTC midnight, like the pack. */
+function gscDay(value: Date): string {
+  return value.toISOString().slice(0, 10);
+}
+
+type QueryWindowRow = { query: string; page: string; date: Date; clicks: number; impressions: number; position: number };
+
+/**
+ * Query rows for a window, live by default.
+ *
+ * The synced `Keyword` rows only start where the sync worker started, and their
+ * earliest months can hold a duplicate day timestamp, so a tool that windowed
+ * them would answer with a different history than the pack reports. The tool
+ * reads the same property the pack reads; the stored rows remain the fallback
+ * when the grant cannot be read, and the answer says which one it used so the
+ * model never treats a hole as a measurement.
+ */
+async function loadQueryWindow(
+  deps: AnalystToolDeps,
+  range: { startDate: string; endDate: string }
+): Promise<{ rows: QueryWindowRow[]; source: "live" | "stored_rows"; note?: string }> {
+  if (deps.gscQueries) return { rows: await deps.gscQueries(range), source: "live" };
+  try {
+    // Lazy imports keep the Google client and its Prisma relations out of the
+    // unit tests, which inject their own read.
+    const { getProjectGoogleProvider } = await import("@/lib/integrations/google/connections");
+    const { fetchSearchAnalytics } = await import("@/lib/google/gsc-client");
+    const { IntegrationProvider } = await import("@prisma/client");
+    const { grant, provider } = await getProjectGoogleProvider(deps.projectId, IntegrationProvider.GOOGLE_SEARCH_CONSOLE, {
+      siteId: deps.siteId,
+    });
+    if (!grant.externalResourceId) throw new Error("The Search Console grant has no property");
+    // Dimensions in this order on purpose: the client maps `row.keys` positionally.
+    const rows = await fetchSearchAnalytics(provider, grant.externalResourceId, range.startDate, range.endDate, [
+      "query",
+      "page",
+      "date",
+    ]);
+    return {
+      rows: rows.flatMap((row) => {
+        if (!row.query || !row.page || !row.date) return [];
+        const date = new Date(`${row.date}T00:00:00.000Z`);
+        if (Number.isNaN(date.getTime())) return [];
+        return [
+          {
+            query: row.query,
+            page: row.page,
+            date,
+            clicks: row.clicks,
+            impressions: row.impressions,
+            position: row.position,
+          },
+        ];
+      }),
+      source: "live",
+    };
+  } catch (error) {
+    const stored = (await deps.db.keyword.findMany({
+      where: { siteId: deps.siteId, date: { gte: new Date(`${range.startDate}T00:00:00.000Z`), lte: new Date(`${range.endDate}T23:59:59.999Z`) } },
+      select: { query: true, page: true, date: true, clicks: true, impressions: true, position: true },
+    })) as QueryWindowRow[];
+    return {
+      rows: stored,
+      source: "stored_rows",
+      note: `Search Console could not be read live (${
+        error instanceof Error ? error.message.slice(0, 160) : "unknown error"
+      }); these are the synced rows over the same window. Citable figures are still the pack's.`,
+    };
+  }
+}
+
+async function gscPageQueriesTool(deps: AnalystToolDeps, url: string) {
+  const path = url.startsWith("http") ? new URL(url).pathname : url;
+  const cutoff = deps.cutoff.getTime();
+  const day = 24 * 60 * 60 * 1000;
+  const from = new Date(cutoff - 179 * day);
+  const window = await loadQueryWindow(deps, { startDate: gscDay(from), endDate: gscDay(deps.cutoff) });
+  const rows = window.rows.filter((row) => row.page && (row.page.endsWith(path) || new URL(row.page).pathname === path));
+  const buckets = (since: number) => {
+    const map = new Map<string, { clicks: number; impressions: number; weighted: number }>();
+    for (const row of rows) {
+      if (row.date.getTime() < since) continue;
+      const bucket = map.get(row.query) ?? { clicks: 0, impressions: 0, weighted: 0 };
+      bucket.clicks += row.clicks;
+      bucket.impressions += row.impressions;
+      bucket.weighted += row.position * row.impressions;
+      map.set(row.query, bucket);
+    }
+    return [...map.entries()]
+      .map(([query, bucket]) => ({
+        query,
+        clicks: bucket.clicks,
+        impressions: bucket.impressions,
+        position: bucket.impressions > 0 ? Math.round((bucket.weighted / bucket.impressions) * 10) / 10 : null,
+      }))
+      .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions)
+      .slice(0, 25);
+  };
+  return {
+    url: path,
+    source: window.source,
+    ...(window.note ? { note: window.note } : {}),
+    last_90_days: buckets(cutoff - 89 * day),
+    previous_90_days: buckets(cutoff - 179 * day),
+  };
+}
+
+async function gscQueryPagesTool(deps: AnalystToolDeps, query: string) {
+  const cutoff = deps.cutoff.getTime();
+  const day = 24 * 60 * 60 * 1000;
+  const from = new Date(cutoff - 89 * day);
+  const window = await loadQueryWindow(deps, { startDate: gscDay(from), endDate: gscDay(deps.cutoff) });
+  const rows = window.rows.filter((row) => row.query.toLowerCase() === query.toLowerCase() && row.page);
+  const map = new Map<string, { clicks: number; impressions: number; weighted: number }>();
+  for (const row of rows) {
+    const bucket = map.get(row.page) ?? { clicks: 0, impressions: 0, weighted: 0 };
+    bucket.clicks += row.clicks;
+    bucket.impressions += row.impressions;
+    bucket.weighted += row.position * row.impressions;
+    map.set(row.page, bucket);
+  }
+  return {
+    query,
+    source: window.source,
+    ...(window.note ? { note: window.note } : {}),
+    pages: [...map.entries()]
+      .map(([page, bucket]) => ({
+        page,
+        clicks: bucket.clicks,
+        impressions: bucket.impressions,
+        position: bucket.impressions > 0 ? Math.round((bucket.weighted / bucket.impressions) * 10) / 10 : null,
+      }))
+      .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions)
+      .slice(0, 20),
+  };
+}
+
+async function ga4EventsTool(
+  target: { projectId: string; siteId: string },
+  range: { startDate: string; endDate: string }
+) {
+  // Lazy import keeps the GA4 client and its Prisma relations out of the unit
+  // tests, which inject their own tools.
+  const { getProjectGoogleProvider } = await import("@/lib/integrations/google/connections");
+  const { fetchKeyEventPages } = await import("@/lib/integrations/google/ga4");
+  const { IntegrationProvider } = await import("@prisma/client");
+  const { grant, provider } = await getProjectGoogleProvider(target.projectId, IntegrationProvider.GOOGLE_ANALYTICS, {
+    siteId: target.siteId,
+  });
+  const metadata = (grant.metadata ?? {}) as { hostName?: string };
+  return fetchKeyEventPages(
+    provider,
+    grant.externalResourceId,
+    range,
+    metadata.hostName ? { hostName: metadata.hostName } : undefined,
+    100
+  );
+}
+
+export async function runTool(name: string, args: Record<string, unknown>, deps: AnalystToolDeps, spend: ToolSpend): Promise<string> {
+  if (spend.toolCalls >= ANALYST_MAX_TOOL_CALLS) {
+    return toolNote(name, { error: "tool-call budget exhausted; write the review from the pack now" });
+  }
+  spend.toolCalls += 1;
+
+  const paid = name === "serp" || name === "competitor_page";
+  if (paid && spend.paidCalls >= ANALYST_MAX_PAID_CALLS) {
+    return toolNote(name, { error: `paid-call budget exhausted (${ANALYST_MAX_PAID_CALLS}); the pack already holds the month's data` });
+  }
+
+  try {
+    switch (name) {
+      case "read_page": {
+        const url = typeof args.url === "string" ? args.url : "";
+        if (!url) return toolNote(name, { error: "url is required" });
+        return toolNote(name, await readPageTool(deps, url));
+      }
+      case "gsc_page_queries": {
+        const url = typeof args.url === "string" ? args.url : "";
+        if (!url) return toolNote(name, { error: "url is required" });
+        return toolNote(name, await gscPageQueriesTool(deps, url));
+      }
+      case "gsc_query_pages": {
+        const query = typeof args.query === "string" ? args.query : "";
+        if (!query) return toolNote(name, { error: "query is required" });
+        return toolNote(name, await gscQueryPagesTool(deps, query));
+      }
+      case "serp": {
+        const query = typeof args.query === "string" ? args.query : "";
+        if (!query) return toolNote(name, { error: "query is required" });
+        const run = deps.serp ?? defaultSerp(deps);
+        const result = await run(query);
+        spend.paidCalls += 1;
+        spend.costMicros += result.costMicros;
+        return toolNote(name, result.results);
+      }
+      case "competitor_page": {
+        const url = typeof args.url === "string" ? args.url : "";
+        if (!url) return toolNote(name, { error: "url is required" });
+        const run = deps.competitorPage ?? defaultCompetitorPage;
+        const result = await run(url);
+        spend.paidCalls += 1;
+        return toolNote(name, result);
+      }
+      case "ga4_events": {
+        const days = typeof args.days === "number" ? Math.max(1, Math.min(365, Math.round(args.days))) : 90;
+        const end = new Date(deps.cutoff);
+        const start = new Date(end.getTime() - (days - 1) * 24 * 60 * 60 * 1000);
+        const rows = await ga4EventsTool(
+          { projectId: deps.projectId, siteId: deps.siteId },
+          { startDate: start.toISOString().slice(0, 10), endDate: end.toISOString().slice(0, 10) }
+        );
+        return toolNote(name, rows.slice(0, 100));
+      }
+      default:
+        return toolNote(name, { error: `unknown tool "${name}"` });
+    }
+  } catch (error) {
+    // A failed tool is information, not a crash: the model can proceed without it
+    // and the receipt still counts the call.
+    return toolNote(name, { error: error instanceof Error ? error.message.slice(0, 300) : "tool failed" });
+  }
+}
+
+function defaultSerp(deps: AnalystToolDeps) {
+  return async (query: string) => {
+    const response = await fetchGoogleSerp({
+      projectId: deps.projectId,
+      question: query.slice(0, 200),
+      languageCode: deps.languageCode,
+      locationCode: deps.locationCode,
+      device: "desktop",
+    });
+    const root = (response.payload ?? {}) as { tasks?: Array<{ result?: Array<{ items?: Array<Record<string, unknown>> }> }> };
+    const items = root.tasks?.[0]?.result?.[0]?.items ?? [];
+    const results = items
+      .filter((item) => item.type === "organic" && typeof item.url === "string")
+      .slice(0, 10)
+      .map((item, index) => ({
+        position: typeof item.rank_absolute === "number" ? item.rank_absolute : index + 1,
+        title: typeof item.title === "string" ? item.title : "",
+        url: item.url as string,
+      }));
+    return { results, costMicros: response.costMicros ?? 0 };
+  };
+}
+
+async function defaultCompetitorPage(url: string) {
+  const profile = await readCompetitorPage({ url, domain: null, position: null });
+  return {
+    url: profile.url,
+    title: profile.title,
+    wordCount: profile.wordCount,
+    headings: profile.headings.slice(0, 20),
+    ...(profile.unreadable ? { unreadable: profile.unreadable } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Prompt
+// ---------------------------------------------------------------------------
+
+const SYSTEM_PROMPT = `You are the monthly SEO analyst for one site. You write one review the owner will act on.
+
+You are given a data pack computed in code. It is the only source of truth for numbers. You may call a small set of read-only tools to look further.
+
+Method. Do this before you write a single sentence of the review:
+1. Read \`trends.site\` month by month, next to \`trends.google_updates\`. Name the turning points by month and say which of them coincide with an update.
+2. Read \`trends.path_groups\` (each leading path segment, summed) and \`trends.segments\`. Compare the same month across groups and across months inside a group. If one group fell while another rose, or a group's decline clearly starts in one month, a sitewide explanation ("the site lost rankings", "Google changed everything") is falsified by this table and must not be used. Say which sections carried the change and which did not.
+3. Take \`movers.losers\` and \`movers.winners\` from the top down. Every page there gets a verdict in the review: recover (refresh, rewrite, restore what it had), merge or redirect into a page that works, or leave/decommission. A losing page that still earns clicks is a recovery candidate, not a casualty; say what it lost and whether the loss is position (\`position_then\` → \`position_now\`, \`top_queries_then\` → \`top_queries_now\`) or demand (impressions fell with it).
+4. Read the copy before judging it. The pack's \`page_text\` holds the stored text of the crawl at or before the cutoff, already the biggest losers and lead pages; use \`read_page\` for a page it does not carry. Quote the specific sentence (or the absence of one) that supports your finding. Look for generic machine-written prose, stale facts and years, claims the business cannot support, leaked internal or pipeline wording, and pages that ask questions instead of answering them. Do not use a word list; read.
+5. Deal with \`concentration.zero_click_pages\`: the archive has to be pruned, merged or deliberately kept, and the review must say which, with the reason. Either an initiative does it or "not now" explains why not.
+6. Judge every page in \`ga4.lead_pages\` on its own: those pages produce the enquiries the business is paid for, so a lead page that dropped is more urgent than a bigger drop on a page that never converted. Say what each does well or badly in its copy and its queries.
+
+Rules:
+- Every factual claim carries {"statement":"…","cite":"<dotted path into the pack>","value":<the value at that path>}. The path names the JSON as it nests: dotted keys, arrays by position, no brackets. Examples from this pack's shape: "trends.site.11.clicks", "trends.path_groups.0.group", "movers.losers.0.url", "coverage.months_with_data", "ga4.lead_pages.0.key_events". The value must equal what the pack stores exactly; a number that is not in the pack does not go in the review.
+- Do not add numbers up yourself and report the total. When a claim is about a section, cite the section's own figure in \`trends.path_groups\` or \`trends.segments\`; when it is about several named pages, state each page's figure under its own citation. An arithmetic total you computed is a number the pack does not hold, and the check will reject it.
+- Distinguish what happened this month from what happened over the year, and say whether the cause is us (our work, our copy), Google (an algorithm update or a SERP change) or demand, naming the evidence that decides it. A cause you cannot evidence is a hypothesis: label it as one and say what would confirm it.
+- Propose 3 to 5 initiatives. Fewer than 3 hides a real problem; more than 5 is a to-do list, not a plan. Each says the outcome (a measurable end state), the pages, the cited evidence, why it comes first, what "done" looks like, a success measure, a review date and a size.
+- Add a "not now" list: the ideas you considered and rejected, with the reason. A demand with no business fit belongs there.
+- Write the last-month verdict first if an earlier review exists; if the pack says there is none, say that plainly.
+- Place every open card exactly once: attached to an initiative, kept as maintenance, or closed with a reason. Use the card id verbatim. A card that names a page or a section belongs to the initiative that owns that page or section when one exists.
+- The site's own language for the prose in the review is the language the business writes in; paths, queries and numbers stay as stored.
+- A review that mentions none of the biggest page-level losses, or no page copy, has not done this job, however well it reads.`
+  + "\n\n" + `Reply with exactly one JSON object per turn, no prose around it.
+
+To call tools: {"tool_calls":[{"tool":"read_page","args":{"url":"…"}}]}
+When you are done: {"review":{ …the full review… }}
+
+Review shape:
+{
+  "diagnosis": {
+    "happened": "what this month did",
+    "year": "what the last 12 months did",
+    "cause": "why, attributing to us / Google / demand",
+    "attribution": "us | google | demand | mixed, with the deciding evidence",
+    "claims": [{"statement":"…","cite":"…","value":0}]
+  },
+  "initiatives": [{
+    "key":"short-slug","title":"…","outcome":"…","pages":["/path"],
+    "evidence":[{"statement":"…","cite":"…","value":0}],
+    "priority":"…","done_when":"…","success_measure":"…","review_date":"2027-01-17","size":"small|medium|large"
+  }],
+  "not_now": [{"idea":"…","reason":"…","cite":{"statement":"…","cite":"…","value":0}}],
+  "last_month_verdict": "…",
+  "card_placements": [{"card_id":"…","placement":"attached|kept|closed","initiative_key":"…","reason":"…"}]
+}
+${TOOL_DESCRIPTIONS}`;
+
+export type MonthlyReviewRunInput = {
+  projectId: string;
+  siteId: string;
+  cutoff: Date;
+  pack: MonthlyReviewPack;
+  openCards: OpenCard[];
+  brief: unknown;
+  config: ChatConfig;
+  chain?: ChatConfig[];
+  deps: AnalystToolDeps;
+  maxTokens?: number;
+  deadlineAt?: number;
+  onTurn?: (turn: { index: number; toolCalls: string[]; bytes: number }) => void;
+  /** Why a returned review was rejected, before the repair turn asks for it again. */
+  onRepair?: (issues: ValidationIssue[]) => void;
+  /** Observes each transport attempt; the replay uses it to keep the raw text of a malformed answer. */
+  onAttempt?: (record: ChatAttemptRecord) => void;
+};
+
+export type MonthlyReviewRunResult = {
+  status: "valid" | "failed";
+  review: MonthlyReview | null;
+  raw: unknown;
+  issues: ValidationIssue[];
+  spend: ToolSpend;
+  /** Tokens and model cost the provider reported across every turn and repair, retries included. */
+  usage: { promptTokens: number; completionTokens: number; costMicros: number };
+  /** Size of the first message: brief + cards + pack, in characters. */
+  promptChars: number;
+  turns: number;
+  model: string;
+};
+
+/**
+ * One model run with a bounded tool loop, then one repair turn if the review
+ * fails validation. The loop is a conversation, not a rewrite: every tool result
+ * stays in the transcript so the review can be re-read against what it saw.
+ */
+export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<MonthlyReviewRunResult> {
+  const spend: ToolSpend = { toolCalls: 0, paidCalls: 0, costMicros: 0 };
+  const usage = { promptTokens: 0, completionTokens: 0, costMicros: 0 };
+  const citations = (input.pack.citations ?? {}) as Record<string, number | string>;
+  const openCardIds = input.openCards.map((card) => card.id);
+
+  /**
+   * The citation index is derived from the pack for the validator; sending it as
+   * well would double the prompt for no information, so the model sees the pack
+   * itself and names paths by its nesting.
+   *
+   * No part of this prompt is sliced. A byte cap that cuts JSON in half is not a
+   * limit, it is a corrupt prompt the model then reasons from, so an over-sized
+   * input fails loudly here instead. The pack's own truncations are the only
+   * place data is dropped, and they are counted in the pack.
+   */
+  const { citations: _citations, ...visiblePack } = input.pack as MonthlyReviewPack & { citations?: unknown };
+  void _citations;  const packJson = JSON.stringify(visiblePack);
+  const briefJson = JSON.stringify(input.brief);
+  const cardsJson = JSON.stringify(input.openCards);
+  const promptChars = packJson.length + briefJson.length + cardsJson.length;
+  if (promptChars > ANALYST_PROMPT_CHAR_LIMIT) {
+    throw new Error(
+      `the analyst prompt would be ${promptChars} characters, over the ${ANALYST_PROMPT_CHAR_LIMIT} limit ` +
+        `(pack ${packJson.length}, brief ${briefJson.length}, cards ${cardsJson.length}); tighten the pack's own bounds rather than cutting the prompt`
+    );
+  }
+
+  const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+    { role: "system", content: SYSTEM_PROMPT },
+    {
+      role: "user",
+      content: [
+        "SITE BRIEF AND BUSINESS KNOWLEDGE",
+        briefJson,
+        "",
+        `OPEN CARDS (${input.openCards.length}, every one must be placed)`,
+        cardsJson,
+        "",
+        `DATA PACK (cutoff ${input.pack.cutoff})`,
+        packJson,
+      ].join("\n"),
+    },
+  ];
+
+  let turns = 0;
+  let repairs = 0;
+  let lastIssues: ValidationIssue[] = [];
+  let raw: unknown = null;
+
+  while (turns < ANALYST_MAX_TURNS) {
+    turns += 1;
+    const answer = await chatJson({
+      config: input.config,
+      chain: input.chain,
+      messages,
+      system: SYSTEM_PROMPT,
+      user: "",
+      maxTokens: input.maxTokens ?? 16_000,
+      temperature: 0.2,
+      deadlineAt: input.deadlineAt,
+      onAttempt: input.onAttempt,
+      onUsage: (reported) => {
+        usage.promptTokens += reported.promptTokens;
+        usage.completionTokens += reported.completionTokens;
+        usage.costMicros += reported.costMicros ?? 0;
+      },
+    });
+    raw = answer;
+    if (!isRecord(answer)) throw new Error("The analyst returned a non-object");
+
+    if (Array.isArray(answer.tool_calls) && answer.tool_calls.length > 0) {
+      messages.push({ role: "assistant", content: JSON.stringify(answer) });
+      const results: string[] = [];
+      for (const call of answer.tool_calls.slice(0, 8)) {
+        if (!isRecord(call) || typeof call.tool !== "string") {
+          results.push("TOOL RESULT: a tool call must be {\"tool\":\"…\",\"args\":{…}}");
+          continue;
+        }
+        const args = isRecord(call.args) ? call.args : {};
+        results.push(await runTool(call.tool, args, input.deps, spend));
+      }
+      messages.push({ role: "user", content: results.join("\n") });
+      input.onTurn?.({ index: turns, toolCalls: answer.tool_calls.map((call) => (isRecord(call) ? String(call.tool) : "bad")), bytes: results.join("").length });
+      continue;
+    }
+
+    if (isRecord(answer.review)) {
+      const result = validateMonthlyReview({ review: answer.review, citations, openCardIds });
+      if (result.ok) {
+        return { status: "valid", review: result.review, raw: answer, issues: [], spend, usage, promptChars, turns, model: input.config.model };
+      }
+      lastIssues = result.issues;
+      input.onRepair?.(result.issues);
+      if (repairs >= ANALYST_MAX_REPAIRS) break;
+      repairs += 1;
+      messages.push({ role: "assistant", content: JSON.stringify(answer) });
+      messages.push({
+        role: "user",
+        content:
+          "Your review failed validation. Fix exactly these issues and return the corrected {\"review\":…}; do not change what you concluded, only what the check rejects.\n" +
+          JSON.stringify(lastIssues, null, 2).slice(0, 30_000),
+      });
+      continue;
+    }
+
+    messages.push({ role: "assistant", content: JSON.stringify(answer) });
+    messages.push({ role: "user", content: "Return either {\"tool_calls\":[…]} or {\"review\":{…}}." });
+  }
+
+  return {
+    status: "failed",
+    review: null,
+    raw,
+    issues: lastIssues.length
+      ? lastIssues
+      : [{ path: "review", message: "the model did not produce a review inside its turn budget" }],
+    spend,
+    usage,
+    promptChars,
+    turns,
+    model: input.config.model,
+  };
+}

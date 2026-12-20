@@ -101,6 +101,7 @@ model Project {
   evidenceRecords            EvidenceRecord[]
   opportunities              Opportunity[]
   demandMapClusters          DemandMapCluster[]
+  monthlySiteReviews         MonthlySiteReview[]
 
   @@unique([workspaceId, externalProjectId])
   @@index([workspaceId])
@@ -333,8 +334,14 @@ model Opportunity {
   createdAt                 DateTime             @default(now())
   updatedAt                 DateTime             @updatedAt
 
+  /// The monthly initiative this card belongs to. Null means standalone, which is
+  /// every card until an owner accepts an initiative. One optional field: a card
+  /// never changes shape to join a piece of work.
+  initiativeId          String?
+
   project               Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
   cluster               DemandMapCluster?      @relation(fields: [clusterId], references: [id], onDelete: SetNull)
+  initiative            MonthlyInitiative?     @relation(fields: [initiativeId], references: [id], onDelete: SetNull)
   tasks                 Task[]
   socialPost            SocialPost?
   opportunityExecutions OpportunityExecution[]
@@ -345,6 +352,77 @@ model Opportunity {
   @@index([projectId, status, evidenceClass])
   @@index([projectId, type])
   @@index([clusterId])
+  @@index([initiativeId])
+}
+
+/// One monthly review of one site: the pack it was computed from, the review the
+/// analyst wrote, and whether the review passed the shape and citation check.
+///
+/// A failed review is stored, not discarded: the pack is expensive and the failure
+/// reason is what makes the next prompt better. `status` gates publication, not
+/// retention.
+enum MonthlySiteReviewStatus {
+  valid
+  failed
+}
+
+model MonthlySiteReview {
+  id               String                  @id @default(cuid())
+  projectId        String
+  siteId           String
+  /// Last day the pack may read. The review is reproducible from this and the
+  /// stored pack even after the site and its data have moved on.
+  cutoff           DateTime
+  periodStart      DateTime
+  periodEnd        DateTime
+  status           MonthlySiteReviewStatus
+  /// The exact pack the analyst saw, with its citation index.
+  pack             Json
+  /// Hash of the pack, so two runs over the same data are comparable.
+  packHash         String
+  review           Json?
+  validationErrors Json?
+  model            String?
+  toolCalls        Int                     @default(0)
+  /// Paid provider calls spent by the analyst (SERP), metered for the monthly receipt.
+  paidCalls        Int                     @default(0)
+  costMicros       BigInt                  @default(0)
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+
+  project       Project             @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  site          Site                @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  initiatives   MonthlyInitiative[]
+
+  @@index([projectId, cutoff])
+  @@index([siteId, cutoff])
+  @@unique([siteId, cutoff])
+}
+
+/// One initiative a review proposed. It exists so an accepted card has something
+/// to attach to (§3), and so next month's pack can measure it (§4). It is not a
+/// task: accepting it is the existing propose → accept flow.
+model MonthlyInitiative {
+  id             String   @id @default(cuid())
+  reviewId       String
+  /// Stable key inside the review, referenced by the card placement and by the
+  /// next review's measurement.
+  key            String
+  title          String
+  outcome        String
+  pages          Json
+  /// The cited claims behind the initiative, as written in the review.
+  evidence       Json
+  successMeasure String
+  reviewDate     DateTime
+  size           String
+  createdAt      DateTime @default(now())
+
+  review        MonthlySiteReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  opportunities Opportunity[]
+
+  @@unique([reviewId, key])
+  @@index([reviewId])
 }
 
 /// The typed lineage table (plan §4). Generic endpoints; relation carries the
@@ -1819,6 +1897,7 @@ model Site {
   legacyBudgetFreezesTo      LegacyBudgetSourceFreezeReceipt[] @relation("LegacyBudgetFreezeTargetSite")
   aeoEvaluationRuns          AeoEvaluationRun[]
   opportunityExecutions      OpportunityExecution[]
+  monthlySiteReviews         MonthlySiteReview[]
 
   @@unique([userId, domain])
   @@unique([projectId, domain])

@@ -81,6 +81,29 @@ describe("chat client backoff", () => {
     await expect(chatJson({ config, system: "s", user: "u" })).resolves.toEqual({ a: 1 });
   });
 
+  it("accepts an answer the gateway wrote twice in one content string", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        jsonResponse({ choices: [{ message: { content: '{"tool_calls":[{"tool":"read_page"}]}\n\n{"tool_calls":[{"tool":"read_page"}]}' } }] })
+      );
+    await expect(chatJson({ config, system: "s", user: "u" })).resolves.toEqual({
+      tool_calls: [{ tool: "read_page" }],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("still retries when the repeated halves differ", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({ choices: [{ message: { content: '{"a":1}\n{"a":2}' } }] })
+      )
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '{"a":2}' } }] }));
+    await expect(chatJson({ config, system: "s", user: "u", attempts: 2 })).resolves.toEqual({ a: 2 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("does not retry a 429 that means the key is out of credit", async () => {
     // OpenRouter answers an exhausted balance with HTTP 429 and
     // `code: "credit_balance_exhausted"`, not 402. Treating it as a rate limit

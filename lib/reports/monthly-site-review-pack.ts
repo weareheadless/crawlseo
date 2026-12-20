@@ -1,0 +1,1132 @@
+/**
+ * The monthly site review's data pack (§1 of docs/opportunities-improvement-plan.md).
+ *
+ * One deterministic object, identical for every tenant, computed from data
+ * CrawlSEO already stores. It is the analyst's whole world: everything the
+ * review cites must be a number in here, and the validator checks that against
+ * the `citations` index this module builds last.
+ *
+ * Two rules shape the code:
+ *
+ * - Code computes facts (sums, windows, counts). It never decides what a page
+ *   is. Segments come from the page-type rules the topic map's model wrote; a
+ *   page the model did not classify is counted as unassigned and the count is
+ *   reported. An empty rule set is a finding, not a licence to guess from the
+ *   URL — that is exactly the bug AGENTS.md forbids.
+ * - Nothing is capped silently. Every list that is shortened records how many
+ *   entries it dropped in `truncations`.
+ */
+import { db as defaultDb } from "@/lib/db";
+import { loadTopicTaxonomy } from "@/lib/research/topic-taxonomy";
+import { pageType } from "@/lib/research/topic-map";
+import type { TopicPageType, TopicPageTypeRule } from "@/lib/research/topic-taxonomy";
+import { coreUpdatesInMonth } from "@/lib/reports/google-core-updates";
+import { IntegrationProvider } from "@prisma/client";
+import { getProjectGoogleProvider } from "@/lib/integrations/google/connections";
+import { fetchChannelSources, fetchKeyEventPages } from "@/lib/integrations/google/ga4";
+import { fetchPageAnalytics, fetchSearchAnalytics } from "@/lib/google/gsc-client";
+
+export const MONTHLY_SITE_REVIEW_PACK_SCHEMA_VERSION = 1;
+
+/** Window lengths the plan names. */
+const TREND_MONTHS = 16;
+const MOVER_WINDOW_DAYS = 90;
+const MOVER_BASELINE_STRIDE_DAYS = 7;
+const MOVERS_PER_SIDE = 20;
+const INVENTORY_PAGES = 150;
+/**
+ * Zero-click pages are named, not only counted: the archive decision is about
+ * which pages, and a 12-month list of them is the analyst's whole evidence for
+ * it. 150 is a listing bound, and the pack reports how many more there were.
+ */
+const ZERO_CLICK_PAGES = 150;
+const PAGE_TEXT_LIMIT = 5_000;
+const PAGE_TEXT_PAGES = 45;
+/**
+ * Path-prefix sections are a fact table, so the only reason to bound them is
+ * payload size on a site with thousands of one-off prefixes; the pack reports
+ * how many sections it did not list.
+ */
+const PATH_GROUP_LIMIT = 60;
+const QUERIES_PER_PAGE = 8;
+const GA4_KEY_EVENT_LIMIT = 200;
+const GA4_CHANNEL_LIMIT = 100;
+const GA4_CHANNELS_KEPT = 12;
+const AEO_OBSERVATION_LIMIT = 500;
+
+/**
+ * AI assistants have their own names in every analytics property; the list is
+ * about products, not about a tenant. GA4's own default channel group already
+ * carries "AI Assistant" for the major ones, so this only adds the source-level
+ * check for the smaller ones and for properties that have not adopted it.
+ */
+const AI_REFERRER_SOURCES = [
+  "chatgpt",
+  "openai",
+  "perplexity",
+  "gemini",
+  "copilot",
+  "claude",
+  "grok",
+  "deepseek",
+];
+
+export type PackDb = {
+  site: { findUnique: (args: unknown) => Promise<unknown> };
+  keyword: { findMany: (args: unknown) => Promise<unknown> };
+  page: { findMany: (args: unknown) => Promise<unknown> };
+  crawl: { findFirst: (args: unknown) => Promise<unknown> };
+  auditPage: { findMany: (args: unknown) => Promise<unknown> };
+  evidenceRecord: { findMany: (args: unknown) => Promise<unknown> };
+  siteProfile: { findUnique: (args: unknown) => Promise<unknown> };
+  monthlySiteReview?: { findFirst: (args: unknown) => Promise<unknown> };
+};
+
+export type KeywordRow = {
+  query: string;
+  date: Date;
+  clicks: number;
+  impressions: number;
+  position: number;
+  page: string;
+};
+
+export type PageRow = { url: string; date: Date; clicks: number; impressions: number; position: number };
+
+type MonthTotals = { clicks: number; impressions: number };
+
+export type MonthlyReviewPackInput = {
+  projectId: string;
+  siteId: string;
+  /** Last day included. Data dated after it is never read. */
+  cutoff: Date;
+  db?: PackDb;
+  /**
+   * Where the Search Console history comes from.
+   *
+   * Default is the live API: the synced `Page` rows only reach back as far as
+   * the sync worker's `daysBack` window, so a year-over-year trend built from
+   * them would present a hole as a history. `"stored"` exists for offline tests
+   * and for a tenant whose grant cannot be read; the pack reports which source
+   * produced every figure either way.
+   */
+  gsc?: {
+    source?: "live" | "stored";
+    pageRows?: (range: { startDate: string; endDate: string }) => Promise<PageRow[]>;
+    queryRows?: (range: { startDate: string; endDate: string }) => Promise<KeywordRow[]>;
+    note?: string;
+  };
+  /** Injectable for tests and offline replays; defaults to the live GA4 API. */
+  ga4?: {
+    keyEventPages?: (range: { startDate: string; endDate: string }) => Promise<Array<{ pagePath: string; eventName: string; keyEvents: number; eventCount: number }>>;
+    channelSources?: (range: { startDate: string; endDate: string }) => Promise<Array<{ channel: string; source: string; sessions: number; users: number }>>;
+    note?: string;
+  };
+};
+
+function dayKey(value: Date): string {
+  return value.toISOString().slice(0, 10);
+}
+
+function monthKey(value: Date): string {
+  return value.toISOString().slice(0, 7);
+}
+
+function monthStart(month: string): Date {
+  return new Date(`${month}-01T00:00:00.000Z`);
+}
+
+function nextMonth(month: string): string {
+  const start = monthStart(month);
+  start.setUTCMonth(start.getUTCMonth() + 1);
+  return start.toISOString().slice(0, 7);
+}
+
+function lastDayOfMonth(month: string): Date {
+  const start = monthStart(nextMonth(month));
+  start.setUTCDate(start.getUTCDate() - 1);
+  return start;
+}
+
+function round(value: number, places = 0): number {
+  const factor = 10 ** places;
+  return Math.round(value * factor) / factor;
+}
+
+function pathOf(url: string): string {
+  try {
+    return new URL(url).pathname || "/";
+  } catch {
+    return url.startsWith("/") ? url : `/${url}`;
+  }
+}
+
+/**
+ * The leading path segment, used only as a literal label for a section sum.
+ * `/` is the root page; `/a/b/c` belongs to the group `/a`.
+ */
+export function pathGroupOf(path: string): string {
+  const segment = path.split("/").filter(Boolean)[0];
+  return segment ? `/${segment}` : "/";
+}
+
+/** The calendar months the trend covers, oldest first, ending at the cutoff month. */
+export function trendMonths(cutoff: Date, count = TREND_MONTHS): string[] {
+  const months: string[] = [];
+  const end = new Date(Date.UTC(cutoff.getUTCFullYear(), cutoff.getUTCMonth(), 1));
+  for (let index = count - 1; index >= 0; index -= 1) {
+    const cursor = new Date(end);
+    cursor.setUTCMonth(cursor.getUTCMonth() - index);
+    months.push(cursor.toISOString().slice(0, 7));
+  }
+  return months;
+}
+
+function emptyTotals(): MonthTotals {
+  return { clicks: 0, impressions: 0 };
+}
+
+/**
+ * Monthly click and impression totals from page-level rows.
+ *
+ * A page×date read is the complete property total. A query-dimension read is
+ * not: Google withholds anonymized queries, and a month can lose a third of the
+ * rows it had the month before without losing a third of its clicks. Summing
+ * page rows is what the owner sees in Search Console, so clicks and impressions
+ * come from here, and only the per-query figures come from the query rows.
+ */
+function monthlyPageTotals(rows: PageRow[], months: string[]): Map<string, MonthTotals> {
+  const totals = new Map<string, MonthTotals>();
+  for (const month of months) totals.set(month, emptyTotals());
+  for (const row of rows) {
+    const bucket = totals.get(monthKey(row.date));
+    if (!bucket) continue;
+    bucket.clicks += row.clicks;
+    bucket.impressions += row.impressions;
+  }
+  for (const [month, bucket] of totals) {
+    totals.set(month, { clicks: round(bucket.clicks, 2), impressions: round(bucket.impressions, 2) });
+  }
+  return totals;
+}
+
+/**
+ * Queries whose impression-weighted monthly position was 10 or better.
+ *
+ * Per-row positions are averages already; weighting by impressions is the same
+ * arithmetic Google uses for a monthly average and is the only way the number is
+ * reproducible from the rows. Query-level coverage varies month to month as
+ * Google withholds more or fewer anonymized queries, so this figure is a signal
+ * about rankings, not a share of the page totals.
+ */
+function monthlyTop10(rows: KeywordRow[], months: string[]): Map<string, number> {
+  const perQuery = new Map<string, Map<string, { impressions: number; weighted: number }>>();
+  const top10 = new Map<string, number>();
+  for (const month of months) top10.set(month, 0);
+  for (const row of rows) {
+    const month = monthKey(row.date);
+    if (!top10.has(month)) continue;
+    const queryBuckets = perQuery.get(row.query) ?? new Map();
+    const queryBucket = queryBuckets.get(month) ?? { impressions: 0, weighted: 0 };
+    queryBucket.impressions += row.impressions;
+    queryBucket.weighted += row.position * row.impressions;
+    queryBuckets.set(month, queryBucket);
+    perQuery.set(row.query, queryBuckets);
+  }
+  for (const queryBuckets of perQuery.values()) {
+    for (const [month, bucket] of queryBuckets) {
+      if (bucket.impressions > 0 && bucket.weighted / bucket.impressions <= 10) {
+        top10.set(month, (top10.get(month) ?? 0) + 1);
+      }
+    }
+  }
+  return top10;
+}
+
+function monthSeries(pages: Map<string, MonthTotals>, top10: Map<string, number>, months: string[]) {
+  return months.map((month) => {
+    const bucket = pages.get(month) ?? emptyTotals();
+    return {
+      month,
+      clicks: round(bucket.clicks, 2),
+      impressions: round(bucket.impressions, 2),
+      top10_queries: top10.get(month) ?? 0,
+    };
+  });
+}
+
+type PageDay = { t: number; clicks: number; impressions: number; position: number };
+
+function windowSum(days: PageDay[], startMs: number, endMs: number) {
+  let clicks = 0;
+  let impressions = 0;
+  let weighted = 0;
+  for (const day of days) {
+    if (day.t < startMs || day.t > endMs) continue;
+    clicks += day.clicks;
+    impressions += day.impressions;
+    weighted += day.position * day.impressions;
+  }
+  return {
+    clicks,
+    impressions,
+    position: impressions > 0 ? round(weighted / impressions, 2) : null,
+    /** Rows the window actually held; an empty window is not a comparison. */
+    entries: days.filter((day) => day.t >= startMs && day.t <= endMs).length,
+  };
+}
+
+function topQueriesForPage(
+  rows: KeywordRow[],
+  pageUrl: string,
+  startMs: number,
+  endMs: number
+): Array<{ query: string; clicks: number; impressions: number; position: number }> {
+  const buckets = new Map<string, { clicks: number; impressions: number; weighted: number }>();
+  for (const row of rows) {
+    if (row.page !== pageUrl) continue;
+    const t = row.date.getTime();
+    if (t < startMs || t > endMs) continue;
+    const bucket = buckets.get(row.query) ?? { clicks: 0, impressions: 0, weighted: 0 };
+    bucket.clicks += row.clicks;
+    bucket.impressions += row.impressions;
+    bucket.weighted += row.position * row.impressions;
+    buckets.set(row.query, bucket);
+  }
+  return [...buckets.entries()]
+    .map(([query, bucket]) => ({
+      query,
+      clicks: bucket.clicks,
+      impressions: bucket.impressions,
+      position: bucket.impressions > 0 ? round(bucket.weighted / bucket.impressions, 2) : 0,
+    }))
+    .filter((row) => row.impressions > 0)
+    .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions)
+    .slice(0, QUERIES_PER_PAGE);
+}
+
+/** Every numeric/string leaf of the pack, keyed by its dotted path. */
+export function citationIndex(pack: unknown): Record<string, number | string> {
+  const index: Record<string, number | string> = {};
+  const walk = (value: unknown, path: string) => {
+    if (typeof value === "number") {
+      if (Number.isFinite(value)) index[path] = value;
+      return;
+    }
+    if (typeof value === "string") {
+      // Long prose (page text) is not a citation; everything else is, so a page
+      // path or a query can be cited by the same mechanism as a click count.
+      if (value.length <= 160) index[path] = value;
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((entry, position) => walk(entry, `${path}.${position}`));
+      return;
+    }
+    if (value && typeof value === "object") {
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        walk(entry, path ? `${path}.${key}` : key);
+      }
+    }
+  };
+  walk(pack, "");
+  return index;
+}
+
+export type CitationIndex = ReturnType<typeof citationIndex>;
+
+/**
+ * Resolve a citation path against the pack. Returns the value, or `undefined`
+ * when the path does not exist, so the validator can distinguish "wrong number"
+ * from "number from nowhere".
+ */
+export function readCitation(citations: CitationIndex, path: string): number | string | undefined {
+  return Object.prototype.hasOwnProperty.call(citations, path) ? citations[path] : undefined;
+}
+
+async function chunkedRows<T>(
+  fetchPage: (from: Date, to: Date) => Promise<T[]>,
+  from: Date,
+  to: Date
+): Promise<T[]> {
+  const rows: T[] = [];
+  let cursor = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), 1));
+  while (cursor <= to) {
+    const end = lastDayOfMonth(monthKey(cursor));
+    const upper = end > to ? to : end;
+    rows.push(...(await fetchPage(cursor, upper)));
+    cursor = new Date(monthStart(nextMonth(monthKey(cursor))));
+  }
+  return rows;
+}
+
+export type MonthlyReviewPack = Awaited<ReturnType<typeof buildMonthlyReviewPack>>;
+
+export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
+  const client = (input.db ?? (defaultDb as unknown as PackDb)) as PackDb;
+  const cutoff = new Date(Date.UTC(input.cutoff.getUTCFullYear(), input.cutoff.getUTCMonth(), input.cutoff.getUTCDate(), 23, 59, 59, 999));
+  const months = trendMonths(cutoff);
+  const windowStart = monthStart(months[0]!);
+  /**
+   * A dropped count is only knowable when the source says how many there were.
+   * GA4 and the evidence table are read with a limit and do not, so `null` says
+   * "at least the kept count, more may exist" instead of a false zero.
+   */
+  const truncations: Array<{ what: string; kept: number; dropped: number | null }> = [];
+
+  const site = (await client.site.findUnique({
+    where: { id: input.siteId },
+    select: { id: true, domain: true, projectId: true, gscProperty: true },
+  })) as { id: string; domain: string; projectId: string | null; gscProperty: string | null } | null;
+  if (!site) throw new Error("Site not found");
+
+  const taxonomy = await loadTopicTaxonomy(client as never, input.siteId);
+  const rules: TopicPageTypeRule[] = taxonomy?.pageTypeRules ?? [];
+
+  // --- Search Console history ----------------------------------------------
+  // Live by default. The sync worker stores only its own `daysBack` window, so
+  // a trend built from stored rows begins where sync began and shows a flat
+  // zero before it — a hole the analyst would read as a history. The stored
+  // rows stay as the fallback when the grant cannot be read, and `coverage`
+  // names the source that produced every figure either way.
+  const gscRange = { startDate: dayKey(windowStart), endDate: dayKey(cutoff) };
+  const readStoredHistory = async () => ({
+    keywords: await chunkedRows<KeywordRow>(
+      (from, to) =>
+        client.keyword.findMany({
+          where: { siteId: input.siteId, date: { gte: from, lte: to } },
+          select: { query: true, date: true, clicks: true, impressions: true, position: true, page: true },
+        }) as Promise<KeywordRow[]>,
+      windowStart,
+      cutoff
+    ),
+    pages: await chunkedRows<PageRow>(
+      (from, to) =>
+        client.page.findMany({
+          where: { siteId: input.siteId, date: { gte: from, lte: to } },
+          select: { url: true, date: true, clicks: true, impressions: true, position: true },
+        }) as Promise<PageRow[]>,
+      windowStart,
+      cutoff
+    ),
+  });
+  const readLiveHistory = async () => ({
+    pages: input.gsc?.pageRows
+      ? await input.gsc.pageRows(gscRange)
+      : await liveGscPageRows(input.projectId, input.siteId, gscRange),
+    keywords: input.gsc?.queryRows
+      ? await input.gsc.queryRows(gscRange)
+      : await liveGscQueryRows(input.projectId, input.siteId, gscRange),
+  });
+
+  let keywordRows: KeywordRow[] = [];
+  let pageRows: PageRow[] = [];
+  let gscSource: "live" | "stored" = "stored";
+  let gscError: string | null = null;
+  if ((input.gsc?.source ?? "live") === "live") {
+    try {
+      const history = await readLiveHistory();
+      keywordRows = history.keywords;
+      pageRows = history.pages;
+      gscSource = "live";
+    } catch (error) {
+      gscError = error instanceof Error ? error.message.slice(0, 200) : "Search Console read failed";
+      const history = await readStoredHistory();
+      keywordRows = history.keywords;
+      pageRows = history.pages;
+    }
+  } else {
+    const history = await readStoredHistory();
+    keywordRows = history.keywords;
+    pageRows = history.pages;
+  }
+
+  // A reader is untrusted about the window: nothing dated after the cutoff is
+  // ever used, so a review cannot see what was fixed after the month it reviews.
+  const inWindow = (value: Date) => value.getTime() >= windowStart.getTime() && value.getTime() <= cutoff.getTime();
+  keywordRows = keywordRows.filter((row) => inWindow(row.date));
+  pageRows = pageRows.filter((row) => inWindow(row.date));
+
+  // What the window actually holds. The trend is drawn for all 16 months; a
+  // month with no rows is a gap the analyst must see, not a zero it can average.
+  const gscDays = new Set(pageRows.map((row) => dayKey(row.date)));
+  const gscFirstDay = pageRows.length
+    ? dayKey(pageRows.reduce((min, row) => (row.date < min ? row.date : min), pageRows[0]!.date))
+    : null;
+  const gscLastDay = pageRows.length
+    ? dayKey(pageRows.reduce((max, row) => (row.date > max ? row.date : max), pageRows[0]!.date))
+    : null;
+  const monthsWithData = months.filter((month) => pageRows.some((row) => monthKey(row.date) === month)).length;
+
+  // --- Trends: whole site, then by the model's page types ------------------
+  const siteMonths = monthlyPageTotals(pageRows, months);
+  const siteTop10 = monthlyTop10(keywordRows, months);
+
+  const urlSegment = new Map<string, TopicPageType>();
+  const pathSegment = new Map<string, TopicPageType>();
+  for (const row of pageRows) {
+    if (urlSegment.has(row.url)) continue;
+    const path = pathOf(row.url);
+    const type = pageType(path, rules);
+    urlSegment.set(row.url, type);
+    pathSegment.set(path, type);
+  }
+  const segmentPageRows = new Map<TopicPageType, PageRow[]>();
+  for (const row of pageRows) {
+    const type = pageType(pathOf(row.url), rules);
+    const bucket = segmentPageRows.get(type) ?? [];
+    bucket.push(row);
+    segmentPageRows.set(type, bucket);
+  }
+  const segmentQueryRows = new Map<TopicPageType, KeywordRow[]>();
+  for (const row of keywordRows) {
+    const type = row.page ? urlSegment.get(row.page) ?? pathSegment.get(pathOf(row.page)) ?? "other" : "other";
+    const bucket = segmentQueryRows.get(type) ?? [];
+    bucket.push(row);
+    segmentQueryRows.set(type, bucket);
+  }
+
+  // Counting pages needs each page's total, not the daily rows; fold them once.
+  const pageClicksBySegment = new Map<TopicPageType, { pages: number; pagesWithClicks: number; clicks: number }>();
+  const pageTotals = new Map<string, { clicks: number; impressions: number }>();
+  for (const row of pageRows) {
+    const bucket = pageTotals.get(row.url) ?? { clicks: 0, impressions: 0 };
+    bucket.clicks += row.clicks;
+    bucket.impressions += row.impressions;
+    pageTotals.set(row.url, bucket);
+  }
+  for (const [url, totals] of pageTotals) {
+    const type = pageType(pathOf(url), rules);
+    const entry = pageClicksBySegment.get(type) ?? { pages: 0, pagesWithClicks: 0, clicks: 0 };
+    entry.pages += 1;
+    entry.clicks += totals.clicks;
+    if (totals.clicks > 0) entry.pagesWithClicks += 1;
+    pageClicksBySegment.set(type, entry);
+  }
+
+  const segments = [...new Set<TopicPageType>([...segmentQueryRows.keys(), ...pageClicksBySegment.keys()])]
+    .map((type) => {
+      const stats = pageClicksBySegment.get(type) ?? { pages: 0, pagesWithClicks: 0, clicks: 0 };
+      return {
+        segment: type,
+        assigned_pages: stats.pages,
+        pages_with_clicks: stats.pagesWithClicks,
+        months: monthSeries(
+          monthlyPageTotals(segmentPageRows.get(type) ?? [], months),
+          monthlyTop10(segmentQueryRows.get(type) ?? [], months),
+          months
+        ),
+      };
+    })
+    .sort((a, b) => a.segment.localeCompare(b.segment));
+
+  const unassigned = pageClicksBySegment.get("other") ?? { pages: 0, pagesWithClicks: 0, clicks: 0 };
+  const assignedPages = [...pageClicksBySegment.entries()].filter(([type]) => type !== "other" && type !== "home");
+  const unassignedShare =
+    assignedPages.reduce((sum, [, entry]) => sum + entry.pages, 0) + unassigned.pages > 0
+      ? round(
+          unassigned.pages /
+            (assignedPages.reduce((sum, [, entry]) => sum + entry.pages, 0) + unassigned.pages),
+          3
+        )
+      : 0;
+
+  // --- Path groups: the site's own URL sections, summed ---------------------
+  // The first path segment is a stored fact, not a classification: `/post` and
+  // `/real-estate-listings` are the prefixes the publisher chose. Summing a
+  // prefix is arithmetic, so the analyst can say "this section fell" and cite a
+  // number instead of adding pages up itself and guessing. No rule here decides
+  // what a section *is* — the label is the literal prefix.
+  const groupPages = new Map<string, PageRow[]>();
+  const groupQueries = new Map<string, KeywordRow[]>();
+  for (const row of pageRows) {
+    const group = pathGroupOf(pathOf(row.url));
+    const bucket = groupPages.get(group) ?? [];
+    bucket.push(row);
+    groupPages.set(group, bucket);
+  }
+  for (const row of keywordRows) {
+    if (!row.page) continue;
+    const group = pathGroupOf(pathOf(row.page));
+    const bucket = groupQueries.get(group) ?? [];
+    bucket.push(row);
+    groupQueries.set(group, bucket);
+  }
+  const groupCounts = new Map<string, { pages: number; pagesWithClicks: number }>();
+  for (const [group, rows] of groupPages) {
+    const urls = new Map<string, number>();
+    for (const row of rows) urls.set(row.url, (urls.get(row.url) ?? 0) + row.clicks);
+    groupCounts.set(group, {
+      pages: urls.size,
+      pagesWithClicks: [...urls.values()].filter((clicks) => clicks > 0).length,
+    });
+  }
+  const rankGroup = (group: string) => groupPages.get(group)?.reduce((sum, row) => sum + row.clicks, 0) ?? 0;
+  const allGroups = [...groupPages.keys()].sort((a, b) => rankGroup(b) - rankGroup(a) || a.localeCompare(b));
+  if (allGroups.length > PATH_GROUP_LIMIT) {
+    truncations.push({ what: "trends.path_groups", kept: PATH_GROUP_LIMIT, dropped: allGroups.length - PATH_GROUP_LIMIT });
+  }
+  const pathGroups = allGroups.slice(0, PATH_GROUP_LIMIT).map((group) => {
+    const counts = groupCounts.get(group) ?? { pages: 0, pagesWithClicks: 0 };
+    return {
+      group,
+      pages: counts.pages,
+      pages_with_clicks: counts.pagesWithClicks,
+      months: monthSeries(
+        monthlyPageTotals(groupPages.get(group) ?? [], months),
+        monthlyTop10(groupQueries.get(group) ?? [], months),
+        months
+      ),
+    };
+  });
+
+  // --- Movers: last 90 days against the best 90 days before it -------------
+  const cutoffMs = Date.UTC(cutoff.getUTCFullYear(), cutoff.getUTCMonth(), cutoff.getUTCDate());
+  const currentStartMs = cutoffMs - (MOVER_WINDOW_DAYS - 1) * 24 * 60 * 60 * 1000;
+  const baselineEndMs = currentStartMs - 24 * 60 * 60 * 1000;
+  const byUrl = new Map<string, PageDay[]>();
+  for (const row of pageRows) {
+    const list = byUrl.get(row.url) ?? [];
+    list.push({ t: row.date.getTime(), clicks: row.clicks, impressions: row.impressions, position: row.position });
+    byUrl.set(row.url, list);
+  }
+
+  type Mover = {
+    url: string;
+    path: string;
+    segment: TopicPageType;
+    baseline_clicks: number;
+    baseline_window: { start: string; end: string } | null;
+    current_clicks: number;
+    current_window: { start: string; end: string };
+    delta_clicks: number;
+    baseline_impressions: number;
+    current_impressions: number;
+    position_then: number | null;
+    position_now: number | null;
+    top_queries_then: ReturnType<typeof topQueriesForPage>;
+    top_queries_now: ReturnType<typeof topQueriesForPage>;
+  };
+
+  const movers: Mover[] = [];
+  for (const [url, days] of byUrl) {
+    const current = windowSum(days, currentStartMs, cutoffMs);
+    let best = {
+      clicks: 0,
+      impressions: 0,
+      position: null as number | null,
+      startMs: baselineEndMs,
+      endMs: baselineEndMs,
+      found: false,
+    };
+    for (let endMs = baselineEndMs; endMs - (MOVER_WINDOW_DAYS - 1) * 24 * 60 * 60 * 1000 >= windowStart.getTime(); endMs -= MOVER_BASELINE_STRIDE_DAYS * 24 * 60 * 60 * 1000) {
+      const startMs = endMs - (MOVER_WINDOW_DAYS - 1) * 24 * 60 * 60 * 1000;
+      const sum = windowSum(days, startMs, endMs);
+      // A window with no row at all is not a comparison period; naming its dates
+      // would claim the page was measured then, when Google reported nothing.
+      if (sum.entries === 0) continue;
+      if (!best.found || sum.clicks > best.clicks || (sum.clicks === best.clicks && sum.impressions > best.impressions)) {
+        best = { ...sum, startMs, endMs, found: true };
+      }
+    }
+    if (best.clicks === 0 && current.clicks === 0) continue;
+    movers.push({
+      url,
+      path: pathOf(url),
+      segment: pageType(pathOf(url), rules),
+      baseline_clicks: best.clicks,
+      // A page with no earlier clicks has no baseline window to name; reporting
+      // the empty range as if it were the comparison would invent a date.
+      baseline_window: best.found ? { start: dayKey(new Date(best.startMs)), end: dayKey(new Date(best.endMs)) } : null,
+      current_clicks: current.clicks,
+      current_window: { start: dayKey(new Date(currentStartMs)), end: dayKey(new Date(cutoffMs)) },
+      delta_clicks: current.clicks - best.clicks,
+      baseline_impressions: best.impressions,
+      current_impressions: current.impressions,
+      position_then: best.position,
+      position_now: current.position,
+      top_queries_then: best.found ? topQueriesForPage(keywordRows, url, best.startMs, best.endMs) : [],
+      top_queries_now: topQueriesForPage(keywordRows, url, currentStartMs, cutoffMs),
+    });
+  }
+  movers.sort((a, b) => a.delta_clicks - b.delta_clicks || a.url.localeCompare(b.url));
+  const losers = movers.filter((mover) => mover.delta_clicks < 0).slice(0, MOVERS_PER_SIDE);
+  const winners = [...movers].reverse().filter((mover) => mover.delta_clicks > 0).slice(0, MOVERS_PER_SIDE);
+  if (movers.filter((mover) => mover.delta_clicks < 0).length > MOVERS_PER_SIDE) {
+    truncations.push({
+      what: "movers.losers",
+      kept: MOVERS_PER_SIDE,
+      dropped: movers.filter((mover) => mover.delta_clicks < 0).length - MOVERS_PER_SIDE,
+    });
+  }
+
+  // --- Concentration, last 12 months --------------------------------------
+  const twelveMonthsAgo = new Date(cutoffMs);
+  twelveMonthsAgo.setUTCMonth(twelveMonthsAgo.getUTCMonth() - 12);
+  const recentPageTotals = new Map<string, { clicks: number; impressions: number }>();
+  for (const row of pageRows) {
+    if (row.date.getTime() < twelveMonthsAgo.getTime()) continue;
+    const bucket = recentPageTotals.get(row.url) ?? { clicks: 0, impressions: 0 };
+    bucket.clicks += row.clicks;
+    bucket.impressions += row.impressions;
+    recentPageTotals.set(row.url, bucket);
+  }
+  const rankedPages = [...recentPageTotals.entries()].sort(
+    (a, b) => b[1].clicks - a[1].clicks || b[1].impressions - a[1].impressions
+  );
+  const totalClicks = rankedPages.reduce((sum, [, entry]) => sum + entry.clicks, 0);
+  const top10Clicks = rankedPages.slice(0, 10).reduce((sum, [, entry]) => sum + entry.clicks, 0);
+  const pagesWithImpressions = rankedPages.filter(([, entry]) => entry.impressions > 0);
+  const zeroClick = pagesWithImpressions
+    .filter(([, entry]) => entry.clicks === 0)
+    .sort((a, b) => b[1].impressions - a[1].impressions);
+  if (zeroClick.length > ZERO_CLICK_PAGES) {
+    truncations.push({
+      what: "concentration.zero_click_pages",
+      kept: ZERO_CLICK_PAGES,
+      dropped: zeroClick.length - ZERO_CLICK_PAGES,
+    });
+  }
+  const concentration = {
+    window: { start: dayKey(twelveMonthsAgo), end: dayKey(cutoff) },
+    total_clicks: totalClicks,
+    top10_pages: rankedPages.slice(0, 10).map(([url, entry]) => ({ url, path: pathOf(url), clicks: entry.clicks })),
+    top10_share_of_clicks: totalClicks > 0 ? round(top10Clicks / totalClicks, 3) : null,
+    pages_with_impressions: pagesWithImpressions.length,
+    pages_without_clicks: zeroClick.length,
+    // The archive question ("which pages should be rewritten, merged or
+    // removed?") needs the pages themselves, not a count of them.
+    zero_click_pages: zeroClick.slice(0, ZERO_CLICK_PAGES).map(([url, entry]) => ({
+      url,
+      path: pathOf(url),
+      segment: pageType(pathOf(url), rules),
+      impressions: entry.impressions,
+    })),
+    note:
+      "pages_without_clicks counts pages that had impressions in the window and no clicks; zero_click_pages names them, largest impression count first. A page that used to earn clicks and lost them all is ranked here too, so being on this list is not by itself a reason to delete it.",
+  };
+
+  // --- Page inventory: who earned what, month by month --------------------
+  const monthlyByUrl = new Map<string, Map<string, { clicks: number; impressions: number }>>();
+  for (const row of pageRows) {
+    const perMonth = monthlyByUrl.get(row.url) ?? new Map<string, { clicks: number; impressions: number }>();
+    const month = monthKey(row.date);
+    const bucket = perMonth.get(month) ?? { clicks: 0, impressions: 0 };
+    bucket.clicks += row.clicks;
+    bucket.impressions += row.impressions;
+    perMonth.set(month, bucket);
+    monthlyByUrl.set(row.url, perMonth);
+  }
+  const inventory = rankedPages
+    .slice(0, INVENTORY_PAGES)
+    .map(([url]) => {
+      const monthly = monthlyByUrl.get(url) ?? new Map<string, { clicks: number; impressions: number }>();
+      return {
+        url,
+        path: pathOf(url),
+        segment: pageType(pathOf(url), rules),
+        months: months.map((month) => ({
+          month,
+          clicks: monthly.get(month)?.clicks ?? 0,
+          impressions: monthly.get(month)?.impressions ?? 0,
+        })),
+      };
+    });
+  if (rankedPages.length > INVENTORY_PAGES) {
+    truncations.push({ what: "pages.inventory", kept: INVENTORY_PAGES, dropped: rankedPages.length - INVENTORY_PAGES });
+  }
+
+  // --- GA4: which pages produced the key events ---------------------------
+  const siteOrigin = site.domain.startsWith("http") ? site.domain.replace(/\/$/, "") : `https://${site.domain}`;
+  const ga4Range = { startDate: dayKey(new Date(currentStartMs)), endDate: dayKey(new Date(cutoffMs)) };
+  let ga4: Record<string, unknown>;
+  try {
+    const keyEventPages = input.ga4?.keyEventPages
+      ? await input.ga4.keyEventPages(ga4Range)
+      : await liveKeyEventPages(input.projectId, input.siteId, ga4Range);
+    const channelSources = input.ga4?.channelSources
+      ? await input.ga4.channelSources(ga4Range)
+      : await liveChannelSources(input.projectId, input.siteId, ga4Range);
+    const byPage = new Map<string, { keyEvents: number; events: Record<string, number> }>();
+    for (const row of keyEventPages) {
+      const bucket = byPage.get(row.pagePath) ?? { keyEvents: 0, events: {} };
+      bucket.keyEvents += row.keyEvents;
+      bucket.events[row.eventName] = (bucket.events[row.eventName] ?? 0) + row.keyEvents;
+      byPage.set(row.pagePath, bucket);
+    }
+    const leadPages = [...byPage.entries()]
+      .map(([page, bucket]) => ({
+        page,
+        path: pathOf(page),
+        key_events: bucket.keyEvents,
+        events: bucket.events,
+      }))
+      .sort((a, b) => b.key_events - a.key_events);
+    if (channelSources.length > GA4_CHANNELS_KEPT) {
+      truncations.push({ what: "ga4.channels", kept: GA4_CHANNELS_KEPT, dropped: channelSources.length - GA4_CHANNELS_KEPT });
+    }
+    if (keyEventPages.length >= GA4_KEY_EVENT_LIMIT) {
+      truncations.push({ what: "ga4.key_event_pages", kept: GA4_KEY_EVENT_LIMIT, dropped: null });
+    }
+    if (channelSources.length >= GA4_CHANNEL_LIMIT) {
+      truncations.push({ what: "ga4.channel_sources", kept: GA4_CHANNEL_LIMIT, dropped: null });
+    }
+    ga4 = {
+      status: "ready",
+      window: ga4Range,
+      key_events_total: leadPages.reduce((sum, row) => sum + row.key_events, 0),
+      lead_pages: leadPages,
+      key_event_pages_read: keyEventPages.length,
+      ai_referrers: channelSources.filter((row) =>
+        AI_REFERRER_SOURCES.some((product) => row.source.toLowerCase().includes(product))
+      ),
+      channels: channelSources.slice(0, GA4_CHANNELS_KEPT),
+      note: input.ga4?.note ?? null,
+    };
+  } catch (error) {
+    ga4 = {
+      status: "unavailable",
+      window: ga4Range,
+      error: error instanceof Error ? error.message.slice(0, 200) : "GA4 report failed",
+      note: "No GA4 rows in the pack; the review must not claim a page produced leads it cannot see.",
+    };
+  }
+
+  // --- AEO: last month's observations -------------------------------------
+  const monthStartDate = monthStart(monthKey(cutoff));
+  const observations = (await client.evidenceRecord.findMany({
+    where: {
+      siteId: input.siteId,
+      kind: "ai_visibility_observation",
+      observedAt: { gte: monthStartDate, lte: cutoff },
+      supersededById: null,
+    },
+    orderBy: { observedAt: "desc" },
+    take: AEO_OBSERVATION_LIMIT + 1,
+    select: {
+      id: true,
+      observedAt: true,
+      dimensions: true,
+      metrics: true,
+      rawResponse: { select: { payload: true } },
+    },
+  })) as Array<{
+    id: string;
+    observedAt: Date;
+    dimensions: Record<string, unknown>;
+    metrics: Record<string, unknown>;
+    rawResponse: { payload: unknown } | null;
+  }>;
+
+  const aeoObservations = observations.slice(0, AEO_OBSERVATION_LIMIT).map((observation) => {
+    const payload = (observation.rawResponse?.payload ?? {}) as Record<string, unknown>;
+    const citations = Array.isArray(payload.citations) ? payload.citations : [];
+    return {
+      question: String(observation.dimensions.question ?? ""),
+      surface: observation.dimensions.surface ?? null,
+      locale: observation.dimensions.locale ?? null,
+      device: observation.dimensions.device ?? null,
+      provider: observation.dimensions.provider ?? null,
+      observed_at: dayKey(observation.observedAt),
+      brand_present: payload.brandPresent === true,
+      cited: citations.length > 0,
+      citations,
+      answer_text: typeof payload.answerText === "string" ? payload.answerText.slice(0, 4_000) : null,
+      referenced_domains: Array.isArray(payload.referencedDomains) ? payload.referencedDomains : [],
+    };
+  });
+  const aeo = {
+    window: { start: dayKey(monthStartDate), end: dayKey(cutoff) },
+    observations: aeoObservations.length,
+    questions: new Set(aeoObservations.map((observation) => observation.question)).size,
+    brand_named_count: aeoObservations.filter((observation) => observation.brand_present).length,
+    cited_count: aeoObservations.filter((observation) => observation.cited).length,
+    items: aeoObservations,
+    note:
+      aeoObservations.some((observation) => observation.brand_present)
+        ? "brand_present means the answer named the site; answer_text carries the sentence it was named in."
+        : "No observation this month named the site, so there is no sentence to quote; the review must say it was not named.",
+  };
+  if (observations.length > AEO_OBSERVATION_LIMIT) {
+    truncations.push({ what: "aeo.items", kept: AEO_OBSERVATION_LIMIT, dropped: null });
+  }
+
+  // --- Page text from the crawl inside the period -------------------------
+  const crawl = (await client.crawl.findFirst({
+    where: { siteId: input.siteId, status: "COMPLETED", finishedAt: { lte: cutoff } },
+    orderBy: { finishedAt: "desc" },
+    select: { id: true, finishedAt: true, pagesFound: true },
+  })) as { id: string; finishedAt: Date | null; pagesFound: number } | null;
+
+  const textUrls: string[] = [];
+  const addTextUrl = (url: string | undefined) => {
+    if (url && !textUrls.includes(url)) textUrls.push(url);
+  };
+  for (const mover of [...losers, ...winners]) addTextUrl(mover.url);
+  for (const page of (ga4.lead_pages as Array<{ page: string }> | undefined) ?? []) {
+    const match = rankedPages.find(([url]) => pathOf(url) === pathOf(page.page));
+    addTextUrl(match?.[0] ?? (page.page.startsWith("http") ? page.page : `${siteOrigin}${page.page}`));
+  }
+  for (const [url] of rankedPages.slice(0, 10)) addTextUrl(url);
+  const textSelected = textUrls.slice(0, PAGE_TEXT_PAGES);
+  if (textUrls.length > PAGE_TEXT_PAGES) {
+    truncations.push({ what: "page_text", kept: PAGE_TEXT_PAGES, dropped: textUrls.length - PAGE_TEXT_PAGES });
+  }
+
+  const auditPages = crawl
+    ? ((await client.auditPage.findMany({
+        where: { crawlId: crawl.id, url: { in: textSelected } },
+        select: { url: true, title: true, h1s: true, wordCount: true, contentText: true, contentHash: true },
+      })) as Array<{
+        url: string;
+        title: string | null;
+        h1s: unknown;
+        wordCount: number;
+        contentText: string | null;
+        contentHash: string | null;
+      }>)
+    : [];
+  const auditByUrl = new Map(auditPages.map((page) => [page.url, page]));
+  const pageText = textSelected.map((url) => {
+    const page = auditByUrl.get(url);
+    const text = page?.contentText ?? null;
+    const truncated = text != null && text.length > PAGE_TEXT_LIMIT;
+    if (truncated) {
+      truncations.push({ what: `page_text:${pathOf(url)}`, kept: PAGE_TEXT_LIMIT, dropped: (text as string).length - PAGE_TEXT_LIMIT });
+    }
+    return {
+      url,
+      path: pathOf(url),
+      segment: pageType(pathOf(url), rules),
+      crawl_id: crawl?.id ?? null,
+      status: page ? "stored" : "not_in_crawl",
+      title: page?.title ?? null,
+      h1s: Array.isArray(page?.h1s) ? page.h1s : [],
+      word_count: page?.wordCount ?? null,
+      content_hash: page?.contentHash ?? null,
+      text: text ? text.slice(0, PAGE_TEXT_LIMIT) : null,
+    };
+  });
+
+  // --- Last month: the initiatives the previous review proposed -----------
+  let lastMonth: Record<string, unknown> = {
+    status: "empty",
+    note: "No earlier monthly review exists, so there is no accepted initiative to measure. The verdict section must say so rather than invent progress.",
+    initiatives: [],
+  };
+  if (client.monthlySiteReview) {
+    try {
+      const previous = (await client.monthlySiteReview.findFirst({
+        where: { projectId: input.projectId, status: "valid", cutoff: { lt: monthStartDate } },
+        orderBy: { cutoff: "desc" },
+        include: { initiatives: true },
+      })) as
+        | {
+            cutoff: Date;
+            review: unknown;
+            initiatives: Array<{
+              key: string;
+              title: string;
+              outcome: string;
+              successMeasure: string;
+              reviewDate: Date;
+              opportunities: Array<{ id: string; status: string; decidedAt: Date | null }>;
+            }>;
+          }
+        | null;
+      if (previous) {
+        lastMonth = {
+          status: "available",
+          review_cutoff: dayKey(previous.cutoff),
+          initiatives: previous.initiatives.map((initiative) => ({
+            key: initiative.key,
+            title: initiative.title,
+            outcome: initiative.outcome,
+            success_measure: initiative.successMeasure,
+            review_date: dayKey(initiative.reviewDate),
+            attached_cards: initiative.opportunities.length,
+            accepted_cards: initiative.opportunities.filter((card) => card.status === "accepted" || card.status === "in_progress" || card.status === "delivered").length,
+          })),
+        };
+      }
+    } catch (error) {
+      lastMonth = {
+        status: "unavailable",
+        note: `The previous review could not be read (${error instanceof Error ? error.message.slice(0, 120) : "unknown error"}); the verdict must say the measure is not available.`,
+        initiatives: [],
+      };
+    }
+  }
+
+  const pack = {
+    schema_version: MONTHLY_SITE_REVIEW_PACK_SCHEMA_VERSION,
+    generated_at: new Date().toISOString(),
+    site: { id: site.id, project_id: site.projectId ?? input.projectId, domain: site.domain, gsc_property: site.gscProperty },
+    cutoff: dayKey(cutoff),
+    period: {
+      start: dayKey(windowStart),
+      end: dayKey(cutoff),
+      months,
+      months_requested: months.length,
+      first_month_partial: gscFirstDay === null || gscFirstDay > dayKey(windowStart),
+      last_month_partial: cutoff.getUTCDate() < lastDayOfMonth(monthKey(cutoff)).getUTCDate(),
+    },
+    coverage: {
+      gsc_source: gscSource,
+      gsc_source_note:
+        input.gsc?.note ??
+        (gscSource === "live"
+          ? "Clicks and impressions are read live from Search Console for the whole window. The last two or three days of a live read are still settling, and the cutoff month is partial by design."
+          : "Clicks and impressions come from the synced rows, which only reach back as far as the sync worker's window; a month before it has no data and must not be read as zero traffic."),
+      gsc_error: gscError,
+      gsc_page_rows: pageRows.length,
+      gsc_query_rows: keywordRows.length,
+      gsc_first_day: gscFirstDay,
+      gsc_last_day: gscLastDay,
+      gsc_days: gscDays.size,
+      months_with_data: monthsWithData,
+      crawl: crawl ? { id: crawl.id, finished_at: crawl.finishedAt ? crawl.finishedAt.toISOString() : null, pages: crawl.pagesFound } : null,
+      taxonomy: taxonomy
+        ? {
+            proposed_by: taxonomy.proposedBy,
+            model: taxonomy.model,
+            generated_at: taxonomy.generatedAt,
+            topics: taxonomy.topics.length,
+            page_type_rules: rules.length,
+          }
+        : null,
+      note:
+        monthsWithData < months.length
+          ? `The trends ask for ${months.length} months; ${gscSource === "live" ? "Search Console returned" : "stored rows hold"} rows in ${monthsWithData}. A year-over-year statement must not be made for months the site did not have data.`
+          : null,
+    },
+    trends: {
+      basis:
+        "clicks and impressions are page-level Search Console totals summed by calendar month; top10_queries counts distinct queries whose impression-weighted position that month was 10 or better, so it is drawn from query rows — a month where Google withheld more queries shows fewer, and that is why it is not a share of the page totals.",
+      months,
+      site: monthSeries(siteMonths, siteTop10, months),
+      segments,
+      path_groups: pathGroups,
+      path_groups_note:
+        "path_groups sums each leading path segment, which is a stored fact about the URL, not a judgement about the page. A page belongs to the group its first segment names; the root page is `/`. Use it to say which sections moved before you attribute a change to the whole site.",
+      unassigned: {
+        pages: unassigned.pages,
+        pages_with_clicks: unassigned.pagesWithClicks,
+        share_of_pages: unassignedShare,
+        rules_stored: rules.length,
+        note:
+          rules.length === 0
+            ? "The topic map stored no page-type rules for this site, so no page except home has an assigned type. The analyst may group pages from their paths and titles, but the pack will not."
+            : `${unassigned.pages} pages are outside every page-type rule and are counted here rather than guessed into a segment.`,
+      },
+      google_updates: months
+        .map((month) => ({ month, updates: coreUpdatesInMonth(month) }))
+        .filter((entry) => entry.updates.length > 0),
+    },
+    movers: {
+      basis: `current window is the ${MOVER_WINDOW_DAYS} days ending at the cutoff; baseline is each page's best ${MOVER_WINDOW_DAYS}-day window ending before it, stepped every ${MOVER_BASELINE_STRIDE_DAYS} days.`,
+      losers,
+      winners,
+      losers_total: movers.filter((mover) => mover.delta_clicks < 0).length,
+      winners_total: movers.filter((mover) => mover.delta_clicks > 0).length,
+    },
+    concentration,
+    pages: { inventory, inventory_basis: `top ${INVENTORY_PAGES} pages by clicks in the last 12 months` },
+    ga4,
+    aeo,
+    page_text: {
+      crawl_id: crawl?.id ?? null,
+      crawl_finished_at: crawl?.finishedAt ? crawl.finishedAt.toISOString() : null,
+      text_limit_chars: PAGE_TEXT_LIMIT,
+      pages: pageText,
+      note: "Text is the stored crawl of the period, not the live site: a review of a past month must read what was published then.",
+    },
+    last_month: lastMonth,
+    truncations,
+  };
+
+  return { ...pack, citations: citationIndex(pack) };
+}
+
+/**
+ * GA4 grant resolution is shared with the sync worker: the same project
+ * provider and the same host filter, so the pack reads one property the same
+ * way the stored snapshots were read.
+ */
+async function ga4Target(projectId: string, siteId: string) {
+  const { grant, provider } = await getProjectGoogleProvider(projectId, IntegrationProvider.GOOGLE_ANALYTICS, { siteId });
+  const metadata = (grant.metadata ?? {}) as { hostName?: string };
+  return { provider, propertyId: grant.externalResourceId, filter: metadata.hostName ? { hostName: metadata.hostName } : undefined };
+}
+
+async function liveKeyEventPages(projectId: string, siteId: string, range: { startDate: string; endDate: string }) {
+  const target = await ga4Target(projectId, siteId);
+  return fetchKeyEventPages(target.provider, target.propertyId, range, target.filter);
+}
+
+async function liveChannelSources(projectId: string, siteId: string, range: { startDate: string; endDate: string }) {
+  const target = await ga4Target(projectId, siteId);
+  return fetchChannelSources(target.provider, target.propertyId, range, target.filter);
+}
+
+/**
+ * Search Console grant resolution, the same one the sync worker uses, so the
+ * pack reads the property the site is actually verified for.
+ */
+async function gscTarget(projectId: string, siteId: string) {
+  const { grant, provider } = await getProjectGoogleProvider(projectId, IntegrationProvider.GOOGLE_SEARCH_CONSOLE, { siteId });
+  if (!grant.externalResourceId) throw new Error("The Search Console grant has no property");
+  return { provider, property: grant.externalResourceId };
+}
+
+/**
+ * Search Console dates are calendar days; reading one as a UTC midnight keeps
+ * the same day in every later month bucket and avoids a local-time shift.
+ */
+function parseGscDay(value: string | undefined): Date | null {
+  if (!value) return null;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+async function liveGscPageRows(
+  projectId: string,
+  siteId: string,
+  range: { startDate: string; endDate: string }
+): Promise<PageRow[]> {
+  const target = await gscTarget(projectId, siteId);
+  const rows = await fetchPageAnalytics(target.provider, target.property, range.startDate, range.endDate);
+  return rows.flatMap((row) => {
+    const date = parseGscDay(row.date);
+    if (!date || !row.page) return [];
+    return [{ url: row.page, date, clicks: row.clicks, impressions: row.impressions, position: row.position }];
+  });
+}
+
+async function liveGscQueryRows(
+  projectId: string,
+  siteId: string,
+  range: { startDate: string; endDate: string }
+): Promise<KeywordRow[]> {
+  const target = await gscTarget(projectId, siteId);
+  // Dimensions in this order on purpose: the client maps `row.keys` positionally.
+  const rows = await fetchSearchAnalytics(target.provider, target.property, range.startDate, range.endDate, [
+    "query",
+    "page",
+    "date",
+  ]);
+  return rows.flatMap((row) => {
+    const date = parseGscDay(row.date);
+    if (!date || !row.query || !row.page) return [];
+    return [
+      {
+        query: row.query,
+        page: row.page,
+        date,
+        clicks: row.clicks,
+        impressions: row.impressions,
+        position: row.position,
+      },
+    ];
+  });
+}

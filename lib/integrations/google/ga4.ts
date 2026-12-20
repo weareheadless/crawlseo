@@ -65,6 +65,76 @@ async function runReport(
   return (await response.json()) as { metricHeaders?: Array<{ name?: string }>; rows?: ReportRow[] };
 }
 
+/**
+ * Page × event keys, for the monthly review's "which pages produce the calls".
+ *
+ * The stored snapshot keeps totals, top pages and channels separately; no
+ * snapshot has the cross-tabulation, so "this lead page produced these key
+ * events" cannot be read out of history. The review needs it bounded to the
+ * period's end date, which is why the range is a parameter and not "last 90
+ * days from today": a replay as of an earlier date must not see later events.
+ */
+export type Ga4KeyEventPage = {
+  pagePath: string;
+  eventName: string;
+  keyEvents: number;
+  eventCount: number;
+};
+
+export async function fetchKeyEventPages(
+  provider: GoogleCredentialProvider,
+  propertyId: string,
+  range: { startDate: string; endDate: string },
+  filter?: AnalyticsFilter,
+  limit = 200
+): Promise<Ga4KeyEventPage[]> {
+  const result = await runReport(provider, propertyId, {
+    dateRanges: [range],
+    dimensionFilter: hostFilter(filter),
+    dimensions: [{ name: "pagePath" }, { name: "eventName" }],
+    metrics: [{ name: "keyEvents" }, { name: "eventCount" }],
+    orderBys: [{ metric: { metricName: "keyEvents" }, desc: true }],
+    limit,
+  });
+  return (result.rows ?? [])
+    .map((row) => ({
+      pagePath: row.dimensionValues?.[0]?.value ?? "",
+      eventName: row.dimensionValues?.[1]?.value ?? "",
+      keyEvents: Math.round(value(row, 0)),
+      eventCount: Math.round(value(row, 1)),
+    }))
+    // A page × event pair with no key events still occupies the report when
+    // sorted by key events; it says nothing about leads and would push the real
+    // ones past the limit.
+    .filter((row) => row.keyEvents > 0);
+}
+
+/** Channel and source beside each other, so an AI referrer is visible as one. */
+export type Ga4SourceRow = { channel: string; source: string; sessions: number; users: number };
+
+export async function fetchChannelSources(
+  provider: GoogleCredentialProvider,
+  propertyId: string,
+  range: { startDate: string; endDate: string },
+  filter?: AnalyticsFilter,
+  limit = 100
+): Promise<Ga4SourceRow[]> {
+  const result = await runReport(provider, propertyId, {
+    dateRanges: [range],
+    dimensionFilter: hostFilter(filter),
+    dimensions: [{ name: "sessionDefaultChannelGroup" }, { name: "sessionSource" }],
+    metrics: [{ name: "sessions" }, { name: "totalUsers" }],
+    orderBys: [{ metric: { metricName: "sessions" }, desc: true }],
+    limit,
+  });
+  return (result.rows ?? []).map((row) => ({
+    channel: row.dimensionValues?.[0]?.value || "(not set)",
+    source: row.dimensionValues?.[1]?.value || "(not set)",
+    sessions: Math.round(value(row, 0)),
+    users: Math.round(value(row, 1)),
+  }));
+}
+
 function value(row: ReportRow | undefined, index: number): number {
   return Number(row?.metricValues?.[index]?.value ?? 0);
 }

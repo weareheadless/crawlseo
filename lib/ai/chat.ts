@@ -33,6 +33,12 @@ export type ChatJsonInput = {
   chain?: ChatConfig[];
   system: string;
   user: string;
+  /**
+   * A complete conversation, for a run that must carry earlier turns (a tool
+   * loop). When present it replaces `system` and `user`; the retry, backoff and
+   * JSON handling are the same, so a caller never reimplements them.
+   */
+  messages?: Array<{ role: "system" | "user" | "assistant"; content: string }>;
   maxTokens?: number;
   temperature?: number;
   timeoutMs?: number;
@@ -50,6 +56,19 @@ export type ChatJsonInput = {
   beforeAttempt?: () => void;
   /** Observes every transport attempt, including failures and malformed output. */
   onAttempt?: (record: ChatAttemptRecord) => void;
+  /**
+   * Token usage the provider reported for the answer. A provider that omits
+   * `usage` reports zero, which is a fact about the response, not a guess.
+   */
+  onUsage?: (usage: ChatUsage) => void;
+};
+
+export type ChatUsage = {
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  /** What the provider charged for this answer, when it reports a cost. */
+  costMicros?: number;
 };
 
 export class ChatError extends Error {
@@ -128,7 +147,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             temperature: input.temperature ?? 0.2,
             max_tokens: tokenBudget,
             ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
-            messages: [
+            messages: input.messages ?? [
               { role: "system", content: input.system },
               { role: "user", content: input.user },
             ],
@@ -191,7 +210,14 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
 
         const body = (await response.json()) as {
           choices?: Array<{ message?: { content?: unknown }; finish_reason?: string }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: { total_cost?: number } };
         };
+        input.onUsage?.({
+          model: config.model,
+          promptTokens: typeof body.usage?.prompt_tokens === "number" ? body.usage.prompt_tokens : 0,
+          completionTokens: typeof body.usage?.completion_tokens === "number" ? body.usage.completion_tokens : 0,
+          ...(typeof body.usage?.cost?.total_cost === "number" ? { costMicros: Math.round(body.usage.cost.total_cost * 1_000_000) } : {}),
+        });
         const content = body.choices?.[0]?.message?.content;
         const finish = body.choices?.[0]?.finish_reason;
         if (typeof content !== "string" || !content.trim()) {
@@ -329,8 +355,57 @@ export function parseJson(content: string): unknown {
     const start = trimmed.indexOf("{");
     const end = trimmed.lastIndexOf("}");
     if (start >= 0 && end > start) {
-      return JSON.parse(trimmed.slice(start, end + 1));
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1));
+      } catch (error) {
+        // Some gateways deliver the same answer twice in one content string (the
+        // completion followed by a repeated final chunk). Each object parses, the
+        // concatenation does not, and retrying re-sends a 600k-character prompt
+        // for an answer that is already correct. Accept it only when the objects
+        // are identical, so a genuinely truncated answer still fails and retries.
+        const repeated = repeatedObject(trimmed);
+        if (repeated !== undefined) return repeated;
+        throw error;
+      }
     }
     throw new ChatError("The model returned non-JSON content");
+  }
+}
+
+/** The first object when the text is the same JSON object written more than once, else undefined. */
+function repeatedObject(text: string): unknown | undefined {
+  const objects: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === '"') inString = false;
+      continue;
+    }
+    if (character === '"') inString = true;
+    else if (character === "{") {
+      if (depth === 0) start = index;
+      depth += 1;
+    } else if (character === "}") {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        objects.push(text.slice(start, index + 1));
+        start = -1;
+      }
+    }
+  }
+  if (objects.length < 2 || depth !== 0) return undefined;
+  const first = objects[0]!;
+  try {
+    const parsed = JSON.parse(first);
+    if (!objects.every((object) => object === first)) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
   }
 }

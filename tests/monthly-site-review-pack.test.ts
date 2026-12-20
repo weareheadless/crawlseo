@@ -1,0 +1,422 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  buildMonthlyReviewPack,
+  citationIndex,
+  readCitation,
+  trendMonths,
+  type PackDb,
+} from "@/lib/reports/monthly-site-review-pack";
+import { ATELIER_TAXONOMY } from "./fixtures/atelier-taxonomy";
+
+const SITE_ID = "site-1";
+const PROJECT_ID = "project-1";
+const CUTOFF = new Date("2026-12-17T12:00:00.000Z");
+
+const A = "https://example.com/blog/a";
+const B = "https://example.com/blog/b";
+const C = "https://example.com/blog/c";
+const HOME = "https://example.com/";
+const CONTACT = "https://example.com/contact";
+
+type KeywordRow = {
+  query: string;
+  date: Date;
+  clicks: number;
+  impressions: number;
+  position: number;
+  page: string;
+};
+
+type PageRow = { url: string; date: Date; clicks: number; impressions: number; position: number };
+
+/**
+ * Two November query rows for the same query prove the monthly totals sum the
+ * daily rows (15 clicks is not two rows), and weighted position decides top10:
+ * (5*100 + 8*50) / 150 = 6.
+ */
+const KEYWORD_ROWS: KeywordRow[] = [
+  { query: "condos maya", date: new Date("2026-11-03T00:00:00Z"), clicks: 10, impressions: 100, position: 5, page: A },
+  { query: "condos maya", date: new Date("2026-11-20T00:00:00Z"), clicks: 5, impressions: 50, position: 8, page: A },
+  { query: "playa safety", date: new Date("2026-11-10T00:00:00Z"), clicks: 2, impressions: 40, position: 12, page: B },
+  { query: "susi macdonald", date: new Date("2026-11-18T00:00:00Z"), clicks: 4, impressions: 80, position: 3, page: HOME },
+  { query: "condos maya", date: new Date("2026-12-05T00:00:00Z"), clicks: 3, impressions: 20, position: 3, page: A },
+];
+
+/**
+ * `A` earned 10 clicks in June and 2 in the last 90 days: a loser whose
+ * baseline is a real window. `B` earned nothing before the current window: a
+ * winner with no baseline window to name. `C` had impressions and no clicks on
+ * both sides and must not appear as a mover at all.
+ */
+const PAGE_ROWS: PageRow[] = [
+  { url: A, date: new Date("2026-06-01T00:00:00Z"), clicks: 10, impressions: 200, position: 4 },
+  { url: A, date: new Date("2026-11-10T00:00:00Z"), clicks: 2, impressions: 30, position: 9 },
+  { url: B, date: new Date("2026-11-15T00:00:00Z"), clicks: 5, impressions: 60, position: 6 },
+  { url: C, date: new Date("2026-11-15T00:00:00Z"), clicks: 0, impressions: 25, position: 20 },
+  { url: HOME, date: new Date("2026-11-15T00:00:00Z"), clicks: 4, impressions: 80, position: 3 },
+  { url: CONTACT, date: new Date("2026-11-15T00:00:00Z"), clicks: 1, impressions: 5, position: 30 },
+];
+
+function inRange(date: Date, where: unknown): boolean {
+  const range = (where as { date?: { gte?: Date; lte?: Date } } | undefined)?.date;
+  if (!range) return true;
+  if (range.gte && date < range.gte) return false;
+  if (range.lte && date > range.lte) return false;
+  return true;
+}
+
+function makeDb(): PackDb {
+  return {
+    site: {
+      findUnique: async () => ({
+        id: SITE_ID,
+        domain: "example.com",
+        projectId: PROJECT_ID,
+        gscProperty: "https://example.com/",
+      }),
+    },
+    siteProfile: {
+      // One real topic keeps the taxonomy loadable; its page-type rules are the
+      // only thing this test cares about.
+      findUnique: async () => ({
+        constraints: {
+          topicTaxonomy: {
+            version: 1,
+            proposedBy: "ai",
+            model: "test-model",
+            generatedAt: "2026-12-01T00:00:00.000Z",
+            topics: ATELIER_TAXONOMY.slice(0, 1),
+            pageTypeRules: [{ type: "blog", pattern: "/blog" }],
+            excludePaths: [],
+            newsQueries: [],
+            summary: null,
+          },
+        },
+      }),
+    },
+    keyword: {
+      findMany: async (args) => {
+        const where = (args as { where?: unknown }).where;
+        return KEYWORD_ROWS.filter((row) => inRange(row.date, where));
+      },
+    },
+    page: {
+      findMany: async (args) => {
+        const where = (args as { where?: unknown }).where;
+        return PAGE_ROWS.filter((row) => inRange(row.date, where));
+      },
+    },
+    crawl: {
+      findFirst: async () => ({ id: "crawl-1", finishedAt: new Date("2026-12-16T05:00:00Z"), pagesFound: 5 }),
+    },
+    auditPage: {
+      findMany: async (args) => {
+        const urls = (args as { where?: { url?: { in?: string[] } } }).where?.url?.in ?? [];
+        const text: Record<string, string> = {
+          [A]: "x".repeat(6_000),
+          [B]: "b text",
+          [C]: "c text",
+          [HOME]: "home text",
+          [CONTACT]: "contact text",
+        };
+        return urls
+          .filter((url) => url in text)
+          .map((url) => ({
+            url,
+            title: `title ${url}`,
+            h1s: [`h1 ${url}`],
+            wordCount: 400,
+            contentText: text[url],
+            contentHash: `hash ${url}`,
+          }));
+      },
+    },
+    evidenceRecord: {
+      findMany: async () => [
+        {
+          id: "obs-1",
+          observedAt: new Date("2026-12-10T00:00:00Z"),
+          dimensions: { question: "is puerto aventuras safe", surface: "google_ai_overview" },
+          metrics: {},
+          rawResponse: {
+            payload: {
+              brandPresent: true,
+              citations: [A],
+              answerText: "Susi Macdonald writes about Puerto Aventuras safety.",
+              referencedDomains: ["example.com"],
+            },
+          },
+        },
+        {
+          id: "obs-2",
+          observedAt: new Date("2026-12-11T00:00:00Z"),
+          dimensions: { question: "condos under 200k" },
+          metrics: {},
+          rawResponse: { payload: { answerText: "No brand named.", citations: [] } },
+        },
+      ],
+    },
+  };
+}
+
+async function buildPack(overrides: Partial<Parameters<typeof buildMonthlyReviewPack>[0]> = {}) {
+  return buildMonthlyReviewPack({
+    projectId: PROJECT_ID,
+    siteId: SITE_ID,
+    cutoff: CUTOFF,
+    db: makeDb(),
+    // The pack reads Search Console live by default; a test is not allowed to
+    // reach the network, so it names the stored rows explicitly.
+    gsc: { source: "stored" },
+    ga4: {
+      keyEventPages: async () => [
+        { pagePath: "/blog/a", eventName: "generate_lead", keyEvents: 3, eventCount: 3 },
+        { pagePath: "/contact", eventName: "generate_lead", keyEvents: 2, eventCount: 2 },
+      ],
+      channelSources: async () =>
+        Array.from({ length: 13 }, (_, index) => ({
+          channel: "Organic Search",
+          source: index === 0 ? "chatgpt.com" : `source-${index}`,
+          sessions: 10,
+          users: 8,
+        })),
+    },
+    ...overrides,
+  });
+}
+
+describe("trendMonths", () => {
+  it("ends at the cutoff month and walks back exactly the requested count", () => {
+    const months = trendMonths(CUTOFF, 16);
+    expect(months).toHaveLength(16);
+    expect(months[months.length - 1]).toBe("2026-12");
+    expect(months[0]).toBe("2025-09");
+  });
+
+  it("crosses a year boundary without skipping a month", () => {
+    expect(trendMonths(new Date("2026-01-15T00:00:00Z"), 4)).toEqual(["2025-10", "2025-11", "2025-12", "2026-01"]);
+  });
+});
+
+describe("citationIndex and readCitation", () => {
+  it("indexes numbers and short strings by dotted path and ignores the rest", () => {
+    const index = citationIndex({
+      a: 1,
+      b: { c: "path", d: [2, 3] },
+      long: "y".repeat(200),
+      flag: true,
+      missing: null,
+      infinite: Number.POSITIVE_INFINITY,
+    });
+    expect(index["a"]).toBe(1);
+    expect(index["b.c"]).toBe("path");
+    expect(index["b.d.0"]).toBe(2);
+    expect(index["b.d.1"]).toBe(3);
+    expect("long" in index).toBe(false);
+    expect("flag" in index).toBe(false);
+    expect("missing" in index).toBe(false);
+    expect("infinite" in index).toBe(false);
+  });
+
+  it("distinguishes a missing path from a falsey value", () => {
+    const index = citationIndex({ zero: 0, empty: "" });
+    expect(readCitation(index, "zero")).toBe(0);
+    expect(readCitation(index, "empty")).toBe("");
+    expect(readCitation(index, "nope")).toBeUndefined();
+    expect(readCitation(index, "constructor")).toBeUndefined();
+  });
+});
+
+describe("buildMonthlyReviewPack", () => {
+  it("takes clicks and impressions from page rows and top-10 counts from query rows", async () => {
+    const pack = await buildPack();
+    const november = pack.trends.site.find((month) => month.month === "2026-11");
+    const december = pack.trends.site.find((month) => month.month === "2026-12");
+    // Page rows for November sum to 12 clicks / 200 impressions (A 2, B 5, C 0,
+    // home 4, contact 1). The query rows for the same month sum to 21 clicks:
+    // query rows drop anonymized queries, so they are not a site total and must
+    // not be used as one. December has query rows and no page rows.
+    expect(november).toEqual({ month: "2026-11", clicks: 12, impressions: 200, top10_queries: 2 });
+    expect(december).toEqual({ month: "2026-12", clicks: 0, impressions: 0, top10_queries: 1 });
+  });
+
+  it("builds segments from the model's page-type rules and counts the rest as unassigned", async () => {
+    const pack = await buildPack();
+    const blog = pack.trends.segments.find((segment) => segment.segment === "blog");
+    const home = pack.trends.segments.find((segment) => segment.segment === "home");
+    const other = pack.trends.segments.find((segment) => segment.segment === "other");
+    expect(blog).toBeDefined();
+    // Three blog pages; two produced clicks (A: 2 in November, B: 5).
+    expect(blog!.assigned_pages).toBe(3);
+    expect(blog!.pages_with_clicks).toBe(2);
+    expect(blog!.months.find((month) => month.month === "2026-11")!.clicks).toBe(7);
+    expect(home!.assigned_pages).toBe(1);
+    expect(other!.assigned_pages).toBe(1);
+    expect(pack.trends.unassigned.pages).toBe(1);
+    expect(pack.trends.unassigned.share_of_pages).toBe(0.25);
+    expect(pack.trends.unassigned.rules_stored).toBe(1);
+  });
+
+  it("sums each leading path segment as a fact the analyst can cite", async () => {
+    const pack = await buildPack();
+    const blog = pack.trends.path_groups.find((group) => group.group === "/blog")!;
+    const root = pack.trends.path_groups.find((group) => group.group === "/")!;
+    const contact = pack.trends.path_groups.find((group) => group.group === "/contact")!;
+    expect(blog.pages).toBe(3);
+    expect(blog.pages_with_clicks).toBe(2);
+    // `/` and `/contact` are their own one-page groups, not a guess about type.
+    expect(root.pages).toBe(1);
+    expect(contact.pages).toBe(1);
+    expect(blog.months.find((month) => month.month === "2026-11")!.clicks).toBe(7);
+    // Ordered by clicks over the window, so the biggest section comes first.
+    expect(pack.trends.path_groups[0]!.group).toBe("/blog");
+  });
+
+  it("reports the month a core update rolled out in, and nothing in a month it did not", async () => {
+    const pack = await buildPack();
+    const months = pack.trends.google_updates.map((entry) => entry.month);
+    expect(months).toContain("2026-11");
+    expect(months).not.toContain("2026-12");
+    const november = pack.trends.google_updates.find((entry) => entry.month === "2026-11")!;
+    expect(november.updates.map((update) => update.name)).toContain("November 2026 core update");
+  });
+
+  it("compares each page's last 90 days with its best earlier 90 days, and says when there is none", async () => {
+    const pack = await buildPack();
+    const loser = pack.movers.losers.find((mover) => mover.url === A)!;
+    expect(loser.baseline_clicks).toBe(10);
+    expect(loser.current_clicks).toBe(2);
+    expect(loser.delta_clicks).toBe(-8);
+    expect(loser.baseline_window).not.toBeNull();
+    expect(loser.current_window).toEqual({ start: "2026-09-19", end: "2026-12-17" });
+
+    const winner = pack.movers.winners.find((mover) => mover.url === B)!;
+    expect(winner.baseline_clicks).toBe(0);
+    expect(winner.current_clicks).toBe(5);
+    // No earlier clicks means no window to name; the pack must not invent one.
+    expect(winner.baseline_window).toBeNull();
+    expect(winner.top_queries_then).toEqual([]);
+
+    expect(pack.movers.losers.map((mover) => mover.url)).not.toContain(C);
+    expect(pack.movers.winners.map((mover) => mover.url)).not.toContain(C);
+  });
+
+  it("reports concentration and names the pages Google showed but nobody clicked", async () => {
+    const pack = await buildPack();
+    expect(pack.concentration.total_clicks).toBe(22);
+    expect(pack.concentration.top10_share_of_clicks).toBe(1);
+    expect(pack.concentration.pages_with_impressions).toBe(5);
+    expect(pack.concentration.pages_without_clicks).toBe(1);
+    // The count alone is not an archive decision; the page has to be named.
+    expect(pack.concentration.zero_click_pages).toEqual([
+      { url: C, path: "/blog/c", segment: "blog", impressions: 25 },
+    ]);
+  });
+
+  it("reads the whole trend from the injected live slice and says so", async () => {
+    const pack = await buildPack({
+      gsc: {
+        source: "live",
+        pageRows: async () => [
+          { url: A, date: new Date("2026-03-04T00:00:00Z"), clicks: 40, impressions: 400, position: 5 },
+          { url: A, date: new Date("2026-11-04T00:00:00Z"), clicks: 2, impressions: 20, position: 12 },
+        ],
+        queryRows: async () => [
+          { query: "condos maya", page: A, date: new Date("2026-03-04T00:00:00Z"), clicks: 40, impressions: 400, position: 4 },
+        ],
+      },
+    });
+    expect(pack.coverage.gsc_source).toBe("live");
+    expect(pack.coverage.gsc_error).toBeNull();
+    expect(pack.coverage.gsc_first_day).toBe("2026-03-04");
+    // A month only the live read has is reachable, which stored rows could not do.
+    expect(pack.trends.site.find((month) => month.month === "2026-03")).toEqual({
+      month: "2026-03",
+      clicks: 40,
+      impressions: 400,
+      top10_queries: 1,
+    });
+    expect(pack.trends.site.find((month) => month.month === "2026-11")!.clicks).toBe(2);
+  });
+
+  it("falls back to the stored rows and reports the error when the live read fails", async () => {
+    const pack = await buildPack({
+      gsc: {
+        source: "live",
+        pageRows: async () => {
+          throw new Error("Search Console is not connected for this project");
+        },
+        queryRows: async () => [],
+      },
+    });
+    expect(pack.coverage.gsc_source).toBe("stored");
+    expect(pack.coverage.gsc_error).toContain("not connected");
+    // The fallback is the same stored data the offline path uses, not an empty pack.
+    expect(pack.trends.site.find((month) => month.month === "2026-11")!.clicks).toBe(12);
+  });
+
+  it("carries the monthly history of every inventory page", async () => {
+    const pack = await buildPack();
+    const a = pack.pages.inventory.find((page) => page.url === A)!;
+    expect(a.segment).toBe("blog");
+    expect(a.months.find((month) => month.month === "2026-06")!.clicks).toBe(10);
+    expect(a.months.find((month) => month.month === "2026-11")!.clicks).toBe(2);
+  });
+
+  it("reads GA4 lead pages and AI referrers from the injected slice", async () => {
+    const pack = await buildPack();
+    const ga4 = pack.ga4 as {
+      status: string;
+      key_events_total: number;
+      lead_pages: Array<{ page: string; key_events: number }>;
+      ai_referrers: Array<{ source: string }>;
+      channels: unknown[];
+    };
+    expect(ga4.status).toBe("ready");
+    expect(ga4.key_events_total).toBe(5);
+    expect(ga4.lead_pages[0]).toMatchObject({ page: "/blog/a", key_events: 3 });
+    expect(ga4.ai_referrers.map((row) => row.source)).toEqual(["chatgpt.com"]);
+    expect(ga4.channels).toHaveLength(12);
+  });
+
+  it("summarises AEO observations and says when the brand was not named", async () => {
+    const pack = await buildPack();
+    expect(pack.aeo.observations).toBe(2);
+    expect(pack.aeo.questions).toBe(2);
+    expect(pack.aeo.brand_named_count).toBe(1);
+    expect(pack.aeo.cited_count).toBe(1);
+    expect(pack.aeo.note).toContain("brand_present");
+  });
+
+  it("attaches stored page text and records every list it shortened", async () => {
+    const pack = await buildPack();
+    const textPage = pack.page_text.pages.find((page) => page.url === A)!;
+    expect(textPage.status).toBe("stored");
+    expect(textPage.text).toHaveLength(5_000);
+    expect(pack.page_text.crawl_id).toBe("crawl-1");
+
+    // One channel list over the kept limit, one page text over the character
+    // limit: both must be named, with the amount that was left out.
+    expect(pack.truncations).toEqual([
+      { what: "ga4.channels", kept: 12, dropped: 1 },
+      { what: "page_text:/blog/a", kept: 5_000, dropped: 1_000 },
+    ]);
+  });
+
+  it("leaves last month empty when no earlier review exists", async () => {
+    const pack = await buildPack();
+    expect(pack.last_month).toMatchObject({ status: "empty", initiatives: [] });
+  });
+
+  it("indexes its own numbers so a citation can be resolved exactly", async () => {
+    const pack = await buildPack();
+    const citations = pack.citations;
+    expect(readCitation(citations, "trends.site.14.impressions")).toBe(200);
+    expect(readCitation(citations, "trends.path_groups.0.months.14.clicks")).toBe(7);
+    expect(readCitation(citations, "movers.losers.0.baseline_clicks")).toBe(10);
+    expect(readCitation(citations, "pages.inventory.0.path")).toBe("/blog/a");
+    // Long page text is not a citable number and must not be in the index.
+    expect(readCitation(citations, "page_text.pages.0.text")).toBeUndefined();
+  });
+});
