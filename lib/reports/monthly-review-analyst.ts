@@ -500,9 +500,16 @@ async function readPageTool(deps: AnalystToolDeps, url: string) {
     select: { id: true, finishedAt: true },
   })) as { id: string; finishedAt: Date | null } | null;
   if (!crawl) return { status: "no_crawl", url, note: "No completed crawl exists at or before the cutoff." };
+  // Candidates are the pages whose URL *ends* with the path, which every exact
+  // match does and which keeps unrelated pages out of the window. `contains`
+  // would drown the root page in every URL on the site and `take` would then cut
+  // it off, so a page the crawl holds would be reported missing.
   const pages = (await deps.db.auditPage.findMany({
-    where: { crawlId: crawl.id, url: { contains: path } },
-    take: 20,
+    where: {
+      crawlId: crawl.id,
+      OR: [{ url: { endsWith: path } }, { url: { endsWith: `${path}/` } }],
+    },
+    take: 40,
     select: { url: true, title: true, h1s: true, wordCount: true, contentText: true },
   })) as Array<{ url: string; title: string | null; h1s: unknown; wordCount: number; contentText: string | null }>;
   const exact = pages.filter((page) => pathKey(page.url) === path);

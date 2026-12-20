@@ -447,6 +447,42 @@ describe("runTool budgets", () => {
     expect(note).toContain("stored copy");
   });
 
+  it("finds the home page instead of cutting it off behind unrelated URLs", async () => {
+    const rows = Array.from({ length: 60 }, (_, index) => ({
+      url: `https://example.com/blog/post-${index}`,
+      title: `Post ${index}`,
+      h1s: [`Post ${index}`],
+      wordCount: 300,
+      contentText: `copy of post ${index}`,
+    }));
+    rows.push({ url: "https://example.com/", title: "Home", h1s: ["Home"], wordCount: 120, contentText: "copy of the home page" });
+    const note = await runTool(
+      "read_page",
+      { url: "/" },
+      deps({
+        db: {
+          keyword: { findMany: async () => [] },
+          crawl: { findFirst: async () => ({ id: "crawl-1", finishedAt: new Date("2026-12-16T00:00:00Z") }) },
+          auditPage: {
+            findMany: async (args) => {
+              const query = args as {
+                where?: { url?: { endsWith?: string }; OR?: Array<{ url: { endsWith: string } }> };
+                take?: number;
+              };
+              const suffixes = query.where?.OR?.map((clause) => clause.url.endsWith) ?? [query.where?.url?.endsWith ?? ""];
+              const matched = rows.filter((row) => suffixes.some((suffix) => row.url.endsWith(suffix)));
+              return matched.slice(0, query.take ?? matched.length);
+            },
+          },
+          opportunity: { findMany: async () => [] },
+        },
+      }),
+      spend()
+    );
+    expect(note).toContain('"status":"stored"');
+    expect(note).toContain("copy of the home page");
+  });
+
   it("hands the stored copy to the observer so a quote can be checked", async () => {
     const observed: Array<{ name: string; result: unknown }> = [];
     await runTool(
