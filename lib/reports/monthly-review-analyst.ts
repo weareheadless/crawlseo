@@ -59,6 +59,25 @@ export type CardPlacement = {
   reason: string;
 };
 
+/**
+ * One problem found by reading the copy, proved by quoting it.
+ *
+ * The judgement is the model's: whether the prose is machine-written, whether a
+ * year is stale, whether internal wording leaked. The one thing code can check
+ * is a fact — that the quoted phrase really is in the stored text of the page it
+ * names — and it checks only that. `kind` is the model's own label because a
+ * fixed list of problem types would be code classifying meaning (AGENTS.md).
+ */
+export type QualityFinding = {
+  /** Path on our own site, e.g. "/post/the-beach". */
+  page: string;
+  /** The phrase as stored, character for character. */
+  quote: string;
+  /** The model's short label for the problem. */
+  kind: string;
+  note: string;
+};
+
 export type MonthlyReview = {
   diagnosis: {
     happened: string;
@@ -71,8 +90,13 @@ export type MonthlyReview = {
   initiatives: ReviewInitiative[];
   not_now: Array<{ idea: string; reason: string; cite?: ReviewClaim }>;
   last_month_verdict: string;
+  /** Copy problems, each quoting the page; empty when the sampled copy was clean. */
+  quality_findings: QualityFinding[];
   card_placements: CardPlacement[];
 };
+
+/** A quote shorter than this proves nothing: it could match by accident. */
+export const QUALITY_QUOTE_MIN_CHARS = 20;
 
 export type OpenCard = {
   id: string;
@@ -102,6 +126,23 @@ function isText(value: unknown, min = 1): value is string {
 function stringArray(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null;
   return value.every((entry) => typeof entry === "string") ? (value as string[]) : null;
+}
+
+/**
+ * Quote matching folds only what is the same fact in every language: case,
+ * whitespace, and the curly quote and dash characters a model substitutes when
+ * it retypes a sentence. It does not stem, correct spelling or drop punctuation —
+ * a paraphrase must fail, because the quote is evidence that the phrase exists.
+ */
+function normalizeQuoted(value: string): string {
+  return value
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2010-\u2015]/g, "-")
+    .replace(/\u2026/g, "...")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
 function validateClaims(claims: unknown, path: string, citations: Record<string, number | string>, issues: ValidationIssue[]): ReviewClaim[] {
@@ -154,6 +195,15 @@ export function validateMonthlyReview(input: {
   review: unknown;
   citations: Record<string, number | string>;
   openCardIds: string[];
+  /**
+   * The stored copy of one of our pages, as this run saw it: the pack's
+   * `page_text` entry or a `read_page` result. A finding's quote is checked
+   * against it. When it is not supplied (a shape-only test) quotes are not
+   * checked; `runMonthlyReview` always supplies it.
+   */
+  storedText?: (path: string) => string | null;
+  /** True when the pack carried page text: the review must then return the array. */
+  qualityFindingsRequired?: boolean;
 }): { ok: boolean; issues: ValidationIssue[]; review: MonthlyReview | null } {
   const issues: ValidationIssue[] = [];
   const review = input.review;
@@ -249,6 +299,67 @@ export function validateMonthlyReview(input: {
     issues.push({ path: "last_month_verdict", message: "last_month_verdict is required (say there is no earlier review if there is none)" });
   }
 
+  // --- Copy problems, each proved by its quote ------------------------------
+  const findings: QualityFinding[] = [];
+  const rawFindings = review.quality_findings;
+  if (rawFindings === undefined) {
+    if (input.qualityFindingsRequired) {
+      issues.push({
+        path: "quality_findings",
+        message:
+          "the pack carried page text, so the review must return quality_findings: one entry per copy problem, each quoting the page (an empty array only when the copy you read is clean)",
+      });
+    }
+  } else if (!Array.isArray(rawFindings)) {
+    issues.push({ path: "quality_findings", message: "quality_findings must be an array" });
+  } else {
+    rawFindings.forEach((entry, index) => {
+      const path = `quality_findings.${index}`;
+      if (!isRecord(entry)) {
+        issues.push({ path, message: "finding must be an object" });
+        return;
+      }
+      const page = typeof entry.page === "string" ? entry.page.trim() : "";
+      const quote = typeof entry.quote === "string" ? entry.quote.trim() : "";
+      const kind = typeof entry.kind === "string" ? entry.kind.trim() : "";
+      const note = typeof entry.note === "string" ? entry.note.trim() : "";
+      let clean = true;
+      if (!page.startsWith("/")) {
+        issues.push({ path: `${path}.page`, message: "page must be a path on our own site, starting with /" });
+        clean = false;
+      }
+      if (quote.length < QUALITY_QUOTE_MIN_CHARS) {
+        issues.push({ path: `${path}.quote`, message: `quote the exact phrase from the page (at least ${QUALITY_QUOTE_MIN_CHARS} characters)` });
+        clean = false;
+      }
+      if (kind.length < 2) {
+        issues.push({ path: `${path}.kind`, message: "kind is a short label of your own for the problem" });
+        clean = false;
+      }
+      if (note.length < 10) {
+        issues.push({ path: `${path}.note`, message: "note explains what the quoted phrase shows" });
+        clean = false;
+      }
+      if (clean && input.storedText) {
+        const stored = input.storedText(page);
+        if (stored === null) {
+          issues.push({
+            path: `${path}.page`,
+            message: `no stored text of ${page} was in the pack or in a read_page result, so the quote cannot be checked; quote only copy you read`,
+          });
+          clean = false;
+        } else if (!normalizeQuoted(stored).includes(normalizeQuoted(quote))) {
+          issues.push({
+            path: `${path}.quote`,
+            message: `that phrase is not in the stored text of ${page}; copy it exactly as the stored page has it, or drop the finding`,
+          });
+          clean = false;
+        }
+      }
+      if (clean) findings.push({ page, quote, kind, note });
+    });
+  }
+
   // --- Every open card placed exactly once ---------------------------------
   const placements: CardPlacement[] = [];
   const seen = new Set<string>();
@@ -302,6 +413,7 @@ export function validateMonthlyReview(input: {
           initiatives,
           not_now: notNow,
           last_month_verdict: review.last_month_verdict as string,
+          quality_findings: findings,
           card_placements: placements,
         }
       : null,
@@ -542,7 +654,14 @@ async function ga4EventsTool(
   );
 }
 
-export async function runTool(name: string, args: Record<string, unknown>, deps: AnalystToolDeps, spend: ToolSpend): Promise<string> {
+export async function runTool(
+  name: string,
+  args: Record<string, unknown>,
+  deps: AnalystToolDeps,
+  spend: ToolSpend,
+  /** Sees each successful result; `runMonthlyReview` keeps the copy a page read returned. */
+  observe?: (name: string, result: unknown) => void
+): Promise<string> {
   if (spend.toolCalls >= ANALYST_MAX_TOOL_CALLS) {
     return toolNote(name, { error: "tool-call budget exhausted; write the review from the pack now" });
   }
@@ -558,7 +677,9 @@ export async function runTool(name: string, args: Record<string, unknown>, deps:
       case "read_page": {
         const url = typeof args.url === "string" ? args.url : "";
         if (!url) return toolNote(name, { error: "url is required" });
-        return toolNote(name, await readPageTool(deps, url));
+        const page = await readPageTool(deps, url);
+        observe?.(name, page);
+        return toolNote(name, page);
       }
       case "gsc_page_queries": {
         const url = typeof args.url === "string" ? args.url : "";
@@ -650,10 +771,10 @@ const SYSTEM_PROMPT = `You are the monthly SEO analyst for one site. You write o
 You are given a data pack computed in code. It is the only source of truth for numbers. You may call a small set of read-only tools to look further.
 
 Method. Do this before you write a single sentence of the review:
-1. Read \`trends.site\` month by month, next to \`trends.google_updates\`. Name the turning points by month and say which of them coincide with an update.
+1. Read \`trends.site\` month by month, next to \`trends.google_updates\`. Name the turning points by month and say which of them coincide with an update. Then read \`site_changes\`: for every turning point you name, say whether a recorded site change coincides with it, naming the crawl dates on either side and what the two crawls saw change; when no recorded change coincides, say plainly that none is recorded. It reports counts, dates and a template fingerprint derived from consecutive stored crawls — a coincidence is evidence of timing, not of cause, and a change the record does not show did not happen as far as this review can see, so do not blame a deployment, migration or template move that it does not show. If it says the record is unavailable, or that the crawls do not reach the start of the period, say what the record cannot answer instead of guessing.
 2. Read \`trends.path_groups\` (each leading path segment, summed) and \`trends.segments\`. Compare the same month across groups and across months inside a group. If one group fell while another rose, or a group's decline clearly starts in one month, a sitewide explanation ("the site lost rankings", "Google changed everything") is falsified by this table and must not be used. Say which sections carried the change and which did not.
 3. Take \`movers.losers\` and \`movers.winners\` from the top down. Every page there gets a verdict in the review: recover (refresh, rewrite, restore what it had), merge or redirect into a page that works, or leave/decommission. A losing page that still earns clicks is a recovery candidate, not a casualty; say what it lost and whether the loss is position (\`position_then\` → \`position_now\`, \`top_queries_then\` → \`top_queries_now\`) or demand (impressions fell with it).
-4. Read the copy before judging it. The pack's \`page_text\` holds the stored text of the crawl at or before the cutoff, already the biggest losers and lead pages; use \`read_page\` for a page it does not carry. Quote the specific sentence (or the absence of one) that supports your finding. Look for generic machine-written prose, stale facts and years, claims the business cannot support, leaked internal or pipeline wording, and pages that ask questions instead of answering them. Do not use a word list; read.
+4. Read the copy before judging it. The pack's \`page_text\` holds the stored text of the crawl at or before the cutoff, already the biggest losers and lead pages; use \`read_page\` for a page it does not carry. Quote the specific sentence (or the absence of one) that supports your finding. Look for generic machine-written prose, stale facts and years, claims the business cannot support, leaked internal or pipeline wording, and pages that ask questions instead of answering them. Do not use a word list; read. Every copy problem you find is recorded in \`quality_findings\` with the page path and the exact phrase, copied character for character out of the stored text; the check looks that phrase up in the page's stored copy, so a paraphrase, a tidied spelling or a phrase you did not read fails. \`kind\` is your own short label for the problem; there is no list of allowed kinds.
 5. Deal with \`concentration.zero_click_pages\`: the archive has to be pruned, merged or deliberately kept, and the review must say which, with the reason. Either an initiative does it or "not now" explains why not.
 6. Judge every page in \`ga4.lead_pages\` on its own: those pages produce the enquiries the business is paid for, so a lead page that dropped is more urgent than a bigger drop on a page that never converted. Say what each does well or badly in its copy and its queries.
 
@@ -661,6 +782,8 @@ Rules:
 - Every factual claim carries {"statement":"…","cite":"<dotted path into the pack>","value":<the value at that path>}. The path names the JSON as it nests: dotted keys, arrays by position, no brackets. Examples from this pack's shape: "trends.site.11.clicks", "trends.path_groups.0.group", "movers.losers.0.url", "coverage.months_with_data", "ga4.lead_pages.0.key_events". The value must equal what the pack stores exactly; a number that is not in the pack does not go in the review.
 - Do not add numbers up yourself and report the total. When a claim is about a section, cite the section's own figure in \`trends.path_groups\` or \`trends.segments\`; when it is about several named pages, state each page's figure under its own citation. An arithmetic total you computed is a number the pack does not hold, and the check will reject it.
 - Distinguish what happened this month from what happened over the year, and say whether the cause is us (our work, our copy), Google (an algorithm update or a SERP change) or demand, naming the evidence that decides it. A cause you cannot evidence is a hypothesis: label it as one and say what would confirm it.
+- Google's guidance on helpful content asks for first-hand experience and specifics a generic writer could not produce: a named place, a measured figure, a date, a person's own account, the thing that actually happened. When you propose rewriting a page that already earns clicks, say what first-hand material the rewrite must add, where the business has it, and what the current copy is missing. Smoothing the language will not recover such a page.
+- Content-quality assertions belong in \`quality_findings\`, one entry per problem, each with page, quote, kind and note. An assertion in the prose with no quoted finding is not evidence and the check does not see it. Return an empty array only when the copy you read is genuinely clean, and name in the diagnosis the pages you read before saying so.
 - Propose 3 to 5 initiatives. Fewer than 3 hides a real problem; more than 5 is a to-do list, not a plan. Each says the outcome (a measurable end state), the pages, the cited evidence, why it comes first, what "done" looks like, a success measure, a review date and a size.
 - Add a "not now" list: the ideas you considered and rejected, with the reason. A demand with no business fit belongs there.
 - Write the last-month verdict first if an earlier review exists; if the pack says there is none, say that plainly.
@@ -688,6 +811,7 @@ Review shape:
   }],
   "not_now": [{"idea":"…","reason":"…","cite":{"statement":"…","cite":"…","value":0}}],
   "last_month_verdict": "…",
+  "quality_findings": [{"page":"/path","quote":"exact phrase from that page's stored text","kind":"your label for the problem","note":"what the phrase shows"}],
   "card_placements": [{"card_id":"…","placement":"attached|kept|closed","initiative_key":"…","reason":"…"}]
 }
 ${TOOL_DESCRIPTIONS}`;
@@ -735,6 +859,38 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
   const usage = { promptTokens: 0, completionTokens: 0, costMicros: 0 };
   const citations = (input.pack.citations ?? {}) as Record<string, number | string>;
   const openCardIds = input.openCards.map((card) => card.id);
+
+  /**
+   * The stored copy this run carries, keyed by path: the pack's `page_text`
+   * entries first, then whatever a `read_page` call returned. A quote is checked
+   * against exactly the text the model was shown, so a phrase it could not have
+   * read cannot pass, and a paraphrase of what it did read does not.
+   */
+  const storedTexts = new Map<string, string>();
+  const packText = (input.pack as { page_text?: { pages?: Array<{ path?: unknown; text?: unknown }> } }).page_text;
+  for (const page of packText?.pages ?? []) {
+    if (typeof page.path === "string" && typeof page.text === "string" && page.text.trim()) storedTexts.set(page.path, page.text);
+  }
+  const storedText = (path: string): string | null => {
+    const direct = storedTexts.get(path);
+    if (direct !== undefined) return direct;
+    const bare = path.length > 1 ? path.replace(/\/+$/, "") : path;
+    return storedTexts.get(bare) ?? storedTexts.get(`${bare}/`) ?? null;
+  };
+  const observe = (name: string, result: unknown) => {
+    if (name !== "read_page" || !isRecord(result) || result.status !== "stored") return;
+    const url = typeof result.url === "string" ? result.url : "";
+    const text = typeof result.text === "string" ? result.text : "";
+    if (!url || !text) return;
+    let path = url;
+    try {
+      path = new URL(url).pathname || "/";
+    } catch {
+      if (!path.startsWith("/")) path = `/${path}`;
+    }
+    storedTexts.set(path, text);
+  };
+  const qualityFindingsRequired = [...storedTexts.values()].length > 0;
 
   /**
    * The citation index is derived from the pack for the validator; sending it as
@@ -810,7 +966,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
           continue;
         }
         const args = isRecord(call.args) ? call.args : {};
-        results.push(await runTool(call.tool, args, input.deps, spend));
+        results.push(await runTool(call.tool, args, input.deps, spend, observe));
       }
       messages.push({ role: "user", content: results.join("\n") });
       input.onTurn?.({ index: turns, toolCalls: answer.tool_calls.map((call) => (isRecord(call) ? String(call.tool) : "bad")), bytes: results.join("").length });
@@ -818,7 +974,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
     }
 
     if (isRecord(answer.review)) {
-      const result = validateMonthlyReview({ review: answer.review, citations, openCardIds });
+      const result = validateMonthlyReview({ review: answer.review, citations, openCardIds, storedText, qualityFindingsRequired });
       if (result.ok) {
         return { status: "valid", review: result.review, raw: answer, issues: [], spend, usage, promptChars, turns, model: input.config.model };
       }

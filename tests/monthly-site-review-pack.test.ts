@@ -58,6 +58,111 @@ const PAGE_ROWS: PageRow[] = [
   { url: CONTACT, date: new Date("2026-11-15T00:00:00Z"), clicks: 1, impressions: 5, position: 30 },
 ];
 
+const D = "https://example.com/blog/d";
+const E = "https://example.com/blog/e";
+
+/**
+ * Three crawls bracketing the cutoff. Between the first pair a page appears, a
+ * page disappears and the template fingerprint moves (hreflang appears, robots
+ * meta vanishes); between the second pair a URL starts redirecting and one
+ * page's body changes. Nothing here is capped, so the URL sets are comparable.
+ */
+const CRAWLS = [
+  { id: "crawl-nov", finishedAt: new Date("2026-11-15T05:00:00Z"), pagesFound: 5, maxPages: 500 },
+  { id: "crawl-dec-01", finishedAt: new Date("2026-12-01T05:00:00Z"), pagesFound: 5, maxPages: 500 },
+  { id: "crawl-dec-16", finishedAt: new Date("2026-12-16T05:00:00Z"), pagesFound: 6, maxPages: 500 },
+];
+
+type CrawlPageFixture = {
+  crawlId: string;
+  url: string;
+  statusCode: number;
+  redirectUrl: string | null;
+  contentHash: string;
+  hreflangTags: unknown;
+  robotsMeta: string | null;
+  description: string | null;
+  canonical: string | null;
+  indexable: boolean;
+  h1Count: number;
+  hasSchema: boolean;
+  wordCount: number;
+  byteSize: number;
+  internalLinks: number;
+  imageCount: number;
+  imagesMissingAlt: number;
+  responseTimeMs: number;
+  title: string | null;
+};
+
+function crawlPage(
+  crawlId: string,
+  url: string,
+  overrides: Partial<CrawlPageFixture> = {}
+): CrawlPageFixture {
+  return {
+    crawlId,
+    url,
+    statusCode: 200,
+    redirectUrl: null,
+    contentHash: `hash ${url}`,
+    hreflangTags: null,
+    robotsMeta: "index,follow",
+    description: `description ${url}`,
+    canonical: url,
+    indexable: true,
+    h1Count: 1,
+    hasSchema: false,
+    wordCount: 400,
+    byteSize: 80_000,
+    internalLinks: 30,
+    imageCount: 4,
+    imagesMissingAlt: 0,
+    responseTimeMs: 120,
+    title: `title ${url}`,
+    ...overrides,
+  };
+}
+
+const CRAWL_PAGES: CrawlPageFixture[] = [
+  // 2026-11-15: the old template, no hreflang, robots meta on every page.
+  crawlPage("crawl-nov", A),
+  crawlPage("crawl-nov", B),
+  crawlPage("crawl-nov", C),
+  crawlPage("crawl-nov", HOME),
+  crawlPage("crawl-nov", CONTACT),
+  // 2026-12-01: C gone, D new, hreflang on every page, robots meta gone.
+  crawlPage("crawl-dec-01", A, { hreflangTags: [{ hreflang: "en", href: A }], robotsMeta: null }),
+  crawlPage("crawl-dec-01", B, { hreflangTags: [{ hreflang: "en", href: B }], robotsMeta: null }),
+  crawlPage("crawl-dec-01", HOME, { hreflangTags: [{ hreflang: "en", href: HOME }], robotsMeta: null }),
+  crawlPage("crawl-dec-01", CONTACT, { hreflangTags: [{ hreflang: "en", href: CONTACT }], robotsMeta: null }),
+  crawlPage("crawl-dec-01", D, {
+    hreflangTags: [{ hreflang: "en", href: D }],
+    robotsMeta: null,
+    contentHash: "hash d first",
+  }),
+  // 2026-12-16: A starts redirecting, D's body changed, E is new.
+  crawlPage("crawl-dec-16", A, {
+    statusCode: 301,
+    redirectUrl: D,
+    hreflangTags: [{ hreflang: "en", href: A }],
+    robotsMeta: null,
+  }),
+  crawlPage("crawl-dec-16", B, { hreflangTags: [{ hreflang: "en", href: B }], robotsMeta: null }),
+  crawlPage("crawl-dec-16", HOME, { hreflangTags: [{ hreflang: "en", href: HOME }], robotsMeta: null }),
+  crawlPage("crawl-dec-16", CONTACT, { hreflangTags: [{ hreflang: "en", href: CONTACT }], robotsMeta: null }),
+  crawlPage("crawl-dec-16", D, {
+    hreflangTags: [{ hreflang: "en", href: D }],
+    robotsMeta: null,
+    contentHash: "hash d second",
+  }),
+  crawlPage("crawl-dec-16", E, {
+    hreflangTags: [{ hreflang: "en", href: E }],
+    robotsMeta: null,
+    contentHash: "hash e first",
+  }),
+];
+
 function inRange(date: Date, where: unknown): boolean {
   const range = (where as { date?: { gte?: Date; lte?: Date } } | undefined)?.date;
   if (!range) return true;
@@ -109,10 +214,15 @@ function makeDb(): PackDb {
     },
     crawl: {
       findFirst: async () => ({ id: "crawl-1", finishedAt: new Date("2026-12-16T05:00:00Z"), pagesFound: 5 }),
+      findMany: async () => CRAWLS,
     },
     auditPage: {
       findMany: async (args) => {
-        const urls = (args as { where?: { url?: { in?: string[] } } }).where?.url?.in ?? [];
+        const where = (args as { where?: { url?: { in?: string[] }; crawlId?: { in?: string[] } } }).where;
+        if (where?.crawlId?.in) {
+          return CRAWL_PAGES.filter((page) => where.crawlId!.in!.includes(page.crawlId));
+        }
+        const urls = where?.url?.in ?? [];
         const text: Record<string, string> = {
           [A]: "x".repeat(6_000),
           [B]: "b text",
@@ -402,6 +512,88 @@ describe("buildMonthlyReviewPack", () => {
       { what: "ga4.channels", kept: 12, dropped: 1 },
       { what: "page_text:/blog/a", kept: 5_000, dropped: 1_000 },
     ]);
+  });
+
+  it("derives site changes from consecutive crawls and never dates the deploy", async () => {
+    const pack = await buildPack();
+    const changes = pack.site_changes;
+    expect(changes.status).toBe("ready");
+    expect(changes.crawls_in_window).toBe(3);
+    expect(changes.pairs).toHaveLength(2);
+
+    const [first, second] = changes.pairs as Array<{
+      from: { date: string | null };
+      to: { date: string | null };
+      added: number;
+      removed: number;
+      added_sample: string[];
+      removed_sample: string[];
+      url_set_comparable: boolean;
+      fingerprint_changes: Array<{ attribute: string; from: number; to: number; unit: string }>;
+      status_changed_sample: Array<{ path: string; was: number; now: number }>;
+      redirect_sample: Array<{ path: string; redirects_to: string | null }>;
+      content_changed: number;
+      content_changed_sample: string[];
+    }>;
+    // The dates are the crawls' own; there is no deploy event to date.
+    expect(first!.from.date).toBe("2026-11-15");
+    expect(first!.to.date).toBe("2026-12-01");
+    expect(first!.added).toBe(1);
+    expect(first!.removed).toBe(1);
+    expect(first!.added_sample).toEqual(["/blog/d"]);
+    expect(first!.removed_sample).toEqual(["/blog/c"]);
+    expect(first!.url_set_comparable).toBe(true);
+    // hreflang appearing and robots meta vanishing is the template move.
+    const attributes = first!.fingerprint_changes.map((change) => change.attribute);
+    expect(attributes).toContain("hreflang");
+    expect(attributes).toContain("robots_meta");
+    expect(first!.fingerprint_changes.every((change) => change.unit === "share_of_pages")).toBe(true);
+
+    expect(second!.from.date).toBe("2026-12-01");
+    expect(second!.to.date).toBe("2026-12-16");
+    expect(second!.status_changed_sample).toEqual([{ path: "/blog/a", was: 200, now: 301 }]);
+    expect(second!.redirect_sample).toEqual([{ path: "/blog/a", redirects_to: D }]);
+    expect(second!.content_changed).toBe(1);
+    expect(second!.content_changed_sample).toEqual(["/blog/d"]);
+  });
+
+  it("says which attributes it cannot read and when the period start has no baseline", async () => {
+    const pack = await buildPack();
+    const changes = pack.site_changes as {
+      covers_period_start: boolean;
+      unavailable: Array<{ what: string }>;
+      note: string;
+      basis: string;
+    };
+    const unavailable = changes.unavailable.map((entry) => entry.what);
+    // No raw HTML, headers or generator meta is stored, so the pack must not
+    // claim to know the platform or the deploy.
+    expect(unavailable).toContain("raw_html");
+    expect(unavailable).toContain("response_headers");
+    expect(unavailable).toContain("generator_meta");
+    expect(unavailable).toContain("deploy_or_release_events");
+    // Susi-shaped history: the first crawl is well after the 16-month window opens.
+    expect(changes.covers_period_start).toBe(false);
+    expect(changes.note).toContain("no baseline");
+    expect(changes.basis).toContain("do not date the deploy");
+  });
+
+  it("marks a URL set comparison unreliable when either crawl hit its page cap", async () => {
+    const db = makeDb();
+    const cappedCrawls = CRAWLS.map((crawl) =>
+      crawl.id === "crawl-dec-01" ? { ...crawl, maxPages: 5 } : crawl
+    );
+    const pack = await buildPack({
+      db: {
+        ...db,
+        crawl: { ...db.crawl, findMany: async () => cappedCrawls },
+      },
+    });
+    const changes = pack.site_changes as {
+      pairs: Array<{ url_set_comparable: boolean; url_set_note: string | null }>;
+    };
+    expect(changes.pairs[0]!.url_set_comparable).toBe(false);
+    expect(changes.pairs[0]!.url_set_note).toContain("page cap");
   });
 
   it("leaves last month empty when no earlier review exists", async () => {

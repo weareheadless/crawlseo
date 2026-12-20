@@ -49,6 +49,30 @@ const PAGE_TEXT_PAGES = 45;
  */
 const PATH_GROUP_LIMIT = 60;
 const QUERIES_PER_PAGE = 8;
+/**
+ * Crawl-to-crawl change detection is bounded by count, not by payload: the
+ * newest crawls are compared one by one and anything older is compared at the
+ * monthly granularity the trend already uses. A site crawled daily for 16 months
+ * would otherwise put ~480 crawls' URL sets in memory to answer one question.
+ */
+const SITE_CHANGE_CRAWL_LIMIT = 40;
+const SITE_CHANGE_RECENT_CRAWLS = 20;
+const SITE_CHANGE_SAMPLES_RECENT = 15;
+const SITE_CHANGE_SAMPLES_OLDER = 5;
+const SITE_CHANGE_DETAIL_PAIRS = 10;
+/**
+ * A fingerprint attribute is reported as changed only above these moves; below
+ * them a crawler or a template's ordinary variation would read as a relaunch.
+ */
+const FINGERPRINT_SHARE_FLOOR = 0.2;
+const FINGERPRINT_MEDIAN_FLOOR = 0.25;
+/**
+ * When the number of stored pages moves this much between two crawls, the two
+ * URL sets are not the same survey of the site: a crawl that discovered 40 URLs
+ * one day and 500 the next added pages to its frontier, it did not see the site
+ * publish 460.
+ */
+const COVERAGE_RATIO_FLOOR = 1.5;
 const GA4_KEY_EVENT_LIMIT = 200;
 const GA4_CHANNEL_LIMIT = 100;
 const GA4_CHANNELS_KEPT = 12;
@@ -75,7 +99,7 @@ export type PackDb = {
   site: { findUnique: (args: unknown) => Promise<unknown> };
   keyword: { findMany: (args: unknown) => Promise<unknown> };
   page: { findMany: (args: unknown) => Promise<unknown> };
-  crawl: { findFirst: (args: unknown) => Promise<unknown> };
+  crawl: { findFirst: (args: unknown) => Promise<unknown>; findMany: (args: unknown) => Promise<unknown> };
   auditPage: { findMany: (args: unknown) => Promise<unknown> };
   evidenceRecord: { findMany: (args: unknown) => Promise<unknown> };
   siteProfile: { findUnique: (args: unknown) => Promise<unknown> };
@@ -361,6 +385,351 @@ async function chunkedRows<T>(
 }
 
 export type MonthlyReviewPack = Awaited<ReturnType<typeof buildMonthlyReviewPack>>;
+
+/** One stored crawl, as the change timeline needs it. */
+type CrawlRow = { id: string; finishedAt: Date | null; pagesFound: number; maxPages: number };
+
+/** The stored attributes of one crawled page that the fingerprint reads. */
+type CrawlPageRow = {
+  crawlId: string;
+  url: string;
+  statusCode: number;
+  redirectUrl: string | null;
+  contentHash: string | null;
+  wordCount: number;
+  byteSize: number;
+  internalLinks: number;
+  imageCount: number;
+  imagesMissingAlt: number;
+  responseTimeMs: number;
+  robotsMeta: string | null;
+  hreflangTags: unknown;
+  hasSchema: boolean;
+  title: string | null;
+  description: string | null;
+  canonical: string | null;
+  indexable: boolean;
+  h1Count: number;
+};
+
+function median(value: number[]): number | null {
+  if (value.length === 0) return null;
+  const sorted = [...value].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[middle - 1]! + sorted[middle]!) / 2 : sorted[middle]!;
+}
+
+function isRedirect(page: Pick<CrawlPageRow, "statusCode" | "redirectUrl">): boolean {
+  return (page.statusCode >= 300 && page.statusCode < 400) || Boolean(page.redirectUrl);
+}
+
+/**
+ * What the crawl's stored attributes say about how the pages were produced.
+ *
+ * This is a proxy, not a platform detector: the stored crawl carries no raw
+ * HTML, no response headers and no generator meta tag, so a relaunch can only
+ * be seen as these attributes moving together — hreflang appearing, robots meta
+ * vanishing, byte size collapsing, schema coverage jumping. That is enough to
+ * place a change in time and say it was a templating change; it is not enough to
+ * name the platform, and the pack says so rather than guessing.
+ */
+function crawlFingerprint(crawl: CrawlRow, rows: CrawlPageRow[]) {
+  const total = rows.length;
+  const shareOf = (count: number) => (total > 0 ? round(count / total, 3) : 0);
+  const count = (predicate: (page: CrawlPageRow) => boolean) => rows.filter(predicate).length;
+  return {
+    crawl_id: crawl.id,
+    date: crawl.finishedAt ? dayKey(crawl.finishedAt) : null,
+    pages: total,
+    capped: total >= crawl.maxPages || crawl.pagesFound >= crawl.maxPages,
+    share: {
+      robots_meta: shareOf(count((page) => Boolean(page.robotsMeta && page.robotsMeta.trim()))),
+      hreflang: shareOf(count((page) => Array.isArray(page.hreflangTags) && page.hreflangTags.length > 0)),
+      schema: shareOf(count((page) => page.hasSchema)),
+      description: shareOf(count((page) => Boolean(page.description && page.description.trim()))),
+      canonical: shareOf(count((page) => Boolean(page.canonical))),
+      indexable: shareOf(count((page) => page.indexable)),
+      h1: shareOf(count((page) => page.h1Count > 0)),
+      content_hash: shareOf(count((page) => Boolean(page.contentHash))),
+    },
+    median: {
+      word_count: round(median(rows.map((page) => page.wordCount)) ?? 0),
+      byte_size: round(median(rows.map((page) => page.byteSize)) ?? 0),
+      internal_links: round(median(rows.map((page) => page.internalLinks)) ?? 0),
+      image_count: round(median(rows.map((page) => page.imageCount)) ?? 0),
+      response_time_ms: round(median(rows.map((page) => page.responseTimeMs)) ?? 0),
+    },
+  };
+}
+
+function fingerprintChanges(
+  from: ReturnType<typeof crawlFingerprint>,
+  to: ReturnType<typeof crawlFingerprint>
+): Array<{ attribute: string; from: number; to: number; unit: "share_of_pages" | "median" }> {
+  const changes: Array<{ attribute: string; from: number; to: number; unit: "share_of_pages" | "median" }> = [];
+  for (const key of Object.keys(from.share) as Array<keyof typeof from.share>) {
+    const before = from.share[key];
+    const after = to.share[key];
+    if (Math.abs(after - before) >= FINGERPRINT_SHARE_FLOOR) {
+      changes.push({ attribute: key, from: before, to: after, unit: "share_of_pages" });
+    }
+  }
+  for (const key of Object.keys(from.median) as Array<keyof typeof from.median>) {
+    const before = from.median[key];
+    const after = to.median[key];
+    const moved = before > 0 ? Math.abs(after - before) / before >= FINGERPRINT_MEDIAN_FLOOR : after > 0;
+    if (moved) changes.push({ attribute: key, from: before, to: after, unit: "median" });
+  }
+  return changes;
+}
+
+/**
+ * The crawls the timeline compares.
+ *
+ * Every crawl that fits is compared. Past the bound, the newest crawls keep
+ * their one-by-one comparison and everything older is probed once per calendar
+ * month, which is the granularity the traffic trend is drawn at: a change in
+ * July needs a July pair, not every daily pair of that July. The dropped count
+ * is reported, and every pair repeats its own two dates, so no reader has to
+ * infer an interval the pack did not measure.
+ */
+function selectChangeCrawls(crawls: CrawlRow[]): { kept: CrawlRow[]; dropped: number } {
+  if (crawls.length <= SITE_CHANGE_CRAWL_LIMIT) return { kept: crawls, dropped: 0 };
+  const recent = crawls.slice(-SITE_CHANGE_RECENT_CRAWLS);
+  const older = crawls.slice(0, crawls.length - SITE_CHANGE_RECENT_CRAWLS);
+  const perMonth = new Map<string, CrawlRow>();
+  for (const crawl of older) {
+    if (!crawl.finishedAt) continue;
+    // Ascending input, so the last crawl written for a month is the one kept.
+    perMonth.set(monthKey(crawl.finishedAt), crawl);
+  }
+  const kept = [...perMonth.values(), ...recent].sort(
+    (a, b) => (a.finishedAt?.getTime() ?? 0) - (b.finishedAt?.getTime() ?? 0)
+  );
+  return { kept, dropped: crawls.length - kept.length };
+}
+
+/**
+ * Site changes, derived from the crawls already stored.
+ *
+ * No manual change log and no per-tenant configuration: what can be known is
+ * what two stored crawls differ in, and the dates are the crawls' own. The
+ * section reports counts and dates only; whether a change explains a traffic
+ * break is the analyst's judgement.
+ */
+async function buildSiteChanges(input: {
+  client: PackDb;
+  siteId: string;
+  windowStart: Date;
+  cutoff: Date;
+  truncations: Array<{ what: string; kept: number; dropped: number | null }>;
+}) {
+  const { client, siteId, windowStart, cutoff, truncations } = input;
+  const crawls = (await client.crawl.findMany({
+    where: { siteId, status: "COMPLETED", finishedAt: { gte: windowStart, lte: cutoff } },
+    orderBy: { finishedAt: "asc" },
+    select: { id: true, finishedAt: true, pagesFound: true, maxPages: true },
+  })) as CrawlRow[];
+
+  const unavailable = [
+    {
+      what: "raw_html",
+      note: "The crawl stores extracted text, not the HTML document, so a template marker or a generator meta tag cannot be read or compared.",
+    },
+    {
+      what: "response_headers",
+      note: "Status codes are stored; response headers, server software and CDN headers are not, so a host or platform move cannot be shown from headers.",
+    },
+    {
+      what: "generator_meta",
+      note: "No generator or framework meta tag is stored, so the CMS or builder is never named by the pack.",
+    },
+    {
+      what: "deploy_or_release_events",
+      note: "CrawlSEO stores no deployment, release or cutover event for a site, so a change is only ever visible as a difference between two crawls, never as a dated deploy.",
+    },
+    {
+      what: "manual_change_log",
+      note: "There is no hand-maintained change log by design; a change the crawler did not see is not in this section.",
+    },
+  ];
+
+  if (crawls.length === 0) {
+    return {
+      status: "unavailable" as const,
+      basis:
+        "Site changes are derived from consecutive stored crawls; this section reports counts and dates only and never decides what caused a traffic break.",
+      crawls_in_window: 0,
+      unavailable,
+      pairs: [],
+      note:
+        "No completed crawl of the period is stored, so no site change can be measured. The review must say that, and must not explain a traffic break with a change it cannot see.",
+    };
+  }
+
+  const { kept, dropped } = selectChangeCrawls(crawls);
+  if (dropped > 0) {
+    truncations.push({ what: "site_changes.crawls", kept: kept.length, dropped });
+  }
+
+  const rows = (await client.auditPage.findMany({
+    where: { crawlId: { in: kept.map((crawl) => crawl.id) } },
+    select: {
+      crawlId: true,
+      url: true,
+      statusCode: true,
+      redirectUrl: true,
+      contentHash: true,
+      wordCount: true,
+      byteSize: true,
+      internalLinks: true,
+      imageCount: true,
+      imagesMissingAlt: true,
+      responseTimeMs: true,
+      robotsMeta: true,
+      hreflangTags: true,
+      hasSchema: true,
+      title: true,
+      description: true,
+      canonical: true,
+      indexable: true,
+      h1Count: true,
+    },
+  })) as CrawlPageRow[];
+
+  const rowsByCrawl = new Map<string, CrawlPageRow[]>();
+  for (const row of rows) {
+    const bucket = rowsByCrawl.get(row.crawlId) ?? [];
+    bucket.push(row);
+    rowsByCrawl.set(row.crawlId, bucket);
+  }
+
+  const fingerprintOf = (crawl: CrawlRow) => crawlFingerprint(crawl, rowsByCrawl.get(crawl.id) ?? []);
+  const pairCount = Math.max(kept.length - 1, 0);
+  const pairs: Array<Record<string, unknown>> = [];
+
+  for (let index = 1; index < kept.length; index += 1) {
+    const fromCrawl = kept[index - 1]!;
+    const toCrawl = kept[index]!;
+    const fromRows = rowsByCrawl.get(fromCrawl.id) ?? [];
+    const toRows = rowsByCrawl.get(toCrawl.id) ?? [];
+    const fromByUrl = new Map(fromRows.map((page) => [page.url, page]));
+    const toByUrl = new Map(toRows.map((page) => [page.url, page]));
+
+    const added = [...toByUrl.keys()].filter((url) => !fromByUrl.has(url));
+    const removed = [...fromByUrl.keys()].filter((url) => !toByUrl.has(url));
+    const shared = toRows.filter((page) => fromByUrl.has(page.url));
+    const statusChanged = shared.filter((page) => fromByUrl.get(page.url)!.statusCode !== page.statusCode);
+    const nowRedirecting = shared.filter((page) => isRedirect(page) && !isRedirect(fromByUrl.get(page.url)!));
+    const contentChanged = shared.filter((page) => {
+      const before = fromByUrl.get(page.url)!;
+      return Boolean(page.contentHash && before.contentHash && page.contentHash !== before.contentHash);
+    });
+
+    const fromPrint = fingerprintOf(fromCrawl);
+    const toPrint = fingerprintOf(toCrawl);
+    /** Newest pairs get readable samples; older ones keep the counts and a short sample. */
+    const detail = index > pairCount - SITE_CHANGE_DETAIL_PAIRS;
+    const sampleLimit = detail ? SITE_CHANGE_SAMPLES_RECENT : SITE_CHANGE_SAMPLES_OLDER;
+
+    const capped = fromPrint.capped || toPrint.capped;
+    const coverageRatio = toRows.length / Math.max(fromRows.length, 1);
+    const coverageMoved = coverageRatio >= COVERAGE_RATIO_FLOOR || coverageRatio <= 1 / COVERAGE_RATIO_FLOOR;
+    const notes: string[] = [];
+    if (capped) {
+      const which = fromPrint.capped ? "the earlier crawl" : "the later crawl";
+      notes.push(
+        `${which} reached its page cap (${fromPrint.capped ? fromCrawl.maxPages : toCrawl.maxPages} pages), so the stored URL set is not the whole site`
+      );
+    }
+    if (coverageMoved && !capped) {
+      notes.push(
+        `the crawl stored ${fromRows.length} pages and then ${toRows.length}, which is as likely to be the crawler reaching more of the site as the site publishing or deleting that many pages`
+      );
+    }
+    if (fromCrawl.maxPages !== toCrawl.maxPages) {
+      notes.push(`the two crawls ran with different page caps (${fromCrawl.maxPages} and ${toCrawl.maxPages})`);
+    }
+
+    pairs.push({
+      from: { crawl_id: fromCrawl.id, date: fromPrint.date, pages: fromRows.length, capped: fromPrint.capped },
+      to: { crawl_id: toCrawl.id, date: toPrint.date, pages: toRows.length, capped: toPrint.capped },
+      days_apart:
+        fromCrawl.finishedAt && toCrawl.finishedAt
+          ? round((toCrawl.finishedAt.getTime() - fromCrawl.finishedAt.getTime()) / (24 * 60 * 60 * 1000), 2)
+          : null,
+      added: added.length,
+      removed: removed.length,
+      status_changed: statusChanged.length,
+      now_redirecting: nowRedirecting.length,
+      content_changed: contentChanged.length,
+      url_set_comparable: !capped && !coverageMoved,
+      url_set_note: notes.length > 0 ? `${notes.join("; ")}.` : null,
+      fingerprint_changes: fingerprintChanges(fromPrint, toPrint),
+      sample_limit: sampleLimit,
+      added_sample: added.slice(0, sampleLimit).map(pathOf),
+      removed_sample: removed.slice(0, sampleLimit).map(pathOf),
+      status_changed_sample: statusChanged.slice(0, sampleLimit).map((page) => ({
+        path: pathOf(page.url),
+        was: fromByUrl.get(page.url)!.statusCode,
+        now: page.statusCode,
+      })),
+      redirect_sample: nowRedirecting.slice(0, sampleLimit).map((page) => ({
+        path: pathOf(page.url),
+        redirects_to: page.redirectUrl ?? null,
+      })),
+      content_changed_sample: contentChanged.slice(0, sampleLimit).map((page) => pathOf(page.url)),
+    });
+  }
+
+  const firstCrawl = kept[0]!;
+  const lastCrawl = kept[kept.length - 1]!;
+  const coversPeriodStart =
+    firstCrawl.finishedAt !== null && firstCrawl.finishedAt.getTime() <= windowStart.getTime() + 24 * 60 * 60 * 1000;
+  const firstCrawlPrint = fingerprintOf(firstCrawl);
+
+  return {
+    status: kept.length >= 2 ? ("ready" as const) : ("single_crawl" as const),
+    basis:
+      "Site changes are the differences between consecutive stored crawls of the period: which URLs appeared, which disappeared, which changed status, which started redirecting, which changed body text, and how the stored attribute fingerprint (robots meta, hreflang, schema, description, canonical, indexable, H1 presence, content hash, and the medians of word count, byte size, internal links, images and response time) moved. A pair's two dates bracket a change; they do not date the deploy, and a change below the fingerprint floors is not reported.",
+    available_attributes: [
+      "url",
+      "status_code",
+      "redirect_url",
+      "content_hash",
+      "word_count",
+      "byte_size",
+      "internal_links",
+      "image_count",
+      "images_missing_alt",
+      "response_time_ms",
+      "robots_meta",
+      "hreflang_tags",
+      "has_schema",
+      "title",
+      "description",
+      "canonical",
+      "indexable",
+      "h1_count",
+    ],
+    unavailable,
+    crawls_in_window: crawls.length,
+    crawls_compared: kept.length,
+    crawl_selection_note:
+      dropped > 0
+        ? `${dropped} older crawls were not compared one by one; the newest ${SITE_CHANGE_RECENT_CRAWLS} crawls were, and each earlier calendar month is probed by its last crawl.`
+        : "Every completed crawl of the period is compared with the next one.",
+    covers_period_start: coversPeriodStart,
+    first_crawl: { crawl_id: firstCrawl.id, date: firstCrawlPrint.date, pages: firstCrawlPrint.pages },
+    last_crawl: { crawl_id: lastCrawl.id, date: dayKey(lastCrawl.finishedAt ?? cutoff), pages: (rowsByCrawl.get(lastCrawl.id) ?? []).length },
+    pairs,
+    note:
+      (coversPeriodStart
+        ? ""
+        : `The first compared crawl is ${firstCrawlPrint.date}, after the period started, so a change between the period start and that date has no baseline here and must be reported as unmeasured rather than as unchanged. `) +
+      "Counts and dates are facts from the crawls; whether a change explains a traffic break is a judgement the review must make and state, and a pair whose url_set_comparable is false cannot support an added or removed claim on its own.",
+  };
+}
 
 export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   const client = (input.db ?? (defaultDb as unknown as PackDb)) as PackDb;
@@ -908,6 +1277,15 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     };
   });
 
+  // --- Site changes: what consecutive crawls say changed -------------------
+  const siteChanges = await buildSiteChanges({
+    client,
+    siteId: input.siteId,
+    windowStart,
+    cutoff,
+    truncations,
+  });
+
   // --- Last month: the initiatives the previous review proposed -----------
   let lastMonth: Record<string, unknown> = {
     status: "empty",
@@ -1041,6 +1419,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
       pages: pageText,
       note: "Text is the stored crawl of the period, not the live site: a review of a past month must read what was published then.",
     },
+    site_changes: siteChanges,
     last_month: lastMonth,
     truncations,
   };

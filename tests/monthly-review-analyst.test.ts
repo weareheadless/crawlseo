@@ -42,12 +42,23 @@ type DraftInitiative = {
   size: string;
 };
 type DraftPlacement = { card_id: string; placement: string; initiative_key?: string; reason: string };
+type DraftFinding = { page: string; quote: string; kind: string; note: string };
 type DraftReview = {
   diagnosis: { happened: string; year: string; cause: string; attribution: string; claims: DraftClaim[] };
   initiatives: DraftInitiative[];
   not_now: Array<{ idea: string; reason: string; cite?: DraftClaim }>;
   last_month_verdict: string;
+  quality_findings: DraftFinding[];
   card_placements: DraftPlacement[];
+};
+
+/**
+ * The stored copy the pack carried for one page. Quote checks read this map, so
+ * a test can prove a paraphrase fails without building a crawl.
+ */
+const STORED: Record<string, string> = {
+  "/blog/a":
+    "Arriving in Puerto Aventuras the water is calm and the beach is wide. This guide was last updated in 2023, before the new pier opened.",
 };
 
 function initiative(key: string, overrides: Record<string, unknown> = {}): DraftInitiative {
@@ -78,6 +89,14 @@ function validReview(): DraftReview {
     initiatives: [initiative("safety-recovery"), initiative("rewrite-earners"), initiative("prune-archive")],
     not_now: [{ idea: "Rebuild the whole site", reason: "The fall is concentrated in earned posts, not the shell." }],
     last_month_verdict: "There is no earlier review, so there is nothing to measure.",
+    quality_findings: [
+      {
+        page: "/blog/a",
+        quote: "This guide was last updated in 2023",
+        kind: "stale year",
+        note: "The page is sold on a year three years old, which dates it in the SERP snippet.",
+      },
+    ],
     card_placements: [
       { card_id: "card-1", placement: "attached", initiative_key: "safety-recovery", reason: "Same construction; widen the guide." },
       { card_id: "card-2", placement: "closed", reason: "The hospitals idea tested badly and no query earns." },
@@ -85,11 +104,13 @@ function validReview(): DraftReview {
   };
 }
 
-function validate(review: unknown) {
+function validate(review: unknown, overrides: { storedText?: (path: string) => string | null; qualityFindingsRequired?: boolean } = {}) {
   return validateMonthlyReview({
     review,
     citations: CITATIONS,
     openCardIds: OPEN_CARDS,
+    storedText: overrides.storedText ?? ((path) => STORED[path] ?? null),
+    qualityFindingsRequired: overrides.qualityFindingsRequired ?? true,
   });
 }
 
@@ -213,6 +234,67 @@ describe("validateMonthlyReview", () => {
     const result = validate(review);
     expect(result.issues.length).toBeGreaterThanOrEqual(4);
   });
+
+  it("accepts a copy finding whose quote is in the stored page", () => {
+    const result = validate(validReview());
+    expect(result.ok).toBe(true);
+    expect(result.review?.quality_findings).toEqual([
+      {
+        page: "/blog/a",
+        quote: "This guide was last updated in 2023",
+        kind: "stale year",
+        note: "The page is sold on a year three years old, which dates it in the SERP snippet.",
+      },
+    ]);
+  });
+
+  it("rejects a quote the stored copy does not hold", () => {
+    const review = validReview();
+    review.quality_findings[0].quote = "This guide was updated last year";
+    const result = validate(review);
+    expect(result.ok).toBe(false);
+    expect(result.issues.some((issue) => issue.message.includes("is not in the stored text of /blog/a"))).toBe(true);
+  });
+
+  it("rejects a quote for a page the run never carried", () => {
+    const review = validReview();
+    review.quality_findings[0].page = "/blog/never-read";
+    const result = validate(review);
+    expect(result.ok).toBe(false);
+    expect(result.issues.some((issue) => issue.message.includes("no stored text of /blog/never-read"))).toBe(true);
+  });
+
+  it("requires a quotable phrase and a path on our own site", () => {
+    const review = validReview();
+    review.quality_findings[0].quote = "stale";
+    review.quality_findings[0].page = "blog/a";
+    const result = validate(review);
+    expect(result.issues.some((issue) => issue.path === "quality_findings.0.quote")).toBe(true);
+    expect(result.issues.some((issue) => issue.message.includes("starting with /"))).toBe(true);
+  });
+
+  it("requires the findings array when the pack carried page text, and accepts an empty one", () => {
+    const missing = validReview();
+    delete (missing as Partial<DraftReview>).quality_findings;
+    expect(validate(missing).issues.some((issue) => issue.path === "quality_findings")).toBe(true);
+
+    const clean = validReview();
+    clean.quality_findings = [];
+    const result = validate(clean);
+    expect(result.ok).toBe(true);
+    expect(result.review?.quality_findings).toEqual([]);
+  });
+
+  it("folds case, whitespace and curly quotes, but still not a paraphrase", () => {
+    const review = validReview();
+    review.quality_findings[0].quote = 'THE WATER IS CALM AND THE \u201cBEACH\u201d IS WIDE';
+    const stored = 'Arriving in Puerto Aventuras the water is calm and the "beach" is wide.';
+    expect(validate(review, { storedText: () => stored }).ok).toBe(true);
+
+    const paraphrase = validReview();
+    paraphrase.quality_findings[0].quote = "THE SEA IS CALM AND THE BEACH IS BROAD";
+    expect(validate(paraphrase, { storedText: () => stored }).ok).toBe(false);
+  });
 });
 
 describe("runTool budgets", () => {
@@ -307,5 +389,30 @@ describe("runTool budgets", () => {
   it("reports an unknown tool rather than inventing a result", async () => {
     const note = await runTool("sql", { query: "select 1" }, deps(), spend());
     expect(note).toContain("unknown tool");
+  });
+
+  it("hands the stored copy to the observer so a quote can be checked", async () => {
+    const observed: Array<{ name: string; result: unknown }> = [];
+    await runTool(
+      "read_page",
+      { url: "https://example.com/blog/a" },
+      deps({
+        db: {
+          keyword: { findMany: async () => [] },
+          crawl: { findFirst: async () => ({ id: "crawl-1", finishedAt: new Date("2026-12-16T00:00:00Z") }) },
+          auditPage: {
+            findMany: async () => [
+              { url: "https://example.com/blog/a", title: "Stored", h1s: ["H1"], wordCount: 300, contentText: "copy from the crawl" },
+            ],
+          },
+          opportunity: { findMany: async () => [] },
+        },
+      }),
+      spend(),
+      (name, result) => observed.push({ name, result })
+    );
+    expect(observed).toHaveLength(1);
+    expect(observed[0]?.name).toBe("read_page");
+    expect((observed[0]?.result as { text?: string }).text).toBe("copy from the crawl");
   });
 });

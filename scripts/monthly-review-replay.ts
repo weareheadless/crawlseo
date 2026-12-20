@@ -192,6 +192,16 @@ function reviewMarkdown(input: {
     lines.push(`- **${item.idea}** — ${item.reason}${item.cite ? ` _(\`${item.cite.cite}\` = ${JSON.stringify(item.cite.value)})_` : ""}`);
   }
   lines.push("");
+  lines.push("## Content quality");
+  lines.push("");
+  if (review.quality_findings.length === 0) {
+    lines.push("The review recorded no quoted copy problem: it read the sampled copy and found nothing it could quote.");
+  } else {
+    for (const finding of review.quality_findings) {
+      lines.push(`- \`${finding.page}\` — **${finding.kind}.** “${finding.quote}” — ${finding.note}`);
+    }
+  }
+  lines.push("");
   lines.push("## Last month");
   lines.push("");
   lines.push(review.last_month_verdict);
