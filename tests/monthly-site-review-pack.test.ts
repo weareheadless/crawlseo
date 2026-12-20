@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   buildMonthlyReviewPack,
   citationIndex,
+  citationLabels,
+  finalizePack,
   readCitation,
   trendMonths,
   type PackDb,
@@ -336,6 +338,33 @@ describe("citationIndex and readCitation", () => {
     expect(readCitation(index, "nope")).toBeUndefined();
     expect(readCitation(index, "constructor")).toBeUndefined();
   });
+
+  it("falls back to url when two rows share a path, and publishes that choice", () => {
+    const first = { path: "/a", url: "https://example.com/a", clicks: 1 };
+    const second = { path: "/a", url: "https://example.com/a?page=2", clicks: 2 };
+    const pack = { movers: { losers: [first, second] } };
+    const index = citationIndex(pack);
+    expect(readCitation(index, "movers.losers[url=https://example.com/a].clicks")).toBe(1);
+    expect(readCitation(index, "movers.losers[url=https://example.com/a?page=2].clicks")).toBe(2);
+    // The path is no longer unique, so it cannot name the row any more.
+    expect(readCitation(index, "movers.losers[path=/a].clicks")).toBeUndefined();
+    expect(citationLabels(pack)).toEqual({ "movers.losers": "url" });
+  });
+
+  it("names with the fixed preference, not whichever key happens to be unique", () => {
+    // `url` sorts first in the object here, and still `path` is the name: a
+    // reviewer copying an address should not have to guess per list.
+    const rows = [{ url: "https://example.com/a", path: "/a", clicks: 1 }];
+    expect(citationLabels({ movers: { losers: rows } })).toEqual({ "movers.losers": "path" });
+  });
+
+  it("attaches citations and labels without indexing either", () => {
+    const pack = finalizePack({ movers: { losers: [{ path: "/a", clicks: 4 }] } });
+    expect(readCitation(pack.citations, "movers.losers[path=/a].clicks")).toBe(4);
+    expect(pack.citation_labels).toEqual({ "movers.losers": "path" });
+    expect(readCitation(pack.citations, "citation_labels")).toBeUndefined();
+    expect(readCitation(pack.citations, "citations")).toBeUndefined();
+  });
 });
 
 describe("buildMonthlyReviewPack", () => {
@@ -626,6 +655,20 @@ describe("buildMonthlyReviewPack", () => {
     // `path` is the name even when `url` is unique: mixed preferences per list would make the address unpredictable.
     expect(readCitation(citations, "movers.losers[url=https://example.com/blog/a].baseline_clicks")).toBeUndefined();
     expect(readCitation(citations, "trends[group=/blog].clicks")).toBeUndefined();
+  });
+
+  it("publishes which field names each named array, because the field is data-dependent", async () => {
+    const pack = await buildPack();
+    expect(pack.citation_labels).toMatchObject({
+      "trends.path_groups": "group",
+      "trends.segments": "segment",
+      "pages.inventory": "path",
+      "movers.losers": "path",
+      "page_text.pages": "path",
+    });
+    // The map describes the pack's arrays, never itself.
+    expect(pack.citation_labels.citations).toBeUndefined();
+    expect(pack.citation_labels.citation_labels).toBeUndefined();
   });
 
   it("adds the months up once so a period total is a number the pack holds", async () => {

@@ -375,8 +375,23 @@ function labelField(entries: unknown[]): string | null {
   return null;
 }
 
+type CitationWalk = {
+  citations: Record<string, number | string>;
+  /**
+   * For every array whose rows are named rather than counted: the field that
+   * names them. The field is data-dependent by necessity — `path` unless some
+   * two rows share a path, then `url`; never `page`, which is a bare path on
+   * GA4 lead pages and collides in intent with `path` — so it is published
+   * instead of left for the reader to guess. A citation address that guesses
+   * differently is rejected, and the rejection says which field this pack names
+   * the array by.
+   */
+  labels: Record<string, string>;
+};
+
 /**
- * Every numeric/string leaf of the pack, keyed by its dotted path.
+ * Every numeric/string leaf of the pack, keyed by its dotted path, plus the
+ * field that names each named array.
  *
  * An array is also addressable by name. A position is not information the model
  * can see: to cite the fourth path group it has to count elements in a pack it
@@ -393,8 +408,10 @@ function labelField(entries: unknown[]): string | null {
  * easier to copy than the position the model can see in that row. Inside a named
  * element, position is used: `trends.path_groups[group=/post].months.11.clicks`.
  */
-export function citationIndex(pack: unknown): Record<string, number | string> {
+
+function walkCitations(pack: unknown): CitationWalk {
   const index: Record<string, number | string> = {};
+  const labels: Record<string, string> = {};
   const put = (path: string, value: number | string) => {
     index[path] = value;
   };
@@ -417,6 +434,7 @@ export function citationIndex(pack: unknown): Record<string, number | string> {
     }
     if (Array.isArray(value)) {
       const field = namedUsed ? null : labelField(value);
+      if (field && path) labels[path] = field;
       value.forEach((entry, position) => {
         const label =
           field && entry && typeof entry === "object" ? (entry as Record<string, unknown>)[field] : undefined;
@@ -437,10 +455,32 @@ export function citationIndex(pack: unknown): Record<string, number | string> {
     }
   };
   walk(pack, "", "", false);
-  return index;
+  return { citations: index, labels };
 }
 
-export type CitationIndex = ReturnType<typeof citationIndex>;
+/** The address index alone: every leaf of the pack, positional and by name. */
+export function citationIndex(pack: unknown): Record<string, number | string> {
+  return walkCitations(pack).citations;
+}
+
+/** Which field names the rows of each named array, as the pack publishes it. */
+export function citationLabels(pack: unknown): Record<string, string> {
+  return walkCitations(pack).labels;
+}
+
+/**
+ * Attach the address index and its label map to a finished pack. Both describe
+ * the same walk, computed before either is attached so neither indexes the
+ * other.
+ */
+export function finalizePack<T extends object>(
+  pack: T
+): T & { citation_labels: Record<string, string>; citations: Record<string, number | string> } {
+  const { citations, labels } = walkCitations(pack);
+  return { ...pack, citation_labels: labels, citations };
+}
+
+export type CitationIndex = Record<string, number | string>;
 
 /**
  * Resolve a citation path against the pack. Returns the value, or `undefined`
@@ -1513,7 +1553,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     truncations,
   };
 
-  return { ...pack, citations: citationIndex(pack) };
+  return finalizePack(pack);
 }
 
 /**

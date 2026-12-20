@@ -145,7 +145,25 @@ function normalizeQuoted(value: string): string {
     .toLowerCase();
 }
 
-function validateClaims(claims: unknown, path: string, citations: Record<string, number | string>, issues: ValidationIssue[]): ReviewClaim[] {
+/** The field that names each named array, when a run publishes it. */
+function citationHint(cite: string, labels: Record<string, string> | undefined): string | null {
+  if (!labels) return null;
+  const match = /^(.*)\[([A-Za-z_]+)=/.exec(cite);
+  if (!match) return null;
+  const [, arrayPath, field] = match;
+  if (!arrayPath || !field) return null;
+  const names = labels[arrayPath];
+  if (!names || names === field) return null;
+  return `this pack names ${arrayPath} rows by \`${names}\`, not \`${field}\` (see citation_labels), so the address is \`${arrayPath}[${names}=…]\``;
+}
+
+function validateClaims(
+  claims: unknown,
+  path: string,
+  citations: Record<string, number | string>,
+  issues: ValidationIssue[],
+  citationLabels?: Record<string, string>
+): ReviewClaim[] {
   if (!Array.isArray(claims) || claims.length === 0) {
     issues.push({ path, message: "at least one cited claim is required" });
     return [];
@@ -171,7 +189,11 @@ function validateClaims(claims: unknown, path: string, citations: Record<string,
     }
     const found = readCitation(citations, entry.cite);
     if (found === undefined) {
-      issues.push({ path: `${claimPath}.cite`, message: `"${entry.cite}" is not a path in the pack` });
+      const hint = citationHint(entry.cite, citationLabels);
+      issues.push({
+        path: `${claimPath}.cite`,
+        message: `"${entry.cite}" is not a path in the pack${hint ? `; ${hint}` : ""}`,
+      });
       return;
     }
     if (found !== entry.value) {
@@ -204,8 +226,15 @@ export function validateMonthlyReview(input: {
   storedText?: (path: string) => string | null;
   /** True when the pack carried page text: the review must then return the array. */
   qualityFindingsRequired?: boolean;
+  /**
+   * The pack's `citation_labels`: which field names the rows of each named
+   * array. Not part of the check — a citation resolves or it does not — but it
+   * turns "not a path in the pack" into an address the repair turn can fix.
+   */
+  citationLabels?: Record<string, string>;
 }): { ok: boolean; issues: ValidationIssue[]; review: MonthlyReview | null } {
   const issues: ValidationIssue[] = [];
+  const labels = input.citationLabels;
   const review = input.review;
   if (!isRecord(review)) return { ok: false, issues: [{ path: "review", message: "the review must be an object" }], review: null };
 
@@ -218,7 +247,7 @@ export function validateMonthlyReview(input: {
     for (const field of ["happened", "year", "cause", "attribution"] as const) {
       if (!isText(raw[field], 10)) issues.push({ path: `diagnosis.${field}`, message: "a substantial sentence is required" });
     }
-    const claims = validateClaims(raw.claims, "diagnosis.claims", input.citations, issues);
+    const claims = validateClaims(raw.claims, "diagnosis.claims", input.citations, issues, labels);
     diagnosis = {
       happened: typeof raw.happened === "string" ? raw.happened : "",
       year: typeof raw.year === "string" ? raw.year : "",
@@ -257,7 +286,7 @@ export function validateMonthlyReview(input: {
       if (typeof entry.size !== "string" || !SIZES.has(entry.size)) {
         issues.push({ path: `${path}.size`, message: "size must be small, medium or large" });
       }
-      const evidence = validateClaims(entry.evidence, `${path}.evidence`, input.citations, issues);
+      const evidence = validateClaims(entry.evidence, `${path}.evidence`, input.citations, issues, labels);
       initiatives.push({
         key: typeof entry.key === "string" ? entry.key : "",
         title: typeof entry.title === "string" ? entry.title : "",
@@ -286,7 +315,7 @@ export function validateMonthlyReview(input: {
       }
       if (!isText(entry.idea, 3)) issues.push({ path: `${path}.idea`, message: "idea is required" });
       if (!isText(entry.reason, 3)) issues.push({ path: `${path}.reason`, message: "reason is required" });
-      const cite = entry.cite === undefined ? undefined : validateClaims([entry.cite], `${path}.cite`, input.citations, issues)[0];
+      const cite = entry.cite === undefined ? undefined : validateClaims([entry.cite], `${path}.cite`, input.citations, issues, labels)[0];
       notNow.push({
         idea: typeof entry.idea === "string" ? entry.idea : "",
         reason: typeof entry.reason === "string" ? entry.reason : "",
@@ -826,7 +855,7 @@ Method. Do this before you write a single sentence of the review:
 6. Judge every page in \`ga4.lead_pages\` on its own: those pages produce the enquiries the business is paid for, so a lead page that dropped is more urgent than a bigger drop on a page that never converted. Say what each does well or badly in its copy and its queries.
 
 Rules:
-- Every factual claim carries {"statement":"…","cite":"<path into the pack>","value":<the value at that path>}. The path names the JSON as it nests: dotted keys, arrays by position. Examples from this pack's shape: "trends.site.11.clicks", "trends.path_groups.0.group", "movers.losers.0.url", "coverage.months_with_data", "ga4.lead_pages.0.key_events". An array whose elements each carry a unique name is also addressable by that name, which is safer than counting: "trends.path_groups[group=/post].totals.clicks", "trends.segments[segment=blog].months.3.clicks", "movers.losers[path=/post/…].baseline_clicks". The name is the element's own \`path\` (pages, movers), \`group\` (path groups), \`segment\` (segments) or \`month\` (month rows), copied out of the pack. Both address forms read the same stored value; use the named one where you can. The value must equal what the pack stores exactly; a number that is not in the pack does not go in the review.
+- Every factual claim carries {"statement":"…","cite":"<path into the pack>","value":<the value at that path>}. The path names the JSON as it nests: dotted keys, arrays by position. Examples from this pack's shape: "trends.site.11.clicks", "trends.path_groups.0.group", "movers.losers.0.url", "coverage.months_with_data", "ga4.lead_pages.0.key_events". An array whose rows the pack names is also addressable by that name, which is safer than counting: "trends.path_groups[group=/post].totals.clicks", "trends.segments[segment=blog].months.3.clicks". \`citation_labels\` lists every such array, keyed by its path, with the field that names its rows as the value — \`"movers.losers":"url"\` means movers rows are addressed \`movers.losers[url=…]\`, and \`[path=…]\` there resolves to nothing even though the row has a path. Use the field \`citation_labels\` gives, copied out of the pack; an array not listed in it is addressed by position. Both address forms read the same stored value. The value must equal what the pack stores exactly; a number that is not in the pack does not go in the review.
 - Do not add numbers up yourself and report the total. When a claim is about a section or the whole period, cite the \`totals\` the pack already holds — \`trends.totals\`, \`trends.path_groups[group=…].totals\`, \`trends.segments[segment=…].totals\` — and when it is about several named pages, state each page's figure under its own citation. A total you computed is a number the pack does not hold, and the check will reject it.
 - Distinguish what happened this month from what happened over the year, and say whether the cause is us (our work, our copy), Google (an algorithm update or a SERP change) or demand, naming the evidence that decides it. A cause you cannot evidence is a hypothesis: label it as one and say what would confirm it.
 - Google's guidance on helpful content asks for first-hand experience and specifics a generic writer could not produce: a named place, a measured figure, a date, a person's own account, the thing that actually happened. When you propose rewriting a page that already earns clicks, say what first-hand material the rewrite must add, where the business has it, and what the current copy is missing. Smoothing the language will not recover such a page.
@@ -905,6 +934,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
   const spend: ToolSpend = { toolCalls: 0, paidCalls: 0, costMicros: 0 };
   const usage = { promptTokens: 0, completionTokens: 0, costMicros: 0 };
   const citations = (input.pack.citations ?? {}) as Record<string, number | string>;
+  const citationLabels = (input.pack as { citation_labels?: Record<string, string> }).citation_labels;
   const openCardIds = input.openCards.map((card) => card.id);
 
   /**
@@ -950,7 +980,8 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
    * place data is dropped, and they are counted in the pack.
    */
   const { citations: _citations, ...visiblePack } = input.pack as MonthlyReviewPack & { citations?: unknown };
-  void _citations;  const packJson = JSON.stringify(visiblePack);
+  void _citations;
+  const packJson = JSON.stringify(visiblePack);
   const briefJson = JSON.stringify(input.brief);
   const cardsJson = JSON.stringify(input.openCards);
   const promptChars = packJson.length + briefJson.length + cardsJson.length;
@@ -1021,7 +1052,14 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
     }
 
     if (isRecord(answer.review)) {
-      const result = validateMonthlyReview({ review: answer.review, citations, openCardIds, storedText, qualityFindingsRequired });
+      const result = validateMonthlyReview({
+        review: answer.review,
+        citations,
+        openCardIds,
+        storedText,
+        qualityFindingsRequired,
+        ...(citationLabels ? { citationLabels } : {}),
+      });
       if (result.ok) {
         return { status: "valid", review: result.review, raw: answer, issues: [], spend, usage, promptChars, turns, model: input.config.model };
       }

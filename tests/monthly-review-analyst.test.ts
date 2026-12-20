@@ -104,13 +104,21 @@ function validReview(): DraftReview {
   };
 }
 
-function validate(review: unknown, overrides: { storedText?: (path: string) => string | null; qualityFindingsRequired?: boolean } = {}) {
+function validate(
+  review: unknown,
+  overrides: {
+    storedText?: (path: string) => string | null;
+    qualityFindingsRequired?: boolean;
+    citationLabels?: Record<string, string>;
+  } = {}
+) {
   return validateMonthlyReview({
     review,
     citations: CITATIONS,
     openCardIds: OPEN_CARDS,
     storedText: overrides.storedText ?? ((path) => STORED[path] ?? null),
     qualityFindingsRequired: overrides.qualityFindingsRequired ?? true,
+    ...(overrides.citationLabels ? { citationLabels: overrides.citationLabels } : {}),
   });
 }
 
@@ -141,6 +149,28 @@ describe("validateMonthlyReview", () => {
     const result = validate(review);
     expect(result.ok).toBe(false);
     expect(result.issues.some((issue) => issue.message.includes("is not a path in the pack"))).toBe(true);
+  });
+
+  it("says which field names the array when a citation guesses another one", () => {
+    // Some lists cannot be named by `path`: two rows here share a path, so the
+    // pack names them by `url` and publishes that in `citation_labels`. An analyst
+    // that wrote `[path=…]` gets told the field rather than only that it is wrong.
+    const review = validReview();
+    review.initiatives[0].evidence[0].cite = "movers.losers[path=/lampes].baseline_clicks";
+    const result = validate(review, { citationLabels: { "movers.losers": "url" } });
+    expect(result.ok).toBe(false);
+    const issue = result.issues.find((entry) => entry.path === "initiatives.0.evidence.0.cite");
+    expect(issue?.message).toContain("names movers.losers rows by `url`, not `path`");
+    expect(issue?.message).toContain("movers.losers[url=…]");
+  });
+
+  it("adds no naming hint when the array is addressed by position", () => {
+    const review = validReview();
+    review.initiatives[0].evidence[0].cite = "movers.losers.0.baseline_clicks";
+    const result = validate(review, { citationLabels: { "movers.losers": "url" } });
+    expect(result.ok).toBe(false);
+    const issue = result.issues.find((entry) => entry.path === "initiatives.0.evidence.0.cite");
+    expect(issue?.message).toBe('"movers.losers.0.baseline_clicks" is not a path in the pack');
   });
 
   it("rejects a claim with nothing cited", () => {
