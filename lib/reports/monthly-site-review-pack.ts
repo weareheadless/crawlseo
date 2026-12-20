@@ -279,6 +279,25 @@ function monthSeries(pages: Map<string, MonthTotals>, top10: Map<string, number>
   });
 }
 
+/**
+ * The period total of a month series, added up once.
+ *
+ * A review says "this section earned N clicks over the year", and if the pack
+ * holds only the monthly rows the model has to add them itself — which produces
+ * a number the pack does not contain, and the citation check rejects it (rightly:
+ * an unmatched figure cannot be told apart from an invented one). Summing the
+ * same rows in code is arithmetic, and arithmetic is code's job.
+ */
+function seriesTotals(series: Array<{ clicks: number; impressions: number }>) {
+  let clicks = 0;
+  let impressions = 0;
+  for (const month of series) {
+    clicks += month.clicks;
+    impressions += month.impressions;
+  }
+  return { clicks: round(clicks, 2), impressions: round(impressions, 2) };
+}
+
 type PageDay = { t: number; clicks: number; impressions: number; position: number };
 
 function windowSum(days: PageDay[], startMs: number, endMs: number) {
@@ -329,31 +348,88 @@ function topQueriesForPage(
     .slice(0, QUERIES_PER_PAGE);
 }
 
-/** Every numeric/string leaf of the pack, keyed by its dotted path. */
+/**
+ * The one field of an array element that names it: a string that every element
+ * has, that no two elements share, and that is short enough to copy. `null` when
+ * the array has no such field, in which case position is the only address.
+ */
+function labelField(entries: unknown[]): string | null {
+  if (entries.length === 0) return null;
+  const objects = entries.filter(
+    (entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry)
+  );
+  if (objects.length !== entries.length) return null;
+  for (const key of Object.keys(objects[0]!)) {
+    const values = objects.map((entry) => entry[key]);
+    if (!values.every((value): value is string => typeof value === "string" && value.length > 0 && value.length <= 120)) continue;
+    if (new Set(values).size !== values.length) continue;
+    return key;
+  }
+  return null;
+}
+
+/**
+ * Every numeric/string leaf of the pack, keyed by its dotted path.
+ *
+ * An array is also addressable by name. A position is not information the model
+ * can see: to cite the fourth path group it has to count elements in a pack it
+ * reads once, and a miscount yields a real number from the wrong place, which no
+ * check can tell apart from an invented one. So when an array's elements share a
+ * field that is unique within it (`group`, `month`, `url`, `path`, `segment`),
+ * every leaf is also indexed as `trends.path_groups[group=/post].totals.clicks`.
+ * Both forms read the same stored value, so the check stays an equality test;
+ * only the address got more honest. Positional paths are still indexed.
+ *
+ * Only the first array on a path is named. A named element can contain another
+ * array (a path group holds months), and naming that one too would give
+ * `path_groups[group=/post].months[month=2026-11]` — true, but longer and no
+ * easier to copy than the position the model can see in that row. Inside a named
+ * element, position is used: `trends.path_groups[group=/post].months.11.clicks`.
+ */
 export function citationIndex(pack: unknown): Record<string, number | string> {
   const index: Record<string, number | string> = {};
-  const walk = (value: unknown, path: string) => {
+  const put = (path: string, value: number | string) => {
+    index[path] = value;
+  };
+  const walk = (value: unknown, path: string, named: string, namedUsed: boolean) => {
     if (typeof value === "number") {
-      if (Number.isFinite(value)) index[path] = value;
+      if (Number.isFinite(value)) {
+        put(path, value);
+        if (named !== path) put(named, value);
+      }
       return;
     }
     if (typeof value === "string") {
       // Long prose (page text) is not a citation; everything else is, so a page
       // path or a query can be cited by the same mechanism as a click count.
-      if (value.length <= 160) index[path] = value;
+      if (value.length <= 160) {
+        put(path, value);
+        if (named !== path) put(named, value);
+      }
       return;
     }
     if (Array.isArray(value)) {
-      value.forEach((entry, position) => walk(entry, `${path}.${position}`));
+      const field = namedUsed ? null : labelField(value);
+      value.forEach((entry, position) => {
+        const label =
+          field && entry && typeof entry === "object" ? (entry as Record<string, unknown>)[field] : undefined;
+        const byName = typeof label === "string";
+        walk(
+          entry,
+          `${path}.${position}`,
+          byName ? `${named}[${field}=${label}]` : `${named}.${position}`,
+          namedUsed || byName
+        );
+      });
       return;
     }
     if (value && typeof value === "object") {
       for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-        walk(entry, path ? `${path}.${key}` : key);
+        walk(entry, path ? `${path}.${key}` : key, named ? `${named}.${key}` : key, namedUsed);
       }
     }
   };
-  walk(pack, "");
+  walk(pack, "", "", false);
   return index;
 }
 
@@ -876,15 +952,17 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   const segments = [...new Set<TopicPageType>([...segmentQueryRows.keys(), ...pageClicksBySegment.keys()])]
     .map((type) => {
       const stats = pageClicksBySegment.get(type) ?? { pages: 0, pagesWithClicks: 0, clicks: 0 };
+      const series = monthSeries(
+        monthlyPageTotals(segmentPageRows.get(type) ?? [], months),
+        monthlyTop10(segmentQueryRows.get(type) ?? [], months),
+        months
+      );
       return {
         segment: type,
         assigned_pages: stats.pages,
         pages_with_clicks: stats.pagesWithClicks,
-        months: monthSeries(
-          monthlyPageTotals(segmentPageRows.get(type) ?? [], months),
-          monthlyTop10(segmentQueryRows.get(type) ?? [], months),
-          months
-        ),
+        totals: seriesTotals(series),
+        months: series,
       };
     })
     .sort((a, b) => a.segment.localeCompare(b.segment));
@@ -937,15 +1015,17 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   }
   const pathGroups = allGroups.slice(0, PATH_GROUP_LIMIT).map((group) => {
     const counts = groupCounts.get(group) ?? { pages: 0, pagesWithClicks: 0 };
+    const series = monthSeries(
+      monthlyPageTotals(groupPages.get(group) ?? [], months),
+      monthlyTop10(groupQueries.get(group) ?? [], months),
+      months
+    );
     return {
       group,
       pages: counts.pages,
       pages_with_clicks: counts.pagesWithClicks,
-      months: monthSeries(
-        monthlyPageTotals(groupPages.get(group) ?? [], months),
-        monthlyTop10(groupQueries.get(group) ?? [], months),
-        months
-      ),
+      totals: seriesTotals(series),
+      months: series,
     };
   });
 
@@ -1336,6 +1416,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     }
   }
 
+  const siteSeries = monthSeries(siteMonths, siteTop10, months);
   const pack = {
     schema_version: MONTHLY_SITE_REVIEW_PACK_SCHEMA_VERSION,
     generated_at: new Date().toISOString(),
@@ -1380,13 +1461,14 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     },
     trends: {
       basis:
-        "clicks and impressions are page-level Search Console totals summed by calendar month; top10_queries counts distinct queries whose impression-weighted position that month was 10 or better, so it is drawn from query rows — a month where Google withheld more queries shows fewer, and that is why it is not a share of the page totals.",
+        "clicks and impressions are page-level Search Console totals summed by calendar month; top10_queries counts distinct queries whose impression-weighted position that month was 10 or better, so it is drawn from query rows — a month where Google withheld more queries shows fewer, and that is why it is not a share of the page totals. `totals` on site, segments and path groups is those same months added up for the window; cite it instead of adding months yourself.",
       months,
-      site: monthSeries(siteMonths, siteTop10, months),
+      site: siteSeries,
+      totals: seriesTotals(siteSeries),
       segments,
       path_groups: pathGroups,
       path_groups_note:
-        "path_groups sums each leading path segment, which is a stored fact about the URL, not a judgement about the page. A page belongs to the group its first segment names; the root page is `/`. Use it to say which sections moved before you attribute a change to the whole site.",
+        "path_groups sums each leading path segment, which is a stored fact about the URL, not a judgement about the page. A page belongs to the group its first segment names; the root page is `/`. Use it to say which sections moved before you attribute a change to the whole site. A group is cited by name — trends.path_groups[group=/post].totals.clicks — because its position in this array is not something to count.",
       unassigned: {
         pages: unassigned.pages,
         pages_with_clicks: unassigned.pagesWithClicks,

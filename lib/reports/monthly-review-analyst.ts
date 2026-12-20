@@ -468,8 +468,32 @@ function toolNote(name: string, result: unknown): string {
   return `TOOL RESULT ${name}: ${JSON.stringify(result).slice(0, 20_000)}`;
 }
 
+/**
+ * The one path a URL or a path denotes, without the trailing slash.
+ *
+ * Tools are asked for a page and must answer about *that* page. A database
+ * `endsWith` match says only that two URLs share a tail, so `/es/blog/a` answers
+ * a request for `/blog/a` — a different page, in a different language, and the
+ * analyst quotes copy it did not mean to judge. The exact pathname is the fact.
+ */
+function pathKey(value: string): string | null {
+  let path = value.trim();
+  if (!path) return null;
+  if (/^https?:\/\//i.test(path)) {
+    try {
+      path = new URL(path).pathname;
+    } catch {
+      return null;
+    }
+  }
+  if (!path.startsWith("/")) return null;
+  path = path.replace(/\/+$/, "");
+  return path || "/";
+}
+
 async function readPageTool(deps: AnalystToolDeps, url: string) {
-  const path = url.startsWith("http") ? new URL(url).pathname : url;
+  const path = pathKey(url);
+  if (!path) return { status: "not_in_crawl", url, note: "That is not a path or URL on the site." };
   const crawl = (await deps.db.crawl.findFirst({
     where: { siteId: deps.siteId, status: "COMPLETED", finishedAt: { lte: deps.cutoff } },
     orderBy: { finishedAt: "desc" },
@@ -477,12 +501,28 @@ async function readPageTool(deps: AnalystToolDeps, url: string) {
   })) as { id: string; finishedAt: Date | null } | null;
   if (!crawl) return { status: "no_crawl", url, note: "No completed crawl exists at or before the cutoff." };
   const pages = (await deps.db.auditPage.findMany({
-    where: { crawlId: crawl.id, url: { endsWith: path } },
-    take: 3,
+    where: { crawlId: crawl.id, url: { contains: path } },
+    take: 20,
     select: { url: true, title: true, h1s: true, wordCount: true, contentText: true },
   })) as Array<{ url: string; title: string | null; h1s: unknown; wordCount: number; contentText: string | null }>;
-  if (pages.length === 0) return { status: "not_in_crawl", url, crawl_finished_at: crawl.finishedAt, note: "That page was not in the crawl; judge only what the pack shows." };
-  const page = pages[0]!;
+  const exact = pages.filter((page) => pathKey(page.url) === path);
+  if (exact.length === 0) {
+    // Say which pages do share the tail, so the next call is a deliberate one.
+    const similar = pages
+      .map((page) => pathKey(page.url))
+      .filter((other): other is string => Boolean(other) && other !== path)
+      .slice(0, 5);
+    return {
+      status: "not_in_crawl",
+      url: path,
+      crawl_finished_at: crawl.finishedAt,
+      ...(similar.length ? { similar_paths: similar } : {}),
+      note: "That exact page was not in the crawl" + (similar.length
+        ? "; these paths share its ending, so ask for one of them deliberately rather than judging copy from another page."
+        : "; judge only what the pack shows."),
+    };
+  }
+  const page = exact[0]!;
   return {
     status: "stored",
     url: page.url,
@@ -567,12 +607,12 @@ async function loadQueryWindow(
 }
 
 async function gscPageQueriesTool(deps: AnalystToolDeps, url: string) {
-  const path = url.startsWith("http") ? new URL(url).pathname : url;
+  const path = pathKey(url) ?? url;
   const cutoff = deps.cutoff.getTime();
   const day = 24 * 60 * 60 * 1000;
   const from = new Date(cutoff - 179 * day);
   const window = await loadQueryWindow(deps, { startDate: gscDay(from), endDate: gscDay(deps.cutoff) });
-  const rows = window.rows.filter((row) => row.page && (row.page.endsWith(path) || new URL(row.page).pathname === path));
+  const rows = window.rows.filter((row) => row.page && pathKey(row.page) === path);
   const buckets = (since: number) => {
     const map = new Map<string, { clicks: number; impressions: number; weighted: number }>();
     for (const row of rows) {
@@ -779,8 +819,8 @@ Method. Do this before you write a single sentence of the review:
 6. Judge every page in \`ga4.lead_pages\` on its own: those pages produce the enquiries the business is paid for, so a lead page that dropped is more urgent than a bigger drop on a page that never converted. Say what each does well or badly in its copy and its queries.
 
 Rules:
-- Every factual claim carries {"statement":"…","cite":"<dotted path into the pack>","value":<the value at that path>}. The path names the JSON as it nests: dotted keys, arrays by position, no brackets. Examples from this pack's shape: "trends.site.11.clicks", "trends.path_groups.0.group", "movers.losers.0.url", "coverage.months_with_data", "ga4.lead_pages.0.key_events". The value must equal what the pack stores exactly; a number that is not in the pack does not go in the review.
-- Do not add numbers up yourself and report the total. When a claim is about a section, cite the section's own figure in \`trends.path_groups\` or \`trends.segments\`; when it is about several named pages, state each page's figure under its own citation. An arithmetic total you computed is a number the pack does not hold, and the check will reject it.
+- Every factual claim carries {"statement":"…","cite":"<path into the pack>","value":<the value at that path>}. The path names the JSON as it nests: dotted keys, arrays by position. Examples from this pack's shape: "trends.site.11.clicks", "trends.path_groups.0.group", "movers.losers.0.url", "coverage.months_with_data", "ga4.lead_pages.0.key_events". An array whose elements each carry a unique name is also addressable by that name, which is safer than counting: "trends.path_groups[group=/post].totals.clicks", "trends.segments[segment=blog].months.3.clicks", "movers.losers[url=…].clicks_then". The value must equal what the pack stores exactly; a number that is not in the pack does not go in the review.
+- Do not add numbers up yourself and report the total. When a claim is about a section or the whole period, cite the \`totals\` the pack already holds — \`trends.totals\`, \`trends.path_groups[group=…].totals\`, \`trends.segments[segment=…].totals\` — and when it is about several named pages, state each page's figure under its own citation. A total you computed is a number the pack does not hold, and the check will reject it.
 - Distinguish what happened this month from what happened over the year, and say whether the cause is us (our work, our copy), Google (an algorithm update or a SERP change) or demand, naming the evidence that decides it. A cause you cannot evidence is a hypothesis: label it as one and say what would confirm it.
 - Google's guidance on helpful content asks for first-hand experience and specifics a generic writer could not produce: a named place, a measured figure, a date, a person's own account, the thing that actually happened. When you propose rewriting a page that already earns clicks, say what first-hand material the rewrite must add, where the business has it, and what the current copy is missing. Smoothing the language will not recover such a page.
 - Content-quality assertions belong in \`quality_findings\`, one entry per problem, each with page, quote, kind and note. An assertion in the prose with no quoted finding is not evidence and the check does not see it. Return an empty array only when the copy you read is genuinely clean, and name in the diagnosis the pages you read before saying so.

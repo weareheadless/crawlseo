@@ -391,6 +391,62 @@ describe("runTool budgets", () => {
     expect(note).toContain("unknown tool");
   });
 
+  it("does not answer a request for one path with a different page that ends the same way", async () => {
+    const observed: Array<{ name: string; result: unknown }> = [];
+    const note = await runTool(
+      "read_page",
+      { url: "https://example.com/real-estate-listings/casa" },
+      deps({
+        db: {
+          keyword: { findMany: async () => [] },
+          crawl: { findFirst: async () => ({ id: "crawl-1", finishedAt: new Date("2026-12-16T00:00:00Z") }) },
+          auditPage: {
+            findMany: async () => [
+              {
+                url: "https://example.com/es/real-estate-listings/casa",
+                title: "Casa",
+                h1s: ["Casa"],
+                wordCount: 300,
+                contentText: "copy of the Spanish page, not the one that was asked for",
+              },
+            ],
+          },
+          opportunity: { findMany: async () => [] },
+        },
+      }),
+      spend(),
+      (name, result) => observed.push({ name, result })
+    );
+    expect(note).toContain('"status":"not_in_crawl"');
+    expect(note).toContain("/es/real-estate-listings/casa");
+    expect(note).not.toContain("copy of the Spanish page");
+    // Nothing was read, so nothing is quotable from this call.
+    expect(observed).toHaveLength(1);
+    expect((observed[0]?.result as { status?: string }).status).toBe("not_in_crawl");
+  });
+
+  it("treats a trailing slash as the same page", async () => {
+    const note = await runTool(
+      "read_page",
+      { url: "https://example.com/blog/a/" },
+      deps({
+        db: {
+          keyword: { findMany: async () => [] },
+          crawl: { findFirst: async () => ({ id: "crawl-1", finishedAt: new Date("2026-12-16T00:00:00Z") }) },
+          auditPage: {
+            findMany: async () => [
+              { url: "https://example.com/blog/a", title: "Stored", h1s: ["H1"], wordCount: 300, contentText: "stored copy" },
+            ],
+          },
+          opportunity: { findMany: async () => [] },
+        },
+      }),
+      spend()
+    );
+    expect(note).toContain('"status":"stored"');
+    expect(note).toContain("stored copy");
+  });
+
   it("hands the stored copy to the observer so a quote can be checked", async () => {
     const observed: Array<{ name: string; result: unknown }> = [];
     await runTool(

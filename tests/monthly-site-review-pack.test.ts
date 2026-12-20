@@ -611,4 +611,30 @@ describe("buildMonthlyReviewPack", () => {
     // Long page text is not a citable number and must not be in the index.
     expect(readCitation(citations, "page_text.pages.0.text")).toBeUndefined();
   });
+
+  it("addresses a named array element without making the analyst count positions", async () => {
+    const pack = await buildPack();
+    const citations = pack.citations;
+    // Same stored value under both addresses; the named one is what the prompt asks for.
+    expect(readCitation(citations, "trends.path_groups[group=/blog].months.14.clicks")).toBe(7);
+    expect(readCitation(citations, "trends.path_groups[group=/blog].totals.clicks")).toBe(17);
+    expect(readCitation(citations, "trends.segments[segment=blog].assigned_pages")).toBe(3);
+    expect(readCitation(citations, "pages.inventory[path=/blog/a].clicks")).toBe(
+      readCitation(citations, "pages.inventory.0.clicks")
+    );
+    expect(readCitation(citations, "trends[group=/blog].clicks")).toBeUndefined();
+  });
+
+  it("adds the months up once so a period total is a number the pack holds", async () => {
+    const pack = await buildPack();
+    const blog = pack.trends.path_groups.find((group) => group.group === "/blog")!;
+    const summed = blog.months.reduce((total, month) => total + month.clicks, 0);
+    expect(blog.totals.clicks).toBe(summed);
+    expect(pack.trends.totals).toEqual({
+      clicks: pack.trends.site.reduce((total, month) => total + month.clicks, 0),
+      impressions: pack.trends.site.reduce((total, month) => total + month.impressions, 0),
+    });
+    const blogSegment = pack.trends.segments.find((segment) => segment.segment === "blog")!;
+    expect(blogSegment.totals.clicks).toBe(blog.totals.clicks);
+  });
 });
