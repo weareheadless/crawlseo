@@ -59,18 +59,18 @@ export async function GET(
     return noStore({ error: "Forbidden" }, 403);
   }
 
-  // An accepted monthly initiative is one item for the whole outcome, not one per attached
-  // card: project it onto the same board and remove its cards from the card rows.
-  const { readPlatformInitiativeProjection } = await import("@/lib/opportunities/monthly-initiative-platform");
-  const initiativeProjection = await readPlatformInitiativeProjection(db, {
+  // The review lists its cards, not its initiatives: open cards are ordered by the
+  // latest review's initiative order (then evidence/score within an initiative, then
+  // unattached cards), and each attached card carries its initiative's context.
+  const { readReviewCardOrder } = await import("@/lib/opportunities/monthly-initiative-platform");
+  const reviewOrder = await readReviewCardOrder(db, {
     projectId,
     siteId: site.id,
-    domain: site.domain,
   });
 
-  // The board owns the order (evidence class, then score, then oldest), its cursor and the
-  // decision-ready check; the platform must not re-sort, or a projection would outrank a
-  // measurement.
+  // The board owns the order (CrawlSEO's review-aware order when a review exists,
+  // otherwise evidence class then score), its cursor and the decision-ready check; the
+  // platform must not re-sort.
   const { readOpportunityBoard } = await import("@/lib/opportunities/board");
   const board = await readOpportunityBoard(db, projectId, {
     siteId: site.id,
@@ -80,11 +80,11 @@ export async function GET(
     open,
     limit,
     cursor: url.searchParams.get("cursor") ?? undefined,
-    extraRows: initiativeProjection.rows,
-    excludeIds: initiativeProjection.excludeIds,
+    excludeIds: reviewOrder.excludeIds,
+    cardOrder: reviewOrder,
   });
 
-  const ids = board.opportunities.filter((row) => row.outcome === undefined && !row.initiativeId).map((row) => row.id);
+  const ids = board.opportunities.map((row) => row.id);
   const detail = ids.length
     ? await db.opportunity.findMany({
         where: { id: { in: ids } },
@@ -119,17 +119,14 @@ export async function GET(
       evidence: row.evidence,
       firstDetectedAt: row.firstDetectedAt,
       updatedAt: row.updatedAt,
-      ...(row.outcome !== undefined
+      // CrawlSEO's order: 1..n over the rows this request matches, before limit.
+      rank: row.rank,
+      ...(row.initiativeKey
         ? {
-            initiativeId: row.initiativeId ?? row.id,
-            outcome: row.outcome,
-            pages: row.pages ?? [],
-            doneWhen: row.doneWhen ?? "",
-            reviewDate: row.reviewDate ?? null,
-            editorialRules: row.editorialRules ?? [],
-            attachedCards: row.attachedCards ?? [],
-            size: row.size ?? null,
-            priority: row.priority ?? null,
+            initiativeId: row.initiativeId ?? null,
+            initiativeKey: row.initiativeKey,
+            initiativeTitle: row.initiativeTitle ?? null,
+            initiativePriority: row.initiativePriority ?? null,
           }
         : {}),
     };

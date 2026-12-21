@@ -34,7 +34,7 @@ import {
   reportOpportunityWork,
 } from "@/lib/opportunities/external-execution";
 import { readOpportunityBoard, readWorkBrief } from "@/lib/opportunities/board";
-import { readInitiativeWorkBrief, readPlatformInitiativeProjection } from "@/lib/opportunities/monthly-initiative-platform";
+import { readInitiativeWorkBrief, readReviewCardOrder } from "@/lib/opportunities/monthly-initiative-platform";
 import { readOutcomeRecord } from "@/lib/opportunities/outcomes";
 import { decideOpportunityAsExecutor } from "@/lib/opportunities/decide";
 import { projectSite } from "@/lib/projects/project-site";
@@ -686,9 +686,9 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
     "seo_list_opportunities",
     {
       description:
-        "List this project's opportunities in board order (evidence class, then score, then oldest first), "
-        + "including each monthly initiative as one opportunity, with the page and queries each is about and "
-        + "any deliveries already reported against it.",
+        "List this project's opportunity cards in CrawlSEO's order (monthly review order first when a valid "
+        + "review exists, then evidence class, score and oldest first), with the page and queries each is "
+        + "about, any attached initiative context, and deliveries already reported against it.",
       inputSchema: {
         status: z
           .enum(["detected", "accepted", "in_progress", "delivered", "parked", "rejected", "closed"])
@@ -706,10 +706,9 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
       try {
         requireProjectScope(principal, "connector:read");
         const site = await projectSite(projectId);
-        const initiatives = await readPlatformInitiativeProjection(db as never, {
+        const reviewOrder = await readReviewCardOrder(db as never, {
           projectId,
           siteId: site.id,
-          domain: site.domain,
         });
         return success(
           await readOpportunityBoard(db as never, projectId, {
@@ -718,8 +717,8 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
             evidenceClass: evidence_class,
             limit,
             cursor,
-            extraRows: initiatives.rows,
-            excludeIds: initiatives.excludeIds,
+            excludeIds: reviewOrder.excludeIds,
+            cardOrder: reviewOrder,
           })
         );
       } catch (error) {

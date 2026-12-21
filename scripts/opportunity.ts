@@ -32,7 +32,7 @@ import { db } from "@/lib/db";
 import { readOpportunityBoard, readWorkBrief } from "@/lib/opportunities/board";
 import { decideOpportunityAsExecutor } from "@/lib/opportunities/decide";
 import { readExecutionConfig, reportOpportunityWork } from "@/lib/opportunities/external-execution";
-import { readInitiativeWorkBrief, readPlatformInitiativeProjection } from "@/lib/opportunities/monthly-initiative-platform";
+import { readInitiativeWorkBrief, readReviewCardOrder } from "@/lib/opportunities/monthly-initiative-platform";
 import { projectSite } from "@/lib/projects/project-site";
 
 loadEnvConfig(process.cwd());
@@ -75,11 +75,9 @@ async function main() {
 
   switch (command) {
     case "list": {
-      const site = await db.site.findUnique({ where: { id: project.siteId }, select: { domain: true } });
-      const initiatives = await readPlatformInitiativeProjection(db as never, {
+      const reviewOrder = await readReviewCardOrder(db as never, {
         projectId: project.projectId,
         siteId: project.siteId,
-        domain: site?.domain ?? project.domain,
       });
       const board = await readOpportunityBoard(db as never, project.projectId, {
         siteId: project.siteId,
@@ -87,8 +85,8 @@ async function main() {
         evidenceClass: (value("--class") as never) ?? undefined,
         limit: Number(value("--limit") ?? 20),
         cursor: value("--cursor") ?? undefined,
-        extraRows: initiatives.rows,
-        excludeIds: initiatives.excludeIds,
+        excludeIds: reviewOrder.excludeIds,
+        cardOrder: reviewOrder,
       });
       // A compact table, because the point of `list` is to choose a row to act on.
       for (const row of board.opportunities) {

@@ -12,6 +12,8 @@ import type {
 import { fallbackLane, parseOpportunityProposal, type OpportunityLane, type OpportunityProposal } from "@/lib/funnel/proposal";
 import { OUTCOME_MIN_DAYS } from "@/lib/funnel/outcome-measurement";
 import { opportunityOrder } from "@/lib/funnel/opportunity-order";
+import { sortCardsInReviewOrder, type ReviewCardOrder } from "@/lib/opportunities/card-order";
+import { readReviewCardOrder } from "@/lib/opportunities/monthly-initiative-platform";
 import { parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
 
 /**
@@ -304,6 +306,8 @@ export type OpportunityFilter = {
   initiativeIds?: string[];
   /** Restrict to exactly these rows. */
   ids?: string[];
+  /** Monthly-review card order; attached cards first in review order. */
+  cardOrder?: ReviewCardOrder;
 };
 
 /**
@@ -532,7 +536,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
     : [];
   const clusterSlug = new Map(clusters.map((row) => [row.id, row.slug]));
 
-  return opportunities.map((row) => {
+  const rows = opportunities.map((row) => {
     const rowEdges = edges.filter((edge) => edge.toId === row.id);
     const first = rowEdges.map((edge) => evidenceById.get(edge.fromId)).find((value): value is RawEvidence => Boolean(value));
   const canonical = parsePersistedDecision(row.recommendationDecision);
@@ -562,6 +566,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       initiativeId: row.initiativeId,
     };
   }).filter((row) => !filter.lane || row.lane === filter.lane);
+  return filter.cardOrder ? sortCardsInReviewOrder(rows, filter.cardOrder) : rows;
 }
 
 /** One page per opportunity: the whole chain, both legs, task, delivery, outcome. */
@@ -1072,8 +1077,8 @@ export type FunnelOverview = {
   clusters: number;
 };
 
-export async function getFunnelOverview(db: FunnelDb, projectId: string): Promise<FunnelOverview> {
-  const [counts, topOpportunities, tasks, evidenceTotal, clusters, outcomes] = await Promise.all([
+export async function getFunnelOverview(db: FunnelDb, projectId: string, siteId?: string): Promise<FunnelOverview> {
+  const [counts, openOpportunities, tasks, evidenceTotal, clusters, outcomes, reviewOrder] = await Promise.all([
     getFunnelCounts(db, projectId),
     listOpportunities(db, { projectId, statuses: ["detected", "accepted", "in_progress"] }),
     listTasks(db, projectId),
@@ -1090,7 +1095,11 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string): Promis
         },
       },
     }),
+    readReviewCardOrder(db as never, { projectId, siteId }),
   ]);
+  // Same order as the platform board and the opportunities board: the latest
+  // monthly review's initiative order first, then cards not attached.
+  const topOpportunities = sortCardsInReviewOrder(openOpportunities, reviewOrder);
 
   // CMP-009's coverage, counted from the rows themselves rather than assembled from
   // several queries that could drift: `measured` and `observationRows` are the same

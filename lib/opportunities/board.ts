@@ -3,6 +3,10 @@ import type { PrismaClient } from "@prisma/client";
 import { decisionView } from "@/lib/opportunities/decision-view";
 import { ExecutionError, withExecutions, type ExecutionRecord } from "@/lib/opportunities/external-execution";
 import { decisionReady } from "@/lib/platform/decision-ready";
+import {
+  sortCardsInReviewOrder,
+  type ReviewCardOrder,
+} from "@/lib/opportunities/card-order";
 
 /**
  * The queries a page is actually seen for, from Search Console.
@@ -220,17 +224,24 @@ export type BoardFilters = {
   limit: number;
   cursor?: string;
   /**
-   * Rows from another source that share this board's order and filters. The
-   * platform projection uses this for accepted monthly initiatives: one item
-   * per initiative, not one per attached card.
+   * Rows from another source that share this board's order and filters.
    */
   extraRows?: BoardRow[];
   /** Card ids that belong to an initiative and must not also appear as rows. */
   excludeIds?: string[];
+  /**
+   * Monthly-review card order. When present, attached cards come first in the
+   * review's initiative order, then by the card's existing order, then cards
+   * not attached. Without a valid review this is omitted and the board keeps
+   * its evidence-then-score order.
+   */
+  cardOrder?: ReviewCardOrder;
 };
 
 export type BoardRow = {
   id: string;
+  /** CrawlSEO's order: 1..n over the rows this request matches, before limit. */
+  rank: number;
   title: string;
   summary: string;
   status: string;
@@ -254,16 +265,12 @@ export type BoardRow = {
   executions: ExecutionRecord[];
   firstDetectedAt: string;
   updatedAt: string;
-  /** Present for a monthly initiative projection; absent on an ordinary card. */
+  /** The monthly initiative this card is attached to, when its latest review attached it. */
   initiativeId?: string;
-  outcome?: string;
-  pages?: string[];
-  doneWhen?: string;
-  reviewDate?: string;
-  editorialRules?: string[];
-  attachedCards?: Array<{ id: string; title: string; status: string; type?: string | null }>;
-  size?: string;
-  priority?: string;
+  /** The attached initiative's key, title and the review's "why first" text. */
+  initiativeKey?: string;
+  initiativeTitle?: string;
+  initiativePriority?: string;
 };
 
 /**
@@ -375,22 +382,38 @@ export async function readOpportunityBoard(
       return { ...projected, decisionReady: decisionReady(projected) };
     });
 
-  const ordered = [...orderedRows, ...(filters.extraRows ?? [])].sort((a, b) => {
-    const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
-    if (classDelta !== 0) return classDelta;
-    const scoreDelta = (b.score ?? 0) - (a.score ?? 0);
-    if (scoreDelta !== 0) return scoreDelta;
-    return Date.parse(a.firstDetectedAt) - Date.parse(b.firstDetectedAt);
+  const combined = [...orderedRows, ...(filters.extraRows ?? [])];
+  const orderedBase = filters.cardOrder
+    ? sortCardsInReviewOrder(combined, filters.cardOrder)
+    : combined.sort((a, b) => {
+        const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
+        if (classDelta !== 0) return classDelta;
+        const scoreDelta = (b.score ?? 0) - (a.score ?? 0);
+        if (scoreDelta !== 0) return scoreDelta;
+        return Date.parse(a.firstDetectedAt) - Date.parse(b.firstDetectedAt);
+      });
+  const ordered = orderedBase.map((row) => {
+    const context = filters.cardOrder?.cards.get(row.id);
+    if (!context) return row;
+    return {
+      ...row,
+      initiativeId: context.initiativeId,
+      initiativeKey: context.initiativeKey,
+      initiativeTitle: context.initiativeTitle,
+      initiativePriority: context.initiativePriority,
+    };
   });
 
-  const matched = ordered.filter(
-    (row) =>
-      (!filters.status || row.status === filters.status) &&
-      (!filters.open || OPEN_STATUSES.includes(row.status)) &&
-      (!filters.evidenceClass || row.evidenceClass === filters.evidenceClass) &&
-      (!filters.type || row.type === filters.type) &&
-      (!filters.ready || row.decisionReady)
-  );
+  const matched = ordered
+    .filter(
+      (row) =>
+        (!filters.status || row.status === filters.status) &&
+        (!filters.open || OPEN_STATUSES.includes(row.status)) &&
+        (!filters.evidenceClass || row.evidenceClass === filters.evidenceClass) &&
+        (!filters.type || row.type === filters.type) &&
+        (!filters.ready || row.decisionReady)
+    )
+    .map((row, index) => ({ ...row, rank: index + 1 }));
 
   const start = filters.cursor ? matched.findIndex((row) => row.id === filters.cursor) + 1 : 0;
   if (filters.cursor && start === 0) throw new ExecutionError("Opportunity cursor does not belong to this project", 400);

@@ -1,36 +1,27 @@
 /**
- * How a monthly initiative reaches the platform.
+ * How a monthly review reaches the platform and the boards.
  *
- * The platform reads one board (`/api/internal/platform/.../opportunities`) and
- * one brief per row. An initiative is one outcome across several pages, so it is
- * projected as one board row carrying the outcome, pages, done-when, success
- * measure, review date and editorial rules, with its attached cards referenced
- * on the row instead of appearing as N separate cards. The row's id is the
- * initiative id; its brief is read from the same table.
+ * The review is stored as initiatives plus card placements, and its cards are
+ * already page-level actions (page, action, success measure) — exactly what the
+ * platform's site editor implements one page at a time. So the board lists the
+ * cards, not the initiatives; the review supplies the order and the context:
+ * initiative order first, then the card's existing evidence/score order, with
+ * unattached cards after. Each card row carries its initiative's key, title and
+ * "why first" text so the consumer can show which piece of work it belongs to.
  *
- * Every initiative of the latest valid review is projected: a pending proposal
- * is a row awaiting the owner's decision (status `detected`, decision-ready),
- * an accepted initiative is the accepted outcome. Rejected and parked
- * initiatives are dropped; their attached cards and cards closed by the review
- * never appear as standalone cards. The platform's editor implements the work
- * and reports it back through the existing report-work intake; this projection
- * does not decide acceptance.
- *
- * An initiative row's `score` is the highest score among its attached cards (or
- * null), so the platform's existing evidence-then-score order applies honestly.
- * Nothing here guesses a score or a page the review did not name.
+ * The initiative id is still a valid work-brief id: report-work on it updates
+ * its attached cards. That is kept working, but nothing new depends on it.
  */
 import type { PrismaClient } from "@prisma/client";
 
 import { projectEditorialRules } from "@/lib/agent-tasks/initiative-brief";
-import { listExecutionsForOpportunities } from "@/lib/opportunities/external-execution";
-import { decisionReady } from "@/lib/platform/decision-ready";
 import {
-  readPageQueries,
-  type BoardRow,
-  type PageQuery,
-  type WorkBrief,
-} from "@/lib/opportunities/board";
+  emptyReviewCardOrder,
+  type ReviewCardContext,
+  type ReviewCardOrder,
+} from "@/lib/opportunities/card-order";
+import { listExecutionsForOpportunities } from "@/lib/opportunities/external-execution";
+import { readPageQueries, type PageQuery, type WorkBrief } from "@/lib/opportunities/board";
 
 export type InitiativeProjectionDb = Pick<
   PrismaClient,
@@ -43,13 +34,6 @@ export type AttachedCardRef = {
   title: string;
   status: string;
   type: string | null;
-};
-
-export type InitiativeProjection = {
-  /** One board row per pending or accepted monthly initiative. */
-  rows: BoardRow[];
-  /** Cards attached to latest-review initiatives or closed by the review: excluded from standalone rows. */
-  excludeIds: string[];
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -78,17 +62,6 @@ function firstPageUrl(pages: string[], domain: string): string | null {
     if (url) return url;
   }
   return null;
-}
-
-/** The highest card score behind an initiative, or null when no card has one. */
-function highestCardScore(rows: unknown): number | null {
-  if (!Array.isArray(rows)) return null;
-  return rows.reduce<number | null>((highest, entry) => {
-    if (!isRecord(entry) || typeof entry.scoreValue !== "number" || !Number.isFinite(entry.scoreValue)) {
-      return highest;
-    }
-    return highest == null ? entry.scoreValue : Math.max(highest, entry.scoreValue);
-  }, null);
 }
 
 function attachedCards(rows: unknown): AttachedCardRef[] {
@@ -127,65 +100,53 @@ function reviewCardIds(document: unknown, placements: string[]): Set<string> {
   );
 }
 
-/** Read the pending and accepted initiatives of one site's latest valid review as board rows. */
-export async function readPlatformInitiativeProjection(
+/**
+ * The latest valid review's card order and initiative context.
+ *
+ * A card attached to a pending or accepted initiative of the latest review is
+ * ordered by its initiative's place in the review, and carries that
+ * initiative's key, title and priority. Cards attached to a parked or rejected
+ * initiative, and cards the review closed, stay out (as before). Without a
+ * valid review this is empty and the board keeps its own order.
+ */
+export async function readReviewCardOrder(
   db: InitiativeProjectionDb,
-  input: { projectId: string; siteId: string; domain: string },
-): Promise<InitiativeProjection> {
+  input: { projectId: string; siteId?: string },
+): Promise<ReviewCardOrder> {
   const reader = (db as { monthlyInitiative?: { findMany?: unknown } }).monthlyInitiative;
-  if (!reader?.findMany) return { rows: [], excludeIds: [] };
+  if (!reader?.findMany) return emptyReviewCardOrder();
 
   const initiatives = await db.monthlyInitiative.findMany({
     where: {
-      review: { projectId: input.projectId, siteId: input.siteId, status: "valid" },
+      review: {
+        projectId: input.projectId,
+        ...(input.siteId ? { siteId: input.siteId } : {}),
+        status: "valid",
+      },
     },
     select: {
       id: true,
       key: true,
       decision: true,
       title: true,
-      outcome: true,
-      pages: true,
       priority: true,
-      doneWhen: true,
-      successMeasure: true,
-      reviewDate: true,
-      size: true,
-      decidedAt: true,
       createdAt: true,
-      review: { select: { cutoff: true, review: true } },
-      opportunities: {
-        select: { id: true, title: true, status: true, type: true, scoreValue: true },
-        orderBy: { id: "asc" },
-      },
+      review: { select: { id: true, cutoff: true, review: true } },
+      opportunities: { select: { id: true } },
     },
     orderBy: { createdAt: "asc" },
   });
-  if (initiatives.length === 0) return { rows: [], excludeIds: [] };
+  if (initiatives.length === 0) return emptyReviewCardOrder();
 
   // The latest valid review is the one with the newest cutoff. Older reviews
   // still have rows, and projecting them would show a plan the review withdrew.
   const latestCutoff = Math.max(...initiatives.map((initiative) => initiative.review.cutoff.getTime()));
-  const latestReview = initiatives.find((initiative) => initiative.review.cutoff.getTime() === latestCutoff);
-  const document = latestReview?.review.review;
-  const closed = reviewCardIds(document, ["closed"]);
-  const hidden = reviewCardIds(document, ["closed", "attached"]);
   const allLatest = initiatives.filter((initiative) => initiative.review.cutoff.getTime() === latestCutoff);
-  // A card attached to any latest-review initiative (including one the owner
-  // has since parked or rejected) never leaks as a standalone card.
-  const excludeIds = [
-    ...new Set([
-      ...hidden,
-      ...allLatest.flatMap((initiative) => initiative.opportunities.map((card) => card.id)),
-    ]),
-  ];
-  const latest = allLatest.filter(
-    (initiative) => initiative.decision === "pending" || initiative.decision === "accepted",
-  );
-  if (latest.length === 0) return { rows: [], excludeIds };
-
+  const document = allLatest[0]?.review.review;
   const order = reviewInitiativeOrder(document);
-  const ordered = latest
+  const closed = reviewCardIds(document, ["closed"]);
+
+  const ordered = allLatest
     .map((initiative, index) => ({
       initiative,
       position: order.get(initiative.key) ?? Number.MAX_SAFE_INTEGER - 1e6 + index,
@@ -195,67 +156,40 @@ export async function readPlatformInitiativeProjection(
         left.position - right.position ||
         left.initiative.createdAt.getTime() - right.initiative.createdAt.getTime() ||
         left.initiative.id.localeCompare(right.initiative.id),
-    )
-    .map((entry) => entry.initiative);
+    );
 
-  const editorialRules = await projectEditorialRules(db, input.projectId);
-  const rows: BoardRow[] = [];
-  for (const initiative of ordered) {
-    const pages = strings(initiative.pages);
-    const pageUrl = firstPageUrl(pages, input.domain);
-    const cards = attachedCards(initiative.opportunities).filter((card) => !closed.has(card.id));
-    const pending = initiative.decision === "pending";
-    const status = pending ? "detected" : "accepted";
-    const firstDetectedAt = initiative.review.cutoff.toISOString();
-    const updatedAt = (pending ? initiative.createdAt : initiative.decidedAt ?? initiative.createdAt).toISOString();
-    const ready = decisionReady({
-      status,
-      pageUrl,
-      newPage: false,
-      action: initiative.outcome,
-      successMeasure: initiative.successMeasure,
-    });
-    const executions =
-      db.opportunityExecution?.findMany
-        ? await listExecutionsForOpportunities(
-            { opportunityExecution: db.opportunityExecution },
-            input.projectId,
-            initiative.opportunities.map((card) => card.id),
-          )
-        : [];
-    rows.push({
-      id: initiative.id,
-      title: initiative.title,
-      summary: initiative.outcome,
-      status,
-      type: "monthly_initiative",
-      evidenceClass: "measured",
-      // An initiative's score is the highest score among its attached cards
-      // (null when none has one), so the platform's existing order applies
-      // without a score this projection invented.
-      score: highestCardScore(initiative.opportunities),
-      pageUrl,
-      newPage: false,
-      queries: [],
-      action: initiative.outcome,
-      successMeasure: initiative.successMeasure,
-      decisionReady: ready,
-      evidence: null,
-      executions,
-      firstDetectedAt,
-      updatedAt,
-      initiativeId: initiative.id,
-      outcome: initiative.outcome,
-      pages,
-      doneWhen: initiative.doneWhen,
-      reviewDate: initiative.reviewDate.toISOString(),
-      editorialRules,
-      attachedCards: cards,
-      size: initiative.size,
-      priority: initiative.priority,
-    });
+  const cards = new Map<string, ReviewCardContext>();
+  const excludeIds = new Set<string>(closed);
+  for (const { initiative, position } of ordered) {
+    if (initiative.decision === "parked" || initiative.decision === "rejected") {
+      for (const card of initiative.opportunities) excludeIds.add(card.id);
+      continue;
+    }
+    if (initiative.decision !== "pending" && initiative.decision !== "accepted") continue;
+    for (const card of initiative.opportunities) {
+      if (closed.has(card.id)) continue;
+      cards.set(card.id, {
+        initiativeId: initiative.id,
+        initiativeKey: initiative.key,
+        initiativeTitle: initiative.title,
+        initiativePriority: initiative.priority,
+        initiativePosition: position,
+      });
+    }
   }
-  return { rows, excludeIds };
+
+  return { reviewId: allLatest[0]?.review.id ?? null, cards, excludeIds: [...excludeIds] };
+}
+
+/**
+ * Kept as the platform route's entry point; it now returns the card order and
+ * exclusions rather than one row per initiative.
+ */
+export async function readPlatformInitiativeProjection(
+  db: InitiativeProjectionDb,
+  input: { projectId: string; siteId: string; domain: string },
+): Promise<ReviewCardOrder> {
+  return readReviewCardOrder(db, { projectId: input.projectId, siteId: input.siteId });
 }
 
 /**

@@ -58,7 +58,7 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
       orderBy: { date: "desc" },
       select: { perfScore: true, lcp: true, url: true },
     }),
-    site.projectId ? getFunnelOverview(db, site.projectId) : Promise.resolve(null),
+    site.projectId ? getFunnelOverview(db, site.projectId, site.id) : Promise.resolve(null),
     loadGa4ForSites([site.id], days),
   ]);
   const analyticsMetrics = analytics.get(site.id);

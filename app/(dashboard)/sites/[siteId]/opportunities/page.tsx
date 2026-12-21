@@ -8,6 +8,7 @@ import { OPPORTUNITY_LABELS } from "@/lib/funnel/labels";
 import { OPPORTUNITY_LANES } from "@/lib/funnel/proposal";
 import { DETECTOR_REQUIRES, rankWindowComparison } from "@/lib/funnel/detectors";
 import { loadMonthlyReviewBoardForSite } from "@/lib/reports/monthly-review-board";
+import { readReviewCardOrder } from "@/lib/opportunities/monthly-initiative-platform";
 import { PageHeader } from "@/components/ui/page-header";
 import { EmptyState } from "@/components/ui/empty-state";
 import { OpportunityCard } from "@/components/funnel/opportunity-card";
@@ -155,6 +156,9 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
     bothLegs: proposalState.filter((row) => row.evidenceCompleteness === "both").length,
     parked: proposalState.filter((row) => row.status === "parked").length,
   };
+  const [reviewOrder] = await Promise.all([
+    readReviewCardOrder(db, { projectId: site.projectId, siteId }),
+  ]);
   const [rows, counts, mapStaleness, reviewBoard] = await Promise.all([
     listOpportunities(db, {
       projectId: site.projectId,
@@ -169,6 +173,9 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
           : source === "phase3"
             ? "phase3:topic-map"
             : undefined,
+      // Same order as the platform board and the site overview: the monthly
+      // review's initiative order first, then unattached cards.
+      cardOrder: reviewOrder,
     }),
     getFunnelCounts(db, site.projectId),
     // Why the board can look empty: a map built before its evidence, or one
@@ -195,6 +202,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
         projectId: site.projectId,
         statuses: tab.statuses,
         initiativeIds: [...initiativeIds],
+        cardOrder: reviewOrder,
       })
     : [];
   const attachedToReview = new Map<string, OpportunityRow[]>();
