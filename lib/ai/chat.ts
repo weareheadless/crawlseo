@@ -134,6 +134,21 @@ function serialise<T>(task: () => Promise<T>, deadlineAt?: number): Promise<T> {
   return next;
 }
 
+/** Read a streamed body, re-arming the idle timer on every chunk received. */
+async function readStreamWithIdle(response: Response, onChunk: () => void): Promise<string> {
+  if (!response.body) return response.text();
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    onChunk();
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function backoffMs(attempt: number, retryAfterMs?: number): number {
@@ -199,6 +214,29 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
         ];
 
         if (gateway) {
+          // A streamed answer is alive as long as bytes keep arriving: the limit is
+          // silence (timeoutMs with nothing received), never the length of the answer.
+          // The run's own deadline still bounds the whole call.
+          const controller = new AbortController();
+          let idleTimer: ReturnType<typeof setTimeout> | undefined;
+          const armIdle = () => {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = setTimeout(
+              () => controller.abort(new DOMException(`no data for ${timeoutMs} ms`, "TimeoutError")),
+              timeoutMs
+            );
+          };
+          const deadlineTimer = deadlineAt != null
+            ? setTimeout(
+                () => controller.abort(new DOMException("the analysis deadline was exceeded", "TimeoutError")),
+                Math.max(1, deadlineAt - Date.now())
+              )
+            : undefined;
+          const stopTimers = () => {
+            if (idleTimer) clearTimeout(idleTimer);
+            if (deadlineTimer) clearTimeout(deadlineTimer);
+          };
+          armIdle();
           let response: Response;
           try {
             response = await fetch(`${config.baseUrl.replace(/\/+$/, "")}/compat/chat/completions`, {
@@ -213,9 +251,10 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
                 ...(config.provider?.toUpperCase() === "OPENROUTER" ? { usage: { include: true } } : {}),
                 messages,
               }),
-              signal: AbortSignal.timeout(timeoutMs),
+              signal: controller.signal,
             });
           } catch (error) {
+            stopTimers();
             const message = error instanceof Error ? error.message : String(error);
             record({ attempt: attempt + 1, status: "error", error: message });
             throw new ChatError(
@@ -227,6 +266,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             );
           }
           if (!response.ok) {
+            stopTimers();
             const retryAfter = Number(response.headers.get("retry-after"));
             const body = (await response.text().catch(() => "")).slice(0, 4_000);
             record({
@@ -246,7 +286,16 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             }
             throw new ChatError(`The model returned HTTP ${response.status}`, response.status);
           }
-          const text = await response.text();
+          let text = "";
+          try {
+            text = await readStreamWithIdle(response, armIdle);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            record({ attempt: attempt + 1, status: "error", error: `stream interrupted: ${message}` });
+            throw new ChatError(`${providerLabel(config)} stream interrupted: ${message.slice(0, 200)}`, 502, undefined, false, true);
+          } finally {
+            stopTimers();
+          }
           let assembled: ReturnType<typeof assembleSse>;
           try {
             assembled = assembleSse(text);

@@ -275,3 +275,40 @@ describe("chatJson through the AI Gateway", () => {
     ]);
   });
 });
+
+describe("gateway stream timeout", () => {
+  function slowStream(body: string, gapMs: number, parts: number, signal?: AbortSignal | null): Response {
+    const size = Math.ceil(body.length / parts);
+    let index = 0;
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (index >= body.length) { controller.close(); return; }
+        await new Promise((resolve) => setTimeout(resolve, gapMs));
+        if (signal?.aborted) { controller.error(signal.reason); return; }
+        controller.enqueue(encoder.encode(body.slice(index, index + size)));
+        index += size;
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+  }
+
+  it("keeps a stream that is still sending past the timeout", async () => {
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init: RequestInit = {}) =>
+      slowStream(sse('{"ok":true}'), 40, 8, init.signal)));
+    // 8 gaps of 40 ms = 320 ms in total, each gap well under the 150 ms limit.
+    await expect(chatJson({ system: "s", user: "u", attempts: 1, timeoutMs: 150 })).resolves.toEqual({ ok: true });
+  });
+
+  it("gives up on a stream that goes silent", async () => {
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init: RequestInit = {}) =>
+      slowStream(sse('{"ok":true}'), 300, 2, init.signal)));
+    await expect(chatJson({ system: "s", user: "u", attempts: 1, timeoutMs: 100 })).rejects.toThrow();
+  });
+});

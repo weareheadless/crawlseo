@@ -34,8 +34,8 @@ export const ANALYST_MAX_REPAIRS = 1;
  * and `runMonthlyReview` fails loudly rather than cutting the JSON.
  */
 export const ANALYST_PROMPT_CHAR_LIMIT = 700_000;
-/** One model call on the full pack; the AI Gateway's own request timeout is 30 minutes. */
-export const ANALYST_CALL_TIMEOUT_MS = 15 * 60_000;
+/** Silence allowed before a streamed call is given up: reading the full pack before the first token takes minutes. */
+export const ANALYST_CALL_TIMEOUT_MS = 5 * 60_000;
 
 export type ReviewClaim = { statement: string; cite: string; value: number | string };
 
@@ -1046,8 +1046,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
       user: "",
       maxTokens: input.maxTokens ?? 32_000,
       temperature: 0.2,
-      // A whole-site pack takes minutes to read; the gateway allows 30, the
-      // run's own deadline still bounds the total.
+      // Idle limit, not a cap on the answer; the run's deadline bounds the total.
       timeoutMs: ANALYST_CALL_TIMEOUT_MS,
       deadlineAt: input.deadlineAt,
       onAttempt: input.onAttempt,
