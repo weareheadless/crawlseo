@@ -371,13 +371,9 @@ export async function readOpportunityBoard(
       return { ...projected, decisionReady: decisionReady(projected) };
     });
 
-  const ordered = [...orderedRows, ...(filters.extraRows ?? [])].sort((a, b) => {
-    const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
-    if (classDelta !== 0) return classDelta;
-    const scoreDelta = (b.score ?? 0) - (a.score ?? 0);
-    if (scoreDelta !== 0) return scoreDelta;
-    return Date.parse(a.firstDetectedAt) - Date.parse(b.firstDetectedAt);
-  });
+  // Initiatives are one plan each and stay in the review's own order ahead of
+  // standalone cards; cards keep the board's order (evidence class, score, oldest).
+  const ordered = [...(filters.extraRows ?? []), ...orderedRows];
 
   const matched = ordered.filter(
     (row) =>

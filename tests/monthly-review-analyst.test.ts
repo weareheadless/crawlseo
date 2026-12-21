@@ -46,7 +46,7 @@ type DraftFinding = { page: string; quote: string; kind: string; note: string };
 type DraftReview = {
   diagnosis: { happened: string; year: string; cause: string; attribution: string; claims: DraftClaim[] };
   initiatives: DraftInitiative[];
-  not_now: Array<{ idea: string; reason: string; cite?: DraftClaim }>;
+  not_now: Array<{ idea: string; reason: string; cite?: DraftClaim; card_ids?: string[] }>;
   last_month_verdict: string;
   quality_findings: DraftFinding[];
   card_placements: DraftPlacement[];
@@ -209,6 +209,29 @@ describe("validateMonthlyReview", () => {
     const review = validReview();
     review.not_now = [];
     expect(validate(review).issues.some((issue) => issue.path === "not_now")).toBe(true);
+  });
+
+  it("rejects a card attached to an initiative being listed under not now", () => {
+    const review = validReview();
+    review.not_now[0]!.card_ids = ["card-1"];
+    const result = validate(review);
+    expect(result.ok).toBe(false);
+    const issue = result.issues.find((entry) => entry.path === "not_now.0.card_ids");
+    expect(issue?.message).toContain('card "card-1" is attached to an initiative and cannot also be listed in not_now');
+  });
+
+  it("accepts not_now naming a closed card and rejects unknown card ids", () => {
+    const closed = validReview();
+    closed.not_now[0]!.card_ids = ["card-2"];
+    const accepted = validate(closed);
+    expect(accepted.ok).toBe(true);
+    expect(accepted.review?.not_now[0]).toMatchObject({ idea: "Rebuild the whole site", card_ids: ["card-2"] });
+
+    const unknown = validReview();
+    unknown.not_now[0]!.card_ids = ["card-9"];
+    const rejected = validate(unknown);
+    expect(rejected.ok).toBe(false);
+    expect(rejected.issues.some((issue) => issue.message.includes('"card-9" is not an open card'))).toBe(true);
   });
 
   it("places every open card exactly once", () => {

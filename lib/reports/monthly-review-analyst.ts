@@ -91,7 +91,7 @@ export type MonthlyReview = {
     claims: ReviewClaim[];
   };
   initiatives: ReviewInitiative[];
-  not_now: Array<{ idea: string; reason: string; cite?: ReviewClaim }>;
+  not_now: Array<{ idea: string; reason: string; cite?: ReviewClaim; card_ids?: string[] }>;
   last_month_verdict: string;
   /** Copy problems, each quoting the page; empty when the sampled copy was clean. */
   quality_findings: QualityFinding[];
@@ -307,6 +307,7 @@ export function validateMonthlyReview(input: {
 
   // --- Not now -------------------------------------------------------------
   const notNow: MonthlyReview["not_now"] = [];
+  const notNowCardRefs: Array<{ path: string; cardId: string }> = [];
   if (!Array.isArray(review.not_now) || review.not_now.length === 0) {
     issues.push({ path: "not_now", message: "at least one considered-and-rejected idea is required" });
   } else {
@@ -319,10 +320,41 @@ export function validateMonthlyReview(input: {
       if (!isText(entry.idea, 3)) issues.push({ path: `${path}.idea`, message: "idea is required" });
       if (!isText(entry.reason, 3)) issues.push({ path: `${path}.reason`, message: "reason is required" });
       const cite = entry.cite === undefined ? undefined : validateClaims([entry.cite], `${path}.cite`, input.citations, issues, labels)[0];
+      let cardIds: string[] | undefined;
+      if (entry.card_ids !== undefined) {
+        const parsed = stringArray(entry.card_ids);
+        if (!parsed) {
+          issues.push({ path: `${path}.card_ids`, message: "card_ids must be an array of open card ids" });
+        } else {
+          const seen = new Set<string>();
+          const listed: string[] = [];
+          parsed.forEach((raw, cardIndex) => {
+            const cardPath = `${path}.card_ids.${cardIndex}`;
+            const cardId = typeof raw === "string" ? raw.trim() : "";
+            if (!cardId) {
+              issues.push({ path: cardPath, message: "card_id is required" });
+              return;
+            }
+            if (!input.openCardIds.includes(cardId)) {
+              issues.push({ path: cardPath, message: `"${cardId}" is not an open card` });
+              return;
+            }
+            if (seen.has(cardId)) {
+              issues.push({ path: cardPath, message: `card "${cardId}" is listed more than once in card_ids` });
+              return;
+            }
+            seen.add(cardId);
+            listed.push(cardId);
+            notNowCardRefs.push({ path: `${path}.card_ids`, cardId });
+          });
+          cardIds = listed;
+        }
+      }
       notNow.push({
         idea: typeof entry.idea === "string" ? entry.idea : "",
         reason: typeof entry.reason === "string" ? entry.reason : "",
         ...(cite ? { cite } : {}),
+        ...(cardIds ? { card_ids: cardIds } : {}),
       });
     });
   }
@@ -433,6 +465,17 @@ export function validateMonthlyReview(input: {
   }
   for (const cardId of input.openCardIds) {
     if (!seen.has(cardId)) issues.push({ path: "card_placements", message: `open card "${cardId}" is not placed` });
+  }
+  // A card cannot be both part of an initiative and a rejected idea. Its
+  // placement is the decision: attached means it belongs to that initiative.
+  const placementByCard = new Map(placements.map((placement) => [placement.card_id, placement.placement]));
+  for (const ref of notNowCardRefs) {
+    if (placementByCard.get(ref.cardId) === "attached") {
+      issues.push({
+        path: ref.path,
+        message: `card "${ref.cardId}" is attached to an initiative and cannot also be listed in not_now; attach it and remove it from not_now, or close it and place it closed`,
+      });
+    }
   }
 
   const ok = issues.length === 0 && diagnosis !== null;
@@ -867,7 +910,7 @@ Rules:
 - Google's guidance on helpful content asks for first-hand experience and specifics a generic writer could not produce: a named place, a measured figure, a date, a person's own account, the thing that actually happened. When you propose rewriting a page that already earns clicks, say what first-hand material the rewrite must add, where the business has it, and what the current copy is missing. Smoothing the language will not recover such a page.
 - Content-quality assertions belong in \`quality_findings\`, one entry per problem, each with page, quote, kind and note. An assertion in the prose with no quoted finding is not evidence and the check does not see it. Return an empty array only when the copy you read is genuinely clean, and name in the diagnosis the pages you read before saying so.
 - Propose 3 to 5 initiatives. Fewer than 3 hides a real problem; more than 5 is a to-do list, not a plan. Each says the outcome (a measurable end state), the pages, the cited evidence, why it comes first, what "done" looks like, a success measure, a review date and a size.
-- Add a "not now" list: the ideas you considered and rejected, with the reason. A demand with no business fit belongs there.
+- Add a "not now" list: the ideas you considered and rejected, with the reason. A demand with no business fit belongs there. When a "not now" idea is about an existing open card, name that card id in its \`card_ids\`. A card cannot be both attached to an initiative and the subject of a "not now" idea: if you attach it, do not list it under "not now"; if you reject it, close it in \`card_placements\` and list the card in \`card_ids\`.
 - Write the last-month verdict first if an earlier review exists; if the pack says there is none, say that plainly.
 - Place every open card exactly once: attached to an initiative, kept as maintenance, or closed with a reason. Use the card id verbatim. A card that names a page or a section belongs to the initiative that owns that page or section when one exists.
 - The site's own language for the prose in the review is the language the business writes in; paths, queries and numbers stay as stored.
@@ -891,7 +934,7 @@ Review shape:
     "evidence":[{"statement":"…","cite":"…","value":0}],
     "priority":"…","done_when":"…","success_measure":"…","review_date":"2027-01-17","size":"small|medium|large"
   }],
-  "not_now": [{"idea":"…","reason":"…","cite":{"statement":"…","cite":"…","value":0}}],
+  "not_now": [{"idea":"…","reason":"…","cite":{"statement":"…","cite":"…","value":0},"card_ids":["card id from the open cards when this idea is one of them"]}],
   "last_month_verdict": "…",
   "quality_findings": [{"page":"/path","quote":"exact phrase from that page's stored text","kind":"your label for the problem","note":"what the phrase shows"}],
   "card_placements": [{"card_id":"…","placement":"attached|kept|closed","initiative_key":"…","reason":"…"}]

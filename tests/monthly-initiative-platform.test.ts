@@ -29,6 +29,8 @@ const CARD = "card-attached";
 const site = { id: SITE, domain: "example.test" };
 const initiativeRow = {
   id: INITIATIVE,
+  key: "recover-buying-pages",
+  decision: "accepted",
   title: "Recover the buying pages",
   outcome: "Every buyer page says where the property is, what it costs and who it suits.",
   pages: ["/guides/playa", "/buy/"],
@@ -39,7 +41,14 @@ const initiativeRow = {
   size: "medium",
   decidedAt: new Date("2026-12-20T12:00:00Z"),
   createdAt: new Date("2026-12-19T10:00:00Z"),
-  review: { cutoff: new Date("2026-12-17T23:59:59.999Z"), siteId: SITE },
+  review: {
+    cutoff: new Date("2026-12-17T23:59:59.999Z"),
+    siteId: SITE,
+    review: {
+      initiatives: [{ key: "recover-buying-pages" }],
+      card_placements: [{ card_id: CARD, placement: "attached", initiative_key: "recover-buying-pages", reason: "same work" }],
+    },
+  },
   opportunities: [{ id: CARD, title: "Explain the deposit", status: "accepted", type: "O3_content_gap" }],
 };
 
@@ -188,12 +197,159 @@ describe("accepted monthly initiative on the platform endpoints", () => {
     expect(body.editorialRules).toContain("Write in the owner's voice: Warm and direct");
   });
 
-  it("still answers 404 for an id that is neither an opportunity nor an accepted initiative", async () => {
+  it("still answers 404 for an id that is neither an opportunity nor an initiative", async () => {
     mockDb.monthlyInitiative.findFirst.mockResolvedValue(null);
     const response = await brief(auth(), {
       params: Promise.resolve({ projectId: PROJECT, opportunityId: "missing" }),
     });
     expect(response.status).toBe(404);
     expect(await readInitiativeWorkBrief(mockDb as never, PROJECT, "missing")).toBeNull();
+  });
+});
+
+describe("the latest review's initiatives reach the platform in review order", () => {
+  const CARD_A = "card-attached-a";
+  const CARD_B = "card-attached-b";
+  const CARD_CLOSED = "card-closed-by-review";
+  const CARD_PARKED_INITIATIVE = "card-on-parked-initiative";
+  const CARD_STANDALONE = "card-standalone";
+  const INIT_FIRST = "initiative-first";
+  const INIT_SECOND = "initiative-second";
+  const INIT_PARKED = "initiative-parked";
+
+  function reviewRow(over: Record<string, unknown>) {
+    return {
+      ...initiativeRow,
+      review: {
+        cutoff: new Date("2026-12-17T23:59:59.999Z"),
+        siteId: SITE,
+        review: {
+          initiatives: [{ key: "first" }, { key: "second" }, { key: "parked" }],
+          card_placements: [
+            { card_id: CARD_A, placement: "attached", initiative_key: "first", reason: "same work" },
+            { card_id: CARD_B, placement: "attached", initiative_key: "second", reason: "same work" },
+            { card_id: CARD_CLOSED, placement: "closed", reason: "not now" },
+            { card_id: CARD_PARKED_INITIATIVE, placement: "attached", initiative_key: "parked", reason: "same work" },
+          ],
+        },
+      },
+      ...over,
+    };
+  }
+
+  function standaloneCard(id: string, over: Record<string, unknown> = {}) {
+    return {
+      id,
+      initiativeId: null,
+      title: "A standalone card",
+      summary: "Still open on its own.",
+      status: "detected",
+      type: "O2_striking_distance",
+      dedupKey: `O2:https://example.test/${id}:STRIKING`,
+      evidenceClass: "measured",
+      scoreValue: 81,
+      scoreInputs: {},
+      recommendationDecision: { action: "Improve the title", successMeasure: "Clicks rise" },
+      firstDetectedAt: new Date("2026-12-01T00:00:00Z"),
+      updatedAt: new Date("2026-12-02T00:00:00Z"),
+      ...over,
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.PLATFORM_INTERNAL_TOKEN = TOKEN;
+    fillDb();
+    mockDb.monthlyInitiative.findMany.mockResolvedValue([
+      reviewRow({
+        id: INIT_FIRST,
+        key: "first",
+        decision: "accepted",
+        title: "Rows are first in the review",
+        createdAt: new Date("2026-12-19T11:00:00Z"),
+        opportunities: [{ id: CARD_A, title: "Card A", status: "detected", type: "O3_content_gap" }],
+      }),
+      reviewRow({
+        id: INIT_SECOND,
+        key: "second",
+        decision: "pending",
+        title: "Pending initiative shown too",
+        createdAt: new Date("2026-12-19T09:00:00Z"),
+        opportunities: [{ id: CARD_B, title: "Card B", status: "detected", type: "O3_content_gap" }],
+      }),
+      reviewRow({
+        id: INIT_PARKED,
+        key: "parked",
+        decision: "parked",
+        title: "Parked initiative is dropped",
+        createdAt: new Date("2026-12-19T10:00:00Z"),
+        opportunities: [{ id: CARD_PARKED_INITIATIVE, title: "Card on parked initiative", status: "detected", type: "O3_content_gap" }],
+      }),
+      reviewRow({
+        id: "initiative-rejected",
+        key: "rejected",
+        decision: "rejected",
+        title: "Rejected initiative is dropped",
+        createdAt: new Date("2026-12-19T10:30:00Z"),
+        opportunities: [],
+      }),
+    ]);
+    mockDb.opportunity.findMany.mockResolvedValue([
+      standaloneCard(CARD_A, { initiativeId: INIT_FIRST, title: "Card A" }),
+      standaloneCard(CARD_B, { initiativeId: INIT_SECOND, title: "Card B" }),
+      standaloneCard(CARD_CLOSED, { status: "parked", title: "Closed by the review" }),
+      standaloneCard(CARD_PARKED_INITIATIVE, { initiativeId: INIT_PARKED, title: "Card on parked initiative" }),
+      standaloneCard(CARD_STANDALONE),
+    ]);
+  });
+
+  it("projects pending and accepted initiatives in the review's order, ahead of standalone cards", async () => {
+    const response = await opportunities(auth(), { params: Promise.resolve({ projectId: PROJECT }) });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      items: Array<Record<string, unknown>>;
+    };
+    expect(body.items.map((item) => item.id)).toEqual([INIT_FIRST, INIT_SECOND, CARD_STANDALONE]);
+    expect(body.items[0]).toMatchObject({ status: "accepted", decisionReady: true });
+    expect(body.items[1]).toMatchObject({ status: "detected", decisionReady: true, type: "monthly_initiative" });
+    expect(body.items[1]?.attachedCards).toEqual([
+      { id: CARD_B, title: "Card B", status: "detected", type: "O3_content_gap" },
+    ]);
+    // Closed cards, and cards attached to a parked initiative, stay out; the
+    // attached cards of live initiatives ride inside their initiative.
+    expect(
+      body.items.some((item) => [CARD_A, CARD_B, CARD_CLOSED, CARD_PARKED_INITIATIVE].includes(String(item.id))),
+    ).toBe(false);
+    expect(body.items.at(-1)).toMatchObject({ id: CARD_STANDALONE, score: 81 });
+  });
+
+  it("marks a pending initiative decision-ready and serves its brief too", async () => {
+    const list = await readPlatformInitiativeProjection(mockDb as never, {
+      projectId: PROJECT,
+      siteId: SITE,
+      domain: "example.test",
+    });
+    expect(list.rows.map((row) => [row.id, row.status, row.decisionReady])).toEqual([
+      [INIT_FIRST, "accepted", true],
+      [INIT_SECOND, "detected", true],
+    ]);
+    expect(list.excludeIds).toEqual(expect.arrayContaining([CARD_A, CARD_B, CARD_CLOSED, CARD_PARKED_INITIATIVE]));
+
+    mockDb.monthlyInitiative.findFirst.mockResolvedValue({
+      ...initiativeRow,
+      id: INIT_SECOND,
+      decision: "pending",
+      opportunities: [{ id: CARD_B, title: "Card B", status: "detected", type: "O3_content_gap" }],
+    });
+    const response = await brief(auth(), {
+      params: Promise.resolve({ projectId: PROJECT, opportunityId: INIT_SECOND }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      opportunityId: INIT_SECOND,
+      status: "detected",
+      initiativeId: INIT_SECOND,
+      outcome: initiativeRow.outcome,
+    });
   });
 });

@@ -75,6 +75,22 @@ describe("the board orders by evidence, then score", () => {
     // b wins on score; between the two 10s the older one comes first.
     expect(board.opportunities.map((o) => o.id)).toEqual(["b", "c", "a"]);
   });
+
+  it("keeps extra rows (monthly initiatives) first in their given order ahead of cards", async () => {
+    const extra = [
+      row({ id: "initiative-2", type: "monthly_initiative", status: "detected", scoreValue: null, evidenceClass: "measured" }),
+      row({ id: "initiative-1", type: "monthly_initiative", status: "detected", scoreValue: null, evidenceClass: "measured" }),
+    ];
+    const board = await readOpportunityBoard(
+      db([
+        row({ id: "card-high", scoreValue: 81, evidenceClass: "measured" }),
+        row({ id: "card-low", scoreValue: 5, evidenceClass: "measured" }),
+      ]),
+      "p1",
+      { ...filters, extraRows: extra as never }
+    );
+    expect(board.opportunities.map((o) => o.id)).toEqual(["initiative-2", "initiative-1", "card-high", "card-low"]);
+  });
 });
 
 describe("the board carries what a client needs to act", () => {
