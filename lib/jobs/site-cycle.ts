@@ -8,6 +8,7 @@ import { bundleKey } from "@/lib/research/schedule";
 import { topicMapKey } from "@/lib/research/topic-map";
 import { runTopicMap } from "@/lib/research/topic-map-run";
 import { runWeeklyRefresh } from "@/lib/research/weekly-refresh";
+import { OUTCOME_MIN_DAYS, previewDeliveredOutcomes, sweepDeliveredOutcomes } from "@/lib/funnel/outcome-measurement";
 import { MONTHLY_REVIEW_FIRST_MONTH, monthlyReviewJobKey, monthlyReviewWindow } from "@/lib/reports/monthly-review-schedule";
 import { resolveSiteContext } from "@/lib/site/context";
 import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
@@ -25,7 +26,7 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
  * the dependency's name instead of being silently skipped:
  *
  *   daily    knowledge (extract once from the site's own pages when missing), crawl
- *   weekly   search-console → weekly sweep → research (policy cadence)
+ *   weekly   search-console → weekly sweep → outcomes → research (policy cadence)
  *   monthly  bundle, only after the month's research run has finished
  *   monthly  monthly site review, on or after the 2nd, covering the previous month
  *
@@ -35,7 +36,7 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
  */
 
 export type SiteCycleCadence = "daily" | "weekly" | "monthly";
-export type SiteCycleStageName = "knowledge" | "crawl" | "search-console" | "weekly-sweep" | "research" | "topic-map" | "bundle" | "monthly-review";
+export type SiteCycleStageName = "knowledge" | "crawl" | "search-console" | "weekly-sweep" | "outcomes" | "research" | "topic-map" | "bundle" | "monthly-review";
 export type SiteCycleStatus = "queued" | "completed" | "skipped" | "blocked" | "failed";
 
 export type SiteCycleStage = {
@@ -102,6 +103,9 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
   });
 
   const results: SiteCycleSite[] = [];
+  // The outcome sweep is project-scoped (tasks and evidence belong to a project),
+  // so a project with more than one site is swept once per cycle.
+  const sweptOutcomeProjects = new Map<string, string>();
 
   for (const site of sites) {
     const timeZone = site.project?.researchBudgetTimeZone ?? "UTC";
@@ -219,7 +223,49 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       }
     }
 
-    // 4. Research, at the cadence the owner declared. A manual cadence is a
+    // 4. Outcomes: a delivered task is measured once its 28-day window has closed,
+    //    by comparing the newest Search Console sample with the baseline captured at
+    //    acceptance. The sweep is idempotent (one observation per task per window),
+    //    so running it weekly here is what replaces the missing scheduler, and a
+    //    task that is too early waits rather than being marked unchanged.
+    if (!site.projectId) {
+      push("outcomes", "weekly", "skipped", "no project attached to this site");
+    } else if (opts.dryRun) {
+      try {
+        const preview = await previewDeliveredOutcomes(db, { projectId: site.projectId, now });
+        const due = preview.due.map((task) => `${task.taskId} (${task.daysSinceDelivery}d)`);
+        push(
+          "outcomes",
+          "weekly",
+          "queued",
+          `would inspect ${preview.delivered} delivered task(s): ${preview.due.length} due, ` +
+            `${preview.withinWindow} inside ${OUTCOME_MIN_DAYS}-day window, ${preview.alreadyMeasured} already measured` +
+            (due.length ? `; due: ${due.slice(0, 10).join(", ")}${due.length > 10 ? ` +${due.length - 10} more` : ""}` : ""),
+        );
+      } catch (error) {
+        push("outcomes", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
+      }
+    } else if (sweptOutcomeProjects.has(site.projectId)) {
+      push("outcomes", "weekly", "skipped", `project ${site.projectId} already swept by ${sweptOutcomeProjects.get(site.projectId)} in this cycle`);
+    } else {
+      try {
+        const sweep = await sweepDeliveredOutcomes(db, { projectId: site.projectId, now });
+        sweptOutcomeProjects.set(site.projectId, site.domain);
+        const hasWork = sweep.tasks.length > 0 || sweep.alreadyMeasured > 0;
+        push(
+          "outcomes",
+          "weekly",
+          hasWork ? "completed" : "skipped",
+          `${sweep.tasks.length} delivered checked: ${sweep.measured} measured, ${sweep.waiting} waiting, ` +
+            `${sweep.unbaselined} unbaselined, ${sweep.unmeasurable} unmeasurable, ${sweep.inconclusive} inconclusive, ` +
+            `${sweep.alreadyMeasured} already measured, ${sweep.followUps} follow-up(s)`,
+        );
+      } catch (error) {
+        push("outcomes", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
+      }
+    }
+
+    // 5. Research, at the cadence the owner declared. A manual cadence is a
     //    decision, not a failure, and it is reported as one.
     const cadence = normalizeResearchCadence(site.researchPolicy?.cadence);
     const period = researchPeriod(cadence, now, timeZone);
@@ -336,7 +382,7 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       }
     }
 
-    // 5. Topic map and taxonomy, monthly, before the bundle: the taxonomy decides
+    // 6. Topic map and taxonomy, monthly, before the bundle: the taxonomy decides
     //    which queries the bundle may buy, so refreshing it after the spend would
     //    apply this month's decision next month. It waits for this month's research
     //    because research forms are a legitimate seed for it: a site with no
@@ -406,7 +452,7 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       }
     }
 
-    // 6. Monthly bundle. It measures demand, so it runs after the month's research
+    // 7. Monthly bundle. It measures demand, so it runs after the month's research
     //    has named that demand and after the taxonomy that gates it was refreshed.
     //    Research disabled is a declared state, and then the bundle runs from
     //    first-party demand alone.
@@ -458,7 +504,7 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       }
     }
 
-    // 7. Monthly site review. It reads the previous calendar month, so it waits
+    // 8. Monthly site review. It reads the previous calendar month, so it waits
     //    for the month to close and runs from the 2nd in the site's timezone. It
     //    is a queued job like the bundle: the analyst is a long model run and
     //    must not block the cycle or other stages. A valid review whose cutoff

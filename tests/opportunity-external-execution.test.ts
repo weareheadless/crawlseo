@@ -235,9 +235,12 @@ describe("a monthly initiative is reported as one decision and one execution per
         },
         opportunityExecution: {
           create: async ({ data }: { data: Record<string, unknown> }) => {
-            executions.push(data);
-            return { id: `exec-${executions.length}` };
+            const id = typeof data.id === "string" && data.id ? data.id : `exec-${executions.length + 1}`;
+            executions.push({ ...data, id });
+            return { id };
           },
+          findUnique: async ({ where }: { where: { id: string } }) =>
+            executions.find((execution) => execution.id === where.id) ?? null,
         },
         task: {
           findFirst: async () => input.existingTask ?? null,
@@ -354,6 +357,114 @@ describe("a monthly initiative is reported as one decision and one execution per
       reportOpportunityWork(missingLocator.db, "project-1", { ...base, opportunityId: "init-1", commitSha: null })
     ).rejects.toThrow(/point at its evidence/);
     expect(missingLocator.initiativeUpdates).toHaveLength(0);
+  });
+});
+
+describe("a retried platform report does not create a second execution", () => {
+  function singleDb(row: { id: string; status: string; title: string; summary?: string; dedupKey?: string; scoreInputs?: unknown; recommendationDecision?: unknown }) {
+    const executions = new Map<string, Record<string, unknown>>();
+    const created: Record<string, unknown>[] = [];
+    const updates: Record<string, unknown>[] = [];
+    return {
+      created,
+      executions,
+      updates,
+      db: {
+        opportunity: {
+          findFirst: async () => row,
+          update: async ({ data }: { data: Record<string, unknown> }) => {
+            updates.push(data);
+            Object.assign(row, data);
+            return row;
+          },
+        },
+        opportunityExecution: {
+          findUnique: async ({ where }: { where: { id: string } }) => executions.get(where.id) ?? null,
+          create: async ({ data }: { data: Record<string, unknown> }) => {
+            created.push(data);
+            const id = String(data.id ?? `exec-${created.length}`);
+            const record = { ...data, id };
+            executions.set(id, record);
+            return { id };
+          },
+        },
+        task: { findFirst: async () => null },
+      } as never,
+    };
+  }
+
+  it("returns the execution already recorded for the same idempotency key", async () => {
+    const store = singleDb({ id: "op-1", status: "accepted", title: "t" });
+    const input = { ...base, idempotencyKey: "weareheadless:idea_run:run-1" };
+    const first = await reportOpportunityWork(store.db, "project-1", input);
+    const second = await reportOpportunityWork(store.db, "project-1", input);
+
+    expect(store.created).toHaveLength(1);
+    expect(store.created[0]?.id).toBe("weareheadless:idea_run:run-1");
+    expect(second.executionId).toBe(first.executionId);
+    expect(second.status).toBe("delivered");
+    expect(store.updates).toHaveLength(1);
+  });
+
+  it("refuses an idempotency key already used by a different opportunity", async () => {
+    const store = singleDb({ id: "op-1", status: "accepted", title: "t" });
+    store.executions.set("weareheadless:idea_run:run-1", {
+      id: "weareheadless:idea_run:run-1",
+      opportunityId: "op-other",
+      projectId: "project-1",
+      siteId: "site-1",
+      executorKind: "external_agent",
+      executorId: "weareheadless",
+      workKind: "content",
+      commitSha: null,
+      pullRequestUrl: null,
+      deployedUrl: "https://example.test/page",
+      note: "other",
+      resultingStatus: "delivered",
+    });
+    await expect(
+      reportOpportunityWork(store.db, "project-1", { ...base, idempotencyKey: "weareheadless:idea_run:run-1" })
+    ).rejects.toThrow(/already used/);
+  });
+
+  it("reuses each card's execution when an initiative report is retried", async () => {
+    const executions: Array<Record<string, unknown>> = [];
+    const init = {
+      id: "init-1",
+      key: "recover-pages",
+      decision: "accepted",
+      opportunities: [
+        { id: "card-1", status: "delivered", title: "Card one", summary: "s", dedupKey: "O3:x", scoreInputs: {}, recommendationDecision: {} },
+        { id: "card-2", status: "delivered", title: "Card two", summary: "s", dedupKey: "O3:y", scoreInputs: {}, recommendationDecision: {} },
+      ],
+    };
+    let initiativeUpdates = 0;
+    const db = {
+      opportunity: { findFirst: async () => null, update: async () => ({}) },
+      monthlyInitiative: {
+        findFirst: async () => init,
+        update: async () => {
+          initiativeUpdates += 1;
+          return {};
+        },
+      },
+      opportunityExecution: {
+        findUnique: async ({ where }: { where: { id: string } }) =>
+          executions.find((execution) => execution.id === where.id) ?? null,
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          const id = String(data.id ?? `exec-${executions.length + 1}`);
+          executions.push({ ...data, id });
+          return { id };
+        },
+      },
+      task: { findFirst: async () => ({ id: "task-1", status: "delivered" }), update: async () => ({}) },
+    } as never;
+    const input = { ...base, opportunityId: "init-1", idempotencyKey: "weareheadless:idea_run:run-init" };
+    const first = await reportOpportunityWork(db, "project-1", input);
+    const second = await reportOpportunityWork(db, "project-1", input);
+    expect(executions).toHaveLength(2);
+    expect(second.executionIds).toEqual(first.executionIds);
+    expect(initiativeUpdates).toBe(1);
   });
 });
 

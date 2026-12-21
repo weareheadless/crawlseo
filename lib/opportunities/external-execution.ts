@@ -65,6 +65,12 @@ export type ReportWorkInput = {
   commitSha?: string | null;
   pullRequestUrl?: string | null;
   deployedUrl?: string | null;
+  /**
+   * Optional caller key for an idempotent retry (for example one agent run).
+   * It becomes the execution row's deterministic id, so retrying the same report
+   * returns the row already recorded instead of creating a second execution.
+   */
+  idempotencyKey?: string | null;
 };
 
 export type ReportedWork = {
@@ -138,6 +144,83 @@ function optionalCommit(value: string | null | undefined): string | null {
     throw new ExecutionError("commitSha must be a hex commit id, not prose or a URL", 400);
   }
   return trimmed.toLowerCase();
+}
+
+function optionalIdempotencyKey(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 220) {
+    throw new ExecutionError("idempotencyKey is too long (max 220)", 400);
+  }
+  return trimmed;
+}
+
+/** Deterministic execution id for a report carrying an idempotency key. */
+function executionIdFor(key: string | null, suffix?: string): string | null {
+  if (!key) return null;
+  const id = suffix ? `${key}:${suffix}` : key;
+  if (id.length > 250) throw new ExecutionError("idempotencyKey is too long for the execution id", 400);
+  return id;
+}
+
+type ExistingExecution = {
+  id: string;
+  opportunityId: string;
+  projectId: string;
+  siteId: string;
+  executorKind: string;
+  executorId: string;
+  workKind: string;
+  commitSha: string | null;
+  pullRequestUrl: string | null;
+  deployedUrl: string | null;
+  note: string;
+  resultingStatus: string;
+};
+
+async function findExecutionById(
+  db: ReportWorkDb,
+  id: string | null
+): Promise<ExistingExecution | null> {
+  if (!id) return null;
+  const reader = (db.opportunityExecution as { findUnique?: (args: unknown) => Promise<ExistingExecution | null> }).findUnique;
+  if (typeof reader !== "function") return null;
+  return reader.call(db.opportunityExecution, {
+    where: { id },
+    select: {
+      id: true, opportunityId: true, projectId: true, siteId: true,
+      executorKind: true, executorId: true, workKind: true,
+      commitSha: true, pullRequestUrl: true, deployedUrl: true,
+      note: true, resultingStatus: true,
+    },
+  });
+}
+
+function reportedFromExisting(
+  input: ReportWorkInput,
+  projectId: string,
+  opportunityId: string,
+  status: DeliveryStatus,
+  existing: ExistingExecution,
+): ReportedWork {
+  return {
+    schemaVersion: "1.0",
+    projectId,
+    siteId: input.siteId,
+    opportunityId,
+    executionId: existing.id,
+    status: existing.resultingStatus || status,
+    recorded: {
+      executorKind: "external_agent",
+      executorId: existing.executorId,
+      workKind: existing.workKind as ExecutionWorkKind,
+      commitSha: existing.commitSha,
+      pullRequestUrl: existing.pullRequestUrl,
+      deployedUrl: existing.deployedUrl,
+      note: existing.note,
+    },
+  };
 }
 
 /**
@@ -298,6 +381,7 @@ export async function reportOpportunityWork(
   const commitSha = optionalCommit(input.commitSha);
   const pullRequestUrl = optionalUrl(input.pullRequestUrl, "pullRequestUrl");
   const deployedUrl = optionalUrl(input.deployedUrl, "deployedUrl");
+  const idempotencyKey = optionalIdempotencyKey(input.idempotencyKey);
 
   /**
    * At least one locator, unless the work is explicitly `external`.
@@ -368,6 +452,44 @@ export async function reportOpportunityWork(
       throw new ExecutionError("opportunity is already delivered; report a further delivery instead", 409);
     }
 
+    // A retry of the whole report is a pure read: the initiative, cards and
+    // tasks already hold this delivery, so it returns those executions and
+    // leaves decidedAt and statuses untouched.
+    const replay = await Promise.all(
+      (cards as ReportCard[]).map(async (card) => {
+        const id = executionIdFor(idempotencyKey, card.id);
+        return { card, id, existing: await findExecutionById(db, id) };
+      })
+    );
+    for (const entry of replay) {
+      if (entry.existing && (entry.existing.opportunityId !== entry.card.id || entry.existing.projectId !== projectId)) {
+        throw new ExecutionError("idempotencyKey was already used for another execution", 409);
+      }
+    }
+    if (replay.length > 0 && replay.every((entry) => entry.existing)) {
+      const recorded = replay[0]!.existing!;
+      return {
+        schemaVersion: "1.0",
+        projectId,
+        siteId: input.siteId,
+        opportunityId: initiative.id,
+        executionId: recorded.id,
+        initiativeId: initiative.id,
+        executionIds: replay.map((entry) => entry.existing!.id),
+        cardsReported: replay.length,
+        status: recorded.resultingStatus || status,
+        recorded: {
+          executorKind: "external_agent",
+          executorId: recorded.executorId,
+          workKind: recorded.workKind as ExecutionWorkKind,
+          commitSha: recorded.commitSha,
+          pullRequestUrl: recorded.pullRequestUrl,
+          deployedUrl: recorded.deployedUrl,
+          note: recorded.note,
+        },
+      };
+    }
+
     await monthlyInitiative!.update({
       where: { id: initiative.id },
       data: {
@@ -381,8 +503,14 @@ export async function reportOpportunityWork(
     const executionIds: string[] = [];
     for (const card of cards as ReportCard[]) {
       const cardNote = `${note} — ${status === "delivered" ? "delivered" : "in progress"} as part of initiative ${initiative.key}`;
-      const execution = await db.opportunityExecution.create({
+      const cardExecutionId = executionIdFor(idempotencyKey, card.id);
+      const existing = await findExecutionById(db, cardExecutionId);
+      if (existing && (existing.opportunityId !== card.id || existing.projectId !== projectId)) {
+        throw new ExecutionError("idempotencyKey was already used for another execution", 409);
+      }
+      const execution = existing ?? await db.opportunityExecution.create({
         data: {
+          ...(cardExecutionId ? { id: cardExecutionId } : {}),
           opportunityId: card.id,
           siteId: input.siteId,
           projectId,
@@ -444,8 +572,18 @@ export async function reportOpportunityWork(
     throw new ExecutionError("opportunity is already delivered; report a further delivery instead", 409);
   }
 
+  const singleExecutionId = executionIdFor(idempotencyKey);
+  const existing = await findExecutionById(db, singleExecutionId);
+  if (existing) {
+    if (existing.opportunityId !== opportunity.id || existing.projectId !== projectId) {
+      throw new ExecutionError("idempotencyKey was already used for another execution", 409);
+    }
+    return reportedFromExisting(input, projectId, opportunity.id, status, existing);
+  }
+
   const execution = await db.opportunityExecution.create({
     data: {
+      ...(singleExecutionId ? { id: singleExecutionId } : {}),
       opportunityId: opportunity.id,
       siteId: input.siteId,
       projectId,

@@ -57,6 +57,14 @@ initiative. Cards already parked stay parked. The initiative's brief lists those
 and the attached cards carry delivered tasks/baselines so the existing outcome measurement
 sweeps them like any other delivered card.
 
+The weareheadless platform reports its own site-editor work through a thin internal HTTP
+route over the same library function,
+`POST /api/internal/platform/projects/:projectId/opportunities/:opportunityId/work`, using
+the platform bearer token and the same rules. Its id may be an opportunity or a monthly
+initiative. It sends an `idempotencyKey` per `idea_run`; the key becomes the execution row's
+deterministic id, so a retried report returns the recorded execution instead of creating a
+second one.
+
 Step 3 is not optional decoration. A site's deployment process is documented *in that site's
 repository* (`DEPLOYMENT.md`, `AGENTS.md`), and that document is the authority. CrawlSEO
 points at it with `deployDocPath` and never restates it: a copy would drift, and then

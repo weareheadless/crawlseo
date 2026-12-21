@@ -5,6 +5,8 @@ const store = vi.hoisted(() => ({
   ensure: vi.fn(),
   enqueue: vi.fn(),
   createRun: vi.fn(),
+  previewOutcomes: vi.fn(),
+  sweepOutcomes: vi.fn(),
 }));
 
 vi.mock("@/lib/tenants/analysis", () => ({
@@ -23,6 +25,11 @@ vi.mock("@/lib/research/topic-map-run", () => ({
 }));
 vi.mock("@/lib/research/weekly-refresh", () => ({
   runWeeklyRefresh: vi.fn(async () => ({ status: "completed", week: "2026-W45", news: { stored: 0 }, timely: { stored: 0, proposals: [] } })),
+}));
+vi.mock("@/lib/funnel/outcome-measurement", () => ({
+  OUTCOME_MIN_DAYS: 28,
+  previewDeliveredOutcomes: store.previewOutcomes,
+  sweepDeliveredOutcomes: store.sweepOutcomes,
 }));
 
 import { runSiteCycle } from "@/lib/jobs/site-cycle";
@@ -63,6 +70,13 @@ beforeEach(() => {
   store.ensure.mockReset();
   store.enqueue.mockReset();
   store.createRun.mockReset();
+  store.previewOutcomes.mockReset();
+  store.sweepOutcomes.mockReset();
+  store.previewOutcomes.mockResolvedValue({ delivered: 0, alreadyMeasured: 0, withinWindow: 0, due: [] });
+  store.sweepOutcomes.mockResolvedValue({
+    measured: 0, waiting: 0, unmeasurable: 0, unbaselined: 0, alreadyMeasured: 0,
+    inconclusive: 0, unjudged: 0, followUps: 0, tasks: [],
+  });
   store.ensure.mockImplementation(async () => {
     store.topics = ["Fitted wardrobes"];
     return { siteId: "s1", domain: "new.example", projectId: "p1", ready: false, steps: [] };
@@ -279,5 +293,62 @@ describe("crawl cadence", () => {
     expect(crawl?.status).toBe("skipped");
     expect(crawl?.detail).toContain("queued or running");
     expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "CRAWL" }));
+  });
+});
+
+describe("outcome measurement stage", () => {
+  it("sweeps delivered outcomes for the site's project and reports the result", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    store.sweepOutcomes.mockResolvedValue({
+      measured: 1, waiting: 2, unmeasurable: 0, unbaselined: 1, alreadyMeasured: 3,
+      inconclusive: 0, unjudged: 0, followUps: 1,
+      tasks: [{ taskId: "t1", verdict: "waiting", reason: "5 days since delivery" }],
+    });
+    const now = new Date("2026-11-04T09:00:00.000Z");
+    const results = await runSiteCycle(dbFor(activeSite()) as never, { now });
+    expect(store.sweepOutcomes).toHaveBeenCalledWith(expect.anything(), { projectId: "p1", now });
+    const stage = results[0].stages.find((entry) => entry.stage === "outcomes");
+    expect(stage?.cadence).toBe("weekly");
+    expect(stage?.status).toBe("completed");
+    expect(stage?.detail).toContain("1 measured");
+    expect(stage?.detail).toContain("2 waiting");
+    expect(stage?.detail).toContain("1 follow-up");
+  });
+
+  it("previews delivered outcomes in a dry run without sweeping or writing", async () => {
+    store.previewOutcomes.mockResolvedValue({
+      delivered: 3,
+      alreadyMeasured: 1,
+      withinWindow: 1,
+      due: [{ taskId: "task-due", title: "Due task", daysSinceDelivery: 40 }],
+    });
+    const now = new Date("2026-11-04T09:00:00.000Z");
+    const results = await runSiteCycle(dbFor(activeSite()) as never, { dryRun: true, now });
+    expect(store.sweepOutcomes).not.toHaveBeenCalled();
+    expect(store.previewOutcomes).toHaveBeenCalledWith(expect.anything(), { projectId: "p1", now });
+    const stage = results[0].stages.find((entry) => entry.stage === "outcomes");
+    expect(stage?.status).toBe("queued");
+    expect(stage?.detail).toContain("3 delivered task(s)");
+    expect(stage?.detail).toContain("1 due");
+    expect(stage?.detail).toContain("task-due (40d)");
+  });
+
+  it("sweeps a shared project once when it has several sites", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    store.sweepOutcomes.mockResolvedValue({
+      measured: 0, waiting: 1, unmeasurable: 0, unbaselined: 0, alreadyMeasured: 0,
+      inconclusive: 0, unjudged: 0, followUps: 0,
+      tasks: [{ taskId: "t1", verdict: "waiting", reason: "5 days since delivery" }],
+    });
+    const database = dbFor(activeSite());
+    database.site.findMany = vi.fn(async () => [
+      activeSite(),
+      activeSite({ id: "s2", domain: "second.example" }),
+    ]) as never;
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T09:00:00.000Z") });
+    expect(store.sweepOutcomes).toHaveBeenCalledTimes(1);
+    expect(results[0].stages.find((entry) => entry.stage === "outcomes")?.status).toBe("completed");
+    expect(results[1].stages.find((entry) => entry.stage === "outcomes")?.status).toBe("skipped");
+    expect(results[1].stages.find((entry) => entry.stage === "outcomes")?.detail).toContain("already swept");
   });
 });

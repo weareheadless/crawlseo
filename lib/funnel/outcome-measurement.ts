@@ -1024,6 +1024,57 @@ export type OutcomeSweep = {
 };
 
 /**
+ * What a sweep would look at, without writing or calling a model.
+ *
+ * Used by the site cycle's dry run. It reports only what can be said from the
+ * task rows themselves — who is already measured, which delivered tasks are past
+ * the 28-day gate and which are still inside it. Whether a task has a usable
+ * baseline is decided by `measureOutcome`, not guessed here.
+ */
+export type OutcomePreview = {
+  delivered: number;
+  alreadyMeasured: number;
+  withinWindow: number;
+  due: Array<{ taskId: string; title: string; daysSinceDelivery: number }>;
+};
+
+export async function previewDeliveredOutcomes(
+  db: OutcomeDb,
+  input: { projectId: string; now?: Date; limit?: number }
+): Promise<OutcomePreview> {
+  const now = input.now ?? new Date();
+  const tasks = await db.task.findMany({
+    where: {
+      status: "delivered",
+      opportunity: { projectId: input.projectId },
+    },
+    select: {
+      id: true,
+      title: true,
+      updatedAt: true,
+      outcomeObservations: { select: { id: true }, take: 1 },
+    },
+    orderBy: { updatedAt: "asc" },
+    ...(input.limit ? { take: input.limit } : {}),
+  });
+
+  const preview: OutcomePreview = { delivered: tasks.length, alreadyMeasured: 0, withinWindow: 0, due: [] };
+  for (const task of tasks) {
+    if (task.outcomeObservations.length > 0) {
+      preview.alreadyMeasured += 1;
+      continue;
+    }
+    const daysSinceDelivery = Math.floor((now.getTime() - task.updatedAt.getTime()) / 86_400_000);
+    if (daysSinceDelivery < OUTCOME_MIN_DAYS) {
+      preview.withinWindow += 1;
+    } else {
+      preview.due.push({ taskId: task.id, title: task.title, daysSinceDelivery });
+    }
+  }
+  return preview;
+}
+
+/**
  * Sweep every delivered task in one project.
  *
  * The counters are deliberately separate. "Waiting" is not "unchanged": a task inside its
@@ -1035,6 +1086,7 @@ export type OutcomeSweep = {
  * Only tasks in `delivered` are swept. `verified_outcome` rows already have their
  * observation, and re-measuring them would add a second opinion to a closed question.
  */
+
 export async function sweepDeliveredOutcomes(
   db: OutcomeDb,
   input: { projectId: string; now?: Date; limit?: number; judge?: JudgeFn }
