@@ -290,7 +290,6 @@ export async function synthesizeNewsTakes(input: {
       config,
       system: "You turn market news into one honest, owner-facing sentence per item, with a label from a fixed set.",
       user: prompt,
-      maxTokens: 3_000,
       attempts: 2,
     });
   } catch (error) {

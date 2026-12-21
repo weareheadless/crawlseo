@@ -471,7 +471,7 @@ export type AnalystToolDeps = {
   siteId: string;
   cutoff: Date;
   languageCode: string;
-  locationCode: number;
+  locationCode: number | null;
   /** Overridable in tests; defaults call the real stored data and providers. */
   serp?: (query: string) => Promise<{ results: Array<{ position: number; title: string; url: string }>; costMicros: number }>;
   competitorPage?: (url: string) => Promise<{ url: string; title: string | null; wordCount: number | null; headings: string[]; unreadable?: string }>;
@@ -809,6 +809,9 @@ export async function runTool(
 
 function defaultSerp(deps: AnalystToolDeps) {
   return async (query: string) => {
+    if (deps.locationCode == null) {
+      throw new Error("the site has no known market country, so a SERP lookup cannot be scoped");
+    }
     const response = await fetchGoogleSerp({
       projectId: deps.projectId,
       question: query.slice(0, 200),
@@ -910,7 +913,6 @@ export type MonthlyReviewRunInput = {
   config?: ChatConfig;
   chain?: ChatConfig[];
   deps: AnalystToolDeps;
-  maxTokens?: number;
   deadlineAt?: number;
   onTurn?: (turn: { index: number; toolCalls: string[]; bytes: number }) => void;
   /** Why a returned review was rejected, before the repair turn asks for it again. */
@@ -1044,7 +1046,6 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
       messages,
       system: SYSTEM_PROMPT,
       user: "",
-      maxTokens: input.maxTokens ?? 32_000,
       temperature: 0.2,
       // Idle limit, not a cap on the answer; the run's deadline bounds the total.
       timeoutMs: ANALYST_CALL_TIMEOUT_MS,

@@ -34,6 +34,8 @@ export function sourceForJobKind(kind: JobKind): SyncSource {
       // A bundle is a paid provider run: its cost and receipt belong to the same
       // ledger as the other DataForSEO work.
       return SyncSource.DATAFORSEO;
+    case JobKind.MONTHLY_REVIEW:
+      return SyncSource.RESEARCH;
     case JobKind.AGENT_TASK:
     case JobKind.WIX_DELIVERY:
     case JobKind.EDITORIAL_ARTICLE:

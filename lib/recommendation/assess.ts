@@ -147,7 +147,6 @@ export async function assessRecommendation(
         config,
         system: SYSTEM,
         user: userBody,
-        maxTokens: ledger.policy.maxTokens,
         attempts: 3,
         timeoutMs: ledger.policy.timeoutMs,
         // Charge every transport attempt immediately before it is dispatched,

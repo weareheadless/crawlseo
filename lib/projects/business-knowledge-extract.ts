@@ -142,7 +142,6 @@ export async function extractBusinessKnowledgeFromPages(
       config,
       system: SYSTEM,
       user: userPrompt,
-      maxTokens: 3_000,
       attempts: 4,
     })) as Extracted;
   } catch (error) {

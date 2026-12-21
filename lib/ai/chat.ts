@@ -58,7 +58,6 @@ export type ChatJsonInput = {
    * JSON handling are the same, so a caller never reimplements them.
    */
   messages?: Array<{ role: "system" | "user" | "assistant"; content: string }>;
-  maxTokens?: number;
   temperature?: number;
   timeoutMs?: number;
   /** Total attempts including the first. */
@@ -185,11 +184,6 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
   let lastError: Error = new ChatError("The model could not be reached");
 
   const deadlineAt = input.deadlineAt;
-  // A reasoning model can spend the whole completion budget before writing a
-  // single character, which arrives as an empty message with
-  // finish_reason "length". Retrying with the same budget repeats the failure,
-  // so the budget doubles when that happens.
-  let tokenBudget = input.maxTokens ?? 3_000;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     let attemptRecorded = false;
     const record = (entry: ChatAttemptRecord): void => {
@@ -245,7 +239,6 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
               body: JSON.stringify({
                 model: gatewayModelName(config),
                 temperature: input.temperature ?? 0.2,
-                max_tokens: tokenBudget,
                 stream: true,
                 ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
                 ...(config.provider?.toUpperCase() === "OPENROUTER" ? { usage: { include: true } } : {}),
@@ -330,7 +323,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             });
             throw new ChatError(
               finish === "length"
-                ? "The model returned an empty response: it spent the whole token budget before answering"
+                ? "The model returned an empty response at its output limit"
                 : "The model returned an empty response"
             );
           }
@@ -359,7 +352,6 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
           body: JSON.stringify({
             model: config.model,
             temperature: input.temperature ?? 0.2,
-            max_tokens: tokenBudget,
             ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
             messages,
           }),
@@ -441,7 +433,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
           });
           throw new ChatError(
             finish === "length"
-              ? "The model returned an empty response: it spent the whole token budget before answering"
+              ? "The model returned an empty response at its output limit"
               : "The model returned an empty response"
           );
         }
@@ -475,14 +467,11 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
       lastError = failure;
       // A timeout is transient like a 5xx: the upstream was slow, not wrong.
       const timedOut = failure.name === "TimeoutError" || /aborted|timeout/i.test(failure.message);
-      // Malformed JSON is often a truncated or fenced answer; one more attempt is
-      // cheaper than failing the whole research run.
-      const malformed = /non-JSON/i.test(failure.message);
-      // An empty or cut-off message is not a refusal: it is a truncated
-      // completion, and a larger budget usually answers it.
-      const empty = /empty response|truncated JSON/i.test(failure.message);
-      if (empty) tokenBudget = Math.min(Math.ceil(tokenBudget * 2), 64_000);
-      const retryable = !(failure instanceof ChatError && failure.billing) && (timedOut || malformed || empty || (failure instanceof ChatError && (failure.status === 429 || (failure.status ?? 0) >= 500)));
+      // Malformed JSON is often a fenced answer; one more attempt is cheaper
+      // than failing the whole research run. An empty or cut-off answer is a
+      // real failure and is not retried with a budget game.
+      const malformed = /non-JSON/i.test(failure.message) && !/truncated JSON/i.test(failure.message);
+      const retryable = !(failure instanceof ChatError && failure.billing) && (timedOut || malformed || (failure instanceof ChatError && (failure.status === 429 || (failure.status ?? 0) >= 500)));
       if (!retryable) throw failure;
       const retryAfterMs = failure instanceof ChatError ? failure.retryAfterMs : undefined;
       if (attempt < attempts - 1) {

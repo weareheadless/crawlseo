@@ -389,7 +389,6 @@ export async function synthesizeResearch(input: {
       config,
       system: "You synthesize bounded public research into evidence-linked findings and content actions.",
       user: prompt,
-      maxTokens: 8_000,
       attempts: 4,
     });
   } catch (error) {

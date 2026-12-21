@@ -123,7 +123,6 @@ export async function proposeKnowledgeFromResearch(
       config,
       system,
       user: JSON.stringify({ current: currentValues, findings: payload }),
-      maxTokens: 4_000,
       attempts: 3,
     });
   } catch (error) {

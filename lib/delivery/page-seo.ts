@@ -95,7 +95,6 @@ export async function generatePageSeo(input: PageSeoContext): Promise<PageSeoTex
       config,
       system,
       user: attempt === 0 ? user : `${user}\n\nThe previous answer was rejected: ${lastError}`,
-      maxTokens: 600,
       temperature: 0.3,
     });
     const parsed = PageSeoTextSchema.safeParse(raw);
@@ -179,7 +178,7 @@ export async function ensurePageSeo(input: {
     // and those components can mount late, so the copy comes from a rendered
     // document with a budget long enough for the site's own packet.
     const rendered = input.html ?? (await renderPageText(input.url));
-    let text = htmlToText(rendered ?? "");
+    const text = htmlToText(rendered ?? "");
     if (text.length < 80) {
       return {
         status: "failed",

@@ -1,8 +1,8 @@
 import type { ResearchCadence } from "@/lib/research/policy";
 
-type LocalDate = { year: number; month: number; day: number };
+export type LocalDate = { year: number; month: number; day: number };
 
-function localDate(date: Date, timeZone: string): LocalDate {
+export function localDate(date: Date, timeZone: string): LocalDate {
   const parts = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "numeric", day: "numeric" }).formatToParts(date);
   const year = Number(parts.find((part) => part.type === "year")?.value);
   const month = Number(parts.find((part) => part.type === "month")?.value);

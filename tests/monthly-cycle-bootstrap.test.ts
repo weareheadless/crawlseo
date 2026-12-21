@@ -50,6 +50,7 @@ function db() {
     crawl: { create: vi.fn(async () => ({ id: "crawl-1" })), findFirst: vi.fn(async () => ({ id: "crawl-1" })) },
     evidenceRecord: { count: vi.fn(async () => 12) },
     researchRun: { findFirst: vi.fn(async () => null) },
+    monthlySiteReview: { findFirst: vi.fn(async () => null) },
     businessKnowledgeDocument: { findUnique: vi.fn(async () => null) },
     siteProfile: {
       findUnique: vi.fn(async () => ({ topics: store.topics, audience: null })),
@@ -112,6 +113,7 @@ function dbFor(site: Record<string, unknown>, monthResearch: { id: string; statu
       update: vi.fn(async () => ({})),
     },
     siteProfile: { findUnique: vi.fn(async () => ({ topics: store.topics, audience: null })) },
+    monthlySiteReview: { findFirst: vi.fn(async () => null) },
     businessKnowledgeDocument: { findUnique: vi.fn(async () => null) },
   };
 }

@@ -230,7 +230,6 @@ export async function judgeOutcome(
         user:
           userPayload(input.evidence, input.arithmetic) +
           (input.retryReason ? `\n\nYour previous answer was rejected: ${input.retryReason}\nAnswer again, returning the JSON object only.` : ""),
-        maxTokens: 1_500,
         temperature: 0.1,
         attempts: 2,
         timeoutMs: 60_000,

@@ -65,7 +65,6 @@ export const ANALYSIS_RESOURCE_POLICY = {
   maxRequestsPerRound: 6,
   maxRetrievalRequests: 24,
   maxLiveFetches: 12,
-  maxTokens: 16_000,
   timeoutMs: 180_000,
   maxRawResponseChars: 60_000,
   /** One run may not exceed this wall-clock budget. */

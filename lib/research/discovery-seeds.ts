@@ -95,7 +95,6 @@ export async function proposeDiscoverySeeds(input: DiscoverySeedInput): Promise<
       config,
       system,
       user: JSON.stringify(payload),
-      maxTokens: 4_000,
       temperature: 0.2,
       attempts: 2,
       timeoutMs: 90_000,

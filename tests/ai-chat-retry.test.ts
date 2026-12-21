@@ -44,34 +44,57 @@ describe("chat client backoff", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("retries an empty reasoning response with a larger token budget", async () => {
+  it("does not send max_tokens in the direct request body", async () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(
-        jsonResponse({ choices: [{ message: { content: "" }, finish_reason: "length" }] })
-      )
       .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }));
 
-    const result = await chatJson({ config, system: "s", user: "u", maxTokens: 1_000, attempts: 2 });
-    expect(result).toEqual({ ok: true });
-    const first = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)).max_tokens;
-    const second = JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)).max_tokens;
-    expect(first).toBe(1_000);
-    expect(second).toBe(2_000);
+    await expect(chatJson({ config, system: "s", user: "u" })).resolves.toEqual({ ok: true });
+    const body = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)) as Record<string, unknown>;
+    expect(body).not.toHaveProperty("max_tokens");
+    expect(body).not.toHaveProperty("maxTokens");
   });
 
-  it("retries a truncated JSON answer with a larger budget", async () => {
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(
-        jsonResponse({ choices: [{ message: { content: '{"proposals":[{"title":"a"' }, finish_reason: "length" }] })
-      )
-      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '{"proposals":[]}' } }] }));
+  it("does not send max_tokens in the gateway request body", async () => {
+    const gatewayConfig = {
+      ...config,
+      baseUrl: "https://gateway.test/v1/acct/test",
+      gateway: true,
+      provider: "OPENROUTER",
+      gatewayPrefix: "openrouter",
+    };
+    const sse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: '{"ok":true}' } }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}`,
+      "data: [DONE]",
+    ].join("\n\n") + "\n\n";
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    );
 
-    const result = await chatJson({ config, system: "s", user: "u", maxTokens: 4_000, attempts: 2 });
-    expect(result).toEqual({ proposals: [] });
-    const second = JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)).max_tokens;
-    expect(second).toBe(8_000);
+    await expect(chatJson({ config: gatewayConfig, chain: [gatewayConfig], system: "s", user: "u" })).resolves.toEqual({ ok: true });
+    expect(String(fetchMock.mock.calls[0][0])).toBe("https://gateway.test/v1/acct/test/compat/chat/completions");
+    const body = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)) as Record<string, unknown>;
+    expect(body).not.toHaveProperty("max_tokens");
+    expect(body).not.toHaveProperty("maxTokens");
+  });
+
+  it("does not retry an empty answer that stopped at the output limit", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      jsonResponse({ choices: [{ message: { content: "" }, finish_reason: "length" }] })
+    );
+
+    await expect(chatJson({ config, system: "s", user: "u", attempts: 3 })).rejects.toThrow(/empty response/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry a truncated JSON answer", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      jsonResponse({ choices: [{ message: { content: '{"proposals":[{"title":"a"' }, finish_reason: "length" }] })
+    );
+
+    await expect(chatJson({ config, system: "s", user: "u", attempts: 3 })).rejects.toThrow(/truncated JSON/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("recovers JSON wrapped in prose", async () => {

@@ -680,7 +680,6 @@ export async function buildResearchPlan(input: BuildResearchPlanInput): Promise<
         user: attempt === 1
           ? prompt.user
           : `${prompt.user}\n\nThe previous answer was rejected: ${lastError?.message ?? "invalid shape"}. Return a corrected JSON object.`,
-        maxTokens: 4_000,
         temperature: 0.3,
         attempts: 3,
         onAttempt: (record) => {

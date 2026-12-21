@@ -290,7 +290,6 @@ export async function generateContentDraft(input: {
         config,
         system: systemPrompt(),
         user: repair ? `${userPrompt}\n\n${repair}` : userPrompt,
-        maxTokens: 6_000,
         temperature: attempt === 0 ? 0.4 : 0.2,
         attempts: 1,
         timeoutMs: timeout,

@@ -387,7 +387,6 @@ export async function reviewSeoOpportunity(
       system: "You make editorial decisions about SEO work. You do not write the article itself.",
       user: prompt,
       temperature: 0.2,
-      maxTokens: 1_500,
       timeoutMs: 45_000,
       attempts: 1,
     });

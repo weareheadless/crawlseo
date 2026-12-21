@@ -25,14 +25,9 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
-import { DATAFORSEO_LOCATION_CODES } from "@/lib/dataforseo/locale";
 import { db } from "@/lib/db";
-import { analystLlmChainConfigs } from "@/lib/ai/provider-chain";
-import { buildSiteBrief } from "@/lib/site/brief";
-import { runMonthlyReview } from "@/lib/reports/monthly-review-analyst";
 import type { MonthlyReview, OpenCard } from "@/lib/reports/monthly-review-analyst";
-import { buildMonthlyReviewPack } from "@/lib/reports/monthly-site-review-pack";
-import { saveMonthlyReview } from "@/lib/reports/monthly-review-store";
+import { loadMonthlyReviewInputs, runMonthlySiteReview } from "@/lib/reports/monthly-review-run";
 
 type Args = {
   site: string;
@@ -221,109 +216,56 @@ async function main() {
 
   console.log(`replay: ${site.domain} as of ${args.cutoff} on database ${name} (write=${args.write})`);
 
-  const brief = await buildSiteBrief(db as never, site.id);
-  console.log(`brief: language=${brief.language} country=${brief.country} facts=${brief.facts.length} withheld=${brief.withheldFields.length}`);
-
-  const pack = await buildMonthlyReviewPack({
-    projectId: site.projectId,
-    siteId: site.id,
-    cutoff,
-  });
-  const packBytes = JSON.stringify(pack).length;
-  console.log(
-    `pack: ${packBytes} bytes, months=${pack.period.months.length}, months_with_data=${pack.coverage.months_with_data}, ` +
-      `gsc=${pack.coverage.gsc_source} (${pack.coverage.gsc_first_day}…${pack.coverage.gsc_last_day}, days=${pack.coverage.gsc_days}` +
-      `${pack.coverage.gsc_error ? `, error=${pack.coverage.gsc_error.slice(0, 120)}` : ""}), ` +
-      `segments=${pack.trends.segments.map((segment) => `${segment.segment}:${segment.assigned_pages}`).join(",") || "none"}, ` +
-      `unassigned=${pack.trends.unassigned.pages} (${Math.round(pack.trends.unassigned.share_of_pages * 100)}%), ` +
-      `losers=${pack.movers.losers.length}/${pack.movers.losers_total}, winners=${pack.movers.winners.length}/${pack.movers.winners_total}, ` +
-      `ga4=${pack.ga4.status}, lead_pages=${Array.isArray((pack.ga4 as { lead_pages?: unknown[] }).lead_pages) ? (pack.ga4 as { lead_pages: unknown[] }).lead_pages.length : 0}, ` +
-      `aeo=${pack.aeo.observations}, page_text=${pack.page_text.pages.length}, truncations=${pack.truncations.length}`
-  );
+  const logInputs = (inputs: Awaited<ReturnType<typeof loadMonthlyReviewInputs>>) => {
+    const { brief, pack, openCards } = inputs;
+    console.log(`brief: language=${brief.language} country=${brief.country} facts=${brief.facts.length} withheld=${brief.withheldFields.length}`);
+    const packBytes = JSON.stringify(pack).length;
+    console.log(
+      `pack: ${packBytes} bytes, months=${pack.period.months.length}, months_with_data=${pack.coverage.months_with_data}, ` +
+        `gsc=${pack.coverage.gsc_source} (${pack.coverage.gsc_first_day}…${pack.coverage.gsc_last_day}, days=${pack.coverage.gsc_days}` +
+        `${pack.coverage.gsc_error ? `, error=${pack.coverage.gsc_error.slice(0, 120)}` : ""}), ` +
+        `segments=${pack.trends.segments.map((segment) => `${segment.segment}:${segment.assigned_pages}`).join(",") || "none"}, ` +
+        `unassigned=${pack.trends.unassigned.pages} (${Math.round(pack.trends.unassigned.share_of_pages * 100)}%), ` +
+        `losers=${pack.movers.losers.length}/${pack.movers.losers_total}, winners=${pack.movers.winners.length}/${pack.movers.winners_total}, ` +
+        `ga4=${pack.ga4.status}, lead_pages=${Array.isArray((pack.ga4 as { lead_pages?: unknown[] }).lead_pages) ? (pack.ga4 as { lead_pages: unknown[] }).lead_pages.length : 0}, ` +
+        `aeo=${pack.aeo.observations}, page_text=${pack.page_text.pages.length}, truncations=${pack.truncations.length}`
+    );
+    console.log(`open cards as of ${args.cutoff}: ${openCards.length}`);
+    const packChars = JSON.stringify(Object.fromEntries(Object.entries(pack).filter(([key]) => key !== "citations"))).length;
+    console.log(
+      `prompt: pack=${packChars} brief=${JSON.stringify(brief).length} cards=${JSON.stringify(openCards).length} ` +
+        `total=${packChars + JSON.stringify(brief).length + JSON.stringify(openCards).length} chars`
+    );
+  };
 
   if (args.dryPack) {
+    const inputs = await loadMonthlyReviewInputs({ db: db as never, siteId: site.id, cutoff });
+    logInputs(inputs);
     const path = resolve(args.out ?? `/tmp/monthly-review-pack-${args.cutoff}.json`);
-    writeFileSync(path, JSON.stringify(pack, null, 1));
+    writeFileSync(path, JSON.stringify(inputs.pack, null, 1));
     console.log(`pack written to ${path}`);
     return;
   }
 
-  const cardRows = (await db.opportunity.findMany({
-    where: {
-      projectId: site.projectId,
-      status: { in: ["detected", "accepted", "in_progress"] },
-      firstDetectedAt: { lte: cutoff },
-    },
-    orderBy: [{ firstDetectedAt: "asc" }, { id: "asc" }],
-    select: {
-      id: true,
-      title: true,
-      summary: true,
-      type: true,
-      dimension: true,
-      status: true,
-      scoreValue: true,
-      detectedBy: true,
-      firstDetectedAt: true,
-    },
-  })) as Array<{
-    id: string;
-    title: string;
-    summary: string;
-    type: string;
-    dimension: string;
-    status: string;
-    scoreValue: number | null;
-    detectedBy: string;
-    firstDetectedAt: Date;
-  }>;
-
-  const openCards: OpenCard[] = cardRows.map((card) => ({
-    id: card.id,
-    title: card.title,
-    summary: card.summary,
-    type: card.type,
-    dimension: card.dimension,
-    status: card.status,
-    scoreValue: card.scoreValue,
-    detectedBy: card.detectedBy,
-    firstDetectedAt: card.firstDetectedAt.toISOString().slice(0, 10),
-  }));
-  console.log(`open cards as of ${args.cutoff}: ${openCards.length}`);
-
-  const country = brief.country?.toUpperCase() ?? "";
-  const locationCode = DATAFORSEO_LOCATION_CODES[country] ?? DATAFORSEO_LOCATION_CODES.MX!;
-
-  const started = Date.now();
-  const packChars = JSON.stringify(Object.fromEntries(Object.entries(pack).filter(([key]) => key !== "citations"))).length;
-  console.log(
-    `prompt: pack=${packChars} brief=${JSON.stringify(brief).length} cards=${JSON.stringify(openCards).length} ` +
-      `total=${packChars + JSON.stringify(brief).length + JSON.stringify(openCards).length} chars`
-  );
   /** Every transport attempt, so a refused or malformed answer is visible after the run. */
   const attempts: string[] = [];
   // Same chain and transport as production: AI Gateway when configured, then
   // the shared analyst model for each provider. No opencode credential store.
-  const analystChain = analystLlmChainConfigs();
-  if (analystChain.length === 0) {
-    throw new Error(
-      "No model account is configured: set AI_GATEWAY_URL and AI_GATEWAY_TOKEN, or the host LLM chain (/SOCIAL/configs/llm.env)"
-    );
-  }
-  const chain = args.model.trim()
-    ? analystChain.map((config) => ({ ...config, model: args.model.trim() }))
-    : analystChain;
-  console.log(
-    `chain: ${chain.map((config) => `${config.provider ?? "configured"}=${config.model}`).join(" -> ")}`
-  );
-  const run = await runMonthlyReview({
-    projectId: site.projectId,
+  const outcome = await runMonthlySiteReview({
+    db: db as never,
     siteId: site.id,
     cutoff,
-    pack,
-    openCards,
-    brief,
-    chain,
+    model: args.model,
+    deadlineMinutes: args.minutes,
+    save: args.write,
+    onInputs: (inputs) => {
+      logInputs(inputs);
+    },
+    onChain: (chain) => {
+      console.log(
+        `chain: ${chain.map((config) => `${config.provider ?? "configured"}=${config.model}`).join(" -> ")}`
+      );
+    },
     onAttempt: (record) => {
       const line = `${new Date().toISOString()} attempt ${record.attempt} ${record.status}${record.provider ? ` [${record.provider}]` : ""}${record.error ? ` ${record.error}` : ""}`;
       attempts.push(line);
@@ -331,15 +273,6 @@ async function main() {
       console.log(`  ${line}`);
       if (record.status === "error" && record.responseText) console.log(`  body: ${record.responseText.slice(0, 600)}`);
     },
-    deps: {
-      db: db as never,
-      projectId: site.projectId,
-      siteId: site.id,
-      cutoff,
-      languageCode: brief.language,
-      locationCode,
-    },
-    deadlineAt: started + args.minutes * 60 * 1000,
     onTurn: (turn) => {
       console.log(`  turn ${turn.index}: ${turn.toolCalls.length ? turn.toolCalls.join(",") : "no tools"} (${turn.bytes} bytes of results)`);
     },
@@ -348,8 +281,9 @@ async function main() {
       for (const issue of issues.slice(0, 12)) console.log(`    ${issue.path}: ${issue.message}`);
     },
   });
+  const { pack, openCards, run, stored } = outcome;
 
-  const elapsed = Math.round((Date.now() - started) / 1000);
+  const elapsed = Math.round(outcome.elapsedMs / 1000);
   console.log(
     `run: status=${run.status} turns=${run.turns} prompt=${run.promptChars} chars tools=${run.spend.toolCalls} paid=${run.spend.paidCalls} ` +
       `dataforseo=${money(run.spend.costMicros)} model=${money(run.usage.costMicros)} ` +
@@ -361,16 +295,7 @@ async function main() {
     for (const issue of run.issues.slice(0, 40)) console.log(`  ${issue.path}: ${issue.message}`);
   }
 
-  if (args.write) {
-    const stored = await saveMonthlyReview({
-      db: db as never,
-      projectId: site.projectId,
-      siteId: site.id,
-      cutoff,
-      periodStart: new Date(`${pack.period.start}T00:00:00.000Z`),
-      pack,
-      run,
-    });
+  if (args.write && stored) {
     console.log(`stored review ${stored.id} (${stored.status}) with ${stored.status === "valid" ? "its initiatives" : "no initiatives"}`);
   }
 

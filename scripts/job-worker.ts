@@ -34,6 +34,7 @@ import { runJoinFollowUps } from "@/lib/funnel/join-runner";
 import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
 import { runSiteCycle } from "@/lib/jobs/site-cycle";
 import { BundleError, runMonthlyBundle } from "@/lib/research/monthly-bundle";
+import { runMonthlySiteReview } from "@/lib/reports/monthly-review-run";
 import { reapStaleResearchRuns } from "@/lib/research/recovery";
 
 loadEnvConfig(process.cwd());
@@ -287,6 +288,35 @@ async function executeJob(
         } catch (error) {
           console.error("[CrawlSEO worker] funnel refresh after bundle failed", error);
         }
+      }
+      return;
+    }
+    case JobKind.MONTHLY_REVIEW: {
+      if (!job.siteId) throw new JobExecutionError("MONTHLY_REVIEW_SITE_REQUIRED");
+      const cutoffRaw = text(payload.cutoff, "");
+      const cutoff = new Date(cutoffRaw);
+      if (!cutoffRaw || Number.isNaN(cutoff.getTime())) {
+        throw new JobExecutionError("MONTHLY_REVIEW_CUTOFF_REQUIRED");
+      }
+      let outcome: Awaited<ReturnType<typeof runMonthlySiteReview>>;
+      try {
+        outcome = await runMonthlySiteReview({
+          db,
+          siteId: job.siteId,
+          cutoff,
+          save: true,
+        });
+      } catch (error) {
+        throw new JobExecutionError(
+          `MONTHLY_REVIEW_FAILED: ${error instanceof Error ? error.message.slice(0, 180) : "failed"}`
+        );
+      }
+      if (outcome.run.status !== "valid") {
+        // The failed run is already stored with its pack and issue; mark the
+        // job failed so the cycle retries it once.
+        throw new JobExecutionError(
+          `MONTHLY_REVIEW_INVALID: ${outcome.run.issues[0]?.message.slice(0, 160) ?? "review did not validate"}`
+        );
       }
       return;
     }

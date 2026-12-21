@@ -1,7 +1,7 @@
 /**
  * Run the site cycle for every site, or report what it would do.
  *
- *   npx tsx scripts/site-cycle.ts [--dry-run] [--site <siteId>]
+ *   npx tsx scripts/site-cycle.ts [--dry-run] [--site <siteId|domain>] [--now <ISO date>]
  *
  * The worker runs the same function on a timer; this exists for operators and for
  * proving a change on one disposable site. Nothing about it is per-tenant.
@@ -18,9 +18,18 @@ function value(name: string): string | null {
 async function main() {
   const db = new PrismaClient();
   const dryRun = process.argv.includes("--dry-run");
-  const siteId = value("--site");
+  let siteId = value("--site");
+  if (siteId?.includes(".")) {
+    const site = await db.site.findFirst({ where: { domain: siteId }, select: { id: true } });
+    siteId = site?.id ?? "__site_not_found__";
+  }
+  const nowValue = value("--now");
+  const now = nowValue ? new Date(nowValue) : undefined;
+  if (now && Number.isNaN(now.getTime())) throw new Error(`--now must be an ISO date, got ${nowValue}`);
+  if (now) process.stdout.write(`now: ${now.toISOString()}\n`);
   const results = await runSiteCycle(db, {
     dryRun,
+    ...(now ? { now } : {}),
     siteIds: siteId ? [siteId] : undefined,
   });
 

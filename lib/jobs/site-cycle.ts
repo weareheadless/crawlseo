@@ -8,6 +8,7 @@ import { bundleKey } from "@/lib/research/schedule";
 import { topicMapKey } from "@/lib/research/topic-map";
 import { runTopicMap } from "@/lib/research/topic-map-run";
 import { runWeeklyRefresh } from "@/lib/research/weekly-refresh";
+import { monthlyReviewJobKey, monthlyReviewWindow } from "@/lib/reports/monthly-review-schedule";
 import { resolveSiteContext } from "@/lib/site/context";
 import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
 
@@ -26,6 +27,7 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
  *   daily    knowledge (extract once from the site's own pages when missing), crawl
  *   weekly   search-console → weekly sweep → research (policy cadence)
  *   monthly  bundle, only after the month's research run has finished
+ *   monthly  monthly site review, on or after the 2nd, covering the previous month
  *
  * The bundle stays paid and capped; the cycle decides when it is allowed to run,
  * never how much it spends. The topic map remains a reviewed step: it proposes a
@@ -33,7 +35,7 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
  */
 
 export type SiteCycleCadence = "daily" | "weekly" | "monthly";
-export type SiteCycleStageName = "knowledge" | "crawl" | "search-console" | "weekly-sweep" | "research" | "topic-map" | "bundle";
+export type SiteCycleStageName = "knowledge" | "crawl" | "search-console" | "weekly-sweep" | "research" | "topic-map" | "bundle" | "monthly-review";
 export type SiteCycleStatus = "queued" | "completed" | "skipped" | "blocked" | "failed";
 
 export type SiteCycleStage = {
@@ -453,6 +455,147 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
         push("bundle", "monthly", "queued", `month ${month}`);
       } catch (error) {
         push("bundle", "monthly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
+      }
+    }
+
+    // 7. Monthly site review. It reads the previous calendar month, so it waits
+    //    for the month to close and runs from the 2nd in the site's timezone. It
+    //    is a queued job like the bundle: the analyst is a long model run and
+    //    must not block the cycle or other stages. A valid review whose cutoff
+    //    falls inside the reviewed month is that month's review; a failure is
+    //    stored with the review and retried once on the next cycle.
+    const reviewWindow = monthlyReviewWindow(now, timeZone);
+    const reviewJobKey = monthlyReviewJobKey(reviewWindow.cycleMonth);
+    const reviewRetryKey = `${reviewJobKey}:retry`;
+    const cutoffDay = reviewWindow.cutoff.toISOString().slice(0, 10);
+    const [existingReview, reviewJob, reviewRetryJob] = await Promise.all([
+      db.monthlySiteReview.findFirst({
+        where: {
+          siteId: site.id,
+          status: "valid",
+          cutoff: { gte: reviewWindow.reviewedMonthStart, lte: reviewWindow.cutoff },
+        },
+        orderBy: { cutoff: "desc" },
+        select: { id: true, cutoff: true },
+      }),
+      // Look the job up by its month-scoped key without an enum filter: the key
+      // is unique to this stage, and a read-only cycle must work before a
+      // deploy has added the new JobKind value to the database enum.
+      db.job.findFirst({
+        where: { siteId: site.id, idempotencyKey: reviewJobKey },
+        select: { status: true, lastErrorCode: true },
+      }),
+      db.job.findFirst({
+        where: { siteId: site.id, idempotencyKey: reviewRetryKey },
+        select: { status: true, lastErrorCode: true },
+      }),
+    ]);
+    const reviewPayload = {
+      month: reviewWindow.cycleMonth,
+      reviewedMonth: reviewWindow.reviewedMonth,
+      cutoff: reviewWindow.cutoff.toISOString(),
+    };
+
+    if (!reviewWindow.eligible) {
+      push(
+        "monthly-review",
+        "monthly",
+        "skipped",
+        `runs on or after the 2nd (local date ${reviewWindow.localDate})`
+      );
+    } else if (existingReview) {
+      push(
+        "monthly-review",
+        "monthly",
+        "skipped",
+        `review ${existingReview.id} already valid for ${reviewWindow.reviewedMonth} (cutoff ${existingReview.cutoff.toISOString().slice(0, 10)})`
+      );
+    } else if (!knowledgeReady) {
+      push("monthly-review", "monthly", "blocked", "blocked: knowledge is not usable");
+    } else if (!completedCrawl) {
+      push("monthly-review", "monthly", "blocked", "blocked: no completed crawl to review");
+    } else if (reviewRetryJob) {
+      if (reviewRetryJob.status === "FAILED") {
+        push(
+          "monthly-review",
+          "monthly",
+          "failed",
+          `review failed for ${reviewWindow.reviewedMonth}: ${reviewRetryJob.lastErrorCode ?? "unknown reason"}`
+        );
+      } else if (reviewRetryJob.status === "COMPLETED") {
+        push(
+          "monthly-review",
+          "monthly",
+          "failed",
+          `review job completed for ${reviewWindow.cycleMonth} without a valid ${reviewWindow.reviewedMonth} review`
+        );
+      } else {
+        push(
+          "monthly-review",
+          "monthly",
+          "skipped",
+          `retry job already ${reviewRetryJob.status.toLowerCase()} for ${reviewWindow.reviewedMonth}`
+        );
+      }
+    } else if (reviewJob) {
+      if (reviewJob.status === "FAILED") {
+        if (opts.dryRun) {
+          push("monthly-review", "monthly", "queued", `would retry failed review for ${reviewWindow.reviewedMonth}`);
+        } else {
+          try {
+            await enqueueJob({
+              projectId: site.projectId,
+              siteId: site.id,
+              kind: JobKind.MONTHLY_REVIEW,
+              payload: reviewPayload,
+              idempotencyKey: reviewRetryKey,
+              maxAttempts: 1,
+            });
+            push("monthly-review", "monthly", "queued", `retrying failed review for ${reviewWindow.reviewedMonth}`);
+          } catch (error) {
+            push("monthly-review", "monthly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
+          }
+        }
+      } else if (reviewJob.status === "COMPLETED") {
+        push(
+          "monthly-review",
+          "monthly",
+          "failed",
+          `review job completed for ${reviewWindow.reviewedMonth} without a valid review`
+        );
+      } else {
+        push(
+          "monthly-review",
+          "monthly",
+          "skipped",
+          `review job already ${reviewJob.status.toLowerCase()} for ${reviewWindow.reviewedMonth}`
+        );
+      }
+    } else if (opts.dryRun) {
+      push(
+        "monthly-review",
+        "monthly",
+        "queued",
+        `would queue ${reviewWindow.reviewedMonth} review (cutoff ${cutoffDay})`
+      );
+    } else {
+      try {
+        await enqueueJob({
+          projectId: site.projectId,
+          siteId: site.id,
+          kind: JobKind.MONTHLY_REVIEW,
+          payload: reviewPayload,
+          idempotencyKey: reviewJobKey,
+          maxAttempts: 1,
+        });
+        push(
+          "monthly-review",
+          "monthly",
+          "queued",
+          `review ${reviewWindow.reviewedMonth} (cutoff ${cutoffDay})`
+        );
+      } catch (error) {
+        push("monthly-review", "monthly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
       }
     }
 

@@ -1354,7 +1354,6 @@ export async function synthesizeTopicMap(
       config,
       system,
       user: JSON.stringify(payload),
-      maxTokens: 16_000,
       temperature: 0.2,
       attempts: 2,
       // A 1,000-query site produces a payload that a 120s budget aborts.
