@@ -11,6 +11,13 @@ import { localDate } from "@/lib/research/schedule";
 
 export const MONTHLY_REVIEW_EARLIEST_DAY = 2;
 
+/**
+ * The first month the schedule reviews. Turning the stage on must not backfill
+ * months before it for every site at once; the first scheduled run is
+ * 2027-01-02, reviewing December 2026.
+ */
+export const MONTHLY_REVIEW_FIRST_MONTH = "2026-12";
+
 export type MonthlyReviewWindow = {
   /** The calendar month the cycle is running in (YYYY-MM), in the site's timezone. */
   cycleMonth: string;

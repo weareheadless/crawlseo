@@ -8,7 +8,7 @@ import { bundleKey } from "@/lib/research/schedule";
 import { topicMapKey } from "@/lib/research/topic-map";
 import { runTopicMap } from "@/lib/research/topic-map-run";
 import { runWeeklyRefresh } from "@/lib/research/weekly-refresh";
-import { monthlyReviewJobKey, monthlyReviewWindow } from "@/lib/reports/monthly-review-schedule";
+import { MONTHLY_REVIEW_FIRST_MONTH, monthlyReviewJobKey, monthlyReviewWindow } from "@/lib/reports/monthly-review-schedule";
 import { resolveSiteContext } from "@/lib/site/context";
 import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
 
@@ -473,7 +473,9 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
         where: {
           siteId: site.id,
           status: "valid",
-          cutoff: { gte: reviewWindow.reviewedMonthStart, lte: reviewWindow.cutoff },
+          // A review that already covers this month or a later one (a manual
+          // run mid-month) stands: the schedule never reviews backwards past it.
+          cutoff: { gte: reviewWindow.reviewedMonthStart },
         },
         orderBy: { cutoff: "desc" },
         select: { id: true, cutoff: true },
@@ -496,7 +498,14 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       cutoff: reviewWindow.cutoff.toISOString(),
     };
 
-    if (!reviewWindow.eligible) {
+    if (reviewWindow.reviewedMonth < MONTHLY_REVIEW_FIRST_MONTH) {
+      push(
+        "monthly-review",
+        "monthly",
+        "skipped",
+        `scheduled reviews start with ${MONTHLY_REVIEW_FIRST_MONTH}; ${reviewWindow.reviewedMonth} is not backfilled`
+      );
+    } else if (!reviewWindow.eligible) {
       push(
         "monthly-review",
         "monthly",
