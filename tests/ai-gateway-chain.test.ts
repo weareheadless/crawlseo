@@ -96,6 +96,20 @@ describe("AI Gateway provider chain configuration", () => {
       "shared-model",
       "openrouter-only",
     ]);
+    // An overridden model has no known ceiling, so it keeps the provider default.
+    expect(shared.every((config) => config.maxOutputTokens === undefined)).toBe(true);
+  });
+
+  it("sends the documented output ceiling only for known models on subscription providers", () => {
+    const configs = analystLlmChainConfigs({
+      env: { AI_GATEWAY_URL: GATEWAY_URL, AI_GATEWAY_TOKEN: GATEWAY_TOKEN },
+    });
+    expect(Object.fromEntries(configs.map((config) => [config.provider, config.maxOutputTokens]))).toEqual({
+      OPENCODE: 384_000,
+      OPEN_DESIGN: undefined,
+      COMMANDCODE: 384_000,
+      OPENROUTER: undefined,
+    });
   });
 });
 

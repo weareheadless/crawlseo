@@ -79,6 +79,27 @@ describe("chat client backoff", () => {
     expect(body).not.toHaveProperty("maxTokens");
   });
 
+  it("sends a config's documented output ceiling as max_tokens through the gateway", async () => {
+    const gatewayConfig = {
+      ...config,
+      baseUrl: "https://gateway.test/v1/acct/test",
+      gateway: true,
+      provider: "OPENCODE",
+      maxOutputTokens: 384_000,
+    };
+    const sse = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: '{"ok":true}' } }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}`,
+      "data: [DONE]",
+    ].join("\n\n") + "\n\n";
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    );
+    await expect(chatJson({ config: gatewayConfig, chain: [gatewayConfig], system: "s", user: "u" })).resolves.toEqual({ ok: true });
+    const body = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)) as Record<string, unknown>;
+    expect(body.max_tokens).toBe(384_000);
+  });
+
   it("does not retry an empty answer that stopped at the output limit", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
       jsonResponse({ choices: [{ message: { content: "" }, finish_reason: "length" }] })

@@ -94,6 +94,19 @@ export const ANALYST_MODELS: Record<string, string> = {
   OPENROUTER: "openai/gpt-6.2-sol",
 };
 
+/**
+ * Documented output ceilings of the analyst models on subscription providers,
+ * sent as `max_tokens` so the provider's lower implicit default cannot stop a
+ * reasoning model before it answers (Casamigo replay 2026-12-21: empty answer,
+ * `finish_reason: length`, with no `max_tokens` sent). Metered providers
+ * (OPENROUTER, OPEN_DESIGN) reserve credit against `max_tokens`, so they keep
+ * the provider default.
+ */
+export const ANALYST_OUTPUT_CEILINGS: Record<string, Record<string, number>> = {
+  OPENCODE: { "deepseek-v4.1-flash": 384_000 },
+  COMMANDCODE: { "deepseek/deepseek-v4.1-flash": 384_000 },
+};
+
 export type GatewayConfig = { url: string; token: string };
 
 export function gatewayConfig(
@@ -199,6 +212,7 @@ export function analystLlmChainConfigs(options: {
     const provider = (config.provider ?? "").toUpperCase();
     const perProvider = (env[`ANALYST_LLM_${envName(provider)}_MODEL`] ?? "").trim();
     const model = perProvider || shared || ANALYST_MODELS[provider] || config.model;
-    return { ...config, model };
+    const ceiling = ANALYST_OUTPUT_CEILINGS[provider]?.[model];
+    return { ...config, model, ...(ceiling ? { maxOutputTokens: ceiling } : {}) };
   });
 }

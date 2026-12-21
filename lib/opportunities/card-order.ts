@@ -18,6 +18,11 @@ export type ReviewCardContext = {
   initiativePriority: string;
   /** Zero-based position of the initiative in the review's own order. */
   initiativePosition: number;
+  /**
+   * Position of the monthly implement intervention this card persists, in the
+   * review's own intervention order; null for an attached weekly card.
+   */
+  interventionPosition?: number | null;
 };
 
 export type ReviewCardOrder = {
@@ -52,8 +57,9 @@ function existingScore(row: ReviewOrderableCard): number | null {
  *
  * 1. cards attached to an initiative of the latest valid review first, in the
  *    review's own initiative order;
- * 2. inside one initiative by the card's existing order (evidence class, score,
- *    oldest first);
+ * 2. inside one initiative the review's own implement interventions first, in
+ *    the review's intervention order; then other attached cards by the card's
+ *    existing order (evidence class, score, oldest first);
  * 3. cards not attached after all attached cards, in the same existing order.
  */
 export function compareCardsInReviewOrder(
@@ -67,6 +73,15 @@ export function compareCardsInReviewOrder(
   if (!aContext && bContext) return 1;
   if (aContext && bContext && aContext.initiativePosition !== bContext.initiativePosition) {
     return aContext.initiativePosition - bContext.initiativePosition;
+  }
+  // Inside one initiative the review's own interventions come first, in the
+  // analyst's order (the board's order); attached weekly cards follow.
+  const aIntervention = aContext?.interventionPosition ?? null;
+  const bIntervention = bContext?.interventionPosition ?? null;
+  if (aIntervention !== null && bIntervention === null) return -1;
+  if (aIntervention === null && bIntervention !== null) return 1;
+  if (aIntervention !== null && bIntervention !== null && aIntervention !== bIntervention) {
+    return aIntervention - bIntervention;
   }
   return (
     compareOpportunities(

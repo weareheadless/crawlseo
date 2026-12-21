@@ -12,14 +12,25 @@ import { analystLlmChainConfigs } from "@/lib/ai/provider-chain";
 import type { ChatAttemptRecord, ChatConfig } from "@/lib/ai/chat";
 import { DATAFORSEO_LOCATION_CODES } from "@/lib/dataforseo/locale";
 import { resolveDataForSeoLocale } from "@/lib/dataforseo/client";
-import { runMonthlyReview } from "@/lib/reports/monthly-review-analyst";
+import { ANALYST_PROMPT_CHAR_LIMIT, runMonthlyReview } from "@/lib/reports/monthly-review-analyst";
 import type {
   MonthlyReview,
   MonthlyReviewRunResult,
-  OpenCard,
   ValidationIssue,
 } from "@/lib/reports/monthly-review-analyst";
-import { buildMonthlyReviewPack, type MonthlyReviewPack } from "@/lib/reports/monthly-site-review-pack";
+import {
+  buildMonthlyReviewPack,
+  finalizePack,
+  type MonthlyReviewPack,
+} from "@/lib/reports/monthly-site-review-pack";
+import {
+  MONTHLY_CARD_EXECUTION_LIMIT,
+  buildMonthlyCardEvidence,
+  type MonthlyCardEvidenceCard,
+  type MonthlyCardEvidenceResult,
+  type MonthlyCardEvidenceRow,
+  type MonthlyCardEvidenceTruncation,
+} from "@/lib/reports/monthly-card-evidence";
 import { saveMonthlyReview, type PlacementResult } from "@/lib/reports/monthly-review-store";
 import { buildSiteBrief, type SiteBrief } from "@/lib/site/brief";
 
@@ -29,12 +40,283 @@ export type MonthlyReviewSiteRef = {
   projectId: string;
 };
 
+export type MonthlyPromptPacking = {
+  limitChars: number;
+  /** Visible pack, brief and cards sizes that add up to `totalChars`. */
+  packChars: number;
+  briefChars: number;
+  cardsChars: number;
+  totalChars: number;
+  originalTotalChars: number;
+  /** True when page_text excerpts were shortened to fit the guard. */
+  adapted: boolean;
+  pageText: {
+    /** Applied per-excerpt character cap; null when no adaptive cap was needed. */
+    cap: number | null;
+    pages: number;
+    pagesWithText: number;
+    pagesTrimmed: number;
+    charsBefore: number;
+    charsAfter: number;
+    charsDropped: number;
+  };
+};
+
 export type MonthlyReviewInputs = {
   site: MonthlyReviewSiteRef;
   brief: SiteBrief;
+  /** The stored/source pack, never mutated by prompt packing. */
   pack: MonthlyReviewPack;
-  openCards: OpenCard[];
+  /** The pack the analyst reads: a copy with page_text excerpts shortened only when the prompt would exceed the guard. */
+  promptPack: MonthlyReviewPack;
+  /** Size accounting and page_text truncation report for this prompt. */
+  packing: MonthlyPromptPacking;
+  /** Open cards with their structured evidence; serialized as the analyst's OPEN CARDS block. */
+  openCards: MonthlyCardEvidenceCard[];
+  /** Per-card truncations, with card ids, for logs and replay reports. */
+  cardEvidenceTruncations: MonthlyCardEvidenceTruncation[];
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Same visible pack the analyst measures: everything except the derived citation index. */
+function visiblePackJson(pack: unknown): string {
+  if (!isRecord(pack)) return JSON.stringify(pack);
+  const visible = { ...pack };
+  delete visible.citations;
+  return JSON.stringify(visible);
+}
+
+/** The exact first-message size the analyst guard checks (visible pack + brief + cards). */
+export function monthlyPromptChars(pack: unknown, brief: unknown, openCards: readonly unknown[]): number {
+  return visiblePackJson(pack).length + JSON.stringify(brief).length + JSON.stringify(openCards).length;
+}
+
+function pagePathOf(page: Record<string, unknown>, index: number): string {
+  if (typeof page.path === "string" && page.path) return page.path;
+  if (typeof page.url === "string" && page.url) {
+    try {
+      return new URL(page.url).pathname || "/";
+    } catch {
+      return page.url;
+    }
+  }
+  return `pages.${index}`;
+}
+
+type AdaptedAtCap = {
+  body: Record<string, unknown>;
+  summary: MonthlyPromptPacking["pageText"];
+};
+
+function adaptPackAtPageTextCap(pack: MonthlyReviewPack, cap: number): AdaptedAtCap {
+  const rest: Record<string, unknown> = { ...(pack as unknown as Record<string, unknown>) };
+  delete rest.citations;
+  delete rest.citation_labels;
+  const rawPageText = rest.page_text;
+  const rawTruncations = rest.truncations;
+  delete rest.page_text;
+  delete rest.truncations;
+  const pageText = isRecord(rawPageText) ? rawPageText : {};
+  const pages = Array.isArray(pageText.pages) ? pageText.pages : [];
+  const truncations: unknown[] = Array.isArray(rawTruncations)
+    ? rawTruncations.map((entry) => (isRecord(entry) ? { ...entry } : entry))
+    : [];
+
+  let charsBefore = 0;
+  let charsAfter = 0;
+  let pagesWithText = 0;
+  let pagesTrimmed = 0;
+  const trimmed: Array<{ path: string; before: number }> = [];
+
+  const nextPages = pages.map((entry, index) => {
+    if (!isRecord(entry)) return entry;
+    const originalText = typeof entry.text === "string" ? entry.text : null;
+    if (!originalText) return { ...entry };
+    charsBefore += originalText.length;
+    pagesWithText += 1;
+    if (originalText.length > cap) {
+      pagesTrimmed += 1;
+      charsAfter += cap;
+      trimmed.push({ path: pagePathOf(entry, index), before: originalText.length });
+      // A zero cap means the page metadata stays for coverage while the text is
+      // absent; read_page still carries the full stored copy.
+      return { ...entry, text: cap > 0 ? originalText.slice(0, cap) : null };
+    }
+    charsAfter += originalText.length;
+    return { ...entry };
+  });
+
+  // Report the applied cap without hiding the earlier source-level truncation:
+  // an existing per-page count is extended by the extra characters omitted now.
+  for (const entry of trimmed) {
+    const what = `page_text:${entry.path}`;
+    const position = truncations.findIndex((candidate) => isRecord(candidate) && candidate.what === what);
+    if (position >= 0) {
+      const existing = truncations[position] as Record<string, unknown>;
+      const previousKept = typeof existing.kept === "number" ? existing.kept : entry.before;
+      const previousDropped = typeof existing.dropped === "number" ? existing.dropped : 0;
+      truncations[position] = {
+        ...existing,
+        kept: cap,
+        dropped: previousDropped + Math.max(0, previousKept - cap),
+      };
+    } else {
+      truncations.push({ what, kept: cap, dropped: entry.before - cap });
+    }
+  }
+
+  return {
+    body: {
+      ...rest,
+      page_text: {
+        ...pageText,
+        text_limit_chars: cap,
+        pages: nextPages,
+      },
+      truncations,
+    },
+    summary: {
+      cap,
+      pages: pages.length,
+      pagesWithText,
+      pagesTrimmed,
+      charsBefore,
+      charsAfter,
+      charsDropped: charsBefore - charsAfter,
+    },
+  };
+}
+
+function finalizeAdaptedPack(body: Record<string, unknown>): MonthlyReviewPack {
+  return finalizePack(body) as unknown as MonthlyReviewPack;
+}
+
+/**
+ * Pack the analyst prompt under its character guard.
+ *
+ * The stored pack and every card stay intact: when the visible pack, brief and
+ * cards exceed `limitChars` (ANALYST_PROMPT_CHAR_LIMIT by default), only the
+ * largest `page_text` excerpts are lowered, evenly, to a common character cap.
+ * Every page row stays (path, title, h1s, metadata) so page coverage is kept;
+ * each shortened excerpt records its new kept/dropped count under the pack's
+ * truncations and `page_text.text_limit_chars` records the applied cap, so the
+ * analyst can call `read_page` for full copy. Citations are regenerated for
+ * the adapted copy. If even a zero cap cannot fit, this throws with the exact
+ * component sizes instead of truncating evidence silently.
+ */
+export function fitMonthlyReviewPrompt(input: {
+  pack: MonthlyReviewPack;
+  brief: unknown;
+  openCards: readonly unknown[];
+  limitChars?: number;
+}): { pack: MonthlyReviewPack; packing: MonthlyPromptPacking } {
+  const limitChars = input.limitChars ?? ANALYST_PROMPT_CHAR_LIMIT;
+  const originalPack = input.pack;
+  const briefChars = JSON.stringify(input.brief).length;
+  const cardsChars = JSON.stringify(input.openCards).length;
+  const originalPackChars = visiblePackJson(originalPack).length;
+  const originalTotalChars = originalPackChars + briefChars + cardsChars;
+  const root = originalPack as unknown as Record<string, unknown>;
+  const pageText = isRecord(root.page_text) ? root.page_text : {};
+  const pages = Array.isArray(pageText.pages) ? pageText.pages : [];
+  const lengths = pages.flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.text !== "string" || entry.text.length === 0) return [];
+    return [entry.text.length];
+  });
+  const charsBefore = lengths.reduce((sum, length) => sum + length, 0);
+
+  if (originalTotalChars <= limitChars) {
+    return {
+      pack: originalPack,
+      packing: {
+        limitChars,
+        packChars: originalPackChars,
+        briefChars,
+        cardsChars,
+        totalChars: originalTotalChars,
+        originalTotalChars,
+        adapted: false,
+        pageText: {
+          cap: null,
+          pages: pages.length,
+          pagesWithText: lengths.length,
+          pagesTrimmed: 0,
+          charsBefore,
+          charsAfter: charsBefore,
+          charsDropped: 0,
+        },
+      },
+    };
+  }
+
+  const irreducible = (explanation: string): Error =>
+    new Error(
+      `the analyst prompt cannot be packed under ${limitChars} characters (${explanation}): ` +
+        `pack ${originalPackChars}, brief ${briefChars}, cards ${cardsChars}, total ${originalTotalChars}, ` +
+        `over by ${originalTotalChars - limitChars}`
+    );
+
+  const maxTextChars = lengths.length > 0 ? Math.max(...lengths) : 0;
+  if (maxTextChars === 0) {
+    throw irreducible("the pack has no page_text excerpts to shorten and the cards and brief alone are over the guard");
+  }
+
+  const build = (cap: number) => {
+    const adapted = adaptPackAtPageTextCap(originalPack, cap);
+    const pack = finalizeAdaptedPack(adapted.body);
+    const packChars = visiblePackJson(pack).length;
+    return {
+      pack,
+      packChars,
+      totalChars: packChars + briefChars + cardsChars,
+      pageText: adapted.summary,
+    };
+  };
+
+  const zero = build(0);
+  if (zero.totalChars > limitChars) {
+    throw irreducible(
+      `even with all page_text excerpts removed the prompt is ${zero.totalChars} characters ` +
+        `(pack ${zero.packChars}, brief ${briefChars}, cards ${cardsChars}), over by ${zero.totalChars - limitChars}; ` +
+        "card evidence is preserved, so reduce the brief or the pack's other sections"
+    );
+  }
+
+  // Water-fill: lowering the cap trims only the excerpts above it, so the
+  // largest pages all end at the same length and shorter pages are untouched.
+  let low = 0;
+  let high = maxTextChars;
+  let best = zero;
+  while (low < high) {
+    const mid = Math.floor((low + high + 1) / 2);
+    const candidate = build(mid);
+    if (candidate.totalChars <= limitChars) {
+      low = mid;
+      best = candidate;
+    } else {
+      high = mid - 1;
+    }
+  }
+  // Defensive against a one-character digit-boundary step: never return an over-limit prompt.
+  if (best.totalChars > limitChars) throw irreducible("no page_text cap fit the guard");
+
+  return {
+    pack: best.pack,
+    packing: {
+      limitChars,
+      packChars: best.packChars,
+      briefChars,
+      cardsChars,
+      totalChars: best.totalChars,
+      originalTotalChars,
+      adapted: best.pageText.pagesTrimmed > 0,
+      pageText: best.pageText,
+    },
+  };
+}
 
 export type MonthlySiteReviewOutcome = MonthlyReviewInputs & {
   chain: ChatConfig[];
@@ -66,6 +348,14 @@ export async function loadMonthlyReviewInputs(input: {
   db?: PrismaClient;
   siteId: string;
   cutoff: Date;
+  /**
+   * Use an already-built pack (stored replay verification) instead of rebuilding
+   * it. It stays unchanged as `pack`; prompt packing may produce a separate
+   * `promptPack` copy, and no provider call is made for either.
+   */
+  pack?: MonthlyReviewPack;
+  /** Use an already-built site brief when the caller has one. */
+  brief?: SiteBrief;
 }): Promise<MonthlyReviewInputs> {
   const client = input.db ?? defaultDb;
   const site = (await client.site.findUnique({
@@ -75,12 +365,12 @@ export async function loadMonthlyReviewInputs(input: {
   if (!site) throw new Error(`site not found: ${input.siteId}`);
   if (!site.projectId) throw new Error(`site ${site.domain} has no project`);
 
-  const brief = await buildSiteBrief(client as never, site.id);
-  const pack = await buildMonthlyReviewPack({
+  const brief = input.brief ?? (await buildSiteBrief(client as never, site.id));
+  const pack = input.pack ?? (await buildMonthlyReviewPack({
     projectId: site.projectId,
     siteId: site.id,
     cutoff: input.cutoff,
-  });
+  }));
 
   const cardRows = (await client.opportunity.findMany({
     where: {
@@ -99,32 +389,62 @@ export async function loadMonthlyReviewInputs(input: {
       scoreValue: true,
       detectedBy: true,
       firstDetectedAt: true,
+      dedupKey: true,
+      evidenceClass: true,
+      scoreInputs: true,
+      recommendationDecision: true,
+      lastScoredAt: true,
+      decidedBy: true,
+      decidedAt: true,
+      parkReason: true,
+      opportunityExecutions: {
+        where: { createdAt: { lte: input.cutoff } },
+        orderBy: { createdAt: "desc" },
+        take: MONTHLY_CARD_EXECUTION_LIMIT,
+        select: {
+          id: true,
+          executorKind: true,
+          executorId: true,
+          workKind: true,
+          commitSha: true,
+          pullRequestUrl: true,
+          deployedUrl: true,
+          note: true,
+          resultingStatus: true,
+          createdAt: true,
+        },
+      },
+      tasks: {
+        where: { updatedAt: { lte: input.cutoff } },
+        orderBy: { updatedAt: "desc" },
+        take: 1,
+        select: { id: true, status: true, updatedAt: true, humanConfirmedAt: true },
+      },
+      _count: {
+        select: {
+          opportunityExecutions: { where: { createdAt: { lte: input.cutoff } } },
+          tasks: { where: { updatedAt: { lte: input.cutoff } } },
+        },
+      },
     },
-  })) as Array<{
-    id: string;
-    title: string;
-    summary: string;
-    type: string;
-    dimension: string;
-    status: string;
-    scoreValue: number | null;
-    detectedBy: string;
-    firstDetectedAt: Date;
-  }>;
+  })) as unknown as MonthlyCardEvidenceRow[];
 
-  const openCards: OpenCard[] = cardRows.map((card) => ({
-    id: card.id,
-    title: card.title,
-    summary: card.summary,
-    type: card.type,
-    dimension: card.dimension,
-    status: card.status,
-    scoreValue: card.scoreValue,
-    detectedBy: card.detectedBy,
-    firstDetectedAt: card.firstDetectedAt.toISOString().slice(0, 10),
-  }));
+  const cardEvidence: MonthlyCardEvidenceResult = buildMonthlyCardEvidence(cardRows);
+  const fitted = fitMonthlyReviewPrompt({
+    pack,
+    brief,
+    openCards: cardEvidence.cards,
+  });
 
-  return { site, brief, pack, openCards };
+  return {
+    site,
+    brief,
+    pack,
+    promptPack: fitted.pack,
+    packing: fitted.packing,
+    openCards: cardEvidence.cards,
+    cardEvidenceTruncations: cardEvidence.truncations,
+  };
 }
 
 async function locationCodeFor(projectId: string, brief: SiteBrief): Promise<number | null> {
@@ -156,10 +476,7 @@ function failedRunResult(
     ],
     spend: { toolCalls: 0, paidCalls: 0, costMicros: 0 },
     usage: { promptTokens: 0, completionTokens: 0, costMicros: 0 },
-    promptChars:
-      JSON.stringify(inputs.pack).length +
-      JSON.stringify(inputs.brief).length +
-      JSON.stringify(inputs.openCards).length,
+    promptChars: monthlyPromptChars(inputs.promptPack, inputs.brief, inputs.openCards),
     turns: 0,
     model: chain[0]?.model ?? "",
     provider: null,
@@ -195,7 +512,7 @@ export async function runMonthlySiteReview(input: RunMonthlySiteReviewInput): Pr
       projectId: inputs.site.projectId,
       siteId: inputs.site.id,
       cutoff: input.cutoff,
-      pack: inputs.pack,
+      pack: inputs.promptPack,
       openCards: inputs.openCards,
       brief: inputs.brief,
       chain,

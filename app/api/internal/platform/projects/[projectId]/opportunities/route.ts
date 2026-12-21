@@ -1,7 +1,7 @@
 import { db } from "@/lib/db";
 import { authorizePlatformCaller, noStore } from "@/lib/platform/internal-auth";
 import { decisionView } from "@/lib/opportunities/decision-view";
-import { decisionReady } from "@/lib/platform/decision-ready";
+import { decisionReady, readReviewDecisionContext, selectReviewCard } from "@/lib/platform/decision-ready";
 
 /**
  * Opportunities for the platform, as a projection of the same board the product shows.
@@ -37,9 +37,10 @@ export async function GET(
     return noStore({ error: "Forbidden" }, 403);
   }
   const url = new URL(req.url);
-  const status = url.searchParams.get("status");
+  const statusParam = url.searchParams.get("status");
+  const status = statusParam && statusParam.trim() ? statusParam.trim() : null;
   const type = url.searchParams.get("type");
-  const ready = url.searchParams.get("ready") === "1";
+  const readyParam = url.searchParams.get("ready") === "1";
   const open = url.searchParams.get("open") === "1";
   const limit = Math.min(LIMIT_MAX, Math.max(1, Number(url.searchParams.get("limit") ?? "25") || 25));
 
@@ -68,6 +69,25 @@ export async function GET(
     siteId: site.id,
   });
 
+  const reviewDecisionContext = await readReviewDecisionContext(db, {
+    projectId,
+    siteId: site.id,
+    siteDomain: site.domain,
+  });
+  const hasValidReview = reviewOrder.reviewId !== null || reviewDecisionContext.hasReview;
+
+  // The platform's default listings (open work, or detected proposals) show only
+  // rows a person can act on once the site has a valid monthly review. Explicit
+  // status views stay complete: history (parked/delivered/closed), and explicit
+  // accepted/in-progress views, must remain visible even when a row is not
+  // decision-ready. Projects without a valid review keep their existing board.
+  // The filter is passed to the board so it runs before ranking and pagination.
+  const defaultDecisionListing =
+    hasValidReview &&
+    ((open && status === null) || status === "detected");
+  const ready = readyParam || defaultDecisionListing;
+  const reviewDecisionBlocks = reviewDecisionContext.blocks;
+
   // The board owns the order (CrawlSEO's review-aware order when a review exists,
   // otherwise evidence class then score), its cursor and the decision-ready check; the
   // platform must not re-sort.
@@ -82,13 +102,22 @@ export async function GET(
     cursor: url.searchParams.get("cursor") ?? undefined,
     excludeIds: reviewOrder.excludeIds,
     cardOrder: reviewOrder,
+    reviewDecisionBlocks,
+    reviewContext: reviewDecisionContext,
   });
 
   const ids = board.opportunities.map((row) => row.id);
   const detail = ids.length
     ? await db.opportunity.findMany({
         where: { id: { in: ids } },
-        select: { id: true, recommendationDecision: true, scoreInputs: true },
+        select: {
+          id: true,
+          status: true,
+          detectedBy: true,
+          initiativeId: true,
+          recommendationDecision: true,
+          scoreInputs: true,
+        },
       })
     : [];
   const detailById = new Map(detail.map((row) => [row.id, row]));
@@ -100,6 +129,15 @@ export async function GET(
     const found = detailById.get(row.id);
     // The board's own anchor still wins when it has one.
     const view = decisionView(found?.recommendationDecision);
+    const selection = selectReviewCard(reviewDecisionContext, {
+      id: row.id,
+      status: found?.status ?? row.status,
+      initiativeId: found?.initiativeId ?? row.initiativeId ?? null,
+      detectedBy: found?.detectedBy ?? null,
+      recommendationDecision: found?.recommendationDecision,
+      scoreInputs: found?.scoreInputs,
+    });
+    const executable = selection.executable;
     const worth = ((found?.scoreInputs ?? {}) as { worth?: Record<string, unknown> }).worth ?? {};
     const item = {
       id: row.id,
@@ -109,8 +147,13 @@ export async function GET(
       type: row.type,
       pageUrl: row.pageUrl ?? view.pageUrl,
       newPage: row.newPage ?? view.newPage,
-      action: view.action ?? row.action,
-      successMeasure: view.successMeasure ?? row.successMeasure ?? text(worth.successMeasure),
+      action: executable ? view.action ?? row.action : null,
+      doneWhen: executable
+        ? text((found?.recommendationDecision as { doneWhen?: unknown } | null)?.doneWhen)
+        : null,
+      successMeasure: executable
+        ? view.successMeasure ?? row.successMeasure ?? text(worth.successMeasure)
+        : null,
       // The board's own order is only explicable if the client can see what it is ordered by:
       // the evidence class, the score, and the measured query behind the row.
       evidenceClass: row.evidenceClass,
@@ -130,7 +173,14 @@ export async function GET(
           }
         : {}),
     };
-    return { ...item, decisionReady: decisionReady(item) };
+    return {
+      ...item,
+      decisionReady: decisionReady(
+        { ...item, scoreInputs: found?.scoreInputs, reviewBlocked: selection.reviewBlocked },
+        found?.recommendationDecision,
+        reviewDecisionContext.targetExistence,
+      ),
+    };
   });
 
   return noStore({

@@ -17,13 +17,27 @@ import { Prisma } from "@prisma/client";
 import type { PrismaClient } from "@prisma/client";
 import { db as defaultDb } from "@/lib/db";
 import type { MonthlyReviewRunResult } from "@/lib/reports/monthly-review-analyst";
+import type { MonthlyIntervention } from "@/lib/reports/monthly-interventions";
+import {
+  persistMonthlyInterventions,
+  type InterventionWriteResult,
+  type MonthlyInterventionStoreDb,
+} from "@/lib/reports/monthly-intervention-store";
 
 export function monthlyReviewPackHash(pack: unknown): string {
   return createHash("sha256").update(JSON.stringify(pack)).digest("hex");
 }
 
+export type MonthlyReviewStoreDb = Pick<
+  PrismaClient,
+  "monthlySiteReview" | "monthlyInitiative" | "opportunity"
+> &
+  Partial<Pick<PrismaClient, "site">> & {
+    $transaction?: <T>(run: (tx: MonthlyReviewStoreDb) => Promise<T>) => Promise<T>;
+  };
+
 export type SaveMonthlyReviewInput = {
-  db?: Pick<PrismaClient, "monthlySiteReview" | "monthlyInitiative" | "opportunity">;
+  db?: MonthlyReviewStoreDb;
   projectId: string;
   siteId: string;
   cutoff: Date;
@@ -59,7 +73,19 @@ function initiativeData(
 }
 
 export async function saveMonthlyReview(input: SaveMonthlyReviewInput) {
-  const client = input.db ?? defaultDb;
+  const outer = (input.db ?? defaultDb) as unknown as MonthlyReviewStoreDb;
+  // A review's initiatives, placements and intervention cards are one write:
+  // either the stored review and the cards it produced both land, or neither.
+  if (typeof outer.$transaction === "function") {
+    return outer.$transaction((tx) => saveMonthlyReviewWithClient(tx, input));
+  }
+  return saveMonthlyReviewWithClient(outer, input);
+}
+
+async function saveMonthlyReviewWithClient(
+  client: MonthlyReviewStoreDb,
+  input: SaveMonthlyReviewInput,
+) {
   const review = input.run.review;
   const valid = input.run.status === "valid" && review !== null;
   /**
@@ -174,6 +200,26 @@ export async function saveMonthlyReview(input: SaveMonthlyReviewInput) {
       });
       result.kept += written.count;
     }
+  }
+
+  // --- Interventions: executable page work becomes ordinary detected cards -
+  // Legacy reviews have no `interventions` field and keep their old behaviour.
+  const rawInterventions = (review as { interventions?: unknown }).interventions;
+  const reviewInterventions: MonthlyIntervention[] = Array.isArray(rawInterventions)
+    ? (rawInterventions as MonthlyIntervention[])
+    : [];
+  if (reviewInterventions.length > 0) {
+    const interventions: InterventionWriteResult = await persistMonthlyInterventions({
+      db: client as unknown as MonthlyInterventionStoreDb,
+      projectId: input.projectId,
+      siteId: input.siteId,
+      reviewId: stored.id,
+      reviewCutoff: input.cutoff,
+      pack: input.pack,
+      interventions: reviewInterventions,
+      initiativeIdByKey: idByKey,
+    });
+    return Object.assign(stored, { placements: result, interventions });
   }
   return Object.assign(stored, { placements: result });
 }

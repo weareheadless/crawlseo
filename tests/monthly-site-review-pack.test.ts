@@ -549,6 +549,48 @@ describe("buildMonthlyReviewPack", () => {
     ]);
   });
 
+  it("looks up stored page text by shared page identity and keeps only 2xx copies", async () => {
+    const frenchUrl = "https://example.com/fr/actualités";
+    const encodedUrl = "https://example.com/fr/actualit%C3%A9s";
+    const db = makeDb();
+    const pack = await buildPack({
+      db: {
+        ...db,
+        page: {
+          findMany: async (args) => [
+            { url: frenchUrl, date: new Date("2026-11-10T00:00:00Z"), clicks: 7, impressions: 70, position: 4 },
+          ].filter((row) => inRange(row.date, (args as { where?: unknown }).where)),
+        },
+        keyword: { findMany: async () => [] },
+        auditPage: {
+          findMany: async (args) => {
+            const where = (args as { where?: { url?: { in?: string[] } } }).where;
+            if (!where?.url?.in) return [];
+            return [{ url: encodedUrl, statusCode: 200, title: "Actualités", h1s: ["Actualités"], wordCount: 200, contentText: "stored French copy", contentHash: "hash-fr" }];
+          },
+        },
+      },
+    });
+    const frenchText = pack.page_text.pages.find((page) => page.url === frenchUrl)!;
+    expect(frenchText.status).toBe("stored");
+    expect(frenchText.text).toBe("stored French copy");
+
+    const redirectDb = makeDb();
+    const redirectPack = await buildPack({
+      db: {
+        ...redirectDb,
+        auditPage: {
+          findMany: async () => [
+            { url: A, statusCode: 301, title: "Moved", h1s: [], wordCount: 0, contentText: "redirect body must not qualify", contentHash: null },
+          ],
+        },
+      },
+    });
+    const redirectText = redirectPack.page_text.pages.find((page) => page.url === A)!;
+    expect(redirectText.status).toBe("not_in_crawl");
+    expect(redirectText.text).toBeNull();
+  });
+
   it("derives site changes from consecutive crawls and never dates the deploy", async () => {
     const pack = await buildPack();
     const changes = pack.site_changes;
@@ -728,6 +770,30 @@ describe("buildMonthlyReviewPack", () => {
       // like with like instead of against the site's whole history.
       expect(measure.before).toMatchObject({ from_month: "2026-09", months_measured: 2 });
       expect(measure.before.totals).toEqual({ clicks: 5, impressions: 50 });
+    });
+
+    it("joins percent-encoded and literal page URLs for last month's measure", async () => {
+      const review = previousReview();
+      review.initiatives[0].pages = ["/fr/actualités"];
+      const frenchRows: PageRow[] = [
+        { url: "https://example.com/fr/actualit%C3%A9s", date: new Date("2026-11-10T00:00:00Z"), clicks: 2, impressions: 20, position: 9 },
+        { url: "https://example.com/fr/actualit%C3%A9s", date: new Date("2026-12-05T00:00:00Z"), clicks: 3, impressions: 30, position: 7 },
+      ];
+      const pack = await buildPack({
+        db: {
+          ...makeDb(),
+          page: {
+            findMany: async (args) =>
+              frenchRows.filter((row) => inRange(row.date, (args as { where?: unknown }).where)),
+          },
+          monthlySiteReview: { findFirst: async () => review },
+        },
+      });
+      const measured = ((pack.last_month as Row).initiatives as Row[]).find(
+        (row) => row.key === "recover-commercial-pages"
+      )!;
+      expect(measured.pages_with_rows).toBe(1);
+      expect((measured.measure as Row).totals).toEqual({ clicks: 5, impressions: 50 });
     });
 
     it("leaves an initiative the owner has not accepted without a measure", async () => {

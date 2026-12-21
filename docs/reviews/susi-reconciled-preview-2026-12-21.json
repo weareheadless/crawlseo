@@ -1,0 +1,1963 @@
+{
+  "diagnosis": {
+    "happened": "Across the 90-day window ending 2026-12-21, the largest losses are concentrated in older high-intent posts and several listing/location pages: beachfront under $100K (591→82 clicks), rentals (322→36), hospitals (184→41), Puerto Aventuras safety (118→17), the under-$200K hub (116→40) and article (60→4), Riviera Maya safety (64→11), Playa condos (47→9), the growth article (37→1), bank account (51→16), Loft AWA (48→13), the Playa penthouse page (27→0), financing (32→5), Akumal condos (30→4), the broad gated-community article (28→2), Amira (24→0), Distrito Puerto (24→0), Selva Escondida (26→3) and Elementos (27→8). December is partial. Live inspection on 21 December shows several proposed rewrites are already live (beachfront reality check, Puerto Aventuras safety H1, Playa condos, under-$200K hub/article, hospitals 2026 guide, bank guide, financing, growth/safety pages), so the observed loss spans mixed pre/post windows and is not proof that the present copy caused it. Winners are newer 2026 market pages and Spanish mirrors.",
+    "year": "The window holds 16 months with data: 7,673 clicks and 681,902 impressions; the top ten pages hold 58.5% of clicks. The year is not one story: /post peaked in January–February and decayed, /real-estate-listings held much of its click base while /es began earning, and the current 90-day losers are concentrated in old blog and listing pages rather than the whole catalogue. January 2026 had 923 clicks, April 502, September 246 and November 248 during listed core-update periods. The stored crawl-change record begins 23 July 2026 with only 5 pages and is frequently capped or URL-set incomparable, so it cannot date changes at the period start or prove a deployment.",
+    "cause": "Mixed and not fully resolved. Google timing aligns with the March 2026 core update in April, but coincidence is not causation; the September decline has no listed update and no clean crawl bracket. Demand also fell where impressions collapsed, especially under-$200K and rental queries. Our copy is an evidenced contributor only where a live gap is verified now: seven live pages publish unverified projected ROI/appreciation or leaked-source wording (removal edits), the rental page initial HTML lacks an H1 and listing links with data in a client-rendered custom element (indexed render/parity still to verify), and Volta 202’s placeholder conflicts with the body rent, which is not confirmed as current price authority (investigation). Sitemap coverage needs a sitewide canonical/indexable-set investigation, not a /es-specific fix. Many other pages have already been rewritten in the live site, so do not blame old copy or prescribe another rewrite or redirect from the mixed window; verify recrawl, indexed render, ownership and comparable query cohorts first. No migration or template change is evidenced.",
+    "attribution": "mixed — Google timing aligns with April and demand is visible in impression losses; our own copy gaps are verified only on the seven live pages whose unsupported claims or leaked wording are removed, while rentals initial-HTML/parity, Volta source price and sitewide sitemap coverage remain investigations; the current mixed windows do not establish which cause dominates each page.",
+    "claims": [
+      {
+        "statement": "The pack has 16 months with data.",
+        "cite": "coverage.months_with_data",
+        "value": 16
+      },
+      {
+        "statement": "Site totals are 7,673 clicks and 681,902 impressions across the window.",
+        "cite": "trends.totals.clicks",
+        "value": 7673
+      },
+      {
+        "statement": "January 2026 recorded 923 site clicks.",
+        "cite": "trends.site[month=2026-01].clicks",
+        "value": 923
+      },
+      {
+        "statement": "April 2026 recorded 502 site clicks.",
+        "cite": "trends.site[month=2026-04].clicks",
+        "value": 502
+      },
+      {
+        "statement": "September 2026 recorded 246 site clicks.",
+        "cite": "trends.site[month=2026-09].clicks",
+        "value": 246
+      },
+      {
+        "statement": "November 2026 recorded 248 site clicks.",
+        "cite": "trends.site[month=2026-11].clicks",
+        "value": 248
+      },
+      {
+        "statement": "December 2026 is partial and shows 140 clicks through the cutoff.",
+        "cite": "trends.site[month=2026-12].clicks",
+        "value": 140
+      },
+      {
+        "statement": "The March 2026 core update started on 2026-03-27.",
+        "cite": "trends.google_updates[month=2026-03].updates.0.startDate",
+        "value": "2026-03-27"
+      },
+      {
+        "statement": "The November 2026 core update started on 2026-11-10.",
+        "cite": "trends.google_updates[month=2026-11].updates.0.startDate",
+        "value": "2026-11-10"
+      },
+      {
+        "statement": "The first stored crawl is dated 2026-07-23 and covered 5 pages.",
+        "cite": "site_changes.first_crawl.pages",
+        "value": 5
+      },
+      {
+        "statement": "The last stored crawl is dated 2026-12-21.",
+        "cite": "site_changes.last_crawl.date",
+        "value": "2026-12-21"
+      },
+      {
+        "statement": "The 2026-07-23 to 2026-10-16 crawl pair recorded 173 changed pages and fell to H1 share 0.61.",
+        "cite": "site_changes.pairs.2.content_changed",
+        "value": 173
+      },
+      {
+        "statement": "/post totals 3,444 clicks over the window.",
+        "cite": "trends.path_groups[group=/post].totals.clicks",
+        "value": 3444
+      },
+      {
+        "statement": "/real-estate-listings totals 1,979 clicks over the window.",
+        "cite": "trends.path_groups[group=/real-estate-listings].totals.clicks",
+        "value": 1979
+      },
+      {
+        "statement": "/es totals 33 clicks over the window.",
+        "cite": "trends.path_groups[group=/es].totals.clicks",
+        "value": 33
+      },
+      {
+        "statement": "The top ten pages hold 58.5% of clicks.",
+        "cite": "concentration.top10_share_of_clicks",
+        "value": 0.585
+      },
+      {
+        "statement": "364 pages had impressions and no clicks.",
+        "cite": "concentration.pages_without_clicks",
+        "value": 364
+      },
+      {
+        "statement": "/contact records 3 GA4 key events and the six lead pages total 9 key events.",
+        "cite": "ga4.key_events_total",
+        "value": 9
+      }
+    ]
+  },
+  "initiatives": [
+    {
+      "key": "core-money-pages",
+      "title": "Verify and recover the core money pages without overclaiming cause",
+      "outcome": "The core losing pages are verified against current live copy and post-recrawl query cohorts; no core edit is issued until a live gap is verified. The rentals page moves to investigation pending indexed render and browser-render parity, and mixed-window losses, overlaps and unverified redirects stay investigations or monitoring. The live H1/buying guidance on Playa condos, the under-$200K hub and article, the beachfront reality check, banking, financing and safety pages are preserved rather than rewritten again.",
+      "pages": [
+        "/post/beachfront-homes-for-sale-under-100k-in-mexico-exploring-the-reality-and-alternatives-in-riviera-m",
+        "/apartments-for-rent-in-playa-del-carmen",
+        "/playa-del-carmen-condos-sale",
+        "/riviera-maya-condos-sale-under-200k",
+        "/post/playa-del-carmen-condos-for-sale-under-200k-a-smart-investment-for-north-american-buyers",
+        "/post/opening-a-bank-account-in-playa-del-carmen-a-detailed-guide-for-expats-and-investors",
+        "/post/home-financing-mexico-yes-you-can",
+        "/real-estate-listings",
+        "/post/playa-del-carmen-s-rapid-growth-infrastructure-and-opportunities-in-2024",
+        "/post/how-safe-is-the-riviera-maya-the-truth-behind-the-headlines"
+      ],
+      "evidence": [
+        {
+          "statement": "Beachfront under-$100K lost 509 clicks against its best prior 90-day window.",
+          "cite": "movers.losers[path=/post/beachfront-homes-for-sale-under-100k-in-mexico-exploring-the-reality-and-alternatives-in-riviera-m].delta_clicks",
+          "value": -509
+        },
+        {
+          "statement": "The rentals page lost 286 clicks and now has 36 current clicks.",
+          "cite": "movers.losers[path=/apartments-for-rent-in-playa-del-carmen].delta_clicks",
+          "value": -286
+        },
+        {
+          "statement": "Playa del Carmen condos-sale lost 38 clicks and now has 9.",
+          "cite": "movers.losers[path=/playa-del-carmen-condos-sale].delta_clicks",
+          "value": -38
+        },
+        {
+          "statement": "The under-$200K hub lost 76 clicks while its average position improved from 8.66 to 7.01.",
+          "cite": "movers.losers[path=/riviera-maya-condos-sale-under-200k].delta_clicks",
+          "value": -76
+        },
+        {
+          "statement": "The Playa under-$200K article lost 56 clicks and now has 4.",
+          "cite": "movers.losers[path=/post/playa-del-carmen-condos-for-sale-under-200k-a-smart-investment-for-north-american-buyers].delta_clicks",
+          "value": -56
+        },
+        {
+          "statement": "The bank-account guide lost 35 clicks and now has 16.",
+          "cite": "movers.losers[path=/post/opening-a-bank-account-in-playa-del-carmen-a-detailed-guide-for-expats-and-investors].delta_clicks",
+          "value": -35
+        },
+        {
+          "statement": "The growth article lost 36 clicks and now has 1.",
+          "cite": "movers.losers[path=/post/playa-del-carmen-s-rapid-growth-infrastructure-and-opportunities-in-2024].delta_clicks",
+          "value": -36
+        },
+        {
+          "statement": "The Riviera Maya safety article lost 53 clicks and now has 11.",
+          "cite": "movers.losers[path=/post/how-safe-is-the-riviera-maya-the-truth-behind-the-headlines].delta_clicks",
+          "value": -53
+        }
+      ],
+      "priority": "Higher than new content because these pages carried most of the site’s visible click loss; verify recrawl/index, indexed-render parity, overlap and intent before allowing any edit.",
+      "done_when": "The rentals indexed render and browser-render parity are verified and a decision is recorded; the other core pages have dated recrawl/query verification, with no redirect or rewrite issued from mixed pre/post windows.",
+      "success_measure": "After recrawl, compare the same query/device/country cohorts over 28 complete days against the previous 28 for each surviving core page; 28-day page GSC is an automated guardrail only, not evidence of copy accuracy or 90-day conversions.",
+      "review_date": "2027-02-15",
+      "size": "medium"
+    },
+    {
+      "key": "lead-pages",
+      "title": "Protect enquiry pages and correct only verified live lead-page gaps",
+      "outcome": "The six GA4 lead pages are kept accurate and readable. Atzaro’s unsupported ROI/appreciation promises are removed; Volta 202’s contradictory price/placeholder moves to investigation because the body is not current price authority; hospital attribution and contact/home/Marila enquiry quality are verified before any further copy work.",
+      "pages": [
+        "/contact",
+        "/",
+        "/post/top-hospitals-in-cancun-and-riviera-maya-a-guide-to-world-class-healthcare-in-mexico",
+        "/real-estate-listings/marila-unit-405-a---playa-del-carmen",
+        "/real-estate-listings/atzaro-residences---playa-del-carmen",
+        "/real-estate-listings/volta-202---playa-del-carmen-rental"
+      ],
+      "evidence": [
+        {
+          "statement": "/contact records 3 key events.",
+          "cite": "ga4.lead_pages[path=/contact].key_events",
+          "value": 3
+        },
+        {
+          "statement": "Marila Unit 405 A records 2 key events.",
+          "cite": "ga4.lead_pages[path=/real-estate-listings/marila-unit-405-a---playa-del-carmen].key_events",
+          "value": 2
+        },
+        {
+          "statement": "The home page records 1 key event.",
+          "cite": "ga4.lead_pages[path=/].key_events",
+          "value": 1
+        },
+        {
+          "statement": "The hospitals guide records 1 key event while losing 143 clicks.",
+          "cite": "ga4.lead_pages[path=/post/top-hospitals-in-cancun-and-riviera-maya-a-guide-to-world-class-healthcare-in-mexico].key_events",
+          "value": 1
+        },
+        {
+          "statement": "Atzaro Residences records 1 key event.",
+          "cite": "ga4.lead_pages[path=/real-estate-listings/atzaro-residences---playa-del-carmen].key_events",
+          "value": 1
+        },
+        {
+          "statement": "Volta 202 records 1 key event.",
+          "cite": "ga4.lead_pages[path=/real-estate-listings/volta-202---playa-del-carmen-rental].key_events",
+          "value": 1
+        }
+      ],
+      "priority": "These pages produce the enquiries the business is paid for; remove Atzaro’s unverified return promises, verify Volta’s current price with its owner/source, and verify hospital attribution before pursuing more traffic.",
+      "done_when": "A person verifies the live Atzaro page no longer contains unsupported ROI/appreciation promises and its price/specs/enquiry path remain; Volta’s current price/availability is confirmed by owner/source with a decision recorded; hospital GA4 attribution and enquiry quality are verified; all six lead pages remain functional.",
+      "success_measure": "Human live-copy verification confirms Atzaro claims removed; 28-day page GSC is an automated guardrail only, not evidence of accuracy or 90-day conversions; lead events are monitored in comparable GA4 windows while Volta price/availability and hospital attribution investigations complete.",
+      "review_date": "2027-01-31",
+      "size": "small"
+    },
+    {
+      "key": "tulum-location-clusters",
+      "title": "Reconcile Tulum, Puerto Aventuras and the destination clusters against live pages",
+      "outcome": "The duplicate Tulum homes URL moves to investigation: intent, canonical/indexation, live rendered parity, internal links, locale and ownership are checked before any redirect, merge or keep decision. Thin or ambiguous Bacalar/Puerto Morelos shells and Tulum houses coverage are investigated before any rewrite; Amira’s unsupported return projections are removed; the already-rebuilt Tulum, Cozumel, Akumal, Puerto Aventuras and Selva pages are monitored after recrawl rather than rewritten again.",
+      "pages": [
+        "/tulum-condos-sale",
+        "/homes-for-sale-in-tulum",
+        "/tulum-house-sale",
+        "/post/discover-puerto-aventuras-gated-community-a-haven-of-safety-in-the-riviera-maya",
+        "/cozumel-condos-sale",
+        "/akumal-condos-sale",
+        "/bacalar-real-estate",
+        "/puerto-morelos-real-estate",
+        "/real-estate-listings/distrito-puerto---puerto-morelos",
+        "/post/selva-escondida-ii-puerto-morelos-a-comprehensive-investment-guide",
+        "/real-estate-listings/amira-district---tulum"
+      ],
+      "evidence": [
+        {
+          "statement": "Puerto Aventuras safety lost 101 clicks and now has 17.",
+          "cite": "movers.losers[path=/post/discover-puerto-aventuras-gated-community-a-haven-of-safety-in-the-riviera-maya].delta_clicks",
+          "value": -101
+        },
+        {
+          "statement": "Cozumel condos lost 40 clicks and now has 10.",
+          "cite": "movers.losers[path=/cozumel-condos-sale].delta_clicks",
+          "value": -40
+        },
+        {
+          "statement": "Akumal condos lost 26 clicks and now has 4.",
+          "cite": "movers.losers[path=/akumal-condos-sale].delta_clicks",
+          "value": -26
+        },
+        {
+          "statement": "Amira District fell from 24 baseline clicks to 0 current clicks.",
+          "cite": "movers.losers[path=/real-estate-listings/amira-district---tulum].baseline_clicks",
+          "value": 24
+        },
+        {
+          "statement": "Distrito Puerto fell from 24 baseline clicks to 0 current clicks.",
+          "cite": "movers.losers[path=/real-estate-listings/distrito-puerto---puerto-morelos].baseline_clicks",
+          "value": 24
+        },
+        {
+          "statement": "Selva Escondida II lost 23 clicks and now has 3.",
+          "cite": "movers.losers[path=/post/selva-escondida-ii-puerto-morelos-a-comprehensive-investment-guide].delta_clicks",
+          "value": -23
+        },
+        {
+          "statement": "/tulum-condos-sale earned 39 clicks over the window.",
+          "cite": "trends.path_groups[group=/tulum-condos-sale].totals.clicks",
+          "value": 39
+        },
+        {
+          "statement": "/tulum-house-sale earned 17 clicks.",
+          "cite": "trends.path_groups[group=/tulum-house-sale].totals.clicks",
+          "value": 17
+        },
+        {
+          "statement": "/homes-for-sale-in-tulum earned only 2 clicks.",
+          "cite": "trends.path_groups[group=/homes-for-sale-in-tulum].totals.clicks",
+          "value": 2
+        },
+        {
+          "statement": "/bacalar-real-estate earned 7 clicks.",
+          "cite": "trends.path_groups[group=/bacalar-real-estate].totals.clicks",
+          "value": 7
+        },
+        {
+          "statement": "/puerto-morelos-real-estate earned 15 clicks.",
+          "cite": "trends.path_groups[group=/puerto-morelos-real-estate].totals.clicks",
+          "value": 15
+        }
+      ],
+      "priority": "Remove Amira’s live unsupported return claims first and investigate Tulum homes URL ownership/parity; destination pages that are already rebuilt need recrawl proof before more editorial churn.",
+      "done_when": "A person verifies the live Amira page has no unsupported return projection and its dated price/specs/enquiry path remain; Tulum homes intent, canonical/indexation, rendered parity, links, locale and ownership are documented with a decision recorded; Bacalar/Puerto Morelos URL ownership and Tulum houses coverage are documented; rebuilt destination pages are compared after recrawl.",
+      "success_measure": "Human live-copy verification confirms Amira claims removed; 28-day page GSC is an automated guardrail only, not evidence of accuracy or 90-day conversions; Tulum homes/Bacalar/Puerto Morelos decisions cite intent, canonical, rendered parity and ownership evidence, not URL overlap alone.",
+      "review_date": "2027-03-01",
+      "size": "medium"
+    },
+    {
+      "key": "investor-yield-proof",
+      "title": "Remove unsupported return promises and keep listing facts verifiable",
+      "outcome": "Seven verified removals are made precise: Atzaro Residences, Amira District, Cedro Condos, Tamarindos Bacalar, Elementos Condos and The Village Corasol have their unsupported ROI/return/appreciation claims removed, and Magia 102G has its leaked internal wording removed; no invented checklist links are added. Listings without a verified live gap are monitored for availability and price, while the yield-inputs question and Soulam overlap remain investigations until inputs and intent are confirmed.",
+      "pages": [
+        "/real-estate-listings/cedro-condos---bacalar",
+        "/real-estate-listings/tamarindos---bacalar",
+        "/real-estate-listings/tao-nautico---puerto-aventuras",
+        "/real-estate-listings/the-village---playa-del-carmen-2",
+        "/real-estate-listings/magia-102g---playa-del-carmen",
+        "/real-estate-listings/loft-awa-playacar",
+        "/real-estate-listings/elementos-condos---cozumel",
+        "/real-estate-listings/santamar-prime---akumal",
+        "/real-estate-listings/turix---puerto-morelos",
+        "/real-estate-listings/senzik---akumal",
+        "/real-estate-listings/soulam---puerto-morelos",
+        "/es/real-estate-listings/club-aqua---puerto-aventuras",
+        "/es/real-estate-listings/akua-signature---tulum",
+        "/real-estate-listings/gobernador-28---playa-del-carmen",
+        "/post/tulum-condo-prices-2026-a-48-correction-but-the-rental-math-still-doesn-t-close",
+        "/post/quintana-roo-irregular-developments-playa-del-carmen-buyers"
+      ],
+      "evidence": [
+        {
+          "statement": "Cedro Condos has 2 current clicks.",
+          "cite": "movers.winners[path=/real-estate-listings/cedro-condos---bacalar].current_clicks",
+          "value": 2
+        },
+        {
+          "statement": "Tamarindos has 1 current click.",
+          "cite": "movers.winners[path=/real-estate-listings/tamarindos---bacalar].current_clicks",
+          "value": 1
+        },
+        {
+          "statement": "Elementos Condos lost 19 clicks and now has 8.",
+          "cite": "movers.losers[path=/real-estate-listings/elementos-condos---cozumel].delta_clicks",
+          "value": -19
+        },
+        {
+          "statement": "The Village Corasol 2 has 2 current clicks.",
+          "cite": "movers.winners[path=/real-estate-listings/the-village---playa-del-carmen-2].current_clicks",
+          "value": 2
+        },
+        {
+          "statement": "Magia 102G has 2 current clicks.",
+          "cite": "movers.winners[path=/real-estate-listings/magia-102g---playa-del-carmen].current_clicks",
+          "value": 2
+        },
+        {
+          "statement": "The Tulum condo-price article is a new winner with 10 current clicks.",
+          "cite": "movers.winners[path=/post/tulum-condo-prices-2026-a-48-correction-but-the-rental-math-still-doesn-t-close].current_clicks",
+          "value": 10
+        },
+        {
+          "statement": "The irregular-developments article has 4 current clicks.",
+          "cite": "movers.winners[path=/post/quintana-roo-irregular-developments-playa-del-carmen-buyers].current_clicks",
+          "value": 4
+        }
+      ],
+      "priority": "Return promises without inputs are a trust and compliance risk on converting listings; remove only the verified claims from the pages that display them, then verify availability and overlap before broader template work.",
+      "done_when": "A person reads and verifies the live HTML of Cedro, Tamarindos, Elementos, The Village Corasol and Magia has the named unsupported ROI/appreciation or leaked-source wording removed and price/specs/enquiry paths intact; Amira is verified in the location initiative; the yield-inputs question and Soulam overlap stay investigations without new projections.",
+      "success_measure": "Human live-copy verification confirms the named claims are removed and price/specs remain; 28-day page GSC is an automated guardrail only, not evidence of copy accuracy or 90-day conversions; the yield-input/Soulam investigations complete separately.",
+      "review_date": "2027-02-28",
+      "size": "medium"
+    },
+    {
+      "key": "technical-foundation",
+      "title": "Fix verified indexation coverage and measure the remaining technical claim",
+      "outcome": "The sitewide XML sitemap discrepancy is investigated once against the current indexable canonical set and URL ownership, replacing the duplicate sitemap card flagged drop; /es is not its target. The old slow-listing claim is measured against current crawls before any template change; broken-link, canonical and metadata cards are closed where live sampling already shows them fixed.",
+      "pages": [
+        "/sitemap.xml",
+        "/real-estate-listings/villas-iich---tulum"
+      ],
+      "evidence": [
+        {
+          "statement": "The latest crawl covers 500 pages.",
+          "cite": "coverage.crawl.pages",
+          "value": 500
+        },
+        {
+          "statement": "The last stored crawl is dated 2026-12-21.",
+          "cite": "site_changes.last_crawl.date",
+          "value": "2026-12-21"
+        },
+        {
+          "statement": "The 10-to-11 December crawl pair recorded median response time 607 ms.",
+          "cite": "site_changes.pairs.30.fingerprint_changes.0.to",
+          "value": 607
+        }
+      ],
+      "priority": "A single sitewide sitemap investigation defines the canonical coverage gap without duplicate work; performance profiling waits for a current measurement rather than an old card.",
+      "done_when": "The sitewide sitemap investigation documents the current indexable canonical set, URL ownership, canonical/indexation, robots reference and gaps (including /404 and legacy /post/post redirects) with a recorded decision; listing performance is measured and stale technical cards stay closed.",
+      "success_measure": "Documented sitewide comparison of sitemap URLs with the current canonical/indexable set and a recorded decision; verify 17 listing pages against a current TTFB/LCP measurement before any template edit.",
+      "review_date": "2027-02-28",
+      "size": "small"
+    }
+  ],
+  "interventions": [
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/post/beachfront-homes-for-sale-under-100k-in-mexico-exploring-the-reality-and-alternatives-in-riviera-m",
+      "card_ids": [],
+      "disposition": "investigate",
+      "question": "Establish when the current live article (which already answers what $100K buys and compares access types) changed relative to the December crawl and when Google fetched/recrawled it; compare the Mexico-specific head query separately from the generic variant after a clean recrawl. Do not prescribe another rewrite from a mixed pre/post window.",
+      "rationale": {
+        "statement": "The beachfront under-$100K article lost 509 clicks against its best prior 90-day window.",
+        "cite": "movers.losers[path=/post/beachfront-homes-for-sale-under-100k-in-mexico-exploring-the-reality-and-alternatives-in-riviera-m].delta_clicks",
+        "value": -509
+      },
+      "done_when": "The live rewrite publication timestamp and Google fetch/recrawl date are dated; Mexico-specific and generic query cohorts are compared over the same complete days; no rewrite is issued from mixed data.",
+      "measure": "Compare same country/device/query cohorts before and after recrawl: Mexico-specific vs generic impressions, clicks, CTR and position.",
+      "baseline": {
+        "cite": "movers.losers[path=/post/beachfront-homes-for-sale-under-100k-in-mexico-exploring-the-reality-and-alternatives-in-riviera-m].current_clicks",
+        "value": 82,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Publication timestamp of the current live rewrite relative to the stored crawl",
+        "Google fetch/recrawl date for the updated article",
+        "Daily GSC rows partitioned around the recrawl for Mexico-specific vs generic queries"
+      ]
+    },
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/apartments-for-rent-in-playa-del-carmen",
+      "card_ids": [
+        "cmwuost7e004ioyhwjoyaovpa"
+      ],
+      "disposition": "investigate",
+      "question": "Compare Google's indexed render with the current browser render for /apartments-for-rent-in-playa-del-carmen: verify whether the H1, availability and listing links are present in the indexed version versus only inside the rental-experience-v2 custom element, and check rendered parity and indexing before deciding whether essential listing markup should be served in initial HTML. Do not implement until the indexed render and parity gap are confirmed.",
+      "rationale": {
+        "statement": "The rentals page lost 286 clicks; live initial HTML has no H1 or listing links and carries listing data in a custom-element attribute, but the indexed render and parity are not yet verified.",
+        "cite": "movers.losers[path=/apartments-for-rent-in-playa-del-carmen].delta_clicks",
+        "value": -286
+      },
+      "done_when": "Indexed render vs browser render parity for the rental page heading, availability and listing links is documented; a recorded decision states whether initial-HTML markup is needed; no markup edit is issued before that verification.",
+      "measure": "Compare the indexed render with the browser render for H1/availability/listing links; after any future change use 28-day page GSC as an automated guardrail only, not evidence of copy accuracy or 90-day conversions.",
+      "baseline": {
+        "cite": "movers.losers[path=/apartments-for-rent-in-playa-del-carmen].current_clicks",
+        "value": 36,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Google-indexed render vs current browser render of the rental page heading, availability and listing links",
+        "Whether the custom-element render creates an indexing or rendered-parity gap"
+      ]
+    },
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/playa-del-carmen-condos-sale",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Check remaining gaps against current listings and competing results after recrawl; keep the live H1, HOA/building list and buying-process guidance, verify no unverified financing partner (Fidum) is named, and measure whether the live page recovers its condo queries.",
+      "rationale": {
+        "statement": "Playa del Carmen condos-sale lost 38 clicks and now has 9 current clicks; its live page already carries the H1 and buying guidance proposed in the old rewrite card.",
+        "cite": "movers.losers[path=/playa-del-carmen-condos-sale].delta_clicks",
+        "value": -38
+      },
+      "done_when": "Post-recrawl query comparison for the Playa condo queries is recorded against current listings/competing results; any remaining live gap is evidenced before another edit.",
+      "measure": "Compare 28 complete days after recrawl vs the prior 28 for main condo queries; verify live page retains H1/guidance and no Fidum partner.",
+      "baseline": {
+        "cite": "movers.losers[path=/playa-del-carmen-condos-sale].current_clicks",
+        "value": 9,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Remaining gap between the live page and current listings/competing results after recrawl"
+      ]
+    },
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/riviera-maya-condos-sale-under-200k",
+      "card_ids": [
+        "cmwuosrrt000royhwhqo7xa6a",
+        "cmxjka6li0023oy38hn2xstl8"
+      ],
+      "disposition": "investigate",
+      "question": "Compare overlapping queries, URL switching and combined clicks by town between the under-$200K hub and the Playa under-$200K article, and verify current town-level entry prices before considering any town-availability block; preserve both URLs unless competing for the same intent is demonstrated. Do not implement the proposed redirect on totals alone.",
+      "rationale": {
+        "statement": "The under-$200K hub lost 76 clicks while its average position improved from 8.66 to 7.01; the live page is already a regional inventory hub.",
+        "cite": "movers.losers[path=/riviera-maya-condos-sale-under-200k].delta_clicks",
+        "value": -76
+      },
+      "done_when": "Overlap/URL-switching analysis and current town entry-price check are documented; both pages remain unless same-intent competition is proven; any town block is based on current listings.",
+      "measure": "Compare overlapping queries and combined clicks by town for both URLs over comparable windows; verify any published entry prices against current catalogue.",
+      "baseline": {
+        "cite": "movers.losers[path=/riviera-maya-condos-sale-under-200k].current_clicks",
+        "value": 40,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Query-level split and URL switching between the hub and the Playa under-$200K article",
+        "Current town-level entry prices for any availability block"
+      ]
+    },
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/post/playa-del-carmen-condos-for-sale-under-200k-a-smart-investment-for-north-american-buyers",
+      "card_ids": [
+        "cmw1n68ge074zoyb4g20qp4o7"
+      ],
+      "disposition": "investigate",
+      "question": "Compare overlapping queries, URL switching and combined clicks by town with the regional under-$200K hub; the live article compares Playa budgets and closing costs while the hub is regional inventory. Preserve both unless competing for the same intent is demonstrated; do not redirect on totals alone.",
+      "rationale": {
+        "statement": "The Playa under-$200K article lost 56 clicks and now has 4 while its average position improved from 14.32 to 10.57.",
+        "cite": "movers.losers[path=/post/playa-del-carmen-condos-for-sale-under-200k-a-smart-investment-for-north-american-buyers].delta_clicks",
+        "value": -56
+      },
+      "done_when": "Overlap analysis is documented; both URLs are preserved unless same-intent competition is proven; no redirect is implemented on totals alone.",
+      "measure": "Compare overlapping query impressions/clicks and URL switching between article and hub over comparable windows; verify combined clicks by town.",
+      "baseline": {
+        "cite": "movers.losers[path=/post/playa-del-carmen-condos-for-sale-under-200k-a-smart-investment-for-north-american-buyers].current_clicks",
+        "value": 4,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Query-level overlap and URL switching between the article and the regional hub"
+      ]
+    },
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/post/how-safe-is-the-riviera-maya-the-truth-behind-the-headlines",
+      "card_ids": [],
+      "disposition": "investigate",
+      "question": "Verify the indexed render of the updated Riviera Maya safety page and whether its current H1/dating is what Google indexed; compare the safety-intent query group after recrawl without changing safety claims until dated sources are checked.",
+      "rationale": {
+        "statement": "The Riviera Maya safety article lost 53 clicks and now has 11; live copy has been rewritten to neighbourhood checks.",
+        "cite": "movers.losers[path=/post/how-safe-is-the-riviera-maya-the-truth-behind-the-headlines].delta_clicks",
+        "value": -53
+      },
+      "done_when": "Indexed version and recrawl date are confirmed; query group compared after recrawl; any safety-claim edit waits for dated sources.",
+      "measure": "Compare safety query impressions/clicks/position over 28 complete days after recrawl vs prior 28; verify live sources remain dated.",
+      "baseline": {
+        "cite": "movers.losers[path=/post/how-safe-is-the-riviera-maya-the-truth-behind-the-headlines].current_clicks",
+        "value": 11,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Google-indexed render of the updated safety page",
+        "Post-recrawl query series for safety-intent queries"
+      ]
+    },
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/post/opening-a-bank-account-in-playa-del-carmen-a-detailed-guide-for-expats-and-investors",
+      "card_ids": [
+        "cmxg7kqsc46qaoy9fbx3kh73v"
+      ],
+      "disposition": "investigate",
+      "question": "Verify whether bank-finding searches such as \"playa del carmen banks\" and \"banks in playa del carmen\" actually match account-opening intent; collapse the 21 fragment signals into this one article investigation and do not edit the live account-opening guide until the intent match is evidenced.",
+      "rationale": {
+        "statement": "The account-opening guide lost 35 clicks and now has 16; the 21 stored cards are fragment duplicates across three query variants for this one article.",
+        "cite": "movers.losers[path=/post/opening-a-bank-account-in-playa-del-carmen-a-detailed-guide-for-expats-and-investors].delta_clicks",
+        "value": -35
+      },
+      "done_when": "Query intent for the three bank-finding variants is classified against the account-opening article; decision is recorded whether to edit, link or leave the page; no duplicate fragment work remains.",
+      "measure": "Review GSC queries/pages and the live article against account-opening vs branch-location intent; compare post-recrawl query clicks/positions if changed.",
+      "baseline": {
+        "cite": "movers.losers[path=/post/opening-a-bank-account-in-playa-del-carmen-a-detailed-guide-for-expats-and-investors].current_clicks",
+        "value": 16,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Whether bank-finding searches have account-opening or branch-location intent",
+        "Which query variants actually land on the bank-account guide"
+      ]
+    },
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/post/home-financing-mexico-yes-you-can",
+      "card_ids": [
+        "cmwuosruz001coyhwnncuxn8b",
+        "cmx8dj40s056yoyzyot1150ni"
+      ],
+      "disposition": "monitor",
+      "question": "Monitor post-recrawl recovery of \"how long are mortgage terms in mexico?\" and \"home loans in mexico\"; the live page already has a dated 2026 mortgage-terms section and FiDUM terms, so no further edit until query data after recrawl is available.",
+      "rationale": {
+        "statement": "The home-financing page lost 27 clicks and now has 5; its live copy already answers mortgage-term questions with dated December 2026 terms.",
+        "cite": "movers.losers[path=/post/home-financing-mexico-yes-you-can].delta_clicks",
+        "value": -27
+      },
+      "done_when": "Post-recrawl query series for the two mortgage queries is compared; any further edit is based on a verified live gap.",
+      "measure": "Compare 28 complete days after recrawl vs prior 28 for mortgage-term and home-loans queries; confirm dated terms stay current.",
+      "baseline": {
+        "cite": "movers.losers[path=/post/home-financing-mexico-yes-you-can].current_clicks",
+        "value": 5,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Post-recrawl GSC query recovery for the two mortgage queries"
+      ]
+    },
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/real-estate-listings",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor whether the live listings hub (which now names, counts and links all 190 residences with destination filters) starts earning impressions/internal-link visits for named development queries; no rebuild unless post-update query data shows a missing hub function.",
+      "rationale": {
+        "statement": "/real-estate-listings earned 1979 clicks and 86191 impressions over the window; live page now lists 190 residences with destination filters.",
+        "cite": "trends.path_groups[group=/real-estate-listings].totals.clicks",
+        "value": 1979
+      },
+      "done_when": "Post-recrawl query/impression data for the index and named development queries is reviewed against the live hub; no duplicate rebuild is issued.",
+      "measure": "Compare index impressions/clicks and named-development query attribution over comparable windows after the live hub update.",
+      "baseline": {
+        "cite": "trends.path_groups[group=/real-estate-listings].totals.impressions",
+        "value": 86191,
+        "window": "2025-09-01 to 2026-12-21 (pack period)"
+      },
+      "missing_facts": [
+        "Post-update query attribution for the listings hub and named developments"
+      ]
+    },
+    {
+      "initiative_key": "core-money-pages",
+      "target_page": "/post/playa-del-carmen-s-rapid-growth-infrastructure-and-opportunities-in-2024",
+      "card_ids": [],
+      "disposition": "investigate",
+      "question": "Confirm this URL is the intended owner for the population queries; source the latest official INEGI locality count and a comparable previous count, distinguishing city from municipality, before adding a short population answer above the commute section. Keep the buyer checks and do not label a historical census as a current estimate.",
+      "rationale": {
+        "statement": "The growth article lost 36 clicks and now has 1 while \"population of playa del carmen\" moved to position 11.5; the live article has commute, water and construction sections but no population answer.",
+        "cite": "movers.losers[path=/post/playa-del-carmen-s-rapid-growth-infrastructure-and-opportunities-in-2024].current_clicks",
+        "value": 1
+      },
+      "done_when": "Owner URL confirmed and dated official INEGI counts (with geography and city/municipality distinction) sourced; if unavailable the task stays held; once sourced, a short sourced answer is added above the commute section and verified in rendered HTML.",
+      "measure": "Compare the two population query variants over 28 complete days after update vs previous 28; check buyer-relevant onward clicks separately.",
+      "baseline": {
+        "cite": "movers.losers[path=/post/playa-del-carmen-s-rapid-growth-infrastructure-and-opportunities-in-2024].current_clicks",
+        "value": 1,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Latest official INEGI locality population count with year and geography",
+        "A comparable previous INEGI count for the same geography",
+        "Confirmation that this article is the intended owner URL"
+      ]
+    },
+    {
+      "initiative_key": "lead-pages",
+      "target_page": "/contact",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor /contact form submissions, generate_lead events and enquiry quality; keep the direct same-day response copy and form path unchanged unless data shows a drop.",
+      "rationale": {
+        "statement": "/contact records 3 GA4 key events and its live copy clearly states who responds and when.",
+        "cite": "ga4.lead_pages[path=/contact].key_events",
+        "value": 3
+      },
+      "done_when": "Next comparable window records key events and enquiry quality without regression; no copy change is made absent contrary data.",
+      "measure": "GA4 key events and enquiry quality for /contact over comparable 90-day windows.",
+      "baseline": {
+        "cite": "ga4.lead_pages[path=/contact].key_events",
+        "value": 3,
+        "window": "2026-09-23 to 2026-12-21 (GA4 90-day window)"
+      },
+      "missing_facts": [
+        "Enquiry quality/destination behind form_submit and generate_lead events"
+      ]
+    },
+    {
+      "initiative_key": "lead-pages",
+      "target_page": "/",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor home-page lead events and conversion path after recrawl; keep the named-neighbourhood content and verify whether page length affects enquiries before any rewrite.",
+      "rationale": {
+        "statement": "The home page records 1 GA4 key event over the window.",
+        "cite": "ga4.lead_pages[path=/].key_events",
+        "value": 1
+      },
+      "done_when": "Home-page key events and enquiry path are compared over the next comparable window; any edit requires a verified gap.",
+      "measure": "GA4 key events and landing-path enquiry quality for / over comparable 90-day windows.",
+      "baseline": {
+        "cite": "ga4.lead_pages[path=/].key_events",
+        "value": 1,
+        "window": "2026-09-23 to 2026-12-21 (GA4 90-day window)"
+      },
+      "missing_facts": [
+        "Which enquiries originated from the home page vs other pages"
+      ]
+    },
+    {
+      "initiative_key": "lead-pages",
+      "target_page": "/post/top-hospitals-in-cancun-and-riviera-maya-a-guide-to-world-class-healthcare-in-mexico",
+      "card_ids": [
+        "cmx8dj22a056joyzybb9yqid8"
+      ],
+      "disposition": "investigate",
+      "question": "Verify the GA4 event name, landing attribution and enquiry quality for the hospitals guide; determine whether hospital searches represent buyer/relocation intent. Do not add best-hospital or near-me/proximity sections from a single key event; the live page already groups hospitals by Cancun, Playa del Carmen and Tulum and covers insurance/IMSS.",
+      "rationale": {
+        "statement": "The hospitals guide records 1 GA4 key event while losing 143 clicks and 41 current clicks remain.",
+        "cite": "ga4.lead_pages[path=/post/top-hospitals-in-cancun-and-riviera-maya-a-guide-to-world-class-healthcare-in-mexico].key_events",
+        "value": 1
+      },
+      "done_when": "Event name, landing attribution and enquiry quality are verified; a recorded decision states whether hospital proximity queries are buyer-intent; no near-me edit is issued without evidence.",
+      "measure": "Compare GA4 key events/landing attribution and hospital query clicks over comparable 90-day windows after verification.",
+      "baseline": {
+        "cite": "ga4.lead_pages[path=/post/top-hospitals-in-cancun-and-riviera-maya-a-guide-to-world-class-healthcare-in-mexico].key_events",
+        "value": 1,
+        "window": "2026-09-23 to 2026-12-21 (GA4 90-day window)"
+      },
+      "missing_facts": [
+        "Exact GA4 event name and landing-page attribution for the hospitals guide single key event",
+        "Enquiry quality behind that event (buyer/relocation vs other)"
+      ]
+    },
+    {
+      "initiative_key": "lead-pages",
+      "target_page": "/real-estate-listings/marila-unit-405-a---playa-del-carmen",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor Marila Unit 405 A lead events and confirm live price, availability and utility-exclusion terms remain accurate; no copy change while 2 key events continue.",
+      "rationale": {
+        "statement": "Marila Unit 405 A records 2 GA4 key events and its live page shows the 70,000 MXN monthly rent and unit details.",
+        "cite": "ga4.lead_pages[path=/real-estate-listings/marila-unit-405-a---playa-del-carmen].key_events",
+        "value": 2
+      },
+      "done_when": "Next comparable window keeps key events and the live price/availability terms are confirmed.",
+      "measure": "GA4 key events for the listing and a live price/availability check over consecutive 90-day windows.",
+      "baseline": {
+        "cite": "ga4.lead_pages[path=/real-estate-listings/marila-unit-405-a---playa-del-carmen].key_events",
+        "value": 2,
+        "window": "2026-09-23 to 2026-12-21 (GA4 90-day window)"
+      },
+      "missing_facts": [
+        "Current availability and whether electricity-excluded terms remain accurate"
+      ]
+    },
+    {
+      "initiative_key": "lead-pages",
+      "target_page": "/real-estate-listings/atzaro-residences---playa-del-carmen",
+      "target_check": { "operation": "update", "owner": "/real-estate-listings/atzaro-residences---playa-del-carmen", "quote": "Expect significant ROI potential.", "gap": "The listing still promises significant ROI without supporting figures." },
+      "card_ids": [],
+      "disposition": "implement",
+      "title": "Remove unsupported ROI and appreciation promises from Atzaro Residences",
+      "type": "O6_business_fact_mismatch",
+      "dimension": "content",
+      "evidence_class": "measured",
+      "change": "Remove exactly these live Atzaro page phrases and their ROI/appreciation block: \"projected growth\", \"significant ROI potential\", \"long-term capital appreciation\" and \"substantial returns\"; do not add any replacement link or new claim. Keep the verified price range, unit sizes, amenities and enquiry path unchanged.",
+      "rationale": {
+        "statement": "Atzaro Residences records 1 GA4 key event; its live page still carries unsupported projected ROI and appreciation promises.",
+        "cite": "ga4.lead_pages[path=/real-estate-listings/atzaro-residences---playa-del-carmen].key_events",
+        "value": 1
+      },
+      "done_when": "A person reads the live rendered page and confirms the named ROI/projected-growth/capital-appreciation phrases are removed while the price range, specs, amenities and enquiry path remain.",
+      "measure": "Automated guardrail only: compare 28-day page GSC clicks/impressions/position after publication; this does not establish factual accuracy or 90-day conversions. A human verifies the claim removal separately.",
+      "baseline": {
+        "cite": "ga4.lead_pages[path=/real-estate-listings/atzaro-residences---playa-del-carmen].key_events",
+        "value": 1,
+        "window": "2026-09-23 to 2026-12-21 (GA4 90-day window)"
+      },
+      "missing_facts": []
+    },
+    {
+      "initiative_key": "lead-pages",
+      "target_page": "/real-estate-listings/volta-202---playa-del-carmen-rental",
+      "card_ids": [],
+      "disposition": "investigate",
+      "question": "Verify the current monthly rent and availability for Volta 202 with the listing owner/source before changing the page; the 27,000 MXN figure in the body is not established as the current price authority. Confirm whether the header/placeholder or the body is stale and record which value is authoritative before deciding whether to update the price or remove the placeholder.",
+      "rationale": {
+        "statement": "Volta 202 records 1 GA4 key event; its live page shows \"Contact for price\" and a no-information placeholder while the body states a 27,000 MXN monthly rent, which is not confirmed as the current price authority.",
+        "cite": "ga4.lead_pages[path=/real-estate-listings/volta-202---playa-del-carmen-rental].key_events",
+        "value": 1
+      },
+      "done_when": "Owner/source confirms the current monthly rent and availability; a recorded decision states which display value is authoritative; no price edit or placeholder removal is issued until verified.",
+      "measure": "Human verification of the authoritative source price/availability; after any future change use 28-day page GSC as an automated guardrail only, not evidence of accuracy or 90-day conversions.",
+      "baseline": {
+        "cite": "ga4.lead_pages[path=/real-estate-listings/volta-202---playa-del-carmen-rental].key_events",
+        "value": 1,
+        "window": "2026-09-23 to 2026-12-21 (GA4 90-day window)"
+      },
+      "missing_facts": [
+        "Current monthly rent and availability confirmed by listing owner/source",
+        "Whether the 27,000 MXN body figure or the header/placeholder is current"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/tulum-condos-sale",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor post-rewrite indexation, position and clicks for Tulum condo queries; the live page already has the H1, building list, fee/rental rules, buying steps and 2026 slowdown guidance, so no further edit until fresh crawl/query comparison.",
+      "rationale": {
+        "statement": "/tulum-condos-sale earned 39 clicks over the window and its live page is already rebuilt as a full condo guide.",
+        "cite": "trends.path_groups[group=/tulum-condos-sale].totals.clicks",
+        "value": 39
+      },
+      "done_when": "Post-recrawl query/position data for Tulum condo terms is compared with the baseline; any edit is based on a verified live gap.",
+      "measure": "Compare Tulum condo query clicks/impressions/position over 28 complete days after recrawl vs prior 28.",
+      "baseline": {
+        "cite": "trends.path_groups[group=/tulum-condos-sale].totals.clicks",
+        "value": 39,
+        "window": "2025-09-01 to 2026-12-21 (pack period)"
+      },
+      "missing_facts": [
+        "Post-rewrite GSC query series and crawl/index status for Tulum condo terms"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/homes-for-sale-in-tulum",
+      "card_ids": [
+        "cmw5bqrgm0009oyjkb1n48gc0",
+        "cmxtybhsb06r3oyhetrgfcmut",
+        "cmxvdr37406r8oykoopzhf7yi"
+      ],
+      "disposition": "investigate",
+      "question": "Before any redirect, merge or keep decision for /homes-for-sale-in-tulum, check search intent, canonical and indexation status, live rendered content parity with /tulum-house-sale, the internal link graph, locale ownership including /es/homes-for-sale-in-tulum, and which URL should own Tulum homes queries. Do not implement a permanent redirect until ownership, rendered parity and intent are verified.",
+      "rationale": {
+        "statement": "/homes-for-sale-in-tulum earned only 2 clicks over the window while /tulum-house-sale carries the rebuilt houses and villas hub; ownership and rendered parity are not yet verified.",
+        "cite": "trends.path_groups[group=/homes-for-sale-in-tulum].totals.clicks",
+        "value": 2
+      },
+      "done_when": "Intent, canonical/indexation, live rendered parity, internal links, locale ownership and URL ownership are documented with a recorded redirect/merge/keep decision; no redirect is implemented before verification.",
+      "measure": "Compare queries, canonical/indexation and rendered content parity across the English and Spanish pages; after any future decision use 28-day page GSC as an automated guardrail only, not evidence of accuracy or 90-day conversions.",
+      "baseline": {
+        "cite": "trends.path_groups[group=/homes-for-sale-in-tulum].totals.clicks",
+        "value": 2,
+        "window": "2025-09-01 to 2026-12-21 (pack period)"
+      },
+      "missing_facts": [
+        "Search intent overlap and canonical/indexation status of /homes-for-sale-in-tulum vs /tulum-house-sale",
+        "Live rendered content parity and internal link graph between the pages",
+        "Locale ownership relationship with /es/homes-for-sale-in-tulum",
+        "Which URL should own Tulum homes queries"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/tulum-house-sale",
+      "card_ids": [
+        "cmxjlfwxg0008oyg759loqnyi"
+      ],
+      "disposition": "investigate",
+      "question": "Verify the surviving houses page covers Tulum house/villa queries and decide whether a consolidated Tulum buyer-documents checklist should be created; confirm current legal and permitting authorities with an attorney and local permitting specialist before publishing any new asset. Coordinate with the separate /homes-for-sale-in-tulum intent/ownership/parity investigation before any merge or redirect.",
+      "rationale": {
+        "statement": "/tulum-house-sale earned 17 clicks and is the rebuilt survivor for Tulum houses queries.",
+        "cite": "trends.path_groups[group=/tulum-house-sale].totals.clicks",
+        "value": 17
+      },
+      "done_when": "Coverage and any ownership decision are verified with the homes-URL investigation; the checklist decision has attorney/SME sign-off and current authority names; no new page is published without that sign-off.",
+      "measure": "Compare Tulum houses query coverage across the relevant URLs; only proceed with a checklist after documented legal/SME review; 28-day page GSC is an automated guardrail only, not evidence of accuracy or 90-day conversions.",
+      "baseline": {
+        "cite": "trends.path_groups[group=/tulum-house-sale].totals.clicks",
+        "value": 17,
+        "window": "2025-09-01 to 2026-12-21 (pack period)"
+      },
+      "missing_facts": [
+        "Query mapping and ownership across /homes-for-sale-in-tulum and /tulum-house-sale",
+        "Current legal/permitting authority names and attorney sign-off for a Tulum buyer-document checklist"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/post/discover-puerto-aventuras-gated-community-a-haven-of-safety-in-the-riviera-maya",
+      "card_ids": [],
+      "disposition": "investigate",
+      "question": "Verify the indexed version of the updated \"Is Puerto Aventuras Safe?\" H1 and dated sources; monitor \"is puerto aventuras safe\" separately from gated-community queries, and do not change safety claims until dated sources are confirmed.",
+      "rationale": {
+        "statement": "Puerto Aventuras safety lost 101 clicks and now has 17; its live H1 already asks and answers \"Is Puerto Aventuras Safe?\"",
+        "cite": "movers.losers[path=/post/discover-puerto-aventuras-gated-community-a-haven-of-safety-in-the-riviera-maya].delta_clicks",
+        "value": -101
+      },
+      "done_when": "Indexed render and recrawl date of the updated H1/sources are confirmed; safety-intent query is tracked separately; any safety-claim edit has dated sources.",
+      "measure": "Compare \"is puerto aventuras safe\" and gated-community query cohorts over 28 complete days after recrawl vs prior 28.",
+      "baseline": {
+        "cite": "movers.losers[path=/post/discover-puerto-aventuras-gated-community-a-haven-of-safety-in-the-riviera-maya].current_clicks",
+        "value": 17,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Google-indexed render of the updated Puerto Aventuras H1 and sources",
+        "Current query-level split between safety and gated-community queries"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/cozumel-condos-sale",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor post-rewrite indexation and query position for Cozumel condo queries; the live page already has H1, building list, fee/rental rules and buying steps, so no further edit until fresh crawl/query data.",
+      "rationale": {
+        "statement": "Cozumel condos lost 40 clicks and now has 10; its live page is already rebuilt as a full condo guide.",
+        "cite": "movers.losers[path=/cozumel-condos-sale].delta_clicks",
+        "value": -40
+      },
+      "done_when": "Post-recrawl query/position data for Cozumel condo terms is compared with baseline; any edit requires a verified live gap.",
+      "measure": "Compare Cozumel condo query clicks/impressions/position over 28 complete days after recrawl vs prior 28.",
+      "baseline": {
+        "cite": "movers.losers[path=/cozumel-condos-sale].current_clicks",
+        "value": 10,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Post-rewrite GSC query series and crawl status for Cozumel condo terms"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/akumal-condos-sale",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor post-rewrite indexation and query position for Akumal condo queries; the live page already has H1, building list, permit/fee guidance and buying steps, so no further edit until fresh crawl/query data.",
+      "rationale": {
+        "statement": "Akumal condos lost 26 clicks and now has 4; its live page is already rebuilt as a full condo guide.",
+        "cite": "movers.losers[path=/akumal-condos-sale].delta_clicks",
+        "value": -26
+      },
+      "done_when": "Post-recrawl query/position data for Akumal condo terms is compared with baseline; any edit requires a verified live gap.",
+      "measure": "Compare Akumal condo query clicks/impressions/position over 28 complete days after recrawl vs prior 28.",
+      "baseline": {
+        "cite": "movers.losers[path=/akumal-condos-sale].current_clicks",
+        "value": 4,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Post-rewrite GSC query series and crawl status for Akumal condo terms"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/bacalar-real-estate",
+      "card_ids": [
+        "cmx8dj0oa056aoyzyt9pmbq61"
+      ],
+      "disposition": "investigate",
+      "question": "Resolve whether /bacalar-real-estate or /es/bacalar-real-estate should own the \"bacalar real estate\" queries; both live pages are thin shells sharing title and description, while /bacalar-condos-sale is the rebuilt guide. Choose rebuild or redirect only after query/URL evidence, not on suffix alone.",
+      "rationale": {
+        "statement": "/bacalar-real-estate earned 7 clicks over the window; both live Bacalar real-estate URLs are thin legacy shells sharing metadata.",
+        "cite": "trends.path_groups[group=/bacalar-real-estate].totals.clicks",
+        "value": 7
+      },
+      "done_when": "Query/URL ownership between the English and Spanish Bacalar pages is documented against /bacalar-condos-sale; a rebuild or redirect decision is recorded with evidence.",
+      "measure": "Compare GSC query/URL rows for the Bacalar real-estate and condos pages; verify chosen owner covers the queries after implementation.",
+      "baseline": {
+        "cite": "trends.path_groups[group=/bacalar-real-estate].totals.clicks",
+        "value": 7,
+        "window": "2025-09-01 to 2026-12-21 (pack period)"
+      },
+      "missing_facts": [
+        "Query/URL ownership between /bacalar-real-estate and /es/bacalar-real-estate",
+        "Current indexable canonical status of the thin Bacalar shells"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/puerto-morelos-real-estate",
+      "card_ids": [
+        "cmxbu236748c6oyemidpvti2p",
+        "cmxbu29kb48dhoyemw3j2987g",
+        "cmxp5wfsq06pjoyz5sxndieg3",
+        "cmxp5xbvs06sooyz51hwijs64"
+      ],
+      "disposition": "investigate",
+      "question": "Decide whether the thin /puerto-morelos-real-estate shell should be rebuilt or consolidated with /puerto-morelos-condos-sale or /puerto-morelos-beachfront after checking query intent and the overlap with the Distrito Morelos listing page; preserve pages unless same-intent cannibalization is proven.",
+      "rationale": {
+        "statement": "/puerto-morelos-real-estate earned 15 clicks while four stored cards report the same query across three Puerto Morelos pages and a thin live shell.",
+        "cite": "trends.path_groups[group=/puerto-morelos-real-estate].totals.clicks",
+        "value": 15
+      },
+      "done_when": "Query intent and URL ownership across the Puerto Morelos pages are documented; a rebuild/consolidation decision is recorded; no redirect is made on overlap alone.",
+      "measure": "Compare query-level impressions/clicks and URL switching across the Puerto Morelos pages; verify chosen owner after implementation.",
+      "baseline": {
+        "cite": "trends.path_groups[group=/puerto-morelos-real-estate].totals.clicks",
+        "value": 15,
+        "window": "2025-09-01 to 2026-12-21 (pack period)"
+      },
+      "missing_facts": [
+        "Intent split and URL ownership across the Puerto Morelos pages",
+        "Current canonical/indexable status of the thin real-estate shell"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/real-estate-listings/distrito-puerto---puerto-morelos",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Confirm current availability and pricing on the live Distrito Puerto listing and monitor its query position after recrawl; no copy rewrite unless a live gap is verified.",
+      "rationale": {
+        "statement": "Distrito Puerto has 0 current clicks while its live listing remains full.",
+        "cite": "movers.losers[path=/real-estate-listings/distrito-puerto---puerto-morelos].current_clicks",
+        "value": 0
+      },
+      "done_when": "Current availability/price confirmation and post-recrawl position are recorded; any edit is based on verified gaps.",
+      "measure": "Compare listing query clicks/impressions/position over 28 complete days after recrawl vs prior 28.",
+      "baseline": {
+        "cite": "movers.losers[path=/real-estate-listings/distrito-puerto---puerto-morelos].current_clicks",
+        "value": 0,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current availability and price confirmation with developer/seller"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/post/selva-escondida-ii-puerto-morelos-a-comprehensive-investment-guide",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor post-rewrite indexation and \"selva escondida\" query recovery; verify the live December 2026 asking range against current listings before any further change.",
+      "rationale": {
+        "statement": "Selva Escondida II lost 23 clicks and now has 3; its live page is already rewritten with December 2026 prices.",
+        "cite": "movers.losers[path=/post/selva-escondida-ii-puerto-morelos-a-comprehensive-investment-guide].delta_clicks",
+        "value": -23
+      },
+      "done_when": "Post-recrawl query recovery and current asking-range accuracy are recorded; any edit requires verified gaps.",
+      "measure": "Compare Selva query clicks/impressions/position over 28 complete days after recrawl vs prior 28.",
+      "baseline": {
+        "cite": "movers.losers[path=/post/selva-escondida-ii-puerto-morelos-a-comprehensive-investment-guide].current_clicks",
+        "value": 3,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current asking prices/availability behind the December 2026 range"
+      ]
+    },
+    {
+      "initiative_key": "tulum-location-clusters",
+      "target_page": "/real-estate-listings/amira-district---tulum",
+      "target_check": { "operation": "update", "owner": "/real-estate-listings/amira-district---tulum", "quote": "10.1% to 12% and a plusvalia (capital appreciation) of 10% annually", "gap": "The listing still projects annual returns and capital appreciation without substantiation." },
+      "card_ids": [],
+      "disposition": "implement",
+      "title": "Remove unsupported return and appreciation projections from Amira District",
+      "type": "O6_business_fact_mismatch",
+      "dimension": "content",
+      "evidence_class": "measured",
+      "change": "Remove exactly the live Amira District claims of estimated 10.1%–12% annual returns and 10% annual plusvalía, and remove the ROI block containing them; do not add any replacement link or new projection. Keep the dated 2026-03-04 price notice, unit sizes, specs and enquiry path unchanged, with a neutral contact-to-confirm-availability note only where the removed block was.",
+      "rationale": {
+        "statement": "Amira District has 0 current clicks; its live listing still publishes projected annual return and appreciation claims without inputs.",
+        "cite": "movers.losers[path=/real-estate-listings/amira-district---tulum].current_clicks",
+        "value": 0
+      },
+      "done_when": "A person reads the live rendered page and confirms the 10.1%–12% annual-return and 10% annual plusvalía claims are removed while the dated price notice, specs and enquiry path remain.",
+      "measure": "Automated guardrail only: compare 28-day page GSC clicks/impressions/position after publication; this does not establish factual accuracy or 90-day conversions. A human verifies the claim removal separately.",
+      "baseline": {
+        "cite": "movers.losers[path=/real-estate-listings/amira-district---tulum].current_clicks",
+        "value": 0,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": []
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/cedro-condos---bacalar",
+      "target_check": { "operation": "update", "owner": "/real-estate-listings/cedro-condos---bacalar", "quote": "With projected ROI ranging from 11% to 16% annually", "gap": "The listing still projects 11–16% annual returns without substantiation." },
+      "card_ids": [],
+      "disposition": "implement",
+      "title": "Remove projected ROI claims from Cedro Condos",
+      "type": "O6_business_fact_mismatch",
+      "dimension": "content",
+      "evidence_class": "measured",
+      "change": "Remove exactly the \"Impressive ROI\" heading, the sentence \"With projected ROI ranging from 11% to 16% annually, these condos offer a lucrative opportunity to capitalize on Bacalar’s growing popularity as a tourist destination.\" and the \"Boost ROI\" block from Cedro Condos; do not add a replacement link or new projection. Keep verified price, specs and factual management information unchanged.",
+      "rationale": {
+        "statement": "Cedro Condos has 2 current clicks; its live page publishes a projected 11–16% annual ROI without ADR, occupancy, fee or HOA inputs.",
+        "cite": "movers.winners[path=/real-estate-listings/cedro-condos---bacalar].current_clicks",
+        "value": 2
+      },
+      "done_when": "A person reads the live rendered page and confirms the 11–16% projected ROI sentence, Impressive ROI heading and Boost ROI block are removed while price, specs and enquiry path remain.",
+      "measure": "Automated guardrail only: compare 28-day page GSC clicks/impressions/position after publication; this does not establish factual accuracy or 90-day conversions. A human verifies the claim removal separately.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/cedro-condos---bacalar].current_clicks",
+        "value": 2,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": []
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/tamarindos---bacalar",
+      "target_check": { "operation": "update", "owner": "/real-estate-listings/tamarindos---bacalar", "quote": "With projected ROI between 8% and 10% annually", "gap": "The listing still projects 8–10% annual returns without substantiation." },
+      "card_ids": [],
+      "disposition": "implement",
+      "title": "Remove projected ROI claims from Tamarindos Bacalar",
+      "type": "O6_business_fact_mismatch",
+      "dimension": "content",
+      "evidence_class": "measured",
+      "change": "Remove exactly the sentence \"With projected ROI between 8% and 10% annually, and the flexibility of lock-off units, your property can become a high-performing vacation rental.\" and its ROI/property-management promise block from Tamarindos Bacalar; do not add a replacement link or projection. Keep verified price, unit specs and factual developer/management details unchanged.",
+      "rationale": {
+        "statement": "Tamarindos Bacalar has 1 current click; its live page publishes a projected 8–10% annual ROI without inputs.",
+        "cite": "movers.winners[path=/real-estate-listings/tamarindos---bacalar].current_clicks",
+        "value": 1
+      },
+      "done_when": "A person reads the live rendered page and confirms the projected 8–10% annual ROI sentence and high-return promise are removed while price, specs and enquiry path remain.",
+      "measure": "Automated guardrail only: compare 28-day page GSC clicks/impressions/position after publication; this does not establish factual accuracy or 90-day conversions. A human verifies the claim removal separately.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/tamarindos---bacalar].current_clicks",
+        "value": 1,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": []
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/elementos-condos---cozumel",
+      "target_check": { "operation": "update", "owner": "/real-estate-listings/elementos-condos---cozumel", "quote": "Estimated up to 12% annually, making it one of the most lucrative", "gap": "The listing still promises an unsupported return of up to 12%." },
+      "card_ids": [],
+      "disposition": "implement",
+      "title": "Remove the estimated annual ROI claim from Elementos Condos",
+      "type": "O6_business_fact_mismatch",
+      "dimension": "content",
+      "evidence_class": "measured",
+      "change": "Remove exactly the \"Annual ROI: Estimated up to 12% annually, making it one of the most lucrative real estate investments in Cozumel.\" sentence and the \"High Return on Investment\" ROI Details block from Elementos Condos; do not add a replacement link or new rental figure. Keep verified unit prices, sizes and amenities unchanged.",
+      "rationale": {
+        "statement": "Elementos Condos lost 19 clicks and now has 8; its live page still carries an estimated annual ROI up to 12% and high-return claim without inputs.",
+        "cite": "movers.losers[path=/real-estate-listings/elementos-condos---cozumel].delta_clicks",
+        "value": -19
+      },
+      "done_when": "A person reads the live rendered page and confirms the estimated 12% annual ROI sentence and High Return on Investment block are removed while price, specs and enquiry path remain.",
+      "measure": "Automated guardrail only: compare 28-day page GSC clicks/impressions/position after publication; this does not establish factual accuracy or 90-day conversions. A human verifies the claim removal separately.",
+      "baseline": {
+        "cite": "movers.losers[path=/real-estate-listings/elementos-condos---cozumel].current_clicks",
+        "value": 8,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": []
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/the-village---playa-del-carmen-2",
+      "target_check": { "operation": "update", "owner": "/real-estate-listings/the-village---playa-del-carmen-2", "quote": "securing a steady return on investment", "gap": "The listing still implies a steady return without supporting evidence." },
+      "card_ids": [],
+      "disposition": "implement",
+      "title": "Remove return-on-investment promises from The Village Corasol",
+      "type": "O6_business_fact_mismatch",
+      "dimension": "content",
+      "evidence_class": "measured",
+      "change": "Remove exactly the sentence \"Investing in The Village Corasol is not just about purchasing a home; it’s about securing a steady return on investment.\" and the \"Vacation Rentals, Property Management & ROI\" promise block from The Village Corasol page; do not add a replacement link or new ROI claim. Keep verified price, unit specs and amenities unchanged.",
+      "rationale": {
+        "statement": "The Village Corasol 2 has 2 current clicks; its live page still promises a steady return on investment.",
+        "cite": "movers.winners[path=/real-estate-listings/the-village---playa-del-carmen-2].current_clicks",
+        "value": 2
+      },
+      "done_when": "A person reads the live rendered page and confirms the steady-return sentence and Vacation Rentals/Property Management & ROI promise block are removed while price, specs and enquiry path remain.",
+      "measure": "Automated guardrail only: compare 28-day page GSC clicks/impressions/position after publication; this does not establish factual accuracy or 90-day conversions. A human verifies the claim removal separately.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/the-village---playa-del-carmen-2].current_clicks",
+        "value": 2,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": []
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/magia-102g---playa-del-carmen",
+      "target_check": { "operation": "update", "owner": "/real-estate-listings/magia-102g---playa-del-carmen", "quote": "The provided source does not include quantified data on rental demand", "gap": "The listing exposes an internal source note to prospective buyers." },
+      "card_ids": [],
+      "disposition": "implement",
+      "title": "Remove leaked source wording from Magia 102G",
+      "type": "O12_page_experience",
+      "dimension": "content",
+      "evidence_class": "measured",
+      "change": "Remove exactly the leaked internal sentence \"The provided source does not include quantified data on rental demand, yield figures, return on investment, or market appreciation.\" and any adjacent pipeline wording from the live Magia page; omit that section rather than inventing a replacement or adding a new link. Keep verified price and specs unchanged.",
+      "rationale": {
+        "statement": "Magia 102G has 2 current clicks; its live page exposes an internal source-limitation sentence to visitors.",
+        "cite": "movers.winners[path=/real-estate-listings/magia-102g---playa-del-carmen].current_clicks",
+        "value": 2
+      },
+      "done_when": "A person reads the live rendered page and confirms the \"provided source\" sentence and adjacent pipeline wording are removed while verified price and specs remain.",
+      "measure": "Automated guardrail only: compare 28-day page GSC clicks/impressions/position after publication; this does not establish factual accuracy or 90-day conversions. A human verifies the claim removal separately.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/magia-102g---playa-del-carmen].current_clicks",
+        "value": 2,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": []
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/tao-nautico---puerto-aventuras",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor availability, price and developer facts on TAO Náutico; the live page has no verified unsupported return claim, so no edit until current inventory is confirmed.",
+      "rationale": {
+        "statement": "TAO Náutico has 5 current clicks and ranks on Puerto Aventuras luxury queries.",
+        "cite": "movers.winners[path=/real-estate-listings/tao-nautico---puerto-aventuras].current_clicks",
+        "value": 5
+      },
+      "done_when": "Current availability/price check and post-recrawl query review are recorded; any edit requires a verified gap.",
+      "measure": "Confirm live price/availability and compare clicks/key events over the next 90 days.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/tao-nautico---puerto-aventuras].current_clicks",
+        "value": 5,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current availability and price confirmation with developer"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/santamar-prime---akumal",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor Santamar Prime price, availability and developer facts after recrawl; no live unsupported return claim was verified, so keep monitoring.",
+      "rationale": {
+        "statement": "Santamar Prime has 2 current clicks.",
+        "cite": "movers.winners[path=/real-estate-listings/santamar-prime---akumal].current_clicks",
+        "value": 2
+      },
+      "done_when": "Current availability/price check and post-recrawl query review are recorded; any edit requires a verified gap.",
+      "measure": "Confirm live price/availability and compare clicks/key events over the next 90 days.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/santamar-prime---akumal].current_clicks",
+        "value": 2,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current availability and price confirmation with developer"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/turix---puerto-morelos",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor Turix price, availability and query recovery after recrawl; no live unsupported return claim was verified, so keep monitoring.",
+      "rationale": {
+        "statement": "Turix has 1 current click.",
+        "cite": "movers.winners[path=/real-estate-listings/turix---puerto-morelos].current_clicks",
+        "value": 1
+      },
+      "done_when": "Current availability/price check and post-recrawl query review are recorded; any edit requires a verified gap.",
+      "measure": "Confirm live price/availability and compare clicks/key events over the next 90 days.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/turix---puerto-morelos].current_clicks",
+        "value": 1,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current availability and price confirmation with developer"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/senzik---akumal",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor SENZIK price, availability and query recovery after recrawl; verify developer facts before any edit and keep monitoring.",
+      "rationale": {
+        "statement": "SENZIK has 1 current click.",
+        "cite": "movers.winners[path=/real-estate-listings/senzik---akumal].current_clicks",
+        "value": 1
+      },
+      "done_when": "Current availability/price check and post-recrawl query review are recorded; any edit requires a verified gap.",
+      "measure": "Confirm live price/availability and compare clicks/key events over the next 90 days.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/senzik---akumal].current_clicks",
+        "value": 1,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current availability and price confirmation with developer"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/soulam---puerto-morelos",
+      "card_ids": [
+        "cmxp5xwtv06veoyz5yoesokjl"
+      ],
+      "disposition": "investigate",
+      "question": "Check whether the Spanish and English Soulam pages compete for \"soulam puerto morelos\"; preserve both unless same-intent cannibalization is demonstrated, and confirm current price/availability before changing copy.",
+      "rationale": {
+        "statement": "Soulam has 2 current clicks; its two language pages appear for the same Soulam query.",
+        "cite": "movers.winners[path=/real-estate-listings/soulam---puerto-morelos].current_clicks",
+        "value": 2
+      },
+      "done_when": "Query/URL split between the two Soulam pages is documented; consolidation only if same-intent competition is proven; price/availability confirmed.",
+      "measure": "Compare query-level impressions/clicks for the Spanish and English Soulam URLs; review after implementation only if changed.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/soulam---puerto-morelos].current_clicks",
+        "value": 2,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Query-level split between the Spanish and English Soulam pages"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/es/real-estate-listings/club-aqua---puerto-aventuras",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor Spanish Club Aqua price, availability and query recovery after recrawl; no live unsupported return claim was verified, so keep monitoring.",
+      "rationale": {
+        "statement": "Club Aqua (Spanish) has 2 current clicks.",
+        "cite": "movers.winners[path=/es/real-estate-listings/club-aqua---puerto-aventuras].current_clicks",
+        "value": 2
+      },
+      "done_when": "Current availability/price check and post-recrawl query review are recorded; any edit requires a verified gap.",
+      "measure": "Confirm live price/availability and compare clicks/key events over the next 90 days.",
+      "baseline": {
+        "cite": "movers.winners[path=/es/real-estate-listings/club-aqua---puerto-aventuras].current_clicks",
+        "value": 2,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current availability and price confirmation with developer"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/es/real-estate-listings/akua-signature---tulum",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor Spanish Akua Signature specifications, price and query recovery after recrawl; no live unsupported return claim was verified, so keep monitoring.",
+      "rationale": {
+        "statement": "Akua Signature (Spanish) has 2 current clicks.",
+        "cite": "movers.winners[path=/es/real-estate-listings/akua-signature---tulum].current_clicks",
+        "value": 2
+      },
+      "done_when": "Current availability/price check and post-recrawl query review are recorded; any edit requires a verified gap.",
+      "measure": "Confirm live price/availability and compare clicks/key events over the next 90 days.",
+      "baseline": {
+        "cite": "movers.winners[path=/es/real-estate-listings/akua-signature---tulum].current_clicks",
+        "value": 2,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current availability and price confirmation with developer"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/gobernador-28---playa-del-carmen",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor Gobernador 28 price, availability and query recovery after recrawl; verify the price-per-m² history against current listings before any edit.",
+      "rationale": {
+        "statement": "Gobernador 28 has 2 current clicks.",
+        "cite": "movers.winners[path=/real-estate-listings/gobernador-28---playa-del-carmen].current_clicks",
+        "value": 2
+      },
+      "done_when": "Current availability/price check and post-recrawl query review are recorded; any edit requires a verified gap.",
+      "measure": "Confirm live price/availability and compare clicks/key events over the next 90 days.",
+      "baseline": {
+        "cite": "movers.winners[path=/real-estate-listings/gobernador-28---playa-del-carmen].current_clicks",
+        "value": 2,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current availability and price confirmation with developer"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/real-estate-listings/loft-awa-playacar",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Verify active rental availability, current monthly rent and lease terms on Loft AWA after recrawl; no rewrite until a live gap or booking problem is verified.",
+      "rationale": {
+        "statement": "Loft AWA lost 35 clicks and now has 13 current clicks.",
+        "cite": "movers.losers[path=/real-estate-listings/loft-awa-playacar].delta_clicks",
+        "value": -35
+      },
+      "done_when": "Availability, rent and terms are confirmed on the live listing; post-recrawl query recovery is reviewed.",
+      "measure": "Confirm live price/availability and compare clicks/positions over 28 complete days after recrawl vs prior 28.",
+      "baseline": {
+        "cite": "movers.losers[path=/real-estate-listings/loft-awa-playacar].current_clicks",
+        "value": 13,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Current availability, monthly rent and lease terms for Loft AWA"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/post/tulum-condo-prices-2026-a-48-correction-but-the-rental-math-still-doesn-t-close",
+      "card_ids": [
+        "cmxjl7w4i0003oyg7ondtuf47",
+        "cmxjygc8l0cvnoyienpf8cf15"
+      ],
+      "disposition": "investigate",
+      "question": "Decide whether a testable yield-inputs block belongs on listing pages; confirm sourceable ADR, occupancy, fee and HOA inputs and legal disclaimer wording before publishing anything. Use this article as the reference for the rental-math method, but do not publish any new link, block or projection until inputs and wording are verified.",
+      "rationale": {
+        "statement": "The Tulum condo-price article is a new winner with 10 current clicks and already carries the rental-math checklist.",
+        "cite": "movers.winners[path=/post/tulum-condo-prices-2026-a-48-correction-but-the-rental-math-still-doesn-t-close].current_clicks",
+        "value": 10
+      },
+      "done_when": "Sourceable inputs, maintenance owner and legal disclaimer wording are documented; decision recorded whether to add a yield-inputs block; no projections published without verified inputs.",
+      "measure": "Review available ADR/occupancy/HOA sources and legal wording; compare engagement/key events only after any approved change.",
+      "baseline": {
+        "cite": "movers.winners[path=/post/tulum-condo-prices-2026-a-48-correction-but-the-rental-math-still-doesn-t-close].current_clicks",
+        "value": 10,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Sourceable ADR, occupancy, fee and HOA inputs by building or neighbourhood",
+        "Legal disclaimer wording for yield arithmetic",
+        "Maintenance owner for those inputs"
+      ]
+    },
+    {
+      "initiative_key": "investor-yield-proof",
+      "target_page": "/post/quintana-roo-irregular-developments-playa-del-carmen-buyers",
+      "card_ids": [],
+      "disposition": "monitor",
+      "question": "Monitor the irregular-developments article for query/click stability after recrawl; keep its dated reporting and sources, and no edit unless a live fact goes stale.",
+      "rationale": {
+        "statement": "The irregular-developments article has 4 current clicks.",
+        "cite": "movers.winners[path=/post/quintana-roo-irregular-developments-playa-del-carmen-buyers].current_clicks",
+        "value": 4
+      },
+      "done_when": "Post-recrawl clicks/position and source dates are reviewed; any edit requires stale or incorrect live facts.",
+      "measure": "Compare clicks/impressions/position over 28 complete days after recrawl vs prior 28; re-check source dates.",
+      "baseline": {
+        "cite": "movers.winners[path=/post/quintana-roo-irregular-developments-playa-del-carmen-buyers].current_clicks",
+        "value": 4,
+        "window": "2026-09-23 to 2026-12-21 (current 90-day mover window)"
+      },
+      "missing_facts": [
+        "Post-recrawl query series for the irregular-developments article"
+      ]
+    },
+    {
+      "initiative_key": "technical-foundation",
+      "target_page": "/sitemap.xml",
+      "card_ids": [
+        "cmxf346fl0012oyeuadmyvh0y"
+      ],
+      "disposition": "investigate",
+      "question": "Investigate sitewide sitemap coverage once against the current indexable canonical set and URL ownership (English and Spanish listing/location pages, /404 and legacy /post/post redirects, and the robots.txt Sitemap reference); /es is not the sitemap target. Verify which URLs are canonical/indexable and whether the sitemap is controlled in the site build or generator before deciding what to change. Do not create a second sitemap task for the duplicate 443-URL card.",
+      "rationale": {
+        "statement": "The latest crawl covers 500 pages; the live sitemap index lists only 27 page URLs and 101 redirecting legacy blog URLs, omitting listing and location pages.",
+        "cite": "coverage.crawl.pages",
+        "value": 500
+      },
+      "done_when": "The sitewide canonical/indexable URL set, URL ownership and sitemap discrepancy are documented with a recorded decision on sitemap generation/coverage; no /es-specific target is used and no duplicate sitemap task is created.",
+      "measure": "Compare the live sitemap URL set against the current sitewide canonical/indexable set and document omissions/redirects; after any future change use 28-day page GSC as an automated guardrail only, not evidence of accuracy or 90-day conversions.",
+      "baseline": {
+        "cite": "coverage.crawl.pages",
+        "value": 500,
+        "window": "completed crawl 2026-12-21T05:45:04.651Z"
+      },
+      "missing_facts": [
+        "Current sitewide canonical/indexable URL set by locale and template",
+        "Whether sitemap generation is controlled in the site build or by the platform generator",
+        "Decision on URL ownership for missing listing/location pages and architecture for the sitemap"
+      ]
+    },
+    {
+      "initiative_key": "technical-foundation",
+      "target_page": "/real-estate-listings/villas-iich---tulum",
+      "card_ids": [
+        "cmxf2qktv001eoy9j9b3tjzrc"
+      ],
+      "disposition": "investigate",
+      "question": "Measure current TTFB/LCP and asset weight across the 17 listing pages (including Villas IICH) with a current crawl or PSI run before changing the listing template; verify whether the old slow-rendering finding still reproduces.",
+      "rationale": {
+        "statement": "The 10-to-11 December crawl pair recorded median response time 607 ms; the old slow-listing card predates the latest crawls.",
+        "cite": "site_changes.pairs.30.fingerprint_changes.0.to",
+        "value": 607
+      },
+      "done_when": "Current per-URL performance measurements for the 17 listing pages exist and state whether any exceed target; template changes only if the bucket reproduces.",
+      "measure": "Current TTFB/LCP/image weight per listing page compared with the site response target; repeat after any template change.",
+      "baseline": {
+        "cite": "site_changes.pairs.30.fingerprint_changes.0.to",
+        "value": 607,
+        "window": "2026-12-10 to 2026-12-11 crawl pair"
+      },
+      "missing_facts": [
+        "Current per-URL TTFB/LCP for the 17 listing pages after the 21 December crawl",
+        "Whether the old slow-page bucket still reproduces"
+      ]
+    }
+  ],
+  "not_now": [
+    {
+      "idea": "Prune all zero-click pages in one pass",
+      "reason": "Many zero-click pages are question pages or Spanish pages just beginning to earn; decide per cluster after sitemap and recrawl evidence.",
+      "cite": {
+        "statement": "364 pages had impressions and no clicks in the concentration window.",
+        "cite": "concentration.pages_without_clicks",
+        "value": 364
+      }
+    },
+    {
+      "idea": "Expand the sub-$100K beachfront promise",
+      "reason": "The one page built on that promise lost 509 clicks; the live article is a reality check, so recover it as evidence rather than revive an unsupported promise.",
+      "cite": {
+        "statement": "The beachfront under-$100K article lost 509 clicks.",
+        "cite": "movers.losers[path=/post/beachfront-homes-for-sale-under-100k-in-mexico-exploring-the-reality-and-alternatives-in-riviera-m].delta_clicks",
+        "value": -509
+      }
+    },
+    {
+      "idea": "Rebuild the Spanish tree now as a priority",
+      "reason": "Spanish already has a live hub and only 33 clicks across the window; reconcile sitemap coverage first and leave broader translation growth for the next cycle.",
+      "cite": {
+        "statement": "/es totals 33 clicks over the window.",
+        "cite": "trends.path_groups[group=/es].totals.clicks",
+        "value": 33
+      }
+    },
+    {
+      "idea": "Re-invest in the Playa del Carmen penthouse page",
+      "reason": "The live page is already a full 14-property penthouse guide and now has 0 current clicks; leave it as catalogue and monitor demand rather than forcing another investment.",
+      "cite": {
+        "statement": "The Playa del Carmen penthouse page has 0 current clicks.",
+        "cite": "movers.losers[path=/playa-del-carmen-penthouse-sale].current_clicks",
+        "value": 0
+      }
+    },
+    {
+      "idea": "Merge the broad gated-community article into destination pages now",
+      "reason": "The live article already has destination sections and 2 current clicks; defer consolidation until query overlap demonstrates competition.",
+      "cite": {
+        "statement": "The broad gated-community article has 2 current clicks.",
+        "cite": "movers.losers[path=/post/your-oasis-in-paradise-riviera-maya-s-exclusive-gated-communities-beach-clubs-and-golf-courses].current_clicks",
+        "value": 2
+      }
+    },
+    {
+      "idea": "Redirect the Playa under-$200K article into the regional hub",
+      "reason": "Both live pages are rewritten for different jobs (regional inventory vs Playa budget/closing costs) and improved position; preserve both unless same-intent competition is demonstrated.",
+      "cite": {
+        "statement": "The Playa under-$200K article has 4 current clicks after improving average position.",
+        "cite": "movers.losers[path=/post/playa-del-carmen-condos-for-sale-under-200k-a-smart-investment-for-north-american-buyers].current_clicks",
+        "value": 4
+      }
+    },
+    {
+      "idea": "Add best-hospital and near-me sections to the hospitals guide",
+      "reason": "A single GA4 key event does not establish buyer or relocation intent; the live guide already groups hospitals by Cancun, Playa del Carmen and Tulum. Verify event name/landing attribution first.",
+      "cite": {
+        "statement": "The hospitals guide records 1 GA4 key event.",
+        "cite": "ga4.lead_pages[path=/post/top-hospitals-in-cancun-and-riviera-maya-a-guide-to-world-class-healthcare-in-mexico].key_events",
+        "value": 1
+      },
+      "card_ids": [
+        "cmw7yr7p40015oywnemffpsyi"
+      ]
+    },
+    {
+      "idea": "Build a separate Tulum crash or bubble page",
+      "reason": "The new Tulum condo-price article already serves crash-intent queries and is a winner with 10 current clicks; strengthen it instead of creating a competing page.",
+      "cite": {
+        "statement": "The Tulum condo-price article is a new winner with 10 current clicks.",
+        "cite": "movers.winners[path=/post/tulum-condo-prices-2026-a-48-correction-but-the-rental-math-still-doesn-t-close].current_clicks",
+        "value": 10
+      }
+    },
+    {
+      "idea": "Publish a Tulum buyer-documents checklist without legal review",
+      "reason": "The proposed checklist needs current authority names and attorney/SME sign-off; keep it as an associated investigation on the Tulum houses page rather than publishing unverified legal guidance or an unverified link."
+    }
+  ],
+  "last_month_verdict": "No earlier monthly review exists in the stored pack (last_month.status is empty), so there is no accepted prior initiative to measure; this review is the baseline at the 2026-12-21 cutoff.",
+  "quality_findings": [
+    {
+      "page": "/real-estate-listings/volta-202---playa-del-carmen-rental",
+      "quote": "No recent information is available for this development. Please contact us for an update.",
+      "kind": "contradictory placeholder",
+      "note": "The header/placeholder conflicts with the 27,000 MXN monthly rent shown in the body; the body is not established as the current price authority, so verify the source price before fixing the page."
+    },
+    {
+      "page": "/real-estate-listings/cedro-condos---bacalar",
+      "quote": "With projected ROI ranging from 11% to 16% annually, these condos offer a lucrative opportunity to capitalize on Bacalar’s growing popularity as a tourist destination.",
+      "kind": "unsupported return projection",
+      "note": "A projected 11–16% annual ROI is published without ADR, occupancy, fee or HOA inputs; the live page still carries the claim."
+    }
+  ],
+  "card_placements": [
+    {
+      "card_id": "cmw051j3m015boy9rdna90rkx",
+      "placement": "closed",
+      "reason": "Duplicate/overlapping rental query signal on the same page; collapsed into the single /apartments-for-rent-in-playa-del-carmen indexed-render/parity investigation."
+    },
+    {
+      "card_id": "cmw051j3s015eoy9rkgkyx5x1",
+      "placement": "closed",
+      "reason": "Duplicate/overlapping rental query signal on the same page; collapsed into the single /apartments-for-rent-in-playa-del-carmen indexed-render/parity investigation."
+    },
+    {
+      "card_id": "cmw1n68ge074zoyb4g20qp4o7",
+      "placement": "attached",
+      "initiative_key": "core-money-pages",
+      "reason": "Supports the investigate intervention on /post/playa-del-carmen-condos-for-sale-under-200k-a-smart-investment-for-north-american-buyers."
+    },
+    {
+      "card_id": "cmw1n68m2077qoyb44rsn0pxo",
+      "placement": "closed",
+      "reason": "Listing-level Sole Blu query signal outside this review’s destination pages; park for listing-level review."
+    },
+    {
+      "card_id": "cmw57jmnn0001oy9rqnkta3nq",
+      "placement": "closed",
+      "reason": "Live /playa-del-carmen-condos-sale already has the H1, HOA/building list and buying-process guidance; the rewrite is fulfilled and the unverified Fidum partner is absent, so do not reissue."
+    },
+    {
+      "card_id": "cmw5bqrgm0009oyjkb1n48gc0",
+      "placement": "attached",
+      "initiative_key": "tulum-location-clusters",
+      "reason": "Supports the investigate intervention on /homes-for-sale-in-tulum."
+    },
+    {
+      "card_id": "cmw6n6i0r000coy7c3gj8dlm1",
+      "placement": "closed",
+      "reason": "Live /tulum-condos-sale is already rebuilt with H1, building list, fees, buying steps and 2026 slowdown guidance; proposed rewrite fulfilled; monitor post-recrawl queries."
+    },
+    {
+      "card_id": "cmw7rfmmt07ecoyj8nqocj82e",
+      "placement": "closed",
+      "reason": "Duplicate/overlapping rental query signal on the same page; collapsed into the single /apartments-for-rent-in-playa-del-carmen indexed-render/parity investigation."
+    },
+    {
+      "card_id": "cmw7yr7p40015oywnemffpsyi",
+      "placement": "closed",
+      "reason": "Drops unsupported hospital proximity/near-me work: one GA4 key event does not establish buyer/relocation intent; live page already groups hospitals by Cancun, Playa del Carmen and Tulum. Verify event attribution instead."
+    },
+    {
+      "card_id": "cmw85w9kd0009oy771sbdekji",
+      "placement": "closed",
+      "reason": "Live /real-estate-listings already names, counts and links all 190 residences with destination filters; the hub rebuild is fulfilled, so do not reissue."
+    },
+    {
+      "card_id": "cmwuosrrt000royhwhqo7xa6a",
+      "placement": "attached",
+      "initiative_key": "core-money-pages",
+      "reason": "Supports the investigate intervention on /riviera-maya-condos-sale-under-200k."
+    },
+    {
+      "card_id": "cmwuosruz001coyhwnncuxn8b",
+      "placement": "attached",
+      "initiative_key": "core-money-pages",
+      "reason": "Supports the monitor intervention on /post/home-financing-mexico-yes-you-can."
+    },
+    {
+      "card_id": "cmwuost7e004ioyhwjoyaovpa",
+      "placement": "attached",
+      "initiative_key": "core-money-pages",
+      "reason": "Supports the investigate intervention on /apartments-for-rent-in-playa-del-carmen."
+    },
+    {
+      "card_id": "cmx8dj0oa056aoyzyt9pmbq61",
+      "placement": "attached",
+      "initiative_key": "tulum-location-clusters",
+      "reason": "Supports the investigate intervention on /bacalar-real-estate."
+    },
+    {
+      "card_id": "cmx8dj22a056joyzybb9yqid8",
+      "placement": "attached",
+      "initiative_key": "lead-pages",
+      "reason": "Supports the investigate intervention on /post/top-hospitals-in-cancun-and-riviera-maya-a-guide-to-world-class-healthcare-in-mexico."
+    },
+    {
+      "card_id": "cmx8dj3ef056toyzy58no3dop",
+      "placement": "closed",
+      "reason": "Duplicate winnable-rank variant for the same under-$200K hub query family; folded into the hub investigation."
+    },
+    {
+      "card_id": "cmx8dj40s056yoyzyot1150ni",
+      "placement": "attached",
+      "initiative_key": "core-money-pages",
+      "reason": "Supports the monitor intervention on /post/home-financing-mexico-yes-you-can."
+    },
+    {
+      "card_id": "cmx8djtbj05bnoyzylh5i6rvj",
+      "placement": "closed",
+      "reason": "Legacy pre-canonical finding; not actionable until reassessed; specific live unsupported-return edits cover the verified listing gaps."
+    },
+    {
+      "card_id": "cmxbu236748c6oyemidpvti2p",
+      "placement": "attached",
+      "initiative_key": "tulum-location-clusters",
+      "reason": "Supports the investigate intervention on /puerto-morelos-real-estate."
+    },
+    {
+      "card_id": "cmxbu29kb48dhoyemw3j2987g",
+      "placement": "attached",
+      "initiative_key": "tulum-location-clusters",
+      "reason": "Supports the investigate intervention on /puerto-morelos-real-estate."
+    },
+    {
+      "card_id": "cmxf2qjrd000hoy9jmmpgh280",
+      "placement": "closed",
+      "reason": "Duplicate sitemap card flagged drop; folded into the single sitemap reconciliation on the keep card."
+    },
+    {
+      "card_id": "cmxf2qksy0018oy9j2lxy9qxu",
+      "placement": "closed",
+      "reason": "Live sampled pages contain no lang=es Mareazul links and the parameterized Mareazul URL resolves 200 to the Spanish listing; stale against current live HTML, verify only if a fresh crawl redetects it."
+    },
+    {
+      "card_id": "cmxf2qkte001boy9jyqxej1m6",
+      "placement": "closed",
+      "reason": "Live sampled listing pages including Marila Unit 406 A now carry self-referencing canonical tags; stale against current live HTML."
+    },
+    {
+      "card_id": "cmxf2qktv001eoy9j9b3tjzrc",
+      "placement": "attached",
+      "initiative_key": "technical-foundation",
+      "reason": "Supports the investigate intervention on /real-estate-listings/villas-iich---tulum."
+    },
+    {
+      "card_id": "cmxf346fl0012oyeuadmyvh0y",
+      "placement": "attached",
+      "initiative_key": "technical-foundation",
+      "reason": "Supports the investigate intervention on /sitemap.xml."
+    },
+    {
+      "card_id": "cmxf346gu0017oyeu31szrksc",
+      "placement": "closed",
+      "reason": "Live sampled pages carry unique titles/descriptions except the Bacalar EN/ES pair, which is covered by the Bacalar location investigation; stale privacy-policy template card."
+    },
+    {
+      "card_id": "cmxg7kib946p0oy9fivdt1i5y",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"bank playa del carmen\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7kil246p3oy9fbbh2lsic",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"bank playa del carmen\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7kiv446p6oy9f067dgtgo",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"bank playa del carmen\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7kj4146p9oy9fuetoj2rz",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"bank playa del carmen\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7kjda46pcoy9fy90wi8cp",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"bank playa del carmen\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7kjm846pfoy9f9tho9k0o",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"bank playa del carmen\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7kjxz46pioy9foyrqag1n",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"bank playa del carmen\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7kqsc46qaoy9fbx3kh73v",
+      "placement": "attached",
+      "initiative_key": "core-money-pages",
+      "reason": "Supports the investigate intervention on /post/opening-a-bank-account-in-playa-del-carmen-a-detailed-guide-for-expats-and-investors."
+    },
+    {
+      "card_id": "cmxg7kr1j46qdoy9fiy4uwbrm",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"playa del carmen banks\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7krax46qgoy9f85p3519x",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"playa del carmen banks\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7krmk46qjoy9f3o0p08wm",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"playa del carmen banks\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7krvr46qmoy9f8k2xl46x",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"playa del carmen banks\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7ks4u46qpoy9fqbyq2unk",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"playa del carmen banks\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxg7ksdw46qsoy9fibio3h8m",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"playa del carmen banks\" at position 8) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxjka6li0023oy38hn2xstl8",
+      "placement": "attached",
+      "initiative_key": "core-money-pages",
+      "reason": "Supports the investigate intervention on /riviera-maya-condos-sale-under-200k."
+    },
+    {
+      "card_id": "cmxjl7w4i0003oyg7ondtuf47",
+      "placement": "attached",
+      "initiative_key": "investor-yield-proof",
+      "reason": "Supports the investigate intervention on /post/tulum-condo-prices-2026-a-48-correction-but-the-rental-math-still-doesn-t-close."
+    },
+    {
+      "card_id": "cmxjlfwxg0008oyg759loqnyi",
+      "placement": "attached",
+      "initiative_key": "tulum-location-clusters",
+      "reason": "Supports the investigate intervention on /tulum-house-sale."
+    },
+    {
+      "card_id": "cmxjyfsff09kuoyiel21b32ys",
+      "placement": "closed",
+      "reason": "Listing-level Akumal query signal on the Santamar page, not the Akumal condos hub target; park for listing-level review."
+    },
+    {
+      "card_id": "cmxjyfw4509l8oyie0i02t309",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"banks in playa del carmen\" at position 7) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxjyfwg209lboyie235s8jek",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"banks in playa del carmen\" at position 9) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxjyfwqq09leoyiehzly9bd2",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"banks in playa del carmen\" at position 7) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxjyfx2y09lhoyieblxznf71",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"banks in playa del carmen\" at position 9) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxjyfxdt09lkoyieq31z7tiu",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"banks in playa del carmen\" at position 7) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxjyfxpd09lnoyie0wvpfvm7",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"banks in playa del carmen\" at position 9) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxjyfy2k09mqoyiez4v4rl6k",
+      "placement": "closed",
+      "reason": "Fragment-duplicate bank query signal (\"banks in playa del carmen\" at position 9) for the same account-opening article; collapsed into the single bank-intent investigation; do not create duplicate work."
+    },
+    {
+      "card_id": "cmxjyg1oe0aayoyieaxo5104c",
+      "placement": "closed",
+      "reason": "Article-level Cozumel query signal on a separate article outside the condos hub intervention; defer to editorial backlog."
+    },
+    {
+      "card_id": "cmxjyg4ln0bgmoyiejt31l21f",
+      "placement": "closed",
+      "reason": "Listing-level Spanish Mukta query signal outside destination hub pages; park for listing-level review."
+    },
+    {
+      "card_id": "cmxjygc8l0cvnoyienpf8cf15",
+      "placement": "attached",
+      "initiative_key": "investor-yield-proof",
+      "reason": "Supports the investigate intervention on /post/tulum-condo-prices-2026-a-48-correction-but-the-rental-math-still-doesn-t-close."
+    },
+    {
+      "card_id": "cmxjyhhcz0dqxoyiezviluij5",
+      "placement": "closed",
+      "reason": "Legacy pre-canonical signal without target or action; not actionable until reassessed; no live gap verified."
+    },
+    {
+      "card_id": "cmxp5w01x06nmoyz5ss8t1si3",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"best hospital in cancun\" at position 8); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w0e406npoyz5wdoo8pc8",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"best hospital in cancun\" at position 8); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w0qp06nsoyz5m43kx6k3",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"best hospital in cancun\" at position 8); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w10x06nvoyz57gqt2ghc",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"best hospital in cancun\" at position 8); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w1q306nzoyz54cepfq5x",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"best hospital in cancun for tourists\" at position 9); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w27006o2oyz5wv7zsg44",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"best hospital in cancun for tourists\" at position 9); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w2le06o5oyz587q3xbfw",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"best hospital in cancun for tourists\" at position 9); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w2zy06o8oyz51mlhzdkk",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"best hospital in cancun for tourists\" at position 9); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w63g06oeoyz5nr4naxat",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"cancun hospital for tourists\" at position 8); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w6hr06ohoyz5op0b3u4p",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"cancun hospital for tourists\" at position 8); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w6th06okoyz5o25k4hrn",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"cancun hospital for tourists\" at position 8); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5w76u06onoyz524y63igg",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (\"cancun hospital for tourists\" at position 8); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5wfsq06pjoyz5sxndieg3",
+      "placement": "attached",
+      "initiative_key": "tulum-location-clusters",
+      "reason": "Supports the investigate intervention on /puerto-morelos-real-estate."
+    },
+    {
+      "card_id": "cmxp5wscm06quoyz5hzp0nryh",
+      "placement": "closed",
+      "reason": "Fragment-duplicate hospital O1 signal (Striking distance: \"apartments for rent in playa del carmen\" gets impressions, no clicks); collapsed into the single hospital attribution investigation; do not create duplicate hospital edits."
+    },
+    {
+      "card_id": "cmxp5xbvs06sooyz51hwijs64",
+      "placement": "attached",
+      "initiative_key": "tulum-location-clusters",
+      "reason": "Supports the investigate intervention on /puerto-morelos-real-estate."
+    },
+    {
+      "card_id": "cmxp5xwtv06veoyz5yoesokjl",
+      "placement": "attached",
+      "initiative_key": "investor-yield-proof",
+      "reason": "Supports the investigate intervention on /real-estate-listings/soulam---puerto-morelos."
+    },
+    {
+      "card_id": "cmxp7o97e06ctoycizkn1bcnj",
+      "placement": "closed",
+      "reason": "Legacy pre-canonical finding; not actionable until reassessed; live rentals page and query data do not establish an investor-intent gap."
+    },
+    {
+      "card_id": "cmxp7o97t06cwoyci1pefqcdi",
+      "placement": "closed",
+      "reason": "Legacy pre-canonical finding; not actionable until reassessed; the canonical yield-inputs question is carried as an investigation."
+    },
+    {
+      "card_id": "cmxrihyaa06wuoy5cs2xw6ecx",
+      "placement": "closed",
+      "reason": "Informational query overlap between two pages outside this initiative; overlap is not proof of cannibalization and no action is warranted here."
+    },
+    {
+      "card_id": "cmxtybhsb06r3oyhetrgfcmut",
+      "placement": "attached",
+      "initiative_key": "tulum-location-clusters",
+      "reason": "Supports the investigate intervention on /homes-for-sale-in-tulum."
+    },
+    {
+      "card_id": "cmxvdr37406r8oykoopzhf7yi",
+      "placement": "attached",
+      "initiative_key": "tulum-location-clusters",
+      "reason": "Supports the investigate intervention on /homes-for-sale-in-tulum."
+    }
+  ]
+}

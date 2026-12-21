@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { loadMonthlyReviewBoard } from "@/lib/reports/monthly-review-board";
+import { buildMonthlyInterventionDecision } from "@/lib/reports/monthly-intervention-store";
+import type { MonthlyIntervention } from "@/lib/reports/monthly-interventions";
 
 const PROJECT = "proj-1";
 const SITE = "site-1";
@@ -32,7 +34,9 @@ function initiative(overrides: Row = {}): Row {
   };
 }
 
-function makeDb(options: { review?: Row | null; closedRows?: Row[] } = {}) {
+function makeDb(
+  options: { review?: Row | null; closedRows?: Row[]; monthlyCards?: Row[]; supportingCards?: Row[] } = {}
+) {
   const review =
     options.review === null
       ? null
@@ -55,17 +59,56 @@ function makeDb(options: { review?: Row | null; closedRows?: Row[] } = {}) {
     monthlyInitiative: { findMany: vi.fn(async () => []) },
     opportunity: {
       findMany: vi.fn(async (args: Row) => {
-        const ids: string[] = args.where?.id?.in ?? [];
-        const status = args.where?.status;
-        return (options.closedRows ?? []).filter(
-          (row) => ids.includes(row.id) && (status ? row.status === status : true)
-        );
+        const ids: string[] | undefined = args.where?.id?.in;
+        if (Array.isArray(ids)) {
+          const pool = [...(options.closedRows ?? []), ...(options.supportingCards ?? [])];
+          const status = args.where?.status;
+          return pool.filter(
+            (row) => ids.includes(row.id) && (status ? row.status === status : true)
+          );
+        }
+        if (args.where?.detectedBy === "monthly-review") {
+          return (options.monthlyCards ?? []).filter((row) => {
+            const initiativeIds: string[] = args.where?.initiativeId?.in ?? [];
+            return initiativeIds.length === 0 || initiativeIds.includes(row.initiativeId);
+          });
+        }
+        return [];
       }),
     },
   };
   // The tests that mutate the document only exist for the non-null fixture; the
   // empty-board test passes a null and never destructures this.
   return { db, review: review as Row };
+}
+
+function intervention(overrides: Partial<MonthlyIntervention> = {}): MonthlyIntervention {
+  return {
+    initiative_key: "recover-commercial-pages",
+    target_page: "/guides/puerto-aventuras",
+    card_ids: ["card-support"],
+    disposition: "implement",
+    change: "Rewrite the opening to answer the safety question with a dated source.",
+    question: undefined,
+    title: "Rewrite the safety guide opening",
+    type: "O1_winnable_rank",
+    dimension: "content",
+    evidence_class: "measured",
+    rationale: {
+      statement: "The page earned 5 clicks in the current window.",
+      cite: "movers.losers[url=https://example.test/guides/puerto-aventuras].current_clicks",
+      value: 5,
+    },
+    done_when: "The first screen answers the question and cites a dated source.",
+    measure: "Clicks to /guides/puerto-aventuras from non-brand queries over 90 days.",
+    baseline: {
+      cite: "movers.losers[url=https://example.test/guides/puerto-aventuras].current_clicks",
+      value: 5,
+      window: "2026-09-18..2026-12-17",
+    },
+    missing_facts: [],
+    ...overrides,
+  };
 }
 
 describe("reading the monthly review as a board", () => {
@@ -84,6 +127,7 @@ describe("reading the monthly review as a board", () => {
       lastMonthVerdict: null,
       initiatives: [],
       closed: [],
+      legacy: false,
     });
   });
 
@@ -103,7 +147,10 @@ describe("reading the monthly review as a board", () => {
       key: "recover-commercial-pages",
       priority: "high",
       decision: "pending",
+      legacy: true,
+      interventions: [],
     });
+    expect(board.legacy).toBe(true);
   });
 
   it("keeps the order the analysis chose, not the order the rows were written", async () => {
@@ -173,5 +220,154 @@ describe("reading the monthly review as a board", () => {
     expect(board.notNow).toEqual([]);
     expect(board.closed).toEqual([]);
     expect(board.initiatives).toHaveLength(1);
+  });
+
+  it("projects implement, investigate and monitor interventions per initiative with their supporting signals", async () => {
+    const implement = intervention();
+    const investigate = intervention({
+      target_page: "/guides/puerto-aventuras#safety",
+      card_ids: ["card-support-2"],
+      disposition: "investigate",
+      change: undefined,
+      title: undefined,
+      type: undefined,
+      dimension: undefined,
+      evidence_class: undefined,
+      question: "Does the current copy still mention last year's prices?",
+      rationale: {
+        statement: "Impressions fell over the last month.",
+        cite: "trends.site.14.impressions",
+        value: 270,
+      },
+      done_when: "The current stored copy is checked for the stale price.",
+      measure: "Days until the verification answer is recorded.",
+      baseline: {
+        cite: "trends.site.14.impressions",
+        value: 270,
+        window: "2026-11-01..2026-12-17",
+      },
+      missing_facts: ["current stored copy of the page"],
+    });
+    const monitor = intervention({
+      target_page: "/guides/monitor-only",
+      card_ids: [],
+      disposition: "monitor",
+      change: undefined,
+      title: undefined,
+      type: undefined,
+      dimension: undefined,
+      evidence_class: undefined,
+      question: "Do clicks recover once the update is recrawled?",
+      done_when: "A second 28-day window is available.",
+      measure: "Clicks in the next window.",
+      baseline: {
+        cite: "trends.site.14.clicks",
+        value: 21,
+        window: "2026-11-01..2026-12-17",
+      },
+      missing_facts: [],
+    });
+
+    const { db, review } = makeDb({
+      supportingCards: [
+        { id: "card-support", title: "Old rank detector card", status: "parked" },
+        { id: "card-support-2", title: "Freshness detector card", status: "detected" },
+      ],
+      monthlyCards: [
+        {
+          id: "opp-impl",
+          initiativeId: "init-1",
+          status: "detected",
+          title: implement.title,
+          recommendationDecision: buildMonthlyInterventionDecision({
+            intervention: implement,
+            targetUrl: "https://example.test/guides/puerto-aventuras",
+            reviewId: "review-1",
+            reviewCutoff: new Date("2026-12-17T00:00:00Z"),
+            initiativeKey: "recover-commercial-pages",
+          }),
+        },
+      ],
+    });
+    review.review.interventions = [implement, investigate, monitor];
+    review.initiatives = [
+      initiative({
+        pages: ["/guides/puerto-aventuras", "/guides/puerto-aventuras#safety", "/guides/monitor-only"],
+      }),
+    ];
+
+    const board = await loadMonthlyReviewBoard(db as never, { siteId: SITE, projectId: PROJECT });
+
+    expect(board.legacy).toBe(false);
+    const projected = board.initiatives[0]!;
+    expect(projected.legacy).toBe(false);
+    expect(projected.interventions).toHaveLength(3);
+
+    expect(projected.interventions[0]).toMatchObject({
+      initiativeKey: "recover-commercial-pages",
+      targetPage: "/guides/puerto-aventuras",
+      disposition: "implement",
+      executable: true,
+      cardIds: ["card-support"],
+      change: implement.change,
+      question: null,
+      title: "Rewrite the safety guide opening",
+      type: "O1_winnable_rank",
+      opportunityId: "opp-impl",
+      opportunityStatus: "detected",
+      missingFacts: [],
+      supportingSignals: [{ id: "card-support", title: "Old rank detector card", status: "parked" }],
+    });
+    expect(projected.interventions[0]!.rationale).toEqual(implement.rationale);
+    expect(projected.interventions[0]!.baseline).toEqual(implement.baseline);
+
+    expect(projected.interventions[1]).toMatchObject({
+      targetPage: "/guides/puerto-aventuras#safety",
+      disposition: "investigate",
+      executable: false,
+      change: null,
+      title: null,
+      question: "Does the current copy still mention last year's prices?",
+      missingFacts: ["current stored copy of the page"],
+      opportunityId: null,
+      opportunityStatus: null,
+      supportingSignals: [{ id: "card-support-2", title: "Freshness detector card", status: "detected" }],
+    });
+    expect(projected.interventions[1]!.baseline).toMatchObject({ window: "2026-11-01..2026-12-17", value: 270 });
+
+    expect(projected.interventions[2]).toMatchObject({
+      targetPage: "/guides/monitor-only",
+      disposition: "monitor",
+      executable: false,
+      question: "Do clicks recover once the update is recrawled?",
+      missingFacts: [],
+      supportingSignals: [],
+    });
+  });
+
+  it("keeps a legacy review's initiatives as history without inventing interventions", async () => {
+    const { db } = makeDb();
+
+    const board = await loadMonthlyReviewBoard(db as never, { siteId: SITE, projectId: PROJECT });
+
+    expect(board.legacy).toBe(true);
+    expect(board.initiatives[0]!.legacy).toBe(true);
+    expect(board.initiatives[0]!.interventions).toEqual([]);
+  });
+
+  it("skips malformed intervention entries instead of failing the board", async () => {
+    const { db, review } = makeDb();
+    review.review.interventions = [
+      null,
+      { initiative_key: "recover-commercial-pages", disposition: "implement" },
+      { initiative_key: "recover-commercial-pages", target_page: "/ok", disposition: "bogus" },
+      intervention({ target_page: "/guides/puerto-aventuras", card_ids: ["card-support", "card-support"] }),
+    ];
+
+    const board = await loadMonthlyReviewBoard(db as never, { siteId: SITE, projectId: PROJECT });
+
+    expect(board.legacy).toBe(false);
+    expect(board.initiatives[0]!.interventions).toHaveLength(1);
+    expect(board.initiatives[0]!.interventions[0]!.cardIds).toEqual(["card-support"]);
   });
 });

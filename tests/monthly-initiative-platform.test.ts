@@ -122,6 +122,7 @@ describe("a monthly review lists its cards on the platform endpoints", () => {
       initiativeTitle: initiativeRow.title,
       initiativePriority: initiativeRow.priority,
       initiativePosition: 0,
+      interventionPosition: null,
     });
     expect(projection.excludeIds).toEqual([]);
   });
@@ -169,8 +170,9 @@ describe("a monthly review lists its cards on the platform endpoints", () => {
       opportunityId: INITIATIVE,
       title: initiativeRow.title,
       status: "accepted",
-      action: initiativeRow.outcome,
-      successMeasure: initiativeRow.successMeasure,
+      action: null,
+      successMeasure: null,
+      decisionReady: false,
       outcome: initiativeRow.outcome,
       pages: initiativeRow.pages,
       doneWhen: initiativeRow.doneWhen,
@@ -183,6 +185,55 @@ describe("a monthly review lists its cards on the platform endpoints", () => {
       attachedCards: [{ id: CARD, title: "Explain the deposit", status: "accepted", type: "O3_content_gap" }],
     });
     expect(body.editorialRules).toContain("Write in the owner's voice: Warm and direct");
+  });
+
+  it("keeps a structured review's grouped initiative non-executable and routes to its attached page cards", async () => {
+    mockDb.monthlyInitiative.findFirst.mockResolvedValue({
+      ...initiativeRow,
+      review: {
+        ...initiativeRow.review,
+        review: {
+          ...initiativeRow.review.review,
+          interventions: [
+            {
+              initiative_key: "recover-buying-pages",
+              target_page: "/guides/playa",
+              disposition: "implement",
+              card_ids: [CARD],
+            },
+          ],
+        },
+      },
+    });
+    const response = await brief(auth(), {
+      params: Promise.resolve({ projectId: PROJECT, opportunityId: INITIATIVE }),
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      opportunityId: INITIATIVE,
+      status: "accepted",
+      action: null,
+      successMeasure: null,
+      decisionReady: false,
+      outcome: initiativeRow.outcome,
+      pages: initiativeRow.pages,
+      attachedCards: [{ id: CARD, title: "Explain the deposit", status: "accepted", type: "O3_content_gap" }],
+    });
+  });
+
+  it("keeps the legacy grouped outcome as history, never an executable single-page action", async () => {
+    const response = await brief(auth(), {
+      params: Promise.resolve({ projectId: PROJECT, opportunityId: INITIATIVE }),
+    });
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      action: null,
+      successMeasure: null,
+      decisionReady: false,
+      outcome: initiativeRow.outcome,
+      attachedCards: [{ id: CARD, title: "Explain the deposit", status: "accepted", type: "O3_content_gap" }],
+    });
   });
 
   it("still answers 404 for an id that is neither an opportunity nor an initiative", async () => {
@@ -344,6 +395,51 @@ describe("the latest review's cards reach the platform in review order", () => {
     const body = (await response.json()) as { items: Array<Record<string, unknown>> };
     expect(body.items.map((item) => item.id)).toEqual([CARD_A_HIGH, CARD_A]);
     expect(body.items.map((item) => item.rank)).toEqual([1, 2]);
+  });
+
+  it("puts the review's own interventions first inside an initiative, in the analyst's order, not by score", async () => {
+    const FIRST_EDIT = "monthly-edit-first";
+    const SECOND_EDIT = "monthly-edit-second";
+    const WEEKLY = "weekly-attached";
+    const decision = (url: string) => ({
+      schemaVersion: "monthly-intervention/1",
+      source: "monthly-review",
+      disposition: "implement",
+      initiativeKey: "first",
+      type: "O3_content_gap",
+      target: { url },
+    });
+    const document = {
+      initiatives: [{ key: "first" }],
+      interventions: [
+        { initiative_key: "first", disposition: "implement", type: "O3_content_gap", target_page: "/es/properties" },
+        { initiative_key: "first", disposition: "investigate", target_page: "/elsewhere" },
+        { initiative_key: "first", disposition: "implement", type: "O3_content_gap", target_page: "/pulse" },
+      ],
+      card_placements: [{ card_id: WEEKLY, placement: "attached", initiative_key: "first", reason: "same work" }],
+    };
+    mockDb.monthlyInitiative.findMany.mockResolvedValue([
+      {
+        ...initiativeRow,
+        id: INIT_FIRST,
+        key: "first",
+        decision: "accepted",
+        review: { ...initiativeRow.review, review: document },
+        opportunities: [
+          { id: WEEKLY, type: "O3_content_gap", recommendationDecision: null },
+          { id: SECOND_EDIT, type: "O3_content_gap", recommendationDecision: decision("https://example.test/pulse/") },
+          { id: FIRST_EDIT, type: "O3_content_gap", recommendationDecision: decision("https://example.test/es/properties") },
+        ],
+      },
+    ]);
+    mockDb.opportunity.findMany.mockResolvedValue([
+      standaloneCard(WEEKLY, { initiativeId: INIT_FIRST, scoreValue: 99 }),
+      standaloneCard(SECOND_EDIT, { initiativeId: INIT_FIRST, scoreValue: 90 }),
+      standaloneCard(FIRST_EDIT, { initiativeId: INIT_FIRST, scoreValue: 10 }),
+    ]);
+    const response = await opportunities(auth(), { params: Promise.resolve({ projectId: PROJECT }) });
+    const body = (await response.json()) as { items: Array<Record<string, unknown>> };
+    expect(body.items.map((item) => item.id)).toEqual([FIRST_EDIT, SECOND_EDIT, WEEKLY]);
   });
 
   it("lists the delivery executions recorded on an initiative's attached cards in its brief", async () => {

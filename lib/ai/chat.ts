@@ -25,6 +25,16 @@ export type ChatConfig = {
   gateway?: boolean;
   /** Prefix for an AI Gateway model name. */
   gatewayPrefix?: string;
+  /**
+   * The model's own documented output ceiling, sent as `max_tokens`. Omitting
+   * `max_tokens` does not mean "no limit": a provider applies its own default,
+   * and a reasoning model can spend all of it thinking and return nothing
+   * (`finish_reason: length`). Sending the model's ceiling removes that hidden
+   * default; it is never a budget chosen for the task. Unset where a provider
+   * reserves credit against `max_tokens` (metered accounts) or the ceiling is
+   * unknown.
+   */
+  maxOutputTokens?: number;
 };
 
 export type ChatAttemptRecord = {
@@ -242,6 +252,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
                 stream: true,
                 ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
                 ...(config.provider?.toUpperCase() === "OPENROUTER" ? { usage: { include: true } } : {}),
+                ...(config.maxOutputTokens ? { max_tokens: config.maxOutputTokens } : {}),
                 messages,
               }),
               signal: controller.signal,
@@ -353,6 +364,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             model: config.model,
             temperature: input.temperature ?? 0.2,
             ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
+            ...(config.maxOutputTokens ? { max_tokens: config.maxOutputTokens } : {}),
             messages,
           }),
           signal: AbortSignal.timeout(timeoutMs),

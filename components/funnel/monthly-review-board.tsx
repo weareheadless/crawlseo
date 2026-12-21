@@ -1,5 +1,10 @@
 import type { OpportunityRow } from "@/lib/funnel/views";
-import type { BoardInitiative, MonthlyReviewBoard } from "@/lib/reports/monthly-review-board";
+import type {
+  BoardInitiative,
+  BoardIntervention,
+  BoardSupportingSignal,
+  MonthlyReviewBoard,
+} from "@/lib/reports/monthly-review-board";
 import type { ReviewClaim } from "@/lib/reports/monthly-review-analyst";
 import { OpportunityCard } from "@/components/funnel/opportunity-card";
 import { MonthlyInitiativeDecisionBar } from "@/components/funnel/monthly-initiative-decision-bar";
@@ -13,6 +18,15 @@ import { cn } from "@/lib/utils";
  * ideas and cards it deliberately set aside. The lane is a label on the cards,
  * never a column: the initiative is the unit of work here, and one initiative
  * can touch pages that belong to different lanes.
+ *
+ * Validated page-level interventions split the initiative clearly in two:
+ * - implementable proposals are the ordinary opportunity cards the store
+ *   materialised, rendered once with no second action for the same work;
+ * - investigate and monitor records show their target, question, rationale,
+ *   missing facts and dated measure, and never offer an accept.
+ * Cards named as `card_ids` are supporting signals (evidence only), not rows to
+ * accept. A legacy initiative group has no validated interventions, so it is
+ * kept as history and never offered for group acceptance.
  */
 
 const DECISION_LABELS = {
@@ -20,6 +34,12 @@ const DECISION_LABELS = {
   accepted: "Accepted",
   parked: "Parked",
   rejected: "Rejected",
+} as const;
+
+const DISPOSITION_LABELS = {
+  implement: "Implement",
+  investigate: "Investigate",
+  monitor: "Monitor",
 } as const;
 
 function day(value: Date | null | undefined): string {
@@ -47,6 +67,209 @@ function Claims({ claims }: { claims: ReviewClaim[] }) {
   );
 }
 
+function RationaleLine({ intervention }: { intervention: BoardIntervention }) {
+  if (!intervention.rationale) {
+    return <span className="text-muted-foreground">no cited rationale recorded</span>;
+  }
+  return (
+    <>
+      {intervention.rationale.statement}
+      <span className="ml-1.5 font-mono text-[10px] text-muted-foreground/70">
+        {intervention.rationale.cite} = {String(intervention.rationale.value)}
+      </span>
+    </>
+  );
+}
+
+function BaselineLine({ intervention }: { intervention: BoardIntervention }) {
+  const baseline = intervention.baseline;
+  if (!baseline) return <span className="text-muted-foreground">no dated baseline recorded</span>;
+  return (
+    <>
+      {String(baseline.value)}
+      <span className="ml-1.5 font-mono text-[10px] text-muted-foreground/70">{baseline.cite}</span>
+      <span className="ml-1.5 text-muted-foreground">· measured {baseline.window}</span>
+    </>
+  );
+}
+
+function SupportingSignals({
+  intervention,
+  cardsById,
+}: {
+  intervention: BoardIntervention;
+  cardsById: Map<string, OpportunityRow>;
+}) {
+  const signals: BoardSupportingSignal[] =
+    intervention.supportingSignals ?? intervention.cardIds.map((id) => ({ id, title: null, status: null }));
+  if (signals.length === 0) {
+    return (
+      <p className="mt-2 text-xs text-muted-foreground">
+        No supporting card recorded; this work has no detector card.
+      </p>
+    );
+  }
+  return (
+    <div className="mt-2">
+      <p className="text-[11px] uppercase tracking-[0.12em] text-muted-foreground">
+        Supporting signals — evidence only, not separate actions
+      </p>
+      <ul className="mt-1 space-y-1">
+        {signals.map((signal) => {
+          const row = cardsById.get(signal.id);
+          const title = signal.title ?? row?.title ?? null;
+          const status = signal.status ?? row?.status ?? null;
+          return (
+            <li key={signal.id} className="text-xs text-foreground/80">
+              <span>{title ?? signal.id}</span>
+              {title && title !== signal.id ? (
+                <span className="ml-1.5 font-mono text-[10px] text-muted-foreground/70">{signal.id}</span>
+              ) : null}
+              {status ? <span className="ml-1.5 text-muted-foreground">· {status}</span> : null}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+function NonExecutableIntervention({
+  intervention,
+  cardsById,
+}: {
+  intervention: BoardIntervention;
+  cardsById: Map<string, OpportunityRow>;
+}) {
+  const isInvestigation = intervention.disposition === "investigate";
+  return (
+    <li className="rounded-lg border border-border bg-background/50 px-3 py-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span
+          className={cn(
+            "rounded-full border px-2 py-0.5 text-[11px]",
+            isInvestigation
+              ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+              : "border-sky-500/30 bg-sky-500/10 text-sky-300"
+          )}
+        >
+          {DISPOSITION_LABELS[intervention.disposition]}
+        </span>
+        <span className="font-mono text-xs text-foreground/85">{intervention.targetPage}</span>
+        <span className="text-[11px] text-muted-foreground">not executable · review-only</span>
+      </div>
+
+      <dl className="mt-2 grid gap-1.5 text-xs sm:grid-cols-2">
+        <div className="sm:col-span-2">
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">
+            {isInvestigation ? "Question to investigate" : "What to monitor"}
+          </dt>
+          <dd className="text-foreground/90">{intervention.question || "not stated"}</dd>
+        </div>
+        <div className="sm:col-span-2">
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Rationale</dt>
+          <dd className="text-foreground/85">
+            <RationaleLine intervention={intervention} />
+          </dd>
+        </div>
+        <div>
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Missing facts</dt>
+          <dd className="text-foreground/85">
+            {intervention.missingFacts.length > 0 ? (
+              <ul className="space-y-0.5">
+                {intervention.missingFacts.map((fact, index) => (
+                  <li key={`${fact}-${index}`}>{fact}</li>
+                ))}
+              </ul>
+            ) : (
+              <span className="text-muted-foreground">none recorded</span>
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Done when</dt>
+          <dd className="text-foreground/85">{intervention.doneWhen || "not stated"}</dd>
+        </div>
+        <div>
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Measure</dt>
+          <dd className="text-foreground/85">{intervention.measure || "not stated"}</dd>
+        </div>
+        <div>
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Dated baseline</dt>
+          <dd className="text-foreground/85">
+            <BaselineLine intervention={intervention} />
+          </dd>
+        </div>
+      </dl>
+
+      <SupportingSignals intervention={intervention} cardsById={cardsById} />
+    </li>
+  );
+}
+
+function ImplementableDetails({
+  intervention,
+  showTarget,
+}: {
+  intervention: BoardIntervention;
+  showTarget: boolean;
+}) {
+  return (
+    <div className="mt-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-2">
+      <dl className="grid gap-1.5 text-xs sm:grid-cols-2">
+        {showTarget ? (
+          <div>
+            <dt className="uppercase tracking-[0.12em] text-muted-foreground">Target</dt>
+            <dd className="font-mono text-foreground/85">{intervention.targetPage}</dd>
+          </div>
+        ) : null}
+        <div className={showTarget ? "" : "sm:col-span-2"}>
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Change</dt>
+          <dd className="text-foreground/85">{intervention.change || "not stated"}</dd>
+        </div>
+        <div className="sm:col-span-2">
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Rationale</dt>
+          <dd className="text-foreground/85">
+            <RationaleLine intervention={intervention} />
+          </dd>
+        </div>
+        <div>
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Done when</dt>
+          <dd className="text-foreground/85">{intervention.doneWhen || "not stated"}</dd>
+        </div>
+        <div>
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Measure</dt>
+          <dd className="text-foreground/85">{intervention.measure || "not stated"}</dd>
+        </div>
+        <div className="sm:col-span-2">
+          <dt className="uppercase tracking-[0.12em] text-muted-foreground">Dated baseline</dt>
+          <dd className="text-foreground/85">
+            <BaselineLine intervention={intervention} />
+          </dd>
+        </div>
+      </dl>
+    </div>
+  );
+}
+
+function LegacyCardList({ siteId, cards }: { siteId: string; cards: OpportunityRow[] }) {
+  if (cards.length === 0) return null;
+  return (
+    <div className="mt-3 border-t border-border pt-3">
+      <p className="text-[11px] uppercase tracking-[0.12em] text-muted-foreground">
+        Attached cards kept from this legacy review
+      </p>
+      <ul className="mt-2 space-y-2">
+        {cards.map((row) => (
+          <li key={row.id}>
+            <OpportunityCard siteId={siteId} row={row} />
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function InitiativeCard({
   siteId,
   initiative,
@@ -57,6 +280,47 @@ function InitiativeCard({
   cards: OpportunityRow[];
 }) {
   const decided = initiative.decision !== "pending";
+  const cardsById = new Map(cards.map((row) => [row.id, row]));
+  const interventions = initiative.interventions ?? [];
+  const executableInterventions = interventions.filter((entry) => entry.disposition === "implement");
+  const nonExecutableInterventions = interventions.filter((entry) => entry.disposition !== "implement");
+  const supportingIds = new Set(executableInterventions.flatMap((entry) => entry.cardIds));
+
+  // One actionable row per implement intervention: its materialised ordinary
+  // opportunity card. A card is never rendered twice, and supporting signals
+  // never become a second action.
+  const usedActionableCardIds = new Set<string>();
+  const actionable = executableInterventions.map((intervention) => {
+    let row =
+      intervention.opportunityId != null
+        ? cards.find((candidate) => candidate.id === intervention.opportunityId)
+        : undefined;
+    if (!row && intervention.title) {
+      row = cards.find(
+        (candidate) =>
+          !usedActionableCardIds.has(candidate.id) &&
+          !supportingIds.has(candidate.id) &&
+          candidate.detectedBy === "monthly-review" &&
+          candidate.title === intervention.title
+      );
+    }
+    if (row) usedActionableCardIds.add(row.id);
+    return { intervention, row };
+  });
+
+  const displayedSupportIds = new Set<string>();
+  for (const intervention of interventions) {
+    const signals =
+      intervention.supportingSignals ?? intervention.cardIds.map((id) => ({ id, title: null, status: null }));
+    for (const signal of signals) displayedSupportIds.add(signal.id);
+  }
+  const otherSignals =
+    interventionIsLegacy(initiative)
+      ? []
+      : cards.filter((row) => !usedActionableCardIds.has(row.id) && !displayedSupportIds.has(row.id));
+
+  const hasExecutableWork = executableInterventions.length > 0;
+
   return (
     <li className={cn("panel px-4 py-4", decided && "opacity-90")}>
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -77,9 +341,16 @@ function InitiativeCard({
             <span className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-[11px] text-foreground">
               {initiative.size || "size not stated"}
             </span>
-            <span className="text-[11px] text-muted-foreground">
-              {cards.length} {cards.length === 1 ? "card" : "cards"} under it · review {day(initiative.reviewDate)}
-            </span>
+            {interventionIsLegacy(initiative) ? (
+              <span className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground">
+                legacy record
+              </span>
+            ) : (
+              <span className="text-[11px] text-muted-foreground">
+                {executableInterventions.length} implementable · {nonExecutableInterventions.length} investigate/monitor
+              </span>
+            )}
+            <span className="text-[11px] text-muted-foreground">review {day(initiative.reviewDate)}</span>
           </div>
 
           {/* The outcome is the point of the initiative; the cards underneath are
@@ -125,31 +396,118 @@ function InitiativeCard({
         </div>
       </div>
 
-      <div className="mt-3 border-t border-border pt-3">
-        <MonthlyInitiativeDecisionBar
-          siteId={siteId}
-          initiativeId={initiative.id}
-          decision={initiative.decision}
-          agentTaskId={initiative.agentTaskId}
-        />
-      </div>
-
-      {cards.length > 0 ? (
-        <ul className="mt-3 space-y-2">
-          {cards.map((row) => (
-            <li key={row.id}>
-              <OpportunityCard siteId={siteId} row={row} />
-            </li>
-          ))}
-        </ul>
+      {!interventionIsLegacy(initiative) ? (
+        <div className="mt-3 border-t border-border pt-3">
+          {initiative.decision === "pending" && !hasExecutableWork ? (
+            <p className="text-xs text-muted-foreground">
+              Investigation and monitoring only — there is nothing executable to accept for this initiative.
+            </p>
+          ) : (
+            <>
+              <MonthlyInitiativeDecisionBar
+                siteId={siteId}
+                initiativeId={initiative.id}
+                decision={initiative.decision}
+                agentTaskId={initiative.agentTaskId}
+              />
+              {initiative.decision === "pending" && nonExecutableInterventions.length > 0 ? (
+                <p className="mt-1.5 text-[11px] text-muted-foreground">
+                  Accepting covers the implementable proposals below. Investigations and monitoring stay review-only.
+                </p>
+              ) : null}
+            </>
+          )}
+        </div>
       ) : (
-        <p className="mt-3 text-xs text-muted-foreground">
-          No detected card is attached to this initiative. Accepting it still creates the one task, from the
-          outcome above.
+        <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground">
+          Legacy record — this initiative predates validated page-level interventions and cannot be accepted as an
+          executable group.
         </p>
+      )}
+
+      {!interventionIsLegacy(initiative) ? (
+        <>
+          {actionable.length > 0 ? (
+            <div className="mt-3">
+              <p className="text-[11px] uppercase tracking-[0.12em] text-muted-foreground">
+                Implementable proposals
+              </p>
+              <ul className="mt-1.5 space-y-3">
+                {actionable.map(({ intervention, row }, index) => (
+                  <li key={`${intervention.targetPage}-${intervention.type ?? "implement"}-${index}`}>
+                    {row ? (
+                      <OpportunityCard siteId={siteId} row={row} />
+                    ) : (
+                      <div className="panel px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 text-[11px] text-primary">
+                            Implementable intervention
+                          </span>
+                          <span className="font-mono text-xs text-foreground/85">{intervention.targetPage}</span>
+                        </div>
+                        {intervention.title ? (
+                          <p className="mt-1.5 font-heading text-base font-semibold text-foreground">
+                            {intervention.title}
+                          </p>
+                        ) : null}
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Its opportunity card is not in this open view; nothing can be accepted from this record.
+                        </p>
+                      </div>
+                    )}
+                    <ImplementableDetails intervention={intervention} showTarget={Boolean(row)} />
+                    <div className="px-3 pb-1">
+                      <SupportingSignals intervention={intervention} cardsById={cardsById} />
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {nonExecutableInterventions.length > 0 ? (
+            <div className="mt-3">
+              <p className="text-[11px] uppercase tracking-[0.12em] text-muted-foreground">
+                Investigations and monitoring — separate from executable proposals
+              </p>
+              <ul className="mt-1.5 space-y-2">
+                {nonExecutableInterventions.map((intervention, index) => (
+                  <NonExecutableIntervention
+                    key={`${intervention.targetPage}-${intervention.disposition}-${index}`}
+                    intervention={intervention}
+                    cardsById={cardsById}
+                  />
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          {otherSignals.length > 0 ? (
+            <div className="mt-3 border-t border-border pt-3">
+              <p className="text-[11px] uppercase tracking-[0.12em] text-muted-foreground">
+                Other attached signals — not separate actions
+              </p>
+              <ul className="mt-1 space-y-1">
+                {otherSignals.map((row) => (
+                  <li key={row.id} className="text-xs text-foreground/80">
+                    <span>{row.title}</span>
+                    <span className="ml-1.5 font-mono text-[10px] text-muted-foreground/70">{row.id}</span>
+                    <span className="ml-1.5 text-muted-foreground">· {row.status}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <LegacyCardList siteId={siteId} cards={cards} />
       )}
     </li>
   );
+}
+
+function interventionIsLegacy(initiative: BoardInitiative): boolean {
+  return initiative.legacy === true || (initiative.interventions?.length ?? 0) === 0;
 }
 
 export function MonthlyReviewBoardSection({
@@ -164,7 +522,13 @@ export function MonthlyReviewBoardSection({
 }) {
   if (!board.reviewId) return null;
   const diagnosis = board.diagnosis;
-  const pending = board.initiatives.filter((initiative) => initiative.decision === "pending").length;
+  const pending = board.initiatives.filter(
+    (initiative) =>
+      initiative.decision === "pending" &&
+      !interventionIsLegacy(initiative) &&
+      (initiative.interventions ?? []).some((entry) => entry.disposition === "implement")
+  ).length;
+  const legacy = board.legacy === true;
 
   return (
     <section aria-label="Monthly review" className="mb-8 space-y-4">
@@ -178,6 +542,16 @@ export function MonthlyReviewBoardSection({
           {pending > 0 ? ` · ${pending} awaiting your decision` : ""}
         </p>
       </div>
+
+      {legacy ? (
+        <div className="panel px-4 py-3">
+          <p className="text-atom-caption uppercase tracking-[0.12em] text-muted-foreground">Legacy review</p>
+          <p className="mt-1 text-xs text-foreground/85">
+            This stored review has no validated page-level interventions. Its initiatives and cards are kept as
+            history; no initiative group is presented as executable work.
+          </p>
+        </div>
+      ) : null}
 
       {board.lastMonthVerdict ? (
         <div className="panel px-4 py-3">

@@ -21,6 +21,7 @@ import {
   type ReviewCardOrder,
 } from "@/lib/opportunities/card-order";
 import { listExecutionsForOpportunities } from "@/lib/opportunities/external-execution";
+import { monthlyCardPosition, monthlyInterventionOrder } from "@/lib/reports/monthly-intervention-store";
 import { readPageQueries, type PageQuery, type WorkBrief } from "@/lib/opportunities/board";
 
 export type InitiativeProjectionDb = Pick<
@@ -132,7 +133,7 @@ export async function readReviewCardOrder(
       priority: true,
       createdAt: true,
       review: { select: { id: true, cutoff: true, review: true } },
-      opportunities: { select: { id: true } },
+      opportunities: { select: { id: true, type: true, recommendationDecision: true } },
     },
     orderBy: { createdAt: "asc" },
   });
@@ -145,6 +146,7 @@ export async function readReviewCardOrder(
   const document = allLatest[0]?.review.review;
   const order = reviewInitiativeOrder(document);
   const closed = reviewCardIds(document, ["closed"]);
+  const interventionOrder = monthlyInterventionOrder(document);
 
   const ordered = allLatest
     .map((initiative, index) => ({
@@ -174,6 +176,7 @@ export async function readReviewCardOrder(
         initiativeTitle: initiative.title,
         initiativePriority: initiative.priority,
         initiativePosition: position,
+        interventionPosition: monthlyCardPosition(interventionOrder, card, initiative.key),
       });
     }
   }
@@ -267,8 +270,12 @@ export async function readInitiativeWorkBrief(
     pageUrl,
     newPage: false,
     queries: [],
-    action: initiative.outcome,
-    successMeasure: initiative.successMeasure,
+    // A grouped initiative is an outcome spanning pages, never an executable
+    // single-page action. Structured reviews execute their materialised page
+    // cards and legacy groups stay history; both keep the outcome as context.
+    action: null,
+    successMeasure: null,
+    decisionReady: false,
     rationale: initiative.priority || null,
     targetPages,
     pageQueries: measured.queries,

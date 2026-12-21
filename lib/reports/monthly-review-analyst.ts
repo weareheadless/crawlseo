@@ -17,8 +17,18 @@ import type { ChatAttemptRecord, ChatConfig } from "@/lib/ai/chat";
 import { analystLlmChainConfigs } from "@/lib/ai/provider-chain";
 import { fetchGoogleSerp } from "@/lib/dataforseo/serp";
 import { readCompetitorPage } from "@/lib/funnel/competitor-page-gap";
+import { pageHostScope, pageIdentity } from "@/lib/opportunities/page-identity";
 import { readCitation } from "@/lib/reports/monthly-site-review-pack";
 import type { MonthlyReviewPack } from "@/lib/reports/monthly-site-review-pack";
+import {
+  EVIDENCE_CLASSES,
+  OPPORTUNITY_DIMENSIONS,
+  OPPORTUNITY_TYPES,
+  interventionPageKey,
+  staleEvidenceFromPack,
+  validateMonthlyInterventions,
+  type MonthlyIntervention,
+} from "@/lib/reports/monthly-interventions";
 
 export const ANALYST_MAX_TOOL_CALLS = 40;
 export const ANALYST_MAX_PAID_CALLS = 6;
@@ -91,6 +101,11 @@ export type MonthlyReview = {
     claims: ReviewClaim[];
   };
   initiatives: ReviewInitiative[];
+  /**
+   * Structured per-page work for new runs; absent on old stored reviews, which
+   * are still accepted by validation when `interventionsRequired` is false.
+   */
+  interventions: MonthlyIntervention[];
   not_now: Array<{ idea: string; reason: string; cite?: ReviewClaim; card_ids?: string[] }>;
   last_month_verdict: string;
   /** Copy problems, each quoting the page; empty when the sampled copy was clean. */
@@ -102,6 +117,7 @@ export type MonthlyReview = {
 export const QUALITY_QUOTE_MIN_CHARS = 20;
 
 export type OpenCard = {
+  newPage?: boolean;
   id: string;
   title: string;
   summary: string;
@@ -111,6 +127,12 @@ export type OpenCard = {
   scoreValue: number | null;
   detectedBy: string;
   firstDetectedAt: string;
+  /**
+   * Existing proposal critique, when the loader carries it. `drop` and `revise`
+   * are unresolved until a person or a later proposal resolves them, so a card
+   * carrying either cannot back an executable (`implement`) intervention.
+   */
+  critique?: { verdict: "keep" | "revise" | "drop"; reason?: string } | null;
 };
 
 export type ValidationIssue = { path: string; message: string };
@@ -120,6 +142,42 @@ const PLACEMENTS = new Set(["attached", "kept", "closed"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Recover `movers.losers` rows from the pack's citation index alone. A row is
+ * addressed numerically (`movers.losers.1.…`) or by its published name
+ * (`movers.losers[path=/a].…`); both prefixes belong to the same row so a
+ * not_now citation in either form proves that exact row was considered.
+ */
+function loserRowsFromCitations(
+  citations: Record<string, number | string>
+): Array<{ path: string; prefixes: string[] }> {
+  const rows = new Map<string, { path: string | null; prefixes: Set<string> }>();
+  for (const [cite, value] of Object.entries(citations)) {
+    const match = /^movers\.losers(?:\.(\d+)|\[([A-Za-z_]+)=([^\]]*)\])\.(.+)$/.exec(cite);
+    if (!match) continue;
+    const [, index, field, label, leaf] = match;
+    const rowKey = index !== undefined ? `positional:${index}` : `named:${field}:${label}`;
+    const prefix = index !== undefined ? `movers.losers.${index}.` : `movers.losers[${field}=${label}].`;
+    const entry = rows.get(rowKey) ?? { path: null, prefixes: new Set<string>() };
+    entry.prefixes.add(prefix);
+    if (leaf === "path" && typeof value === "string") entry.path = value;
+    else if (!entry.path && field === "path" && typeof label === "string") entry.path = label;
+    rows.set(rowKey, entry);
+  }
+  const byPath = new Map<string, { path: string; prefixes: Set<string> }>();
+  for (const entry of rows.values()) {
+    if (!entry.path) continue;
+    const key = interventionPageKey(entry.path);
+    const existing = byPath.get(key);
+    if (existing) {
+      for (const prefix of entry.prefixes) existing.prefixes.add(prefix);
+    } else {
+      byPath.set(key, { path: entry.path, prefixes: new Set(entry.prefixes) });
+    }
+  }
+  return [...byPath.values()].map((entry) => ({ path: entry.path, prefixes: [...entry.prefixes] }));
 }
 
 function isText(value: unknown, min = 1): value is string {
@@ -235,6 +293,19 @@ export function validateMonthlyReview(input: {
    * turns "not a path in the pack" into an address the repair turn can fix.
    */
   citationLabels?: Record<string, string>;
+  /** New analyst runs must return structured interventions; old stored reviews may omit them. */
+  interventionsRequired?: boolean;
+  createCardIds?: ReadonlySet<string>;
+  /** Critique verdict by open card id; drop/revise blocks an executable intervention. */
+  cardCritiques?: Record<string, string | { verdict?: string }>;
+  /** Current status of each open card; accepted/in-progress work must not be reissued. */
+  cardStatuses?: Record<string, string>;
+  /** True when an intervention's rationale citation is stale and must be verified first. */
+  staleEvidence?: (
+    cite: string,
+    value: number | string,
+    context?: { initiative_key: string; target_page: string; card_ids: string[] },
+  ) => boolean;
 }): { ok: boolean; issues: ValidationIssue[]; review: MonthlyReview | null } {
   const issues: ValidationIssue[] = [];
   const labels = input.citationLabels;
@@ -478,6 +549,62 @@ export function validateMonthlyReview(input: {
     }
   }
 
+  // --- Structured interventions for new runs ------------------------------
+  const interventionResult = validateMonthlyInterventions({
+    interventions: (review as Record<string, unknown>).interventions,
+    initiatives: initiatives.map((initiative) => ({ key: initiative.key, pages: initiative.pages })),
+    openCardIds: input.openCardIds,
+    placements,
+    citations: input.citations,
+    ...(labels ? { citationLabels: labels } : {}),
+    ...(input.cardCritiques ? { cardCritiques: input.cardCritiques } : {}),
+    ...(input.cardStatuses ? { cardStatuses: input.cardStatuses } : {}),
+    ...(input.staleEvidence ? { staleEvidence: input.staleEvidence } : {}),
+    required: input.interventionsRequired === true,
+  });
+  issues.push(...interventionResult.issues);
+
+  // --- Every biggest loser is addressed or explicitly deferred ------------
+  if (input.interventionsRequired === true) {
+    interventionResult.interventions.forEach((item, index) => {
+      if (item.disposition !== "implement") return;
+      const path = `interventions.${index}.target_check`;
+      const check = item.target_check;
+      if (item.card_ids.some(id => input.createCardIds?.has(id))) {
+        issues.push({ path, message: "A creation proposal cannot support an update. Close obsolete proposals and justify any remaining edit separately." });
+      }
+      if (!check || !check.gap || !check.owner.startsWith("/") || check.owner.startsWith("//") ||
+          interventionPageKey(check.owner) !== interventionPageKey(item.target_page)) {
+        issues.push({ path, message: "Only a verified update on the intent owner can be implemented. Explain the remaining gap; investigate creation or disputed ownership." });
+        return;
+      }
+      const text = input.storedText?.(item.target_page);
+      if (input.staleEvidence?.("page_text", check.quote, item)) {
+        issues.push({ path, message: "The target copy predates known work or lacks a current crawl date. Investigate before editing." });
+      }
+      if (!text || check.quote.length < QUALITY_QUOTE_MIN_CHARS || !normalizeQuoted(text).includes(normalizeQuoted(check.quote))) {
+        issues.push({ path, message: "Quote at least 20 characters from this target's stored copy to show the current state, or investigate." });
+      }
+    });
+    for (const loser of loserRowsFromCitations(input.citations)) {
+      const loserKey = interventionPageKey(loser.path);
+      const coveredByIntervention = interventionResult.interventions.some(
+        (intervention) => interventionPageKey(intervention.target_page) === loserKey
+      );
+      const coveredByNotNow = notNow.some(
+        (item) =>
+          item.cite !== undefined &&
+          loser.prefixes.some((prefix) => item.cite!.cite.startsWith(prefix))
+      );
+      if (!coveredByIntervention && !coveredByNotNow) {
+        issues.push({
+          path: "movers.losers",
+          message: `biggest loser page "${loser.path}" is not addressed: add an intervention targeting it or a not_now entry whose validated citation names its movers.losers row`,
+        });
+      }
+    }
+  }
+
   const ok = issues.length === 0 && diagnosis !== null;
   return {
     ok,
@@ -486,6 +613,7 @@ export function validateMonthlyReview(input: {
       ? {
           diagnosis: diagnosis as MonthlyReview["diagnosis"],
           initiatives,
+          interventions: interventionResult.interventions,
           not_now: notNow,
           last_month_verdict: review.last_month_verdict as string,
           quality_findings: findings,
@@ -544,26 +672,59 @@ function toolNote(name: string, result: unknown): string {
 }
 
 /**
- * The one path a URL or a path denotes, without the trailing slash.
+ * The one same-site path+query a URL or path denotes, without the trailing
+ * slash and with the shared percent-encoding/Unicode NFC comparison identity.
  *
  * Tools are asked for a page and must answer about *that* page. A database
  * `endsWith` match says only that two URLs share a tail, so `/es/blog/a` answers
  * a request for `/blog/a` — a different page, in a different language, and the
- * analyst quotes copy it did not mean to judge. The exact pathname is the fact.
+ * analyst quotes copy it did not mean to judge. The exact path+query is the
+ * fact; a URL on another host is scoped out by the caller, not collapsed here.
  */
 function pathKey(value: string): string | null {
-  let path = value.trim();
-  if (!path) return null;
-  if (/^https?:\/\//i.test(path)) {
-    try {
-      path = new URL(path).pathname;
-    } catch {
-      return null;
-    }
-  }
-  if (!path.startsWith("/")) return null;
-  path = path.replace(/\/+$/, "");
-  return path || "/";
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!/^https?:\/\//i.test(trimmed) && !trimmed.startsWith("/")) return null;
+  const identity = pageIdentity(trimmed);
+  return identity || null;
+}
+
+/** A URL request on another host is not one of our stored pages. */
+function samePageHost(requested: string, candidate: string): boolean {
+  const requestedHost = pageHostScope(requested);
+  if (!requestedHost) return true;
+  const candidateHost = pageHostScope(candidate);
+  return !candidateHost || requestedHost === candidateHost;
+}
+
+function isStoredStatus(row: unknown): boolean {
+  if (!isRecord(row) || typeof row.statusCode !== "number") return true;
+  return row.statusCode >= 200 && row.statusCode < 300;
+}
+
+/** URL suffixes covering literal, encoded and decomposed spellings for a DB prefilter. */
+function urlSuffixVariants(identity: string): string[] {
+  const suffixes = new Set<string>([identity]);
+  const withTrailing = (value: string) => {
+    const queryIndex = value.indexOf("?");
+    const path = queryIndex >= 0 ? value.slice(0, queryIndex) : value;
+    const search = queryIndex >= 0 ? value.slice(queryIndex) : "";
+    return path === "/" ? `/${search}` : `${path}/${search}`;
+  };
+  const encodeNonAscii = (value: string) =>
+    value.replace(/[^\x00-\x7F]/g, (char) => encodeURIComponent(char));
+  const addVariant = (value: string) => {
+    suffixes.add(value);
+    suffixes.add(withTrailing(value));
+  };
+  addVariant(identity);
+  const encoded = encodeNonAscii(identity);
+  addVariant(encoded);
+  const lowerHex = encoded.replace(/%[0-9A-F]{2}/g, (match) => match.toLowerCase());
+  addVariant(lowerHex);
+  const decomposed = identity.normalize("NFD");
+  addVariant(encodeNonAscii(decomposed));
+  return [...suffixes].filter(Boolean);
 }
 
 async function readPageTool(deps: AnalystToolDeps, url: string) {
@@ -575,25 +736,37 @@ async function readPageTool(deps: AnalystToolDeps, url: string) {
     select: { id: true, finishedAt: true },
   })) as { id: string; finishedAt: Date | null } | null;
   if (!crawl) return { status: "no_crawl", url, note: "No completed crawl exists at or before the cutoff." };
-  // Candidates are the pages whose URL *ends* with the path, which every exact
-  // match does and which keeps unrelated pages out of the window. `contains`
-  // would drown the root page in every URL on the site and `take` would then cut
-  // it off, so a page the crawl holds would be reported missing.
-  const pages = (await deps.db.auditPage.findMany({
+  // Ask for the suffix candidates first (cheap on large crawls), then fall back
+  // to the crawl's URL column when none matched: `endsWith` cannot express
+  // every percent-encoded or Unicode-equivalent spelling of one page.
+  const suffixes = urlSuffixVariants(path);
+  let candidates = (await deps.db.auditPage.findMany({
     where: {
       crawlId: crawl.id,
-      OR: [{ url: { endsWith: path } }, { url: { endsWith: `${path}/` } }],
+      statusCode: { gte: 200, lt: 300 },
+      OR: suffixes.map((suffix) => ({ url: { endsWith: suffix } })),
     },
-    take: 40,
-    select: { url: true, title: true, h1s: true, wordCount: true, contentText: true },
-  })) as Array<{ url: string; title: string | null; h1s: unknown; wordCount: number; contentText: string | null }>;
-  const exact = pages.filter((page) => pathKey(page.url) === path);
-  if (exact.length === 0) {
+    select: { url: true, statusCode: true },
+  })) as Array<{ url: string; statusCode?: number }>;
+  let eligible = candidates.filter((page) => typeof page.url === "string" && isStoredStatus(page));
+  let matchingUrls = eligible
+    .map((page) => page.url)
+    .filter((pageUrl) => pathKey(pageUrl) === path && samePageHost(url, pageUrl));
+  if (matchingUrls.length === 0) {
+    candidates = (await deps.db.auditPage.findMany({
+      where: { crawlId: crawl.id, statusCode: { gte: 200, lt: 300 } },
+      select: { url: true, statusCode: true },
+    })) as Array<{ url: string; statusCode?: number }>;
+    eligible = candidates.filter((page) => typeof page.url === "string" && isStoredStatus(page));
+    matchingUrls = eligible
+      .map((page) => page.url)
+      .filter((pageUrl) => pathKey(pageUrl) === path && samePageHost(url, pageUrl));
+  }
+  if (matchingUrls.length === 0) {
     // Say which pages do share the tail, so the next call is a deliberate one.
-    const similar = pages
+    const similar = [...new Set(eligible
       .map((page) => pathKey(page.url))
-      .filter((other): other is string => Boolean(other) && other !== path)
-      .slice(0, 5);
+      .filter((other): other is string => Boolean(other) && other !== path))].slice(0, 5);
     return {
       status: "not_in_crawl",
       url: path,
@@ -602,6 +775,25 @@ async function readPageTool(deps: AnalystToolDeps, url: string) {
       note: "That exact page was not in the crawl" + (similar.length
         ? "; these paths share its ending, so ask for one of them deliberately rather than judging copy from another page."
         : "; judge only what the pack shows."),
+    };
+  }
+  const pages = (await deps.db.auditPage.findMany({
+    where: {
+      crawlId: crawl.id,
+      statusCode: { gte: 200, lt: 300 },
+      url: { in: matchingUrls },
+    },
+    select: { url: true, title: true, h1s: true, wordCount: true, contentText: true },
+  })) as Array<{ url: string; title: string | null; h1s: unknown; wordCount: number; contentText: string | null }>;
+  const exact = pages.filter((page) =>
+    isStoredStatus(page) && pathKey(page.url) === path && samePageHost(url, page.url)
+  );
+  if (exact.length === 0) {
+    return {
+      status: "not_in_crawl",
+      url: path,
+      crawl_finished_at: crawl.finishedAt,
+      note: "That exact page was not in the crawl; judge only what the pack shows.",
     };
   }
   const page = exact[0]!;
@@ -694,7 +886,9 @@ async function gscPageQueriesTool(deps: AnalystToolDeps, url: string) {
   const day = 24 * 60 * 60 * 1000;
   const from = new Date(cutoff - 179 * day);
   const window = await loadQueryWindow(deps, { startDate: gscDay(from), endDate: gscDay(deps.cutoff) });
-  const rows = window.rows.filter((row) => row.page && pathKey(row.page) === path);
+  const rows = window.rows.filter(
+    (row) => row.page && pathKey(row.page) === path && samePageHost(url, row.page)
+  );
   const buckets = (since: number) => {
     const map = new Map<string, { clicks: number; impressions: number; weighted: number }>();
     for (const row of rows) {
@@ -899,11 +1093,17 @@ Method. Do this before you write a single sentence of the review:
 1. Read \`trends.site\` month by month, next to \`trends.google_updates\`. Name the turning points by month and say which of them coincide with an update. Then read \`site_changes\`: for every turning point you name, say whether a recorded site change coincides with it, naming the crawl dates on either side and what the two crawls saw change; when no recorded change coincides, say plainly that none is recorded. It reports counts, dates and a template fingerprint derived from consecutive stored crawls — a coincidence is evidence of timing, not of cause, and a change the record does not show did not happen as far as this review can see, so do not blame a deployment, migration or template move that it does not show. If it says the record is unavailable, or that the crawls do not reach the start of the period, say what the record cannot answer instead of guessing.
 2. Read \`trends.path_groups\` (each leading path segment, summed) and \`trends.segments\`. Compare the same month across groups and across months inside a group. If one group fell while another rose, or a group's decline clearly starts in one month, a sitewide explanation ("the site lost rankings", "Google changed everything") is falsified by this table and must not be used. Say which sections carried the change and which did not.
 3. Take \`movers.losers\` and \`movers.winners\` from the top down. Every page there gets a verdict in the review: recover (refresh, rewrite, restore what it had), merge or redirect into a page that works, or leave/decommission. A losing page that still earns clicks is a recovery candidate, not a casualty; say what it lost and whether the loss is position (\`position_then\` → \`position_now\`, \`top_queries_then\` → \`top_queries_now\`) or demand (impressions fell with it).
-4. Read the copy before judging it. The pack's \`page_text\` holds the stored text of the crawl at or before the cutoff, already the biggest losers and lead pages; use \`read_page\` for a page it does not carry. Quote the specific sentence (or the absence of one) that supports your finding. Look for generic machine-written prose, stale facts and years, claims the business cannot support, leaked internal or pipeline wording, and pages that ask questions instead of answering them. Do not use a word list; read. Every copy problem you find is recorded in \`quality_findings\` with the page path and the exact phrase, copied character for character out of the stored text; the check looks that phrase up in the page's stored copy, so a paraphrase, a tidied spelling or a phrase you did not read fails. \`kind\` is your own short label for the problem; there is no list of allowed kinds.
+4. Read the copy before judging it. The pack's \`page_text\` holds the stored text of the crawl at or before the cutoff, already the biggest losers and lead pages; when the prompt budget is tight its excerpts are shortened evenly to \`page_text.text_limit_chars\` and each shortened page records its kept/dropped characters in \`truncations\`, so call \`read_page\` for a page it does not carry or for full stored text beyond the excerpt before quoting it. Quote the specific sentence (or the absence of one) that supports your finding. Look for generic machine-written prose, stale facts and years, claims the business cannot support, leaked internal or pipeline wording, and pages that ask questions instead of answering them. Do not use a word list; read. Every copy problem you find is recorded in \`quality_findings\` with the page path and the exact phrase, copied character for character out of the stored text; the check looks that phrase up in the page's stored copy, so a paraphrase, a tidied spelling or a phrase you did not read fails. \`kind\` is your own short label for the problem; there is no list of allowed kinds.
 5. Deal with \`concentration.zero_click_pages\`: the archive has to be pruned, merged or deliberately kept, and the review must say which, with the reason. Either an initiative does it or "not now" explains why not.
 6. Judge every page in \`ga4.lead_pages\` on its own: those pages produce the enquiries the business is paid for, so a lead page that dropped is more urgent than a bigger drop on a page that never converted. Say what each does well or badly in its copy and its queries.
+7. Reconcile every initiative into page-level interventions. Each initiative page needs at least one intervention with its exact \`target_page\` path (keep locale and query parameters as stored). Read the stored copy or call \`read_page\` before prescribing a change; if the stored crawl is stale or the cause is unconfirmed, use \`investigate\` with the verification question instead of prescribing an edit. Name only cards actually attached to that initiative; leave \`card_ids\` empty when no card covers the work.
+
+Open cards carry enriched evidence, not only title and summary: \`target\`, \`newPage\`, \`action\`, \`successMeasure\`, \`rationale\`, \`queries\`, \`critique\` (verdict \`keep\`|\`revise\`|\`drop\` with reason), \`evidenceClass\`, \`evidence\` (\`demand\` with volume, impressions, positions, demand resolution and business value \`bv\`/\`bvSrc\`; \`impact\` with basis, clicks and compact \`limits\` caveats; \`clickValue\`; \`provenance\`; \`dates\`), \`priorExecution\` (decision, latest task, newest executions and \`executionsTotal\`) and \`truncations\` (each named kept/dropped bound). Read them before placing a card or attaching it to an intervention. A card with critique \`revise\` or \`drop\` is not executable as \`implement\` until resolved. A card already \`accepted\` or \`in_progress\` is in flight and must not be reissued as \`implement\`; use \`monitor\` or \`investigate\` instead. A truncated list is not complete: do not assume omitted items are absent; name anything needed but missing in \`missing_facts\`.
 
 Rules:
+- Use market_evidence where available: compare dated, locale-matched observations for the exact query. Missing competitor URLs, dropped rows and unobserved queries are not evidence of absence.
+- A traffic loss identifies a page to inspect, not a change to make. Verify the specific defect before recommending an edit. Investigate conflicting commercial facts until an authoritative source resolves them, and check rendered content before treating missing initial markup as missing indexed content. Redirects require verified intent overlap, destination coverage and locale mapping. Never assign sitewide work to a convenient page.
+- Separate completion checks from traffic monitoring. For page edits, the automated follow-up compares page-level Search Console samples after 28 days. Treat this as a guardrail, not proof of factual accuracy or causation. Label any additional query, conversion or longer-window checks as separate follow-ups. Preserve the original evidence window.
 - Every factual claim carries {"statement":"…","cite":"<path into the pack>","value":<the value at that path>}. The path names the JSON as it nests: dotted keys, arrays by position. Examples from this pack's shape: "trends.site.11.clicks", "trends.path_groups.0.group", "movers.losers.0.url", "coverage.months_with_data", "ga4.lead_pages.0.key_events". An array whose rows the pack names is also addressable by that name, which is safer than counting: "trends.path_groups[group=/post].totals.clicks", "trends.segments[segment=blog].months.3.clicks". \`citation_labels\` lists every such array, keyed by its path, with the field that names its rows as the value — \`"movers.losers":"url"\` means movers rows are addressed \`movers.losers[url=…]\`, and \`[path=…]\` there resolves to nothing even though the row has a path. Use the field \`citation_labels\` gives, copied out of the pack; an array not listed in it is addressed by position. Both address forms read the same stored value. The value must equal what the pack stores exactly; a number that is not in the pack does not go in the review.
 - Do not add numbers up yourself and report the total. When a claim is about a section or the whole period, cite the \`totals\` the pack already holds — \`trends.totals\`, \`trends.path_groups[group=…].totals\`, \`trends.segments[segment=…].totals\` — and when it is about several named pages, state each page's figure under its own citation. A total you computed is a number the pack does not hold, and the check will reject it.
 - Distinguish what happened this month from what happened over the year, and say whether the cause is us (our work, our copy), Google (an algorithm update or a SERP change) or demand, naming the evidence that decides it. A cause you cannot evidence is a hypothesis: label it as one and say what would confirm it.
@@ -913,6 +1113,9 @@ Rules:
 - Add a "not now" list: the ideas you considered and rejected, with the reason. A demand with no business fit belongs there. When a "not now" idea is about an existing open card, name that card id in its \`card_ids\`. A card cannot be both attached to an initiative and the subject of a "not now" idea: if you attach it, do not list it under "not now"; if you reject it, close it in \`card_placements\` and list the card in \`card_ids\`.
 - Write the last-month verdict first if an earlier review exists; if the pack says there is none, say that plainly.
 - Place every open card exactly once: attached to an initiative, kept as maintenance, or closed with a reason. Use the card id verbatim. A card that names a page or a section belongs to the initiative that owns that page or section when one exists.
+- Return \`interventions\`, at least one per page of every initiative. Each has \`initiative_key\`, \`target_page\` (an explicit path from that initiative's \`pages\`), \`card_ids\` (only open cards attached to that same initiative; empty when no card covers the work; a card may support only one intervention), \`disposition\` (\`implement\`, \`investigate\` or \`monitor\`), \`change\` for \`implement\` or \`question\` for \`investigate\`/\`monitor\`, \`rationale\` (a verified claim \`{statement,cite,value}\` from the pack), \`done_when\`, \`measure\`, \`baseline\` (\`{cite,value,window}\` with a cited pack value and the dated window it came from), and \`missing_facts\` (array, empty when nothing is missing). For \`implement\`, also give \`title\`, \`type\` (one of: ${OPPORTUNITY_TYPES.join(", ")}), \`dimension\` (one of: ${OPPORTUNITY_DIMENSIONS.join(", ")}) and \`evidence_class\` (one of: ${EVIDENCE_CLASSES.join(", ")}) explicitly; do not leave them to be guessed. An \`implement\` intervention cannot carry any \`missing_facts\`; if a fact is missing, use \`investigate\` and list it. A card whose critique verdict is \`revise\` or \`drop\`, or a card already \`accepted\`/\`in_progress\`, cannot be \`implement\`. Evidence must be fresh relative to the latest known page change for \`target_page\` and any known delivery or acceptance of its cards/initiative: if the rationale evidence predates either (or the stored crawl predates the review period), use \`investigate\` with the verification question rather than \`implement\`. One target page cannot have conflicting dispositions, and one initiative/target cannot carry duplicate \`implement\` decisions.
+- Every path in \`movers.losers\` must be addressed in a new run: either an intervention with that exact \`target_page\`, or a \`not_now\` entry whose \`reason\` explains why it is deferred and whose \`cite\` is a validated claim pointing to that exact loser row, using either its numeric address (\`movers.losers.0.…\`) or its named address (\`movers.losers[path=…].…\`). A loser you choose not to act on goes in \`not_now\`; do not create an artificial initiative just to mention it. Omitting a biggest loser fails validation.
+- Before implementing, compare competing pages in the inventory, stored copy and query evidence (use gsc_query_pages for disputed intent). Identify the existing page that owns the intent, describe what still needs fixing there and quote its current copy verbatim (at least 20 characters). Close already satisfied proposals. Never reuse a newPage card as an edit. Monthly implementation updates existing pages only: investigate new assets, uncertain ownership, missing copy or ambiguous gaps. Do not repurpose a conversion page to compete with its service page.
 - The site's own language for the prose in the review is the language the business writes in; paths, queries and numbers stay as stored.
 - A review that mentions none of the biggest page-level losses, or no page copy, has not done this job, however well it reads.`
   + "\n\n" + `Reply with exactly one JSON object per turn, no prose around it.
@@ -933,6 +1136,14 @@ Review shape:
     "key":"short-slug","title":"…","outcome":"…","pages":["/path"],
     "evidence":[{"statement":"…","cite":"…","value":0}],
     "priority":"…","done_when":"…","success_measure":"…","review_date":"2027-01-17","size":"small|medium|large"
+  }],
+  "interventions": [{
+    "initiative_key":"short-slug","target_page":"/path","card_ids":["open card id attached to this initiative, or omit/empty when none"],
+    "disposition":"implement|investigate|monitor","change":"precise change when implement","question":"precise question when investigate or monitor",
+    "target_check":{"operation":"update","owner":"existing intent owner path equal to target_page when implement","quote":"exact current target copy","gap":"specific unresolved defect after comparing other pages"},
+    "title":"ordinary opportunity title when implement","type":"${OPPORTUNITY_TYPES.join("|")}","dimension":"${OPPORTUNITY_DIMENSIONS.join("|")}","evidence_class":"${EVIDENCE_CLASSES.join("|")}",
+    "rationale":{"statement":"…","cite":"…","value":0},
+    "done_when":"…","measure":"…","baseline":{"cite":"…","value":0,"window":"dated window"},"missing_facts":["…"]
   }],
   "not_now": [{"idea":"…","reason":"…","cite":{"statement":"…","cite":"…","value":0},"card_ids":["card id from the open cards when this idea is one of them"]}],
   "last_month_verdict": "…",
@@ -1013,26 +1224,22 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
   const storedTexts = new Map<string, string>();
   const packText = (input.pack as { page_text?: { pages?: Array<{ path?: unknown; text?: unknown }> } }).page_text;
   for (const page of packText?.pages ?? []) {
-    if (typeof page.path === "string" && typeof page.text === "string" && page.text.trim()) storedTexts.set(page.path, page.text);
+    if (typeof page.path !== "string" || typeof page.text !== "string" || !page.text.trim()) continue;
+    const key = pageIdentity(page.path);
+    if (key) storedTexts.set(key, page.text);
   }
   const storedText = (path: string): string | null => {
-    const direct = storedTexts.get(path);
-    if (direct !== undefined) return direct;
-    const bare = path.length > 1 ? path.replace(/\/+$/, "") : path;
-    return storedTexts.get(bare) ?? storedTexts.get(`${bare}/`) ?? null;
+    const key = pageIdentity(path);
+    if (!key) return null;
+    return storedTexts.get(key) ?? null;
   };
   const observe = (name: string, result: unknown) => {
     if (name !== "read_page" || !isRecord(result) || result.status !== "stored") return;
     const url = typeof result.url === "string" ? result.url : "";
     const text = typeof result.text === "string" ? result.text : "";
     if (!url || !text) return;
-    let path = url;
-    try {
-      path = new URL(url).pathname || "/";
-    } catch {
-      if (!path.startsWith("/")) path = `/${path}`;
-    }
-    storedTexts.set(path, text);
+    const key = pageIdentity(url);
+    if (key) storedTexts.set(key, text);
   };
   const qualityFindingsRequired = [...storedTexts.values()].length > 0;
 
@@ -1067,7 +1274,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
         "SITE BRIEF AND BUSINESS KNOWLEDGE",
         briefJson,
         "",
-        `OPEN CARDS (${input.openCards.length}, every one must be placed)`,
+        `OPEN CARDS (${input.openCards.length}, enriched evidence; every one must be placed, and accepted/in-progress cards must not be reissued as implement)`,
         cardsJson,
         "",
         `DATA PACK (cutoff ${input.pack.cutoff})`,
@@ -1129,6 +1336,16 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
         storedText,
         qualityFindingsRequired,
         ...(citationLabels ? { citationLabels } : {}),
+        interventionsRequired: true,
+        createCardIds: new Set(input.openCards.filter(card => card.newPage).map(card => card.id)),
+        cardCritiques: Object.fromEntries(
+          input.openCards.flatMap((card) => {
+            const verdict = card.critique?.verdict;
+            return verdict ? [[card.id, verdict]] : [];
+          })
+        ),
+        cardStatuses: Object.fromEntries(input.openCards.map((card) => [card.id, card.status])),
+        staleEvidence: staleEvidenceFromPack(input.pack, { cards: input.openCards }),
       });
       if (result.ok) {
         return {

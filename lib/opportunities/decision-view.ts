@@ -51,6 +51,89 @@ function absoluteUrl(value: unknown): string | null {
   }
 }
 
+function normalized(value: unknown): string | null {
+  return typeof value === "string" && value.trim()
+    ? value.trim().toLowerCase().replace(/[\s-]+/g, "_")
+    : null;
+}
+
+function blockedByCritique(value: unknown): boolean {
+  if (typeof value === "string") {
+    const verdict = normalized(value);
+    return verdict === "revise" || verdict === "drop";
+  }
+  const verdict = normalized(record(value).verdict);
+  return verdict === "revise" || verdict === "drop";
+}
+
+/**
+ * Whether the stored decision authorises executable work.
+ *
+ * This is a contract check on explicit markers only: an unresolved critique
+ * verdict, a non-actionable readiness, an investigation/maintenance disposition,
+ * or a named investigation. It never judges the prose. A row whose decision is
+ * not executable may still expose its page and rationale; its action and
+ * success measure are withheld so neither the board nor a work brief can hand
+ * an executor an instruction the decision did not authorise.
+ */
+export function decisionExecutable(recommendationDecision: unknown, scoreInputs?: unknown): boolean {
+  // The legacy compatibility index duplicates the same decision markers under
+  // `scoreInputs.worth`; a stored investigation or monitor there is just as
+  // explicit as one on the decision itself.
+  if (scoreInputs && typeof scoreInputs === "object" && !Array.isArray(scoreInputs)) {
+    const worth = record(record(scoreInputs).worth);
+    if (blockedByCritique(worth.critique)) return false;
+    const worthReadiness = normalized(worth.readiness);
+    if (worthReadiness !== null && worthReadiness !== "actionable") return false;
+    const worthIntervention = normalized(worth.intervention);
+    if (
+      worthIntervention === "investigate" ||
+      worthIntervention === "maintain" ||
+      worthIntervention === "monitor" ||
+      worthIntervention === "no_action" ||
+      worthIntervention === "none"
+    ) {
+      return false;
+    }
+    const worthDisposition = normalized(worth.disposition);
+    if (worthDisposition !== null && worthDisposition !== "implement") return false;
+  }
+  if (!recommendationDecision || typeof recommendationDecision !== "object" || Array.isArray(recommendationDecision)) {
+    return true;
+  }
+  const decision = record(recommendationDecision);
+
+  // Phase3 and legacy proposals: drop/revise is an unresolved critique, and a
+  // needs_investigation (including `kind: "business"`) proposal is not an edit.
+  if (blockedByCritique(decision.critique)) return false;
+  const readiness = normalized(decision.readiness);
+  if (readiness !== null && readiness !== "actionable") return false;
+  if (normalized(decision.kind) === "business") return false;
+
+  // Canonical assessment: maintain is maintenance/monitoring, investigate is a
+  // bounded question, and a non-null investigation object names that question.
+  const intervention = decision.intervention;
+  if (typeof intervention === "string") {
+    const value = normalized(intervention);
+    if (value === "investigate" || value === "maintain" || value === "monitor" || value === "no_action" || value === "none") {
+      return false;
+    }
+  } else if (intervention && typeof intervention === "object" && !Array.isArray(intervention)) {
+    const disposition = normalized(record(intervention).disposition);
+    if (disposition !== null && disposition !== "implement") return false;
+  }
+  if (decision.investigation !== undefined && decision.investigation !== null && decision.investigation !== false) {
+    return false;
+  }
+
+  // A monthly intervention (or any future producer) can state its disposition
+  // directly: only `implement` authorises executable work.
+  const disposition = normalized(decision.disposition);
+  if (disposition !== null && disposition !== "implement") return false;
+
+  return true;
+}
+
 /** The canonical assessment's targets, as a page and whether it is new. */
 export function canonicalTarget(recommendationDecision: unknown): { pageUrl: string | null; newPage: boolean | null } {
   const targets = record(recommendationDecision).targets;
@@ -73,13 +156,18 @@ export function decisionView(recommendationDecision: unknown): DecisionView {
   const success = record(decision.success);
   const canonical = canonicalTarget(recommendationDecision);
 
+  // This is the raw reading for readers that need the stored proposal beside
+  // its critique (the monthly analyst and the audit). The board, work brief,
+  // platform projection and `decisionReady` check `decisionExecutable` before
+  // exposing an action as executable.
   return {
     action: proposal?.action ?? text(decision.change) ?? text(decision.action),
     successMeasure:
       proposal?.expectedOutcome ??
       text(success.measure) ??
       text(decision.successMeasure) ??
-      text(decision.expectedOutcome),
+      text(decision.expectedOutcome) ??
+      text(decision.measure),
     rationale: text(decision.rationale) ?? proposal?.whyNow ?? text(decision.whyNow),
     pageUrl: absoluteUrl(proposal?.target.url) ?? canonical.pageUrl ?? absoluteUrl(target.url),
     newPage: proposal

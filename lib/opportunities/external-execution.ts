@@ -6,6 +6,13 @@ import type { PrismaClient } from "@prisma/client";
 import { withOpportunityAnchor, type OpportunityAnchor } from "@/lib/connectors/opportunity-anchor";
 import { taskPlanFromOpportunity } from "@/lib/funnel/join";
 import { readBaseline } from "@/lib/funnel/outcome-measurement";
+import { decisionExecutable, decisionView } from "@/lib/opportunities/decision-view";
+import {
+  loadTargetExistence,
+  structuredNewAssetTarget,
+  targetEligibility,
+  type TargetExistenceContext,
+} from "@/lib/opportunities/target-existence";
 
 /**
  * A refusal an external executor can act on.
@@ -106,8 +113,179 @@ const DELIVERABLE_STATUSES = ["accepted", "in_progress", "delivered"] as const;
 /** Statuses an attached card of a pending/accepted initiative can be moved from. */
 const INITIATIVE_CARD_STATUSES = ["detected", "accepted", "in_progress", "delivered"] as const;
 
+/**
+ * The markers `persistMonthlyInterventions` writes on an opportunity created for
+ * a validated `implement` intervention (`lib/reports/monthly-intervention-store.ts`).
+ * Kept as literals here because importing that store pulls the full review pack
+ * and Prisma client into every execution caller; the schema is pinned by the
+ * store's own tests.
+ */
+const MONTHLY_INTERVENTION_DETECTED_BY = "monthly-review";
+const MONTHLY_INTERVENTION_SCHEMA_VERSION = "monthly-intervention/1";
+
+type MonthlyInterventionCandidate = {
+  id?: unknown;
+  status?: unknown;
+  type?: unknown;
+  detectedBy?: unknown;
+  recommendationDecision?: unknown;
+  scoreInputs?: unknown;
+};
+
+export type MonthlyReviewDecisionContext = {
+  reviewId?: unknown;
+  reviewDocument?: unknown;
+  initiativeKey?: unknown;
+  targetExistence?: TargetExistenceContext | null;
+};
+
+function normalizedDisposition(value: unknown): string {
+  return typeof value === "string"
+    ? value.trim().toLowerCase().replace(/[\s-]+/g, "_")
+    : "";
+}
+
+/**
+ * The explicit target-page comparison key the intervention store uses:
+ * fragment dropped, trailing slash folded, locale/case/query preserved.
+ */
+function interventionTargetKey(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+      return `${pathname}${parsed.search}`;
+    } catch {
+      return null;
+    }
+  }
+  const withoutFragment = trimmed.replace(/#.*$/, "");
+  const queryIndex = withoutFragment.indexOf("?");
+  const pathPart = queryIndex >= 0 ? withoutFragment.slice(0, queryIndex) : withoutFragment;
+  const search = queryIndex >= 0 ? withoutFragment.slice(queryIndex) : "";
+  const withLeadingSlash = pathPart.startsWith("/") ? pathPart : `/${pathPart}`;
+  const pathname = withLeadingSlash.replace(/\/+$/, "") || "/";
+  return `${pathname}${search}`;
+}
+
+/** Card ids the current review assigned to investigate/monitor (review-only signals). */
+function reviewOnlyCardIds(reviewDocument: unknown): Set<string> {
+  const ids = new Set<string>();
+  const interventions = candidateRecord(reviewDocument).interventions;
+  if (!Array.isArray(interventions)) return ids;
+  for (const entry of interventions) {
+    const row = candidateRecord(entry);
+    if (normalizedDisposition(row.disposition) === "implement") continue;
+    const cardIds = Array.isArray(row.card_ids) ? row.card_ids : [];
+    for (const cardId of cardIds) {
+      if (typeof cardId === "string" && cardId.trim()) ids.add(cardId.trim());
+    }
+  }
+  return ids;
+}
+
+function candidateRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * A new monthly review carries structured interventions. Only the opportunity
+ * cards materialised from validated `implement` interventions are executable;
+ * raw detector signals and the source cards named by `investigate` / `monitor`
+ * interventions are not. Legacy stored reviews have no `interventions` array
+ * and keep their historical behavior.
+ */
+export function reviewHasStructuredInterventions(reviewDocument: unknown): boolean {
+  return Array.isArray(candidateRecord(reviewDocument).interventions);
+}
+
+/**
+ * Whether an opportunity is an executable item materialised from a validated
+ * monthly `implement` intervention. The marker is the store's own: either the
+ * row's `detectedBy` or the decision's `source`/`schemaVersion`, plus an
+ * executable `implement` disposition with a complete action, measure and page.
+ * A raw signal, or a decision rewritten to investigate/monitor or with an
+ * unresolved critique, never qualifies.
+ */
+export function isExecutableMonthlyIntervention(
+  card: MonthlyInterventionCandidate,
+  targetExistence?: TargetExistenceContext | null,
+): boolean {
+  const decision = candidateRecord(card.recommendationDecision);
+  if (normalizedDisposition(decision.disposition) !== "implement") return false;
+  const markedMonthly =
+    card.detectedBy === MONTHLY_INTERVENTION_DETECTED_BY ||
+    decision.source === MONTHLY_INTERVENTION_DETECTED_BY ||
+    decision.schemaVersion === MONTHLY_INTERVENTION_SCHEMA_VERSION;
+  if (!markedMonthly) return false;
+  if (!decisionExecutable(card.recommendationDecision, card.scoreInputs)) return false;
+  if (!targetEligibility(
+    { status: card.status, recommendationDecision: card.recommendationDecision },
+    targetExistence,
+  ).eligible) return false;
+  const view = decisionView(card.recommendationDecision);
+  return Boolean(
+    view.action?.trim() &&
+    view.successMeasure?.trim() &&
+    (view.pageUrl || view.newPage === true)
+  );
+}
+
+/**
+ * Whether an opportunity is the current review's own validated implement
+ * intervention for this initiative.
+ *
+ * A marker on the card is not enough: a card created by an earlier review can
+ * be reattached as a source signal in a later monitor/investigate review while
+ * keeping its old `monthly-intervention/1` decision. The card must carry the
+ * current review id and initiative key from its stored decision, match an
+ * explicit implement intervention of that review on initiative key, type and
+ * target page, and not be listed as a review-only signal in any card_ids.
+ */
+export function isExecutableMonthlyInterventionForReview(
+  card: MonthlyInterventionCandidate,
+  context: MonthlyReviewDecisionContext
+): boolean {
+  if (!isExecutableMonthlyIntervention(card, context.targetExistence)) return false;
+  const reviewId = typeof context.reviewId === "string" ? context.reviewId.trim() : "";
+  const initiativeKey = typeof context.initiativeKey === "string" ? context.initiativeKey.trim() : "";
+  if (!reviewId || !initiativeKey) return false;
+
+  const decision = candidateRecord(card.recommendationDecision);
+  if (typeof decision.reviewId !== "string" || decision.reviewId.trim() !== reviewId) return false;
+  if (typeof decision.initiativeKey !== "string" || decision.initiativeKey.trim() !== initiativeKey) return false;
+
+  const cardType = typeof card.type === "string" ? card.type.trim() : "";
+  if (!cardType) return false;
+  if (typeof decision.type === "string" && decision.type.trim() && decision.type.trim() !== cardType) {
+    return false;
+  }
+  const view = decisionView(card.recommendationDecision);
+  const target = interventionTargetKey(view.pageUrl);
+  if (!target) return false;
+  if (typeof card.id === "string" && reviewOnlyCardIds(context.reviewDocument).has(card.id.trim())) {
+    return false;
+  }
+
+  const interventions = candidateRecord(context.reviewDocument).interventions;
+  if (!Array.isArray(interventions)) return false;
+  return interventions.some((entry) => {
+    const row = candidateRecord(entry);
+    if (normalizedDisposition(row.disposition) !== "implement") return false;
+    if (typeof row.initiative_key !== "string" || row.initiative_key.trim() !== initiativeKey) return false;
+    if (typeof row.type !== "string" || row.type.trim() !== cardType) return false;
+    if (typeof row.target_page !== "string") return false;
+    return interventionTargetKey(row.target_page) === target;
+  });
+}
+
 export type ReportWorkDb = Pick<PrismaClient, "opportunity" | "opportunityExecution"> &
-  Partial<Pick<PrismaClient, "monthlyInitiative" | "task" | "baseline" | "evidenceRecord" | "site">>;
+  Partial<Pick<PrismaClient, "monthlyInitiative" | "task" | "baseline" | "evidenceRecord" | "site" | "crawl" | "auditPage">>;
 
 /** A bare 7–40 character hex commit, or a full ref. Rejects prose. */
 const COMMIT = /^[0-9a-f]{7,40}$/i;
@@ -236,6 +414,9 @@ type ReportCard = {
   title: string;
   summary?: string | null;
   dedupKey?: string | null;
+  type?: string | null;
+  detectedBy?: string | null;
+  initiativeId?: string | null;
   scoreInputs?: unknown;
   recommendationDecision?: unknown;
 };
@@ -260,6 +441,23 @@ type BaselineSnapshotValue = {
   scope: "query" | "page" | null;
 };
 
+/** The recorded target page of a task plan, for page-scoped baseline capture. */
+function planPageUrl(plan: unknown): string | null {
+  const record = plan && typeof plan === "object" && !Array.isArray(plan) ? (plan as Record<string, unknown>) : null;
+  if (!record) return null;
+  const target = record.target;
+  if (target && typeof target === "object" && !Array.isArray(target)) {
+    const url = (target as Record<string, unknown>).url;
+    if (typeof url === "string" && url.trim()) return url.trim();
+  }
+  const pages = record.targetPages;
+  if (Array.isArray(pages)) {
+    const first = pages.find((value): value is string => typeof value === "string" && value.trim() !== "");
+    if (first) return first.trim();
+  }
+  return null;
+}
+
 /**
  * Keep the task ledger in step with a delivered/reported card.
  *
@@ -273,6 +471,7 @@ type BaselineSnapshotValue = {
 async function ensureTaskForCard(
   db: ReportWorkDb,
   projectId: string,
+  siteId: string,
   card: ReportCard,
   status: DeliveryStatus,
   executorId: string
@@ -327,11 +526,19 @@ async function ensureTaskForCard(
   if (evidence?.findMany && card.dedupKey) {
     const sites = (db as { site?: { findFirst?: (args: unknown) => Promise<{ domain: string } | null> } }).site;
     const site = sites?.findFirst
-      ? await sites.findFirst({ where: { projectId }, select: { domain: true } })
+      ? await sites.findFirst({ where: { id: siteId, projectId }, select: { domain: true } })
       : null;
     baseline = await readBaseline(
       { evidenceRecord: evidence } as never,
-      { projectId, dedupKey: card.dedupKey, siteDomain: site?.domain ?? "" }
+      {
+        projectId,
+        dedupKey: card.dedupKey,
+        siteDomain: site?.domain ?? "",
+        // Same recorded target and query precedence as acceptance: readBaseline
+        // keeps a query from dedupKey first and uses the plan's target page only
+        // when the opportunity names no query.
+        pageUrl: planPageUrl(plan),
+      }
     );
   }
   await baselines.create({
@@ -352,6 +559,19 @@ async function ensureTaskForCard(
       } as never,
     },
   });
+}
+
+async function targetExistenceForCards(
+  db: ReportWorkDb,
+  projectId: string,
+  siteId: string,
+  cards: ReportCard[],
+): Promise<TargetExistenceContext | undefined> {
+  const needsCrawl = cards.some(
+    (card) => card.status === "detected" && structuredNewAssetTarget(card.recommendationDecision),
+  );
+  if (!needsCrawl) return undefined;
+  return loadTargetExistence(db, { projectId, siteId });
 }
 
 /**
@@ -406,6 +626,9 @@ export async function reportOpportunityWork(
       title: true,
       summary: true,
       dedupKey: true,
+      type: true,
+      detectedBy: true,
+      initiativeId: true,
       scoreInputs: true,
       recommendationDecision: true,
     },
@@ -423,6 +646,7 @@ export async function reportOpportunityWork(
             id: true,
             key: true,
             decision: true,
+            review: { select: { id: true, review: true } },
             opportunities: {
               select: {
                 id: true,
@@ -430,6 +654,9 @@ export async function reportOpportunityWork(
                 title: true,
                 summary: true,
                 dedupKey: true,
+                type: true,
+                detectedBy: true,
+                initiativeId: true,
                 scoreInputs: true,
                 recommendationDecision: true,
               },
@@ -445,9 +672,85 @@ export async function reportOpportunityWork(
         409
       );
     }
-    const cards = (initiative.opportunities ?? []).filter((card: ReportCard) =>
+    const reviewRecord = (initiative as {
+      review?: { id?: unknown; review?: unknown } | null;
+    }).review;
+    const structured = reviewHasStructuredInterventions(reviewRecord?.review);
+    const attached = (initiative.opportunities ?? []) as ReportCard[];
+    const targetExistence = await targetExistenceForCards(db, projectId, input.siteId, attached);
+    const blockedCreate = attached.some(
+      (card) => !targetEligibility(card, targetExistence).eligible,
+    );
+    const eligible = structured
+      ? attached.filter((card) =>
+          isExecutableMonthlyInterventionForReview(card, {
+            reviewId: reviewRecord?.id,
+            reviewDocument: reviewRecord?.review,
+            initiativeKey: initiative.key,
+            targetExistence,
+          })
+        )
+      : attached.filter((card) => targetEligibility(card, targetExistence).eligible);
+    const cards = eligible.filter((card) =>
       (INITIATIVE_CARD_STATUSES as readonly string[]).includes(card.status)
     );
+    if (!structured && attached.length > 0 && cards.length === 0 && blockedCreate) {
+      throw new ExecutionError(
+        "initiative has no executable opportunities to report work for",
+        409
+      );
+    }
+    if (structured && cards.length === 0) {
+      // A retry of an earlier report is a pure read: if the review was later
+      // re-run or its card reattached as a review-only source, the recorded
+      // executions still answer the same idempotency key without moving work.
+      if (idempotencyKey) {
+        const historicalCards = attached.filter((card) =>
+          (INITIATIVE_CARD_STATUSES as readonly string[]).includes(card.status)
+        );
+        const historical = await Promise.all(
+          historicalCards.map(async (card) => {
+            const id = executionIdFor(idempotencyKey, card.id);
+            return { card, existing: await findExecutionById(db, id) };
+          })
+        );
+        if (historical.length > 0 && historical.every((entry) => entry.existing)) {
+          for (const entry of historical) {
+            if (
+              entry.existing!.opportunityId !== entry.card.id ||
+              entry.existing!.projectId !== projectId
+            ) {
+              throw new ExecutionError("idempotencyKey was already used for another execution", 409);
+            }
+          }
+          const recorded = historical[0]!.existing!;
+          return {
+            schemaVersion: "1.0",
+            projectId,
+            siteId: input.siteId,
+            opportunityId: initiative.id,
+            executionId: recorded.id,
+            initiativeId: initiative.id,
+            executionIds: historical.map((entry) => entry.existing!.id),
+            cardsReported: historical.length,
+            status: recorded.resultingStatus || status,
+            recorded: {
+              executorKind: "external_agent",
+              executorId: recorded.executorId,
+              workKind: recorded.workKind as ExecutionWorkKind,
+              commitSha: recorded.commitSha,
+              pullRequestUrl: recorded.pullRequestUrl,
+              deployedUrl: recorded.deployedUrl,
+              note: recorded.note,
+            },
+          };
+        }
+      }
+      throw new ExecutionError(
+        "initiative has no executable monthly intervention opportunities to report work for",
+        409
+      );
+    }
     if (status === "in_progress" && cards.some((card: ReportCard) => card.status === "delivered")) {
       throw new ExecutionError("opportunity is already delivered; report a further delivery instead", 409);
     }
@@ -528,7 +831,7 @@ export async function reportOpportunityWork(
       if (card.status !== status) {
         await db.opportunity.update({ where: { id: card.id }, data: { status } });
       }
-      await ensureTaskForCard(db, projectId, card, status, executorId);
+      await ensureTaskForCard(db, projectId, input.siteId, card, status, executorId);
       executionIds.push(execution.id);
     }
 
@@ -578,7 +881,41 @@ export async function reportOpportunityWork(
     if (existing.opportunityId !== opportunity.id || existing.projectId !== projectId) {
       throw new ExecutionError("idempotencyKey was already used for another execution", 409);
     }
+    // A historical retry returns the delivery already recorded even if a later
+    // review has since reattached the card as a review-only source.
     return reportedFromExisting(input, projectId, opportunity.id, status, existing);
+  }
+
+  if (opportunity.initiativeId) {
+    // A card attached to a structured review can only progress directly when
+    // it is that current review's own executable implement intervention. This
+    // also rejects a raw signal and a previous review's intervention reattached
+    // as a monitor/investigate source. Legacy reviews have no `interventions`
+    // array and keep their historical delivery behavior.
+    const reader = db.monthlyInitiative;
+    if (reader?.findFirst) {
+      const attached = (await reader.findFirst({
+        where: { id: opportunity.initiativeId, review: { projectId, status: "valid" } },
+        select: { key: true, review: { select: { id: true, review: true } } },
+      })) as {
+        key?: unknown;
+        review?: { id?: unknown; review?: unknown } | null;
+      } | null;
+      if (attached && reviewHasStructuredInterventions(attached.review?.review)) {
+        const allowed = isExecutableMonthlyInterventionForReview(opportunity, {
+          reviewId: attached.review?.id,
+          reviewDocument: attached.review?.review,
+          initiativeKey: attached.key,
+          targetExistence: undefined,
+        });
+        if (!allowed) {
+          throw new ExecutionError(
+            "opportunity is not an executable monthly intervention in this review; only validated implement interventions can progress",
+            409
+          );
+        }
+      }
+    }
   }
 
   const execution = await db.opportunityExecution.create({
@@ -605,7 +942,7 @@ export async function reportOpportunityWork(
       data: { status },
     });
   }
-  await ensureTaskForCard(db, projectId, opportunity, status, executorId);
+  await ensureTaskForCard(db, projectId, input.siteId, opportunity, status, executorId);
 
   return {
     schemaVersion: "1.0",

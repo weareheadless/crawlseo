@@ -9,7 +9,10 @@
  *     review because re-analysing must not erase what the owner chose;
  *  2. every card the review attached to it is accepted as part of the same
  *     work — a card that was already parked stays parked, because acceptance is
- *     not a re-open;
+ *     not a re-open. For a new review with structured interventions only the
+ *     opportunity cards materialised from validated `implement` interventions
+ *     are accepted; raw signals and investigate/monitor source cards stay put,
+ *     and an initiative with no executable intervention card is refused;
  *  3. exactly one agent task is dispatched for the whole initiative, carrying
  *     the outcome, the pages, the done-when and the business's own editorial
  *     rules. When a card leads the work, that card is the task's identity (the
@@ -33,6 +36,15 @@ import {
   type PreparedOpportunityTask,
 } from "@/lib/agent-tasks/opportunity-task";
 import { acceptOpportunityIntoTask, taskPlanFromOpportunity, type TaskDb } from "@/lib/funnel/join";
+import {
+  isExecutableMonthlyInterventionForReview,
+  reviewHasStructuredInterventions,
+} from "@/lib/opportunities/external-execution";
+import {
+  loadTargetExistence,
+  structuredNewAssetTarget,
+  targetEligibility,
+} from "@/lib/opportunities/target-existence";
 import { parsePersistedDecision } from "@/lib/recommendation/contracts";
 import {
   EXTERNAL_EXECUTION_MESSAGE,
@@ -40,7 +52,8 @@ import {
 } from "@/lib/research/execution-authority";
 
 export type MonthlyInitiativeAcceptDb = TaskDb &
-  Pick<PrismaClient, "site" | "monthlyInitiative" | "businessKnowledgeDocument">;
+  Pick<PrismaClient, "site" | "monthlyInitiative" | "businessKnowledgeDocument"> &
+  Partial<Pick<PrismaClient, "crawl" | "auditPage">>;
 
 /**
  * The two steps that reach outside the database, injected so the acceptance
@@ -132,7 +145,7 @@ export async function acceptMonthlyInitiativeForSite(
 
   const site = await db.site.findUnique({
     where: { id: input.siteId },
-    select: { id: true, projectId: true },
+    select: { id: true, projectId: true, domain: true },
   });
   if (!site) throw new Error("site not found");
   const projectId = site.projectId;
@@ -145,6 +158,7 @@ export async function acceptMonthlyInitiativeForSite(
     },
     select: {
       id: true,
+      key: true,
       title: true,
       outcome: true,
       pages: true,
@@ -153,6 +167,7 @@ export async function acceptMonthlyInitiativeForSite(
       reviewDate: true,
       size: true,
       decision: true,
+      review: { select: { id: true, review: true } },
     },
   });
   if (!initiative) throw new Error("initiative does not belong to a valid review of this site");
@@ -160,7 +175,7 @@ export async function acceptMonthlyInitiativeForSite(
     throw new Error(`initiative is already ${initiative.decision}; only a pending initiative can be accepted`);
   }
 
-  const cards = await db.opportunity.findMany({
+  const attachedCards = await db.opportunity.findMany({
     where: { initiativeId: initiative.id, projectId },
     select: {
       id: true,
@@ -169,10 +184,49 @@ export async function acceptMonthlyInitiativeForSite(
       status: true,
       scoreValue: true,
       createdAt: true,
+      type: true,
+      detectedBy: true,
       scoreInputs: true,
       recommendationDecision: true,
     },
   });
+  const reviewRecord = (initiative as {
+    review?: { id?: unknown; review?: unknown } | null;
+  }).review;
+  const structured = reviewHasStructuredInterventions(reviewRecord?.review);
+  const needsCrawl = attachedCards.some(
+    (card) => card.status === "detected" && structuredNewAssetTarget(card.recommendationDecision),
+  );
+  const targetExistence = needsCrawl
+    ? await loadTargetExistence(db, {
+        projectId,
+        siteId: site.id,
+        siteDomain: site.domain ?? null,
+      })
+    : undefined;
+  const blockedCreate = attachedCards.some((card) => !targetEligibility(card, targetExistence).eligible);
+  // A new review's structured interventions replace bulk acceptance of the
+  // raw detector signals attached to its initiative: only opportunity cards
+  // matching this review's own validated `implement` intervention progress.
+  // Legacy reviews (no `interventions` array) keep their historical behavior,
+  // but still cannot bulk-accept a detected create whose target already exists
+  // or cannot be verified against the latest completed crawl.
+  const cards = structured
+    ? attachedCards.filter((card) =>
+        isExecutableMonthlyInterventionForReview(card, {
+          reviewId: reviewRecord?.id,
+          reviewDocument: reviewRecord?.review,
+          initiativeKey: initiative.key,
+          targetExistence,
+        })
+      )
+    : attachedCards.filter((card) => targetEligibility(card, targetExistence).eligible);
+  if (!structured && attachedCards.length > 0 && cards.length === 0 && blockedCreate) {
+    throw new Error("initiative has no executable opportunities to accept");
+  }
+  if (structured && cards.length === 0) {
+    throw new Error("initiative has no executable monthly intervention opportunities to accept");
+  }
   // The funnel tasks each card already owns are read separately: what matters
   // is only whether one of them already dispatched an agent task.
   const cardIds = cards.map((card) => card.id);
@@ -254,16 +308,22 @@ export async function acceptMonthlyInitiativeForSite(
   }
 
   const lead = leadOf(detected);
+  const leadIsMonthlyIntervention = Boolean(structured && lead);
   const leadTaskId = lead
     ? await acceptOpportunityIntoTask(db, lead.id, {
         title: lead.title,
         assignedTo,
         // The task carries the decision it came from: target page, change and check.
         plan: taskPlanFromOpportunity(lead),
-        recommendationDecision: lead.recommendationDecision,
+        // The task gate reads the stored monthly intervention decision from the
+        // opportunity itself, so it is not forwarded a second time; the plan
+        // still carries the validated change, check and measure.
+        recommendationDecision: leadIsMonthlyIntervention ? null : lead.recommendationDecision,
         // The board does not render a card-level decision id, so the id is read
         // here and version-checked inside the gate.
-        expectedDecisionId: parsePersistedDecision(lead.recommendationDecision)?.decisionId ?? null,
+        expectedDecisionId: leadIsMonthlyIntervention
+          ? null
+          : parsePersistedDecision(lead.recommendationDecision)?.decisionId ?? null,
         expectedProjectId: projectId,
       })
     : null;
@@ -351,7 +411,7 @@ export async function decideMonthlyInitiativeForSite(
   }
   const site = await db.site.findUnique({
     where: { id: input.siteId },
-    select: { id: true, projectId: true },
+    select: { id: true, projectId: true, domain: true },
   });
   if (!site) throw new Error("site not found");
   const projectId = site.projectId;

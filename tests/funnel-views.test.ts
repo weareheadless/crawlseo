@@ -4,6 +4,7 @@ import { opportunityOrder } from "@/lib/funnel/opportunity-order";
 
 import {
   getFunnelCounts,
+  getFunnelOverview,
   getOpportunityDetail,
   headlineFor,
   legForKind,
@@ -251,5 +252,247 @@ describe("funnel read model (wave 4 surfaces)", () => {
       agentPreparedById: "agent",
       humanConfirmedBy: null,
     });
+  });
+});
+
+const proposal = (overrides: Record<string, unknown> = {}) => ({
+  schemaVersion: "phase3-v1",
+  source: "phase3-topic-map",
+  lane: "content_business",
+  kind: "update",
+  readiness: "actionable",
+  title: "Explain the deposit",
+  summary: "The page omits the deposit.",
+  whyNow: null,
+  evidenceRefs: [],
+  target: { url: "https://site.test/guides/playa", newAsset: false, section: null },
+  action: "Explain the deposit",
+  expectedOutcome: "Readers see the deposit before booking.",
+  effort: "small",
+  confidence: null,
+  confidenceReason: null,
+  expiresAt: null,
+  topicSlug: null,
+  sources: [],
+  critique: null,
+  ...overrides,
+});
+
+function opportunity(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "op-1",
+    projectId: "p1",
+    type: "O3_content_gap",
+    status: "detected",
+    dimension: "content",
+    title: "Explain the deposit",
+    summary: "The page omits the deposit.",
+    scoreValue: 50,
+    scoreInputs: {},
+    evidenceClass: "measured",
+    evidenceCompleteness: "both",
+    detectedBy: "funnel-refresh",
+    firstDetectedAt: new Date("2026-12-01T00:00:00.000Z"),
+    clusterId: null,
+    dedupKey: "O3:https://site.test/guides/playa:DEPOSIT",
+    recommendationDecision: proposal(),
+    initiativeId: null,
+    ...overrides,
+  };
+}
+
+function overviewDb(rows: Array<Record<string, unknown>>, review: unknown) {
+  return db({
+    site: { findFirst: vi.fn().mockResolvedValue({ id: "site-1" }) },
+    monthlySiteReview: { findFirst: vi.fn().mockResolvedValue(review ? { id: "review-1", review } : null) },
+    monthlyInitiative: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn().mockResolvedValue(null) },
+    opportunity: {
+      findMany: vi.fn().mockResolvedValue(rows),
+      findUnique: vi.fn().mockResolvedValue(null),
+      groupBy: vi.fn().mockResolvedValue([]),
+    },
+  });
+}
+
+describe("funnel views follow the review's executable decision", () => {
+  it("withholds proposal and decision instructions from a detail whose critique dropped it", async () => {
+    const row = opportunity({
+      recommendationDecision: proposal({
+        critique: { verdict: "drop", reason: "The page already answers this." },
+      }),
+    });
+    const client = db({
+      monthlySiteReview: { findFirst: vi.fn().mockResolvedValue(null) },
+      monthlyInitiative: { findMany: vi.fn().mockResolvedValue([]) },
+      opportunity: {
+        findUnique: vi.fn().mockResolvedValue(row),
+        findMany: vi.fn().mockResolvedValue([]),
+        groupBy: vi.fn().mockResolvedValue([]),
+      },
+      site: { findFirst: vi.fn().mockResolvedValue({ id: "site-1" }) },
+    });
+    const detail = await getOpportunityDetail(client, "op-1");
+    expect(detail).not.toBeNull();
+    expect(detail?.decisionReady).toBe(false);
+    expect(detail?.proposal?.action).toBeNull();
+    expect(detail?.proposal?.expectedOutcome).toBeNull();
+    expect(detail?.proposal?.target.url).toBe("https://site.test/guides/playa");
+    expect(detail?.decision.change).toBeNull();
+    expect(detail?.decision.successMeasure).toBeNull();
+    expect(detail?.recommendation).toBeNull();
+  });
+
+  it("keeps historical detail fields when no review or decision blocks them", async () => {
+    const row = opportunity({
+      status: "delivered",
+      recommendationDecision: null,
+      scoreInputs: {
+        worth: {
+          readiness: "actionable",
+          change: "Explain the deposit",
+          successMeasure: "Readers see the deposit before booking.",
+          targetPages: ["https://site.test/guides/playa"],
+        },
+      },
+    });
+    const client = db({
+      monthlySiteReview: { findFirst: vi.fn().mockResolvedValue(null) },
+      monthlyInitiative: { findMany: vi.fn().mockResolvedValue([]) },
+      opportunity: {
+        findUnique: vi.fn().mockResolvedValue(row),
+        findMany: vi.fn().mockResolvedValue([]),
+        groupBy: vi.fn().mockResolvedValue([]),
+      },
+      site: { findFirst: vi.fn().mockResolvedValue({ id: "site-1" }) },
+    });
+    const detail = await getOpportunityDetail(client, "op-1");
+    expect(detail?.decision.change).toBe("Explain the deposit");
+    expect(detail?.decision.successMeasure).toBe("Readers see the deposit before booking.");
+    expect(detail?.proposal).toBeNull();
+  });
+
+  it("withholds executable proposal fields and decisionReady for a review-blocked card", async () => {
+    const review = {
+      interventions: [{ disposition: "monitor", card_ids: ["op-monitored"] }],
+    };
+    const rows = [
+      opportunity({ id: "op-monitored", title: "Monitored signal", recommendationDecision: proposal({ critique: { verdict: "keep", reason: "ok" } }) }),
+      opportunity({ id: "parked-history", title: "Parked history", status: "parked" }),
+    ];
+    const client = overviewDb(rows, review);
+    const listed = await listOpportunities(client, { projectId: "p1", statuses: ["detected", "parked"] });
+    const monitored = listed.find((row) => row.id === "op-monitored");
+    const history = listed.find((row) => row.id === "parked-history");
+    expect(monitored).toMatchObject({ decisionReady: false, groupedAction: false });
+    expect(monitored?.proposal?.action).toBeNull();
+    expect(monitored?.proposal?.expectedOutcome).toBeNull();
+    expect(history).toMatchObject({ decisionReady: false, status: "parked" });
+    expect(history?.proposal?.action).toBe("Explain the deposit");
+  });
+
+  it("filters the overview to decision-ready rows before the top-five limit", async () => {
+    const blocked = Array.from({ length: 6 }, (_, index) =>
+      opportunity({
+        id: `blocked-${index}`,
+        scoreValue: 99 - index,
+        recommendationDecision: proposal({ critique: { verdict: "drop", reason: "Stale." } }),
+      })
+    );
+    const ready = Array.from({ length: 6 }, (_, index) =>
+      opportunity({ id: `ready-${index}`, scoreValue: 50 - index })
+    );
+    const review = { initiatives: [], card_placements: [] };
+    const client = overviewDb([...blocked, ...ready], review);
+    const overview = await getFunnelOverview(client, "p1", "site-1");
+    expect(overview.topOpportunities.map((row) => row.id)).toEqual([
+      "ready-0",
+      "ready-1",
+      "ready-2",
+      "ready-3",
+      "ready-4",
+    ]);
+  });
+
+  it("keeps only current grouped actions and independent unattached work in a structured overview", async () => {
+    const review = {
+      id: "review-1",
+      interventions: [
+        { initiative_key: "recover", target_page: "/blog/a", disposition: "implement", card_ids: ["raw-support"] },
+        { initiative_key: "recover", target_page: "/blog/b", disposition: "investigate", card_ids: ["raw-investigate"] },
+      ],
+      initiatives: [],
+      card_placements: [],
+    };
+    const rows = [
+      opportunity({ id: "raw-unreferenced", scoreValue: 100, title: "Raw unreferenced" }),
+      opportunity({ id: "raw-support", scoreValue: 99, title: "Raw support", initiativeId: "init-1" }),
+      opportunity({ id: "raw-investigate", scoreValue: 98, title: "Raw investigate", initiativeId: "init-1" }),
+      opportunity({
+        id: "page-action",
+        scoreValue: 10,
+        detectedBy: "monthly-review",
+        initiativeId: "init-1",
+        title: "Page action",
+        recommendationDecision: {
+          schemaVersion: "monthly-intervention/1",
+          source: "monthly-review",
+          reviewId: "review-1",
+          initiativeKey: "recover",
+          disposition: "implement",
+          readiness: "actionable",
+          change: "Rewrite the opening",
+          success: { measure: "Clicks rise" },
+          targets: [{ pageUrl: "https://site.test/blog/a", role: "update" }],
+        },
+      }),
+      opportunity({
+        id: "superseded-monthly",
+        scoreValue: 101,
+        detectedBy: "monthly-review",
+        initiativeId: "init-1",
+        title: "Old monthly action",
+        recommendationDecision: {
+          schemaVersion: "monthly-intervention/1",
+          source: "monthly-review",
+          reviewId: "review-old",
+          initiativeKey: "recover",
+          disposition: "implement",
+          readiness: "actionable",
+          change: "Old change",
+          success: { measure: "Old measure" },
+          targets: [{ pageUrl: "https://site.test/blog/a", role: "update" }],
+        },
+      }),
+      opportunity({
+        id: "accepted-history",
+        scoreValue: 97,
+        status: "accepted",
+        initiativeId: "init-1",
+        title: "Accepted history",
+      }),
+    ];
+    const client = overviewDb(rows, review);
+    const overview = await getFunnelOverview(client, "p1", "site-1");
+    const ids = overview.topOpportunities.map((row) => row.id);
+    expect(ids[0]).toBe("page-action");
+    expect(ids).toContain("raw-unreferenced");
+    expect(ids).toContain("accepted-history");
+    expect(ids.indexOf("raw-unreferenced")).toBeGreaterThan(ids.indexOf("page-action"));
+    expect(ids).not.toContain("raw-support");
+    expect(ids).not.toContain("raw-investigate");
+    expect(ids).not.toContain("superseded-monthly");
+  });
+
+  it("keeps the unfiltered overview for a project without a valid review", async () => {
+    const rows = [
+      opportunity({ id: "blocked-without-review", scoreValue: 90, recommendationDecision: proposal({ critique: { verdict: "drop", reason: "Stale." } }) }),
+      opportunity({ id: "ready-without-review", scoreValue: 10 }),
+    ];
+    const client = overviewDb(rows, null);
+    const overview = await getFunnelOverview(client, "p1");
+    expect(overview.topOpportunities.map((row) => row.id)).toEqual([
+      "blocked-without-review",
+      "ready-without-review",
+    ]);
   });
 });

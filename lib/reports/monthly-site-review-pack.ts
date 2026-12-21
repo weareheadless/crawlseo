@@ -17,10 +17,12 @@
  *   entries it dropped in `truncations`.
  */
 import { db as defaultDb } from "@/lib/db";
+import { pageIdentity } from "@/lib/opportunities/page-identity";
 import { loadTopicTaxonomy } from "@/lib/research/topic-taxonomy";
 import { pageType } from "@/lib/research/topic-map";
 import type { TopicPageType, TopicPageTypeRule } from "@/lib/research/topic-taxonomy";
 import { coreUpdatesInMonth } from "@/lib/reports/google-core-updates";
+import { buildMonthlyMarketEvidence } from "@/lib/reports/monthly-market-evidence";
 import { IntegrationProvider } from "@prisma/client";
 import { getProjectGoogleProvider } from "@/lib/integrations/google/connections";
 import { fetchChannelSources, fetchKeyEventPages } from "@/lib/integrations/google/ga4";
@@ -186,12 +188,17 @@ function pathOf(url: string): string {
 }
 
 /**
- * The comparison key for an initiative page: the path it names, without a
- * trailing slash, in one case. The initiative stores paths and the Search
- * Console rows are URLs; both reduce to this and nothing else is normalized.
+ * The comparison key for an initiative page: the shared same-site page identity
+ * with the path in one case (the initiative stores paths and Search Console rows
+ * are URLs). Query identity is preserved.
  */
 function initiativePageKey(path: string): string {
-  return path.trim().replace(/\/+$/, "").toLowerCase() || "/";
+  const identity = pageIdentity(path);
+  if (!identity) return "/";
+  const queryIndex = identity.indexOf("?");
+  const pathname = (queryIndex >= 0 ? identity.slice(0, queryIndex) : identity).toLowerCase() || "/";
+  const search = queryIndex >= 0 ? identity.slice(queryIndex) : "";
+  return `${pathname}${search}`;
 }
 
 /**
@@ -335,8 +342,10 @@ function topQueriesForPage(
   endMs: number
 ): Array<{ query: string; clicks: number; impressions: number; position: number }> {
   const buckets = new Map<string, { clicks: number; impressions: number; weighted: number }>();
+  const targetKey = pageIdentity(pageUrl);
+  if (!targetKey) return [];
   for (const row of rows) {
-    if (row.page !== pageUrl) continue;
+    if (typeof row.page !== "string" || pageIdentity(row.page) !== targetKey) continue;
     const t = row.date.getTime();
     if (t < startMs || t > endMs) continue;
     const bucket = buckets.get(row.query) ?? { clicks: 0, impressions: 0, weighted: 0 };
@@ -745,18 +754,22 @@ async function buildSiteChanges(input: {
     const toCrawl = kept[index]!;
     const fromRows = rowsByCrawl.get(fromCrawl.id) ?? [];
     const toRows = rowsByCrawl.get(toCrawl.id) ?? [];
-    const fromByUrl = new Map(fromRows.map((page) => [page.url, page]));
-    const toByUrl = new Map(toRows.map((page) => [page.url, page]));
+    const fromByUrl = new Map(fromRows.map((page) => [pageIdentity(page.url), page]));
+    const toByUrl = new Map(toRows.map((page) => [pageIdentity(page.url), page]));
 
-    const added = [...toByUrl.keys()].filter((url) => !fromByUrl.has(url));
-    const removed = [...fromByUrl.keys()].filter((url) => !toByUrl.has(url));
-    const shared = toRows.filter((page) => fromByUrl.has(page.url));
-    const statusChanged = shared.filter((page) => fromByUrl.get(page.url)!.statusCode !== page.statusCode);
-    const nowRedirecting = shared.filter((page) => isRedirect(page) && !isRedirect(fromByUrl.get(page.url)!));
-    const contentChanged = shared.filter((page) => {
-      const before = fromByUrl.get(page.url)!;
-      return Boolean(page.contentHash && before.contentHash && page.contentHash !== before.contentHash);
+    const addedRows = toRows.filter((page) => !fromByUrl.has(pageIdentity(page.url)));
+    const removedRows = fromRows.filter((page) => !toByUrl.has(pageIdentity(page.url)));
+    const added = addedRows.map((page) => page.url);
+    const removed = removedRows.map((page) => page.url);
+    const shared = toRows.flatMap((page) => {
+      const before = fromByUrl.get(pageIdentity(page.url));
+      return before ? [{ page, before }] : [];
     });
+    const statusChanged = shared.filter(({ before, page }) => before.statusCode !== page.statusCode);
+    const nowRedirecting = shared.filter(({ before, page }) => isRedirect(page) && !isRedirect(before));
+    const contentChanged = shared.filter(({ before, page }) =>
+      Boolean(page.contentHash && before.contentHash && page.contentHash !== before.contentHash)
+    );
 
     const fromPrint = fingerprintOf(fromCrawl);
     const toPrint = fingerprintOf(toCrawl);
@@ -801,16 +814,16 @@ async function buildSiteChanges(input: {
       sample_limit: sampleLimit,
       added_sample: added.slice(0, sampleLimit).map(pathOf),
       removed_sample: removed.slice(0, sampleLimit).map(pathOf),
-      status_changed_sample: statusChanged.slice(0, sampleLimit).map((page) => ({
+      status_changed_sample: statusChanged.slice(0, sampleLimit).map(({ before, page }) => ({
         path: pathOf(page.url),
-        was: fromByUrl.get(page.url)!.statusCode,
+        was: before.statusCode,
         now: page.statusCode,
       })),
-      redirect_sample: nowRedirecting.slice(0, sampleLimit).map((page) => ({
+      redirect_sample: nowRedirecting.slice(0, sampleLimit).map(({ page }) => ({
         path: pathOf(page.url),
         redirects_to: page.redirectUrl ?? null,
       })),
-      content_changed_sample: contentChanged.slice(0, sampleLimit).map((page) => pathOf(page.url)),
+      content_changed_sample: contentChanged.slice(0, sampleLimit).map(({ page }) => pathOf(page.url)),
     });
   }
 
@@ -966,11 +979,12 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   const urlSegment = new Map<string, TopicPageType>();
   const pathSegment = new Map<string, TopicPageType>();
   for (const row of pageRows) {
-    if (urlSegment.has(row.url)) continue;
+    const key = pageIdentity(row.url);
+    if (urlSegment.has(key)) continue;
     const path = pathOf(row.url);
     const type = pageType(path, rules);
-    urlSegment.set(row.url, type);
-    pathSegment.set(path, type);
+    urlSegment.set(key, type);
+    if (!pathSegment.has(path)) pathSegment.set(path, type);
   }
   const segmentPageRows = new Map<TopicPageType, PageRow[]>();
   for (const row of pageRows) {
@@ -981,7 +995,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   }
   const segmentQueryRows = new Map<TopicPageType, KeywordRow[]>();
   for (const row of keywordRows) {
-    const type = row.page ? urlSegment.get(row.page) ?? pathSegment.get(pathOf(row.page)) ?? "other" : "other";
+    const type = row.page ? urlSegment.get(pageIdentity(row.page)) ?? pathSegment.get(pathOf(row.page)) ?? "other" : "other";
     const bucket = segmentQueryRows.get(type) ?? [];
     bucket.push(row);
     segmentQueryRows.set(type, bucket);
@@ -1356,6 +1370,17 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     truncations.push({ what: "aeo.items", kept: AEO_OBSERVATION_LIMIT, dropped: null });
   }
 
+  // --- Existing market evidence: stored provider observations ------------
+  const marketEvidence = await buildMonthlyMarketEvidence({
+    db: client,
+    projectId: site.projectId ?? input.projectId,
+    siteId: input.siteId,
+    windowStart,
+    cutoff,
+    movers: { losers, winners },
+    truncations,
+  });
+
   // --- Page text from the crawl inside the period -------------------------
   const crawl = (await client.crawl.findFirst({
     where: { siteId: input.siteId, status: "COMPLETED", finishedAt: { lte: cutoff } },
@@ -1369,7 +1394,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   };
   for (const mover of [...losers, ...winners]) addTextUrl(mover.url);
   for (const page of (ga4.lead_pages as Array<{ page: string }> | undefined) ?? []) {
-    const match = rankedPages.find(([url]) => pathOf(url) === pathOf(page.page));
+    const match = rankedPages.find(([url]) => pageIdentity(url) === pageIdentity(page.page));
     addTextUrl(match?.[0] ?? (page.page.startsWith("http") ? page.page : `${siteOrigin}${page.page}`));
   }
   for (const [url] of rankedPages.slice(0, 10)) addTextUrl(url);
@@ -1378,22 +1403,74 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     truncations.push({ what: "page_text", kept: PAGE_TEXT_PAGES, dropped: textUrls.length - PAGE_TEXT_PAGES });
   }
 
+  type StoredPageText = {
+    url: string;
+    statusCode?: number | null;
+    title: string | null;
+    h1s: unknown;
+    wordCount: number;
+    contentText: string | null;
+    contentHash: string | null;
+  };
+  const isStoredCopy = (page: StoredPageText) =>
+    typeof page.statusCode !== "number" || (page.statusCode >= 200 && page.statusCode < 300);
+  const storedPageSelect = {
+    url: true,
+    statusCode: true,
+    title: true,
+    h1s: true,
+    wordCount: true,
+    contentText: true,
+    contentHash: true,
+  } as const;
   const auditPages = crawl
-    ? ((await client.auditPage.findMany({
-        where: { crawlId: crawl.id, url: { in: textSelected } },
-        select: { url: true, title: true, h1s: true, wordCount: true, contentText: true, contentHash: true },
-      })) as Array<{
-        url: string;
-        title: string | null;
-        h1s: unknown;
-        wordCount: number;
-        contentText: string | null;
-        contentHash: string | null;
-      }>)
+    ? (((await client.auditPage.findMany({
+        where: {
+          crawlId: crawl.id,
+          statusCode: { gte: 200, lt: 300 },
+          url: { in: textSelected },
+        },
+        select: storedPageSelect,
+      })) as StoredPageText[]).filter(isStoredCopy))
     : [];
-  const auditByUrl = new Map(auditPages.map((page) => [page.url, page]));
+  const auditByKey = new Map<string, StoredPageText>();
+  for (const page of auditPages) {
+    const key = pageIdentity(page.url);
+    if (key) auditByKey.set(key, page);
+  }
+  if (crawl) {
+    const missingKeys = new Set(
+      textSelected.map((url) => pageIdentity(url)).filter((key): key is string => Boolean(key) && !auditByKey.has(key))
+    );
+    if (missingKeys.size > 0) {
+      const storedUrls = (await client.auditPage.findMany({
+        where: { crawlId: crawl.id, statusCode: { gte: 200, lt: 300 } },
+        select: { url: true, statusCode: true },
+      })) as Array<{ url: string; statusCode?: number | null }>;
+      const fallbackUrls = [...new Set(
+        storedUrls
+          .filter((page) => typeof page.url === "string" && isStoredCopy(page as StoredPageText))
+          .filter((page) => missingKeys.has(pageIdentity(page.url)))
+          .map((page) => page.url)
+      )];
+      if (fallbackUrls.length > 0) {
+        const fallbackPages = ((await client.auditPage.findMany({
+          where: {
+            crawlId: crawl.id,
+            statusCode: { gte: 200, lt: 300 },
+            url: { in: fallbackUrls },
+          },
+          select: storedPageSelect,
+        })) as StoredPageText[]).filter(isStoredCopy);
+        for (const page of fallbackPages) {
+          const key = pageIdentity(page.url);
+          if (key && !auditByKey.has(key)) auditByKey.set(key, page);
+        }
+      }
+    }
+  }
   const pageText = textSelected.map((url) => {
-    const page = auditByUrl.get(url);
+    const page = auditByKey.get(pageIdentity(url));
     const text = page?.contentText ?? null;
     const truncated = text != null && text.length > PAGE_TEXT_LIMIT;
     if (truncated) {
@@ -1633,6 +1710,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     pages: { inventory, inventory_basis: `top ${INVENTORY_PAGES} pages by clicks in the last 12 months` },
     ga4,
     aeo,
+    market_evidence: marketEvidence,
     page_text: {
       crawl_id: crawl?.id ?? null,
       crawl_finished_at: crawl?.finishedAt ? crawl.finishedAt.toISOString() : null,

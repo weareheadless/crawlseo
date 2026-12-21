@@ -7,6 +7,15 @@
  * review parked with its reason. Only the prose that has no table of its own
  * (the diagnosis and the not-now ideas) is read from the stored review document.
  *
+ * Validated page-level interventions are projected beside their initiative.
+ * `implement` interventions are executable work and point at the ordinary
+ * opportunity card the store materialised for them. `investigate` and `monitor`
+ * interventions remain review-only: they carry the target page, the question,
+ * the cited rationale, missing facts and the dated measure, and their cards are
+ * supporting signals rather than separate actions. A legacy review has no
+ * structured interventions; its initiatives and cards are kept as history and
+ * are never presented as validated executable groups.
+ *
  * `FunnelDb` stays as it is: the board already reads its rows through
  * `listOpportunities`, and adding a second responsibility to that contract would
  * make every existing caller and fake answer for a table it never touches.
@@ -15,8 +24,53 @@ import type { PrismaClient } from "@prisma/client";
 
 import { db as defaultDb } from "@/lib/db";
 import type { CardPlacement, MonthlyReview, ReviewClaim } from "@/lib/reports/monthly-review-analyst";
+import {
+  MONTHLY_INTERVENTION_DETECTED_BY,
+  MONTHLY_INTERVENTION_SCHEMA_VERSION,
+  monthlyInterventionPageKey,
+} from "@/lib/reports/monthly-intervention-store";
 
 export type MonthlyReviewBoardDb = Pick<PrismaClient, "monthlySiteReview" | "monthlyInitiative" | "opportunity">;
+
+export const BOARD_INTERVENTION_DISPOSITIONS = ["implement", "investigate", "monitor"] as const;
+export type BoardInterventionDisposition = (typeof BOARD_INTERVENTION_DISPOSITIONS)[number];
+
+export type BoardInterventionClaim = { statement: string; cite: string; value: number | string };
+
+export type BoardInterventionBaseline = { cite: string; value: number | string; window: string };
+
+/** A card that supports work without becoming a second action of its own. */
+export type BoardSupportingSignal = {
+  id: string;
+  title: string | null;
+  status: string | null;
+};
+
+export type BoardIntervention = {
+  initiativeKey: string;
+  /** Explicit own-site path from the initiative's pages. */
+  targetPage: string;
+  disposition: BoardInterventionDisposition;
+  /** True only for a validated `implement` intervention. */
+  executable: boolean;
+  /** Cards named as supporting evidence (never separate actionable rows). */
+  cardIds: string[];
+  change: string | null;
+  question: string | null;
+  title: string | null;
+  type: string | null;
+  dimension: string | null;
+  evidenceClass: string | null;
+  rationale: BoardInterventionClaim | null;
+  doneWhen: string;
+  measure: string;
+  baseline: BoardInterventionBaseline | null;
+  missingFacts: string[];
+  /** The ordinary opportunity materialised for an `implement` intervention, when present. */
+  opportunityId: string | null;
+  opportunityStatus: string | null;
+  supportingSignals: BoardSupportingSignal[];
+};
 
 export type BoardInitiative = {
   id: string;
@@ -36,6 +90,13 @@ export type BoardInitiative = {
   decidedBy: string | null;
   decisionReason: string | null;
   agentTaskId: string | null;
+  /** Validated page-level work for this initiative, in the order the review wrote it. */
+  interventions: BoardIntervention[];
+  /**
+   * True when this initiative has no validated interventions (or the review
+   * itself is legacy): its group is history, not an executable action.
+   */
+  legacy: boolean;
 };
 
 /**
@@ -61,7 +122,14 @@ export type MonthlyReviewBoard = {
   lastMonthVerdict: string | null;
   initiatives: BoardInitiative[];
   closed: BoardClosedCard[];
+  /** True when the latest valid review predates validated page-level interventions. */
+  legacy: boolean;
 };
+
+type RawBoardIntervention = Omit<
+  BoardIntervention,
+  "opportunityId" | "opportunityStatus" | "supportingSignals"
+>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -69,6 +137,78 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function readClaim(value: unknown): BoardInterventionClaim | null {
+  if (!isRecord(value)) return null;
+  const statement = textOrNull(value.statement);
+  const cite = textOrNull(value.cite);
+  const rawValue = value.value;
+  if (!statement || !cite) return null;
+  if (typeof rawValue !== "number" && typeof rawValue !== "string") return null;
+  return { statement, cite, value: rawValue };
+}
+
+function readBaseline(value: unknown): BoardInterventionBaseline | null {
+  if (!isRecord(value)) return null;
+  const cite = textOrNull(value.cite);
+  const window = textOrNull(value.window);
+  const rawValue = value.value;
+  if (!cite || !window) return null;
+  if (typeof rawValue !== "number" && typeof rawValue !== "string") return null;
+  return { cite, value: rawValue, window };
+}
+
+/**
+ * Read the validated interventions the review stored. The document was checked
+ * before it was written, so this only guards the board against a malformed or
+ * old document: an entry without an initiative key, explicit path or known
+ * disposition is skipped rather than thrown.
+ */
+function readInterventions(value: unknown): RawBoardIntervention[] {
+  if (!Array.isArray(value)) return [];
+  const out: RawBoardIntervention[] = [];
+  for (const entry of value) {
+    if (!isRecord(entry)) continue;
+    const initiativeKey = textOrNull(entry.initiative_key);
+    const targetPage = textOrNull(entry.target_page);
+    const disposition = textOrNull(entry.disposition);
+    if (!initiativeKey || !targetPage || !targetPage.startsWith("/")) continue;
+    if (!disposition || !(BOARD_INTERVENTION_DISPOSITIONS as readonly string[]).includes(disposition)) continue;
+    const cardIds = [
+      ...new Set(
+        strings(entry.card_ids)
+          .map((cardId) => cardId.trim())
+          .filter(Boolean),
+      ),
+    ];
+    const missingFacts = strings(entry.missing_facts)
+      .map((fact) => fact.trim())
+      .filter(Boolean);
+    out.push({
+      initiativeKey,
+      targetPage,
+      disposition: disposition as BoardInterventionDisposition,
+      executable: disposition === "implement",
+      cardIds,
+      change: textOrNull(entry.change),
+      question: textOrNull(entry.question),
+      title: textOrNull(entry.title),
+      type: textOrNull(entry.type),
+      dimension: textOrNull(entry.dimension),
+      evidenceClass: textOrNull(entry.evidence_class),
+      rationale: readClaim(entry.rationale),
+      doneWhen: typeof entry.done_when === "string" ? entry.done_when.trim() : "",
+      measure: typeof entry.measure === "string" ? entry.measure.trim() : "",
+      baseline: readBaseline(entry.baseline),
+      missingFacts,
+    });
+  }
+  return out;
 }
 
 /**
@@ -81,8 +221,11 @@ function readReviewDocument(value: unknown): {
   notNow: MonthlyReview["not_now"];
   lastMonthVerdict: string | null;
   placements: CardPlacement[];
+  interventions: RawBoardIntervention[];
 } {
-  if (!isRecord(value)) return { diagnosis: null, notNow: [], lastMonthVerdict: null, placements: [] };
+  if (!isRecord(value)) {
+    return { diagnosis: null, notNow: [], lastMonthVerdict: null, placements: [], interventions: [] };
+  }
   const diagnosis = isRecord(value.diagnosis) ? (value.diagnosis as unknown as MonthlyReview["diagnosis"]) : null;
   const notNow = Array.isArray(value.not_now)
     ? value.not_now.filter(
@@ -97,13 +240,66 @@ function readReviewDocument(value: unknown): {
           isRecord(entry) && typeof entry.card_id === "string" && typeof entry.placement === "string"
       )
     : [];
-  return { diagnosis, notNow, lastMonthVerdict, placements };
+  return {
+    diagnosis,
+    notNow,
+    lastMonthVerdict,
+    placements,
+    interventions: readInterventions(value.interventions),
+  };
+}
+
+type StoredMonthlyCard = {
+  id: string;
+  status: string;
+  recommendationDecision: unknown;
+};
+
+function decisionTargetKey(decision: Record<string, unknown>): string | null {
+  const target = isRecord(decision.target) ? decision.target : null;
+  const url = textOrNull(target?.url);
+  if (!url) return null;
+  return monthlyInterventionPageKey(url) || null;
+}
+
+function monthlyCardForIntervention(
+  intervention: RawBoardIntervention,
+  reviewId: string,
+  rows: StoredMonthlyCard[],
+  usedCardIds: Set<string>,
+): StoredMonthlyCard | null {
+  if (intervention.disposition !== "implement" || !intervention.type) return null;
+  const targetKey = monthlyInterventionPageKey(intervention.targetPage);
+  return (
+    rows.find((row) => {
+      if (usedCardIds.has(row.id)) return false;
+      const decision = isRecord(row.recommendationDecision) ? row.recommendationDecision : null;
+      if (!decision) return false;
+      if (
+        decision.source !== MONTHLY_INTERVENTION_DETECTED_BY &&
+        decision.schemaVersion !== MONTHLY_INTERVENTION_SCHEMA_VERSION
+      ) {
+        return false;
+      }
+      if (decision.disposition !== "implement") return false;
+      if (typeof decision.type === "string" && decision.type !== intervention.type) return false;
+      if (typeof decision.reviewId === "string" && decision.reviewId !== reviewId) return false;
+      if (
+        typeof decision.initiativeKey === "string" &&
+        decision.initiativeKey !== intervention.initiativeKey
+      ) {
+        return false;
+      }
+      return decisionTargetKey(decision) === targetKey;
+    }) ?? null
+  );
 }
 
 /**
- * The latest valid review for the site, with its initiatives and the cards it
- * closed. A failed review is never shown: it exists so the next prompt can learn
- * from it, and its decisions were never applied.
+ * The latest valid review for the site, with its initiatives, validated
+ * interventions and the cards it closed. A failed review is never shown: it
+ * exists so the next prompt can learn from it, and its decisions were never
+ * applied.
  *
  * Nothing here is capped. A site with forty initiatives shows forty, and the
  * closed list is read by id from the review's own placements, so a month with a
@@ -156,42 +352,110 @@ export async function loadMonthlyReviewBoard(
       lastMonthVerdict: null,
       initiatives: [],
       closed: [],
+      legacy: false,
     };
   }
 
   const document = readReviewDocument(review.review);
+  const boardLegacy = document.interventions.length === 0;
+
   // The review writes its initiatives in priority order; the row's `createdAt`
   // only records when the store wrote it. Sort by the document so the board
   // keeps the order the analysis chose, and keep an unknown key at the end
   // rather than dropping it.
   const order = new Map<string, number>();
-  const documentInitiatives = isRecord(review.review) && Array.isArray(review.review.initiatives) ? review.review.initiatives : [];
+  const documentInitiatives =
+    isRecord(review.review) && Array.isArray(review.review.initiatives) ? review.review.initiatives : [];
   documentInitiatives.forEach((entry, index) => {
     if (isRecord(entry) && typeof entry.key === "string") order.set(entry.key, index);
   });
   const positionOf = (initiative: { key: string }, index: number) =>
     order.get(initiative.key) ?? Number.MAX_SAFE_INTEGER - 1e6 + index;
+
+  const interventionsByInitiativeKey = new Map<string, RawBoardIntervention[]>();
+  for (const intervention of document.interventions) {
+    const list = interventionsByInitiativeKey.get(intervention.initiativeKey) ?? [];
+    list.push(intervention);
+    interventionsByInitiativeKey.set(intervention.initiativeKey, list);
+  }
+
+  // Executable interventions are materialised as ordinary opportunity cards by
+  // the store. Read those cards back so the board shows one actionable row per
+  // intervention instead of duplicating the action as a second record.
+  const storedMonthlyCards: StoredMonthlyCard[] =
+    !boardLegacy && document.interventions.some((entry) => entry.disposition === "implement")
+      ? ((await client.opportunity.findMany({
+          where: {
+            projectId: input.projectId,
+            detectedBy: MONTHLY_INTERVENTION_DETECTED_BY,
+            initiativeId: { in: review.initiatives.map((initiative) => initiative.id) },
+          },
+          select: { id: true, status: true, recommendationDecision: true },
+        })) as unknown as StoredMonthlyCard[])
+      : [];
+  const usedActionableCardIds = new Set<string>();
+
+  // Supporting signals may have been parked by the store as superseded source
+  // cards, so they are not in the open cards the page passes to the component.
+  // Resolve their titles and status here, by explicit card id only.
+  const supportingIds = [
+    ...new Set(document.interventions.flatMap((intervention) => intervention.cardIds)),
+  ];
+  const supportingRows =
+    supportingIds.length > 0
+      ? ((await client.opportunity.findMany({
+          where: { id: { in: supportingIds }, projectId: input.projectId },
+          select: { id: true, title: true, status: true },
+        })) as Array<{ id: string; title: string; status: string }>)
+      : [];
+  const supportingById = new Map(supportingRows.map((row) => [row.id, row]));
+
   const initiatives: BoardInitiative[] = review.initiatives
     .map((initiative, index) => ({ initiative, position: positionOf(initiative, index) }))
     .sort((a, b) => a.position - b.position)
-    .map(({ initiative }) => ({
-      id: initiative.id,
-      key: initiative.key,
-      title: initiative.title,
-      outcome: initiative.outcome,
-      pages: strings(initiative.pages),
-      evidence: Array.isArray(initiative.evidence) ? (initiative.evidence as unknown as ReviewClaim[]) : [],
-      priority: initiative.priority,
-      doneWhen: initiative.doneWhen,
-      successMeasure: initiative.successMeasure,
-      reviewDate: initiative.reviewDate,
-      size: initiative.size,
-      decision: initiative.decision,
-      decidedAt: initiative.decidedAt,
-      decidedBy: initiative.decidedBy,
-      decisionReason: initiative.decisionReason,
-      agentTaskId: initiative.agentTaskId,
-    }));
+    .map(({ initiative }) => {
+      const rawInterventions = interventionsByInitiativeKey.get(initiative.key) ?? [];
+      const interventions: BoardIntervention[] = rawInterventions.map((raw) => {
+        const card =
+          raw.disposition === "implement"
+            ? monthlyCardForIntervention(raw, review.id, storedMonthlyCards, usedActionableCardIds)
+            : null;
+        if (card) usedActionableCardIds.add(card.id);
+        return {
+          ...raw,
+          opportunityId: card?.id ?? null,
+          opportunityStatus: card?.status ?? null,
+          supportingSignals: raw.cardIds.map((cardId) => {
+            const row = supportingById.get(cardId);
+            return {
+              id: cardId,
+              title: row?.title ?? null,
+              status: row?.status ?? null,
+            };
+          }),
+        };
+      });
+      return {
+        id: initiative.id,
+        key: initiative.key,
+        title: initiative.title,
+        outcome: initiative.outcome,
+        pages: strings(initiative.pages),
+        evidence: Array.isArray(initiative.evidence) ? (initiative.evidence as unknown as ReviewClaim[]) : [],
+        priority: initiative.priority,
+        doneWhen: initiative.doneWhen,
+        successMeasure: initiative.successMeasure,
+        reviewDate: initiative.reviewDate,
+        size: initiative.size,
+        decision: initiative.decision,
+        decidedAt: initiative.decidedAt,
+        decidedBy: initiative.decidedBy,
+        decisionReason: initiative.decisionReason,
+        agentTaskId: initiative.agentTaskId,
+        interventions,
+        legacy: boardLegacy || interventions.length === 0,
+      };
+    });
 
   // A closed card is closed only while it is still parked. A weekly detector can
   // re-open the same work next month; when it does, the card is a live row on the
@@ -228,6 +492,7 @@ export async function loadMonthlyReviewBoard(
     lastMonthVerdict: document.lastMonthVerdict,
     initiatives,
     closed,
+    legacy: boardLegacy,
   };
 }
 

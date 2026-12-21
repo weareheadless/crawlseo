@@ -13,7 +13,14 @@ import { fallbackLane, parseOpportunityProposal, type OpportunityLane, type Oppo
 import { OUTCOME_MIN_DAYS } from "@/lib/funnel/outcome-measurement";
 import { opportunityOrder } from "@/lib/funnel/opportunity-order";
 import { sortCardsInReviewOrder, type ReviewCardOrder } from "@/lib/opportunities/card-order";
+import { decisionView } from "@/lib/opportunities/decision-view";
 import { readReviewCardOrder } from "@/lib/opportunities/monthly-initiative-platform";
+import {
+  decisionReady,
+  readReviewDecisionContext,
+  selectReviewCard,
+  type ReviewDecisionContext,
+} from "@/lib/platform/decision-ready";
 import { parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
 
 /**
@@ -111,6 +118,10 @@ export type OpportunityRow = {
   lane: OpportunityLane;
   /** The minimal Phase 3 proposal, when this row has one. */
   proposal: OpportunityProposal | null;
+  /** Whether the stored decision and latest review authorise executable work. */
+  decisionReady: boolean;
+  /** True when this is the current review's attached materialised implement card. */
+  groupedAction: boolean;
   /**
    * The monthly initiative this card is attached to, when the review placed it
    * there. Null is every standalone card, including one the owner keeps on
@@ -308,6 +319,10 @@ export type OpportunityFilter = {
   ids?: string[];
   /** Monthly-review card order; attached cards first in review order. */
   cardOrder?: ReviewCardOrder;
+  /** Site whose review blocks govern execution; resolved from the project when absent. */
+  siteId?: string;
+  /** Pre-read review context; avoids a second review read on aggregated surfaces. */
+  reviewContext?: ReviewDecisionContext;
 };
 
 /**
@@ -477,6 +492,129 @@ function decisionFromCanonical(
   };
 }
 
+function viewText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** A missing review relation reads as no review, never as "reviewed clean". */
+function emptyReviewContext(): ReviewDecisionContext {
+  return {
+    hasReview: false,
+    reviewId: null,
+    hasInterventions: false,
+    interventions: [],
+    blocks: new Map(),
+    supportingCardIds: new Set(),
+  };
+}
+
+async function reviewContextForProject(
+  db: FunnelDb,
+  projectId: string | null | undefined,
+  siteId?: string,
+): Promise<ReviewDecisionContext> {
+  if (!projectId) return emptyReviewContext();
+  let resolvedSiteId = siteId;
+  let siteDomain: string | null = null;
+  if (!resolvedSiteId) {
+    const siteReader = (db as unknown as {
+      site?: { findFirst?: (args: unknown) => Promise<{ id?: unknown; domain?: unknown } | null> };
+    }).site;
+    if (typeof siteReader?.findFirst === "function") {
+      const site = await siteReader.findFirst({
+        where: { projectId },
+        select: { id: true, domain: true },
+        orderBy: { createdAt: "asc" },
+      });
+      if (typeof site?.id === "string") resolvedSiteId = site.id;
+      if (typeof site?.domain === "string") siteDomain = site.domain;
+    }
+  }
+  return readReviewDecisionContext(db, {
+    projectId,
+    siteId: resolvedSiteId,
+    siteDomain,
+  });
+}
+
+/** Withhold the executable instruction from a proposal without losing its target/context. */
+function redactProposalForView(
+  proposal: OpportunityProposal | null,
+  executable: boolean,
+): OpportunityProposal | null {
+  if (!proposal || executable) return proposal;
+  return {
+    ...proposal,
+    action: null as unknown as string,
+    expectedOutcome: null as unknown as string,
+  };
+}
+
+function redactDecisionForView(
+  decision: OpportunityDetail["decision"],
+  executable: boolean,
+): OpportunityDetail["decision"] {
+  if (executable) return decision;
+  return { ...decision, change: null, successMeasure: null };
+}
+
+function decisionStateForView(
+  row: {
+    id: string;
+    status: OpportunityStatus;
+    initiativeId?: string | null;
+    detectedBy?: string | null;
+    recommendationDecision: unknown;
+    scoreInputs: unknown;
+  },
+  reviewContext: ReviewDecisionContext,
+): {
+  view: ReturnType<typeof decisionView>;
+  proposal: OpportunityProposal | null;
+  worth: Record<string, unknown>;
+  executable: boolean;
+  groupedAction: boolean;
+  action: string | null;
+  successMeasure: string | null;
+  decisionReady: boolean;
+} {
+  const view = decisionView(row.recommendationDecision);
+  const proposal = parseOpportunityProposal(row.recommendationDecision);
+  const worth = ((row.scoreInputs ?? {}) as { worth?: Record<string, unknown> }).worth ?? {};
+  const selection = selectReviewCard(reviewContext, row);
+  const executable = selection.executable;
+  const action = executable ? view.action ?? viewText(worth.change) : null;
+  const successMeasure = executable ? view.successMeasure ?? viewText(worth.successMeasure) : null;
+  const worthTargets = Array.isArray(worth.targetPages) ? worth.targetPages : [];
+  const pageUrl =
+    view.pageUrl ??
+    proposal?.target.url ??
+    (typeof worthTargets[0] === "string" ? worthTargets[0] : null);
+  const newPage = view.newPage ?? proposal?.target.newAsset ?? null;
+  return {
+    view,
+    proposal,
+    worth,
+    executable,
+    groupedAction: selection.groupedAction,
+    action,
+    successMeasure,
+    decisionReady: decisionReady(
+      {
+        status: row.status,
+        pageUrl,
+        newPage,
+        action,
+        successMeasure,
+        scoreInputs: row.scoreInputs,
+        reviewBlocked: selection.reviewBlocked,
+      },
+      row.recommendationDecision,
+      reviewContext.targetExistence,
+    ),
+  };
+}
+
 export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter): Promise<OpportunityRow[]> {
   const opportunities = await db.opportunity.findMany({
     where: {
@@ -535,13 +673,16 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
     ? await db.demandMapCluster.findMany({ where: { id: { in: clusterIds } }, select: { id: true, slug: true } })
     : [];
   const clusterSlug = new Map(clusters.map((row) => [row.id, row.slug]));
+  const reviewContext =
+    filter.reviewContext ?? (await reviewContextForProject(db, filter.projectId, filter.siteId));
 
   const rows = opportunities.map((row) => {
     const rowEdges = edges.filter((edge) => edge.toId === row.id);
     const first = rowEdges.map((edge) => evidenceById.get(edge.fromId)).find((value): value is RawEvidence => Boolean(value));
-  const canonical = parsePersistedDecision(row.recommendationDecision);
+    const canonical = parsePersistedDecision(row.recommendationDecision);
     const legacy = decisionFromScoreInputs(row.scoreInputs);
-    const proposal = parseOpportunityProposal(row.recommendationDecision);
+    const state = decisionStateForView(row, reviewContext);
+    const proposal = redactProposalForView(state.proposal, state.executable);
     return {
       id: row.id,
       type: row.type,
@@ -563,10 +704,17 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       winnability: winnabilityOf(row.scoreInputs),
       lane: proposal?.lane ?? fallbackLane(row.dimension),
       proposal,
+      decisionReady: state.decisionReady,
+      groupedAction: state.groupedAction,
       initiativeId: row.initiativeId,
     };
   }).filter((row) => !filter.lane || row.lane === filter.lane);
-  return filter.cardOrder ? sortCardsInReviewOrder(rows, filter.cardOrder) : rows;
+  const orderedRows = filter.cardOrder ? sortCardsInReviewOrder(rows, filter.cardOrder) : rows;
+  if (!reviewContext.hasInterventions) return orderedRows;
+  return [
+    ...orderedRows.filter((row) => row.groupedAction),
+    ...orderedRows.filter((row) => !row.groupedAction),
+  ];
 }
 
 /** One page per opportunity: the whole chain, both legs, task, delivery, outcome. */
@@ -668,6 +816,28 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
       ])
     : [[], []];
 
+  const reviewContext = await reviewContextForProject(db, row.projectId);
+  const state = decisionStateForView(row, reviewContext);
+  const rawProposal = state.proposal;
+  const rawDecision = canonical ? decisionFromCanonical(canonical, references) : decisionFromScoreInputs(row.scoreInputs);
+  const rawAction = state.view.action ?? viewText(state.worth.change) ?? rawDecision.change;
+  const rawSuccessMeasure = state.view.successMeasure ?? viewText(state.worth.successMeasure) ?? rawDecision.successMeasure;
+  const action = state.executable ? rawAction : null;
+  const successMeasure = state.executable ? rawSuccessMeasure : null;
+  const detailReady = decisionReady(
+    {
+      status: row.status,
+      pageUrl: state.view.pageUrl ?? rawProposal?.target.url ?? rawDecision.targetPages[0] ?? null,
+      newPage: state.view.newPage ?? rawProposal?.target.newAsset ?? null,
+      action,
+      successMeasure,
+      scoreInputs: row.scoreInputs,
+      reviewBlocked: !state.executable,
+    },
+    row.recommendationDecision,
+    reviewContext.targetExistence,
+  );
+
   return {
     id: row.id,
     type: row.type,
@@ -675,21 +845,23 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
     dimension: row.dimension,
     title: row.title,
     summary: row.summary,
-    readiness: canonical?.readiness ?? decisionFromScoreInputs(row.scoreInputs).readiness,
+    readiness: canonical?.readiness ?? rawDecision.readiness,
     winnability: winnabilityOf(row.scoreInputs),
     measurement: canonical
       ? canonical.benefits[0]?.measurement ?? "unquantified"
-      : decisionFromScoreInputs(row.scoreInputs).measurement,
+      : rawDecision.measurement,
     score: row.scoreValue,
     evidenceClass: row.evidenceClass,
     demandResolution: demandResolutionOf(row.scoreInputs),
     scoreInputs: row.scoreInputs,
-    recommendation: canonical,
-    lane: parseOpportunityProposal(row.recommendationDecision)?.lane ?? fallbackLane(row.dimension),
-    proposal: parseOpportunityProposal(row.recommendationDecision),
+    recommendation: state.executable ? canonical : null,
+    lane: rawProposal?.lane ?? fallbackLane(row.dimension),
+    proposal: redactProposalForView(rawProposal, state.executable),
+    decisionReady: detailReady,
+    groupedAction: state.groupedAction,
     initiativeId: row.initiativeId,
     decisionChanged,
-    decision: canonical ? decisionFromCanonical(canonical, references) : decisionFromScoreInputs(row.scoreInputs),
+    decision: redactDecisionForView(rawDecision, state.executable),
     completeness: row.evidenceCompleteness,
     detectedBy: row.detectedBy,
     firstDetectedAt: row.firstDetectedAt,
@@ -1078,9 +1250,8 @@ export type FunnelOverview = {
 };
 
 export async function getFunnelOverview(db: FunnelDb, projectId: string, siteId?: string): Promise<FunnelOverview> {
-  const [counts, openOpportunities, tasks, evidenceTotal, clusters, outcomes, reviewOrder] = await Promise.all([
+  const [counts, tasks, evidenceTotal, clusters, outcomes, reviewOrder, reviewContext] = await Promise.all([
     getFunnelCounts(db, projectId),
-    listOpportunities(db, { projectId, statuses: ["detected", "accepted", "in_progress"] }),
     listTasks(db, projectId),
     db.evidenceRecord.count({ where: { projectId } }),
     db.demandMapCluster.count({ where: { projectId } }),
@@ -1096,10 +1267,33 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string, siteId?
       },
     }),
     readReviewCardOrder(db as never, { projectId, siteId }),
+    reviewContextForProject(db, projectId, siteId),
   ]);
+  const openOpportunities = await listOpportunities(db, {
+    projectId,
+    statuses: ["detected", "accepted", "in_progress"],
+    siteId,
+    reviewContext,
+  });
+  // A reviewed site shows only what a person can act on today, through the same
+  // shared selector as the board and direct brief, before the top-five limit is
+  // applied. In a structured review the selector excludes detected attached raw
+  // signals and superseded monthly decisions while keeping independent ready
+  // unattached work and accepted/in-progress work. Sites without a valid review
+  // keep the existing unfiltered overview.
+  const visibleOpen = reviewContext.hasReview
+    ? openOpportunities.filter((row) => row.decisionReady)
+    : openOpportunities;
   // Same order as the platform board and the opportunities board: the latest
-  // monthly review's initiative order first, then cards not attached.
-  const topOpportunities = sortCardsInReviewOrder(openOpportunities, reviewOrder);
+  // monthly review's grouped actions first, then independent ready work and
+  // other review-ordered cards.
+  const orderedOpen = sortCardsInReviewOrder(visibleOpen, reviewOrder);
+  const topOpportunities = reviewContext.hasInterventions
+    ? [
+        ...orderedOpen.filter((row) => row.groupedAction),
+        ...orderedOpen.filter((row) => !row.groupedAction),
+      ]
+    : orderedOpen;
 
   // CMP-009's coverage, counted from the rows themselves rather than assembled from
   // several queries that could drift: `measured` and `observationRows` are the same

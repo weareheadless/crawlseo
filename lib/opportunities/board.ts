@@ -2,7 +2,12 @@ import type { PrismaClient } from "@prisma/client";
 
 import { decisionView } from "@/lib/opportunities/decision-view";
 import { ExecutionError, withExecutions, type ExecutionRecord } from "@/lib/opportunities/external-execution";
-import { decisionReady } from "@/lib/platform/decision-ready";
+import {
+  decisionReady,
+  readReviewDecisionContext,
+  selectReviewCard,
+  type ReviewDecisionContext,
+} from "@/lib/platform/decision-ready";
 import {
   sortCardsInReviewOrder,
   type ReviewCardOrder,
@@ -230,12 +235,20 @@ export type BoardFilters = {
   /** Card ids that belong to an initiative and must not also appear as rows. */
   excludeIds?: string[];
   /**
-   * Monthly-review card order. When present, attached cards come first in the
+   * Monthly-review order. When present, attached cards come first in the
    * review's initiative order, then by the card's existing order, then cards
    * not attached. Without a valid review this is omitted and the board keeps
    * its evidence-then-score order.
    */
   cardOrder?: ReviewCardOrder;
+  /**
+   * Cards the latest valid review assigned to investigate or monitor, keyed by
+   * card id. Read from the stored review when omitted so every board caller
+   * withholds their executable action consistently.
+   */
+  reviewDecisionBlocks?: Map<string, "investigate" | "monitor">;
+  /** Full latest-review context; when omitted, read from the database. */
+  reviewContext?: ReviewDecisionContext;
 };
 
 export type BoardRow = {
@@ -322,6 +335,13 @@ export async function readOpportunityBoard(
   });
   if (!site) throw new ExecutionError("Project site not found", 404);
 
+  const loadedContext =
+    filters.reviewContext ??
+    (await readReviewDecisionContext(db, { projectId, siteId: site.id, siteDomain: site.domain }));
+  const reviewContext: ReviewDecisionContext = filters.reviewDecisionBlocks
+    ? { ...loadedContext, blocks: filters.reviewDecisionBlocks }
+    : loadedContext;
+
   // Fetched whole and sorted in memory: the class ordering is a declared rank, not a
   // Postgres enum order, and the enum's own order is alphabetical rather than best-first.
   // The filters are applied after the sort for the same reason — a filtered page must be a
@@ -341,11 +361,14 @@ export async function readOpportunityBoard(
       scoreValue: true,
       scoreInputs: true,
       recommendationDecision: true,
+      detectedBy: true,
+      initiativeId: true,
       firstDetectedAt: true,
       updatedAt: true,
     },
   })).filter((row) => !excluded.has(row.id));
 
+  const groupedIds = new Set<string>();
   const orderedRows = rows
     .sort((a, b) => {
       const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
@@ -359,9 +382,12 @@ export async function readOpportunityBoard(
       // The decision has been stored in three shapes; the view reads all of them, and the
       // board's own anchor still wins when it has one.
       const view = decisionView(row.recommendationDecision);
+      const selection = selectReviewCard(reviewContext, row);
+      const executable = selection.executable;
+      if (selection.groupedAction) groupedIds.add(row.id);
       const worth = ((row.scoreInputs ?? {}) as { worth?: Record<string, unknown> }).worth ?? {};
-      const action = view.action;
-      const successMeasure = view.successMeasure ?? text(worth.successMeasure);
+      const action = executable ? view.action : null;
+      const successMeasure = executable ? view.successMeasure ?? text(worth.successMeasure) : null;
       const projected = {
         id: row.id,
         title: row.title,
@@ -379,7 +405,14 @@ export async function readOpportunityBoard(
         firstDetectedAt: row.firstDetectedAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
       };
-      return { ...projected, decisionReady: decisionReady(projected) };
+      return {
+        ...projected,
+        decisionReady: decisionReady(
+          { ...projected, scoreInputs: row.scoreInputs, reviewBlocked: selection.reviewBlocked },
+          row.recommendationDecision,
+          reviewContext.targetExistence,
+        ),
+      };
     });
 
   const combined = [...orderedRows, ...(filters.extraRows ?? [])];
@@ -392,7 +425,13 @@ export async function readOpportunityBoard(
         if (scoreDelta !== 0) return scoreDelta;
         return Date.parse(a.firstDetectedAt) - Date.parse(b.firstDetectedAt);
       });
-  const ordered = orderedBase.map((row) => {
+  const reviewedOrder = reviewContext.hasInterventions
+    ? [
+        ...orderedBase.filter((row) => groupedIds.has(row.id)),
+        ...orderedBase.filter((row) => !groupedIds.has(row.id)),
+      ]
+    : orderedBase;
+  const ordered = reviewedOrder.map((row) => {
     const context = filters.cardOrder?.cards.get(row.id);
     if (!context) return row;
     return {
@@ -488,6 +527,8 @@ export type WorkBrief = {
   action: string | null;
   /** How the owner will know it worked. */
   successMeasure: string | null;
+  /** Whether the stored decision currently authorises executable work. */
+  decisionReady?: boolean;
   /** Why this is worth doing, in the producer's own words. */
   rationale: string | null;
   /** Pages the score was computed against. */
@@ -543,6 +584,8 @@ export async function readWorkBrief(
       type: true,
       scoreInputs: true,
       recommendationDecision: true,
+      detectedBy: true,
+      initiativeId: true,
     },
   });
   if (!row) throw new ExecutionError("Opportunity not found in this project", 404);
@@ -554,14 +597,25 @@ export async function readWorkBrief(
   // resolved from the opportunity's project rather than passed in by the caller.
   const site = await db.site.findFirst({
     where: { projectId },
-    select: { id: true },
+    select: { id: true, domain: true },
     orderBy: { createdAt: "asc" },
   });
+  const reviewContext = await readReviewDecisionContext(
+    db,
+    site ? { projectId, siteId: site.id, siteDomain: site.domain } : { projectId },
+  );
+  const selection = selectReviewCard(reviewContext, row);
+  const executable = selection.executable;
   const measured = site
     ? await readPageQueries(db, site.id, anchored.pageUrl)
     : { queries: [], windowDays: 28, totalQueries: 0 };
   const worth = ((row.scoreInputs ?? {}) as { worth?: Record<string, unknown> }).worth ?? {};
   const executions = await listExecutions(db, projectId, opportunityId);
+  const doneWhen = executable
+    ? text((row.recommendationDecision as { doneWhen?: unknown } | null)?.doneWhen)
+    : null;
+  const action = executable ? view.action : null;
+  const successMeasure = executable ? view.successMeasure ?? text(worth.successMeasure) : null;
 
   return {
     schemaVersion: "1.0",
@@ -570,10 +624,24 @@ export async function readWorkBrief(
     summary: row.summary,
     status: row.status,
     pageUrl: anchored.pageUrl,
-    newPage: anchored.newPage,
+    newPage: anchored.newPage ?? view.newPage,
     queries: anchored.queries,
-    action: view.action,
-    successMeasure: view.successMeasure ?? text(worth.successMeasure),
+    action,
+    ...(doneWhen ? { doneWhen } : {}),
+    successMeasure,
+    decisionReady: decisionReady(
+      {
+        status: row.status,
+        pageUrl: anchored.pageUrl,
+        newPage: anchored.newPage ?? view.newPage,
+        action,
+        successMeasure,
+        scoreInputs: row.scoreInputs,
+        reviewBlocked: selection.reviewBlocked,
+      },
+      row.recommendationDecision,
+      reviewContext.targetExistence,
+    ),
     rationale: view.rationale ?? text(worth.offerFitRationale) ?? text(worth.needRationale),
     targetPages: Array.isArray(worth.targetPages) ? (worth.targetPages as string[]) : [],
     pageQueries: measured.queries,

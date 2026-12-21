@@ -6,6 +6,11 @@ import { computeScore, freshnessFactor, type ScoreInputs } from "@/lib/funnel/sc
 import { parseOpportunityProposal } from "@/lib/funnel/proposal";
 import { parsePersistedDecision } from "@/lib/recommendation/contracts";
 import { readBaseline } from "@/lib/funnel/outcome-measurement";
+import {
+  loadTargetExistence,
+  structuredNewAssetTarget,
+  targetEligibility,
+} from "@/lib/opportunities/target-existence";
 
 /**
  * Missing-leg join scheduler (docs/seo-funnel-spine-plan.md §2.3).
@@ -162,9 +167,248 @@ export type TaskDb = Pick<PrismaClient, "task" | "opportunity"> & {
  * transaction means a task cannot exist without either a baseline or a recorded reason
  * it has none.
  */
-export type AcceptDb = Pick<PrismaClient, "task" | "opportunity" | "baseline" | "evidenceRecord" | "site">;
+export type AcceptDb = Pick<PrismaClient, "task" | "opportunity" | "baseline" | "evidenceRecord" | "site"> &
+  Partial<Pick<PrismaClient, "crawl" | "auditPage">>;
 
 const MIGRATED_TYPES = new Set(["O13_user_pain_point", "O14_offer_positioning_gap"]);
+
+const MONTHLY_INTERVENTION_SCHEMA_VERSION = "monthly-intervention/1";
+const MONTHLY_INTERVENTION_SOURCE = "monthly-review";
+const RECOMMENDATION_DECISION_SCHEMA_VERSION = "recommendation-decision/2";
+const PROPOSAL_LANES = new Set(["timely", "content_business", "aeo_geo", "technical"]);
+
+type UnknownRecord = Record<string, unknown>;
+type CanonicalRecommendationDecision = NonNullable<ReturnType<typeof parsePersistedDecision>>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function text(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function jsonValue(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const row = value as UnknownRecord;
+  return `{${Object.keys(row)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(row[key])}`)
+    .join(",")}}`;
+}
+
+function absoluteHttpUrl(value: unknown): value is string {
+  if (!text(value)) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** The store clips canonical fields; compare against the exact monthly value. */
+function clipLikeStore(value: string, max: number): string {
+  const trimmed = value.trim();
+  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
+}
+
+function matchesClipped(stored: string, source: string, max: number): boolean {
+  return stored === source || stored === clipLikeStore(source, max);
+}
+
+/** A monthly-review intervention decision, validated from its persisted JSON. */
+export type MonthlyInterventionDecision = {
+  /** Canonical shape written currently, or the earlier standalone shape. */
+  schemaVersion: string;
+  monthlyInterventionVersion: typeof MONTHLY_INTERVENTION_SCHEMA_VERSION;
+  decisionId: string | null;
+  packetHash: string | null;
+  canonical: CanonicalRecommendationDecision | null;
+  disposition: "implement";
+  readiness: "actionable";
+  change: string;
+  action: string;
+  done_when: string;
+  doneWhen: string;
+  measure: string;
+  success: UnknownRecord;
+  target: { url: string; newAsset?: boolean; section?: string | null; [key: string]: unknown };
+  targets: UnknownRecord[] | null;
+  lane: string | null;
+  type: string | null;
+  dimension: string | null;
+  evidenceClass: string | null;
+  reviewId: string | null;
+  reviewCutoff: string | null;
+  initiativeKey: string | null;
+  rationale: string | null;
+  rationaleClaim: unknown;
+  baseline: UnknownRecord | null;
+  citations: UnknownRecord | null;
+  supportingCardIds: string[];
+  card_ids: string[];
+  missingFacts: unknown[];
+};
+
+/** True only when a stored JSON value declares the monthly intervention shape. */
+export function declaresMonthlyInterventionDecision(value: unknown): boolean {
+  const raw = jsonValue(value);
+  if (!isRecord(raw)) return false;
+  return raw.schemaVersion === MONTHLY_INTERVENTION_SCHEMA_VERSION
+    || raw.monthlyInterventionVersion !== undefined
+    || raw.source === MONTHLY_INTERVENTION_SOURCE
+    || raw.policyVersion === MONTHLY_INTERVENTION_SCHEMA_VERSION;
+}
+
+/**
+ * Validate a persisted monthly-review intervention decision.
+ *
+ * The store writes a canonical `recommendation-decision/2` carrying the monthly
+ * facts (`monthlyInterventionVersion: "monthly-intervention/1"`, exact target,
+ * done_when and measure), and an earlier revision wrote the standalone
+ * `monthly-intervention/1` object. Both are accepted only when their declared
+ * shape is complete and internally consistent; a malformed row is rejected, not
+ * guessed from legacy worth fields.
+ */
+export function parseMonthlyInterventionDecision(value: unknown): MonthlyInterventionDecision | null {
+  const raw = jsonValue(value);
+  if (!isRecord(raw)) return null;
+  const standalone = raw.schemaVersion === MONTHLY_INTERVENTION_SCHEMA_VERSION;
+  const canonicalShape = raw.schemaVersion === RECOMMENDATION_DECISION_SCHEMA_VERSION;
+  if (!standalone && !canonicalShape) return null;
+
+  if (raw.disposition !== "implement") return null;
+  if (raw.readiness !== "actionable") return null;
+
+  if (standalone) {
+    if (raw.source !== MONTHLY_INTERVENTION_SOURCE) return null;
+    if (raw.monthlyInterventionVersion !== undefined && raw.monthlyInterventionVersion !== MONTHLY_INTERVENTION_SCHEMA_VERSION) {
+      return null;
+    }
+  } else {
+    if (raw.monthlyInterventionVersion !== MONTHLY_INTERVENTION_SCHEMA_VERSION) return null;
+    if (raw.source !== MONTHLY_INTERVENTION_SOURCE) return null;
+    if (raw.policyVersion !== MONTHLY_INTERVENTION_SCHEMA_VERSION) return null;
+  }
+
+  if (!text(raw.change) || !text(raw.done_when) || !text(raw.measure)) return null;
+  if (raw.action !== undefined && (typeof raw.action !== "string" || raw.action !== raw.change)) return null;
+  if (raw.doneWhen !== undefined && (typeof raw.doneWhen !== "string" || raw.doneWhen !== raw.done_when)) return null;
+
+  const change = raw.change;
+  const doneWhen = raw.done_when;
+  const measure = raw.measure;
+  let success: UnknownRecord = { measure };
+  if (raw.success !== undefined) {
+    if (!isRecord(raw.success) || typeof raw.success.measure !== "string" || !raw.success.measure.trim()) return null;
+    if (!matchesClipped(raw.success.measure, measure, 400)) return null;
+    success = raw.success;
+  }
+
+  if (!isRecord(raw.target) || !absoluteHttpUrl(raw.target.url)) return null;
+  if (raw.target.newAsset !== undefined) {
+    if (typeof raw.target.newAsset !== "boolean" || raw.target.newAsset) return null;
+  }
+  if (raw.target.section !== undefined && raw.target.section !== null && typeof raw.target.section !== "string") {
+    return null;
+  }
+  const target = raw.target as MonthlyInterventionDecision["target"];
+
+  let targets: UnknownRecord[] | null = null;
+  if (raw.targets !== undefined) {
+    if (!Array.isArray(raw.targets) || raw.targets.length === 0) return null;
+    for (const entry of raw.targets) {
+      if (!isRecord(entry) || !absoluteHttpUrl(entry.pageUrl)) return null;
+    }
+    if (!raw.targets.some((entry) => {
+      const pageUrl = (entry as UnknownRecord).pageUrl;
+      return typeof pageUrl === "string" && matchesClipped(pageUrl, target.url, 2000);
+    })) return null;
+    targets = raw.targets as UnknownRecord[];
+  }
+
+  if (raw.lane !== undefined && !PROPOSAL_LANES.has(String(raw.lane))) return null;
+  for (const key of ["type", "dimension", "evidenceClass", "reviewId", "initiativeKey"] as const) {
+    if (raw[key] !== undefined && !text(raw[key])) return null;
+  }
+  if (raw.reviewCutoff !== undefined && !text(raw.reviewCutoff)) return null;
+  if (raw.rationale !== undefined && !text(raw.rationale)) return null;
+  if (raw.baseline !== undefined) {
+    if (!isRecord(raw.baseline) || !text(raw.baseline.cite) || !text(raw.baseline.window)) return null;
+  }
+  if (raw.citations !== undefined && !isRecord(raw.citations)) return null;
+  const stringList = (entry: unknown): string[] | null => {
+    if (entry === undefined) return [];
+    if (!Array.isArray(entry)) return null;
+    return entry.every((item) => typeof item === "string") ? (entry as string[]) : null;
+  };
+  const supportingCardIds = stringList(raw.supportingCardIds);
+  if (!supportingCardIds) return null;
+  const cardIds = stringList(raw.card_ids);
+  if (!cardIds) return null;
+  if (raw.missingFacts !== undefined) {
+    if (!Array.isArray(raw.missingFacts) || raw.missingFacts.length > 0) return null;
+  }
+  if (raw.missing_facts !== undefined) {
+    if (!Array.isArray(raw.missing_facts) || raw.missing_facts.length > 0) return null;
+  }
+
+  let canonical: CanonicalRecommendationDecision | null = null;
+  if (canonicalShape) {
+    canonical = parsePersistedDecision(raw);
+    if (!canonical) return null;
+    if (canonical.readiness !== "actionable") return null;
+    if (canonical.intervention !== "update_page") return null;
+    if (!text(canonical.change) || !matchesClipped(canonical.change, change, 1000)) return null;
+    if (!text(canonical.success.measure) || !matchesClipped(canonical.success.measure, measure, 400)) return null;
+    if (!canonical.targets.some((entry) =>
+      entry.role !== "new_asset" && entry.pageUrl !== null && matchesClipped(entry.pageUrl, target.url, 2000)
+    )) return null;
+  }
+
+  return {
+    schemaVersion: standalone ? MONTHLY_INTERVENTION_SCHEMA_VERSION : RECOMMENDATION_DECISION_SCHEMA_VERSION,
+    monthlyInterventionVersion: MONTHLY_INTERVENTION_SCHEMA_VERSION,
+    decisionId: canonical?.decisionId ?? (typeof raw.decisionId === "string" ? raw.decisionId : null),
+    packetHash: canonical?.packetHash ?? (typeof raw.packetHash === "string" ? raw.packetHash : null),
+    canonical,
+    disposition: "implement",
+    readiness: "actionable",
+    change,
+    action: typeof raw.action === "string" ? raw.action : change,
+    done_when: doneWhen,
+    doneWhen: typeof raw.doneWhen === "string" ? raw.doneWhen : doneWhen,
+    measure,
+    success,
+    target,
+    targets,
+    lane: typeof raw.lane === "string" ? raw.lane : null,
+    type: typeof raw.type === "string" ? raw.type : null,
+    dimension: typeof raw.dimension === "string" ? raw.dimension : null,
+    evidenceClass: typeof raw.evidenceClass === "string" ? raw.evidenceClass : null,
+    reviewId: typeof raw.reviewId === "string" ? raw.reviewId : null,
+    reviewCutoff: typeof raw.reviewCutoff === "string" ? raw.reviewCutoff : null,
+    initiativeKey: typeof raw.initiativeKey === "string" ? raw.initiativeKey : null,
+    rationale: typeof raw.rationale === "string" ? raw.rationale : null,
+    rationaleClaim: raw.rationaleClaim,
+    baseline: isRecord(raw.baseline) ? raw.baseline : null,
+    citations: isRecord(raw.citations) ? raw.citations : null,
+    supportingCardIds,
+    card_ids: cardIds,
+    missingFacts: Array.isArray(raw.missingFacts) ? raw.missingFacts : [],
+  };
+}
 
 /**
  * The brief a person receives when they accept a recommendation.
@@ -179,6 +423,68 @@ export function taskPlanFromOpportunity(opportunity: {
   scoreInputs: unknown;
   recommendationDecision?: unknown;
 }): Record<string, unknown> {
+  if (declaresMonthlyInterventionDecision(opportunity.recommendationDecision)) {
+    const monthly = parseMonthlyInterventionDecision(opportunity.recommendationDecision);
+    if (!monthly) throw new Error("the stored monthly intervention decision is malformed and cannot become work");
+    const canonical = monthly.canonical;
+    return {
+      kind: "implementation",
+      schemaVersion: MONTHLY_INTERVENTION_SCHEMA_VERSION,
+      monthlyInterventionVersion: monthly.monthlyInterventionVersion,
+      decisionVersion: canonical?.schemaVersion ?? monthly.schemaVersion,
+      decisionId: monthly.decisionId,
+      packetHash: monthly.packetHash,
+      source: MONTHLY_INTERVENTION_SOURCE,
+      disposition: monthly.disposition,
+      readiness: monthly.readiness,
+      lane: monthly.lane,
+      type: monthly.type,
+      dimension: monthly.dimension,
+      evidenceClass: monthly.evidenceClass,
+      reviewId: monthly.reviewId,
+      reviewCutoff: monthly.reviewCutoff,
+      initiativeKey: monthly.initiativeKey,
+      ...(canonical
+        ? {
+            intervention: canonical.intervention,
+            question: canonical.question.text,
+            premise: canonical.premise,
+            needRationale: canonical.question.rationale,
+            needBases: canonical.question.bases,
+            offerFitRationale: canonical.offerFit.rationale,
+            coverage: canonical.coverage,
+            assetJustification: canonical.assetJustification,
+            investigation: canonical.investigation,
+            benefits: canonical.benefits,
+            effort: canonical.effort,
+            risks: canonical.risks,
+            reviews: canonical.reviews,
+            uncertainty: canonical.uncertainty,
+            contradictions: canonical.contradictions,
+          }
+        : {}),
+      target: { ...monthly.target },
+      targetPages: [monthly.target.url],
+      targets: monthly.targets
+        ? monthly.targets.map((entry) => ({ ...entry }))
+        : canonical?.targets ?? null,
+      change: monthly.change,
+      action: monthly.action,
+      done_when: monthly.done_when,
+      doneWhen: monthly.doneWhen,
+      measure: monthly.measure,
+      successMeasure: monthly.measure,
+      success: { ...monthly.success },
+      rationale: monthly.rationale,
+      rationaleClaim: monthly.rationaleClaim,
+      baseline: monthly.baseline ? { ...monthly.baseline } : null,
+      citations: monthly.citations ? { ...monthly.citations } : null,
+      supportingCardIds: [...monthly.supportingCardIds],
+      card_ids: [...monthly.card_ids],
+      missingFacts: [...monthly.missingFacts],
+      need: opportunity.summary,
+    };
+  }
   const proposal = parseOpportunityProposal(opportunity.recommendationDecision);
   if (proposal) {
     return {
@@ -256,6 +562,23 @@ export function taskPlanFromOpportunity(opportunity: {
   };
 }
 
+/** The recorded target page of a task plan, for page-scoped baseline capture. */
+function planPageUrl(plan: unknown): string | null {
+  const record = plan && typeof plan === "object" && !Array.isArray(plan) ? (plan as Record<string, unknown>) : null;
+  if (!record) return null;
+  const target = record.target;
+  if (target && typeof target === "object" && !Array.isArray(target)) {
+    const url = (target as Record<string, unknown>).url;
+    if (typeof url === "string" && url.trim()) return url.trim();
+  }
+  const pages = record.targetPages;
+  if (Array.isArray(pages)) {
+    const first = pages.find((value): value is string => typeof value === "string" && value.trim() !== "");
+    if (first) return first.trim();
+  }
+  return null;
+}
+
 /**
  * Accept one opportunity into human work.
  *
@@ -266,7 +589,7 @@ export function taskPlanFromOpportunity(opportunity: {
  * together, with a version precondition that refuses a stale page.
  */
 export async function acceptOpportunityIntoTaskInTransaction(
-  db: Pick<PrismaClient, "task" | "opportunity" | "baseline" | "evidenceRecord" | "site">,
+  db: AcceptDb,
   opportunityId: string,
   input: {
     title: string;
@@ -307,9 +630,63 @@ export async function acceptOpportunityIntoTaskInTransaction(
     throw new Error("a task requires a human executor (plan decision 3)");
   }
 
+  // A detected page-creation decision cannot be accepted once the latest
+  // completed crawl shows its target already exists, or when the crawl cannot
+  // prove the target absent. Accepted/history rows never reach this gate.
+  if (opportunity.status === "detected" && structuredNewAssetTarget(opportunity.recommendationDecision)) {
+    const targetExistence = await loadTargetExistence(db, { projectId: opportunity.projectId });
+    const eligibility = targetEligibility(
+      { status: opportunity.status, recommendationDecision: opportunity.recommendationDecision },
+      targetExistence,
+    );
+    if (!eligibility.eligible) {
+      throw new Error(
+        eligibility.reason === "target_exists"
+          ? "cannot accept a page-creation recommendation: the target page already exists in the latest completed crawl"
+          : "cannot accept a page-creation recommendation: the latest completed crawl cannot prove the target page does not already exist",
+      );
+    }
+  }
+
   const decision = parsePersistedDecision(opportunity.recommendationDecision);
   const phase3 = parseOpportunityProposal(opportunity.recommendationDecision);
-  if (phase3) {
+  const monthlyDeclared = declaresMonthlyInterventionDecision(opportunity.recommendationDecision);
+  const monthly = monthlyDeclared ? parseMonthlyInterventionDecision(opportunity.recommendationDecision) : null;
+  if (monthlyDeclared) {
+    const raw = jsonValue(opportunity.recommendationDecision);
+    if (!monthly) {
+      if (isRecord(raw) && typeof raw.readiness === "string" && raw.readiness !== "actionable") {
+        throw new Error(`opportunity readiness "${raw.readiness}" cannot be accepted into implementation work`);
+      }
+      if (isRecord(raw) && typeof raw.disposition === "string" && raw.disposition !== "implement") {
+        throw new Error(`monthly intervention disposition "${raw.disposition}" cannot be accepted into implementation work`);
+      }
+      throw new Error("the monthly intervention decision is malformed and cannot be accepted");
+    }
+    if (!input.expectedProjectId) {
+      throw new Error("accepting a recommendation requires its project scope");
+    }
+    if (monthly.canonical) {
+      if (MIGRATED_TYPES.has(opportunity.type) && !input.expectedDecisionId) {
+        throw new Error("accepting a recommendation requires the decision version shown to the user");
+      }
+      if (input.expectedDecisionId && input.expectedDecisionId !== monthly.decisionId) {
+        throw new Error("the recommendation changed since this page was loaded; review the current decision before accepting");
+      }
+    } else if (input.expectedDecisionId) {
+      throw new Error("the recommendation changed since this page was loaded; review the current decision before accepting");
+    }
+    if (input.recommendationDecision != null) {
+      const supplied = parseMonthlyInterventionDecision(input.recommendationDecision);
+      if (
+        !supplied ||
+        canonicalJson(jsonValue(input.recommendationDecision)) !==
+          canonicalJson(jsonValue(opportunity.recommendationDecision))
+      ) {
+        throw new Error("the recommendation changed since this page was loaded; review the current decision before accepting");
+      }
+    }
+  } else if (phase3) {
     if (input.expectedProjectId && opportunity.projectId !== input.expectedProjectId) {
       throw new Error("this opportunity does not belong to the site's project");
     }
@@ -357,9 +734,12 @@ export async function acceptOpportunityIntoTaskInTransaction(
     if (input.expectedDecisionId && supplied.decisionId !== input.expectedDecisionId) {
       throw new Error("the recommendation changed since this page was loaded; review the current decision before accepting");
     }
+    if (decision && supplied.decisionId !== decision.decisionId) {
+      throw new Error("the recommendation changed since this page was loaded; review the current decision before accepting");
+    }
   }
 
-  const plan = decision || phase3
+  const plan = decision || phase3 || monthly
     ? taskPlanFromOpportunity(opportunity)
     : ((input.plan ?? undefined) as Record<string, unknown> | undefined);
   const expectedFingerprint = opportunity.recommendationFingerprint ?? null;
@@ -398,18 +778,24 @@ export async function acceptOpportunityIntoTaskInTransaction(
       competitorPosition: number | null;
       url: string | null;
       query: string | null;
+      impressions: number | null;
+      clicks: number | null;
       observedAt: Date | null;
       unobserved: boolean;
       reason: string | null;
+      scope: "query" | "page" | null;
     } = {
       position: null,
       competitorDomain: null as string | null,
       competitorPosition: null as number | null,
       url: null as string | null,
       query: null as string | null,
+      impressions: null as number | null,
+      clicks: null as number | null,
       observedAt: null as Date | null,
       unobserved: true,
       reason: "The acceptance did not have access to the evidence store, so no baseline was captured.",
+      scope: null,
     };
     if (typeof tx.evidenceRecord?.findMany === "function" && typeof tx.site?.findFirst === "function") {
       const site = await tx.site.findFirst({
@@ -420,6 +806,9 @@ export async function acceptOpportunityIntoTaskInTransaction(
         projectId: opportunity.projectId,
         dedupKey: opportunity.dedupKey,
         siteDomain: site?.domain ?? "",
+        // readBaseline keeps a query from dedupKey first; the plan's recorded
+        // target page is used only when the opportunity names no query.
+        pageUrl: planPageUrl(plan),
       });
     }
     if (typeof tx.baseline?.create === "function") {
@@ -435,6 +824,9 @@ export async function acceptOpportunityIntoTaskInTransaction(
             competitorDomain: baseline.competitorDomain,
             competitorPosition: baseline.competitorPosition,
             url: baseline.url,
+            impressions: baseline.impressions,
+            clicks: baseline.clicks,
+            scope: baseline.scope,
           } as never,
         },
       });
