@@ -20,7 +20,7 @@
  *   npx tsx scripts/monthly-review-replay.ts \
  *     --site www.susimacdonald.com --cutoff 2026-12-17 \
  *     [--model openai/gpt-6.2-sol] [--out docs/reviews/x.md] \
- *     [--dry-pack] [--no-write] [--minutes 45]
+ *     [--dry-pack] [--no-write] [--allow-production-db] [--minutes 45]
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -42,6 +42,7 @@ type Args = {
   out: string | null;
   dryPack: boolean;
   write: boolean;
+  allowProductionDb: boolean;
   minutes: number;
 };
 
@@ -67,6 +68,7 @@ function parseArgs(argv: string[]): Args {
     out: values.out ?? null,
     dryPack: flags.has("dry-pack"),
     write: !flags.has("no-write"),
+    allowProductionDb: flags.has("allow-production-db"),
     minutes: Number(values.minutes ?? "45"),
   };
 }
@@ -202,7 +204,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const url = process.env.DATABASE_URL ?? "";
   const name = databaseName(url);
-  if (args.write && name === "crawlseo") {
+  if (args.write && name === "crawlseo" && !args.allowProductionDb) {
     throw new Error(
       `refusing to write a review into the production database (${name}); point DATABASE_URL at a clone, or pass --no-write`
     );
