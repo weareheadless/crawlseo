@@ -80,25 +80,18 @@ export function gatewayModelName(config: Pick<ChatConfig, "gatewayPrefix" | "pro
  * provider (the providers spell the same model differently). Every tenant uses
  * the analyst path and therefore this one setting.
  *
- * Chosen from models actually served through the gateway on 2026-12-21:
- * - OPENCODE serves deepseek-v4-pro (the pro sibling of deepseek-v4.1-flash)
- *   and answered a real call through the gateway.
- * - OPEN_DESIGN serves gpt-5.6-sol (the replay's previous default); the account
- *   is currently out of balance (402) so the chain skips it.
- * - COMMANDCODE serves deepseek/deepseek-v4-pro; the account is currently out
- *   of credits (429) so the chain skips it.
- * - OPENROUTER serves openai/gpt-5.6-sol; its balance is currently too small
- *   for a 64-token call (402) so the chain skips it.
+ * Owner's choice: deepseek-v4.1-flash on the DeepSeek gateways (chosen over
+ * deepseek-v4-pro), gpt-6.2-sol on the Sol gateways (cheaper than gpt-5.6-sol).
  *
  * Overrides (shell configuration, same for every tenant):
  *   ANALYST_LLM_MODEL                    — one model id for every provider
  *   ANALYST_LLM_<PROVIDER>_MODEL         — one provider's model id (wins)
  */
 export const ANALYST_MODELS: Record<string, string> = {
-  OPENCODE: "deepseek-v4-pro",
-  OPEN_DESIGN: "gpt-5.6-sol",
-  COMMANDCODE: "deepseek/deepseek-v4-pro",
-  OPENROUTER: "openai/gpt-5.6-sol",
+  OPENCODE: "deepseek-v4.1-flash",
+  OPEN_DESIGN: "gpt-6.2-sol",
+  COMMANDCODE: "deepseek/deepseek-v4.1-flash",
+  OPENROUTER: "openai/gpt-6.2-sol",
 };
 
 export type GatewayConfig = { url: string; token: string };

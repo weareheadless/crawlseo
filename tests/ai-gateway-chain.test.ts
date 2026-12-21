@@ -77,10 +77,10 @@ describe("AI Gateway provider chain configuration", () => {
       env: { AI_GATEWAY_URL: GATEWAY_URL, AI_GATEWAY_TOKEN: GATEWAY_TOKEN },
     });
     expect(configs.map((config) => `${config.provider}=${config.model}`)).toEqual([
-      "OPENCODE=deepseek-v4-pro",
-      "OPEN_DESIGN=gpt-5.6-sol",
-      "COMMANDCODE=deepseek/deepseek-v4-pro",
-      "OPENROUTER=openai/gpt-5.6-sol",
+      "OPENCODE=deepseek-v4.1-flash",
+      "OPEN_DESIGN=gpt-6.2-sol",
+      "COMMANDCODE=deepseek/deepseek-v4.1-flash",
+      "OPENROUTER=openai/gpt-6.2-sol",
     ]);
     const shared = analystLlmChainConfigs({
       env: {

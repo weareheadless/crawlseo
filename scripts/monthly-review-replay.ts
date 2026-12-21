@@ -19,7 +19,7 @@
  * Usage:
  *   npx tsx scripts/monthly-review-replay.ts \
  *     --site www.susimacdonald.com --cutoff 2026-12-17 \
- *     [--model openai/gpt-5.6-sol] [--out docs/reviews/x.md] \
+ *     [--model openai/gpt-6.2-sol] [--out docs/reviews/x.md] \
  *     [--dry-pack] [--no-write] [--minutes 45]
  */
 import { mkdirSync, writeFileSync } from "node:fs";
