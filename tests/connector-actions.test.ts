@@ -29,7 +29,7 @@ const action = { id: "action-1", projectId: "project-1", siteId: "site-1", revis
 describe("connector Action envelope and pagination scope", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockDb.site.findFirst.mockResolvedValue({ id: "site-1", projectId: "project-1", project: { id: "project-1" }, connectorBinding: { executor: "helloada" } });
+    mockDb.site.findFirst.mockResolvedValue({ id: "site-1", projectId: "project-1", project: { id: "project-1" }, connectorBinding: { executor: "weareheadless" } });
     mockDb.researchAction.findFirst.mockResolvedValue(action);
     mockDb.researchSource.findMany.mockResolvedValue([{ id: "source-1", provider: "news", url: "https://news.example/story",
       title: "Story", publishedAt: null, retrievedAt: new Date("2026-10-25T11:00:00Z"), language: "en", metadata: {},
@@ -134,7 +134,7 @@ describe("connector Action envelope and pagination scope", () => {
   it("reports web and competitor research as unsupported", async () => {
     mockDb.site.findFirst.mockResolvedValue({ id: "site-1", projectId: "project-1",
       project: { id: "project-1", externalProjectId: "external-1", workspaceId: "workspace" },
-      connectorBinding: { executor: "helloada", generation: 2, status: "ACTIVE" } });
+      connectorBinding: { executor: "weareheadless", generation: 2, status: "ACTIVE" } });
     const result = await connectorCapabilities(principal, "site-1");
     expect(result.capabilities).toContain("findings.read");
     expect(result.capabilities).not.toContain("providers.web-news-rss");

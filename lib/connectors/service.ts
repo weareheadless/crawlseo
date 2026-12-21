@@ -24,7 +24,7 @@ const technicalFingerprint = (siteId: string, crawlId: string, issueIds: string[
 });
 const safeFailure = (value: string) => value.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
   .replace(/(token|secret|password|authorization|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]").slice(0, 500);
-const IMPLEMENTED_EXECUTORS = new Set(["helloada", "crawlseo-agent"]);
+const IMPLEMENTED_EXECUTORS = new Set(["weareheadless", "crawlseo-agent"]);
 
 function assertExecutionAdapter(binding: { executor?: string } | null | undefined): void {
   if (!binding || !IMPLEMENTED_EXECUTORS.has(String(binding.executor))) {
@@ -271,9 +271,9 @@ export async function connectorCapabilities(principal: ServicePrincipalContext, 
       executor: site.connectorBinding.executor,
       generation: site.connectorBinding.generation,
       status: site.connectorBinding.status.toLowerCase(),
-      executionSupported: ["helloada", "crawlseo-agent"].includes(site.connectorBinding.executor),
+      executionSupported: ["weareheadless", "crawlseo-agent"].includes(site.connectorBinding.executor),
     } : null,
-    executionExecutors: ["helloada", "crawlseo-agent"],
+    executionExecutors: ["weareheadless", "crawlseo-agent"],
     capabilities: ["opportunities.read", "opportunities.decide", "tasks.read", "tasks.confirm", "analytics.read", "policy.read", "policy.write", "findings.read", "actions.read", "preparation.accept", "preparation.cancel", "execution.status.write", "context.write", "events.poll", "events.ack", "budget.read", "budget.policy.write", "budget.reserve", "budget.settle", "providers.reddit-serp", "providers.buyer-voice", "providers.google-news-rss"],
     researchProviders: [
       // Reddit closed direct access. Buyer voice now covers reviews, Q&A, trade
@@ -811,9 +811,9 @@ export async function operateOnAction(principal: ServicePrincipalContext, input:
       }
       if (["cancel_preparation", "decline_preparation", "request_correction"].includes(input.operation)
           && execution?.status === "preparation_ready") {
-        // The HelloAda candidate is an exact owner review. Keep all changes to
+        // The weareheadless candidate is an exact owner review. Keep all changes to
         // that candidate on its existing correction/decline surface.
-        if (input.operation === "request_correction") throw new ConnectorError("A ready candidate must be corrected through its authenticated HelloAda review", 409);
+        if (input.operation === "request_correction") throw new ConnectorError("A ready candidate must be corrected through its authenticated weareheadless review", 409);
       }
       if (input.operation === "accept_preparation") await assertPreparationEvidence(tx, action, principal.projectId);
       const preparationStatus = input.operation === "accept_preparation" ? "QUEUED"

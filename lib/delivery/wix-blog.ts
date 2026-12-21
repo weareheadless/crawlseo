@@ -21,7 +21,7 @@ async function assertWixBlogExecutor(siteId: string): Promise<void> {
   });
   // Legacy sites without a connector binding keep their existing Wix owner
   // flow. Once a binding exists, Wix delivery belongs only to the CrawlSEO
-  // adapter; HelloAda and unsupported/transferring bindings must not be
+  // adapter; weareheadless and unsupported/transferring bindings must not be
   // bypassed through the legacy Wix routes.
   if (binding && (binding.status !== "ACTIVE" || binding.executor !== "crawlseo-agent")) {
     throw new WixBlogDeliveryError("The active execution connector does not own Wix Blog delivery for this site", 409);

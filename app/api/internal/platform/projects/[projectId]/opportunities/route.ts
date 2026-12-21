@@ -48,7 +48,7 @@ export async function GET(
 
   const site = await db.site.findFirst({
     where: { projectId },
-    select: { id: true },
+    select: { id: true, domain: true },
     orderBy: { createdAt: "asc" },
   });
   if (!site) return noStore({ error: "Project has no site" }, 404);
@@ -58,6 +58,15 @@ export async function GET(
   ) {
     return noStore({ error: "Forbidden" }, 403);
   }
+
+  // An accepted monthly initiative is one item for the whole outcome, not one per attached
+  // card: project it onto the same board and remove its cards from the card rows.
+  const { readPlatformInitiativeProjection } = await import("@/lib/opportunities/monthly-initiative-platform");
+  const initiativeProjection = await readPlatformInitiativeProjection(db, {
+    projectId,
+    siteId: site.id,
+    domain: site.domain,
+  });
 
   // The board owns the order (evidence class, then score, then oldest), its cursor and the
   // decision-ready check; the platform must not re-sort, or a projection would outrank a
@@ -71,9 +80,11 @@ export async function GET(
     open,
     limit,
     cursor: url.searchParams.get("cursor") ?? undefined,
+    extraRows: initiativeProjection.rows,
+    excludeIds: initiativeProjection.excludeIds,
   });
 
-  const ids = board.opportunities.map((row) => row.id);
+  const ids = board.opportunities.filter((row) => row.outcome === undefined && !row.initiativeId).map((row) => row.id);
   const detail = ids.length
     ? await db.opportunity.findMany({
         where: { id: { in: ids } },
@@ -108,6 +119,19 @@ export async function GET(
       evidence: row.evidence,
       firstDetectedAt: row.firstDetectedAt,
       updatedAt: row.updatedAt,
+      ...(row.outcome !== undefined
+        ? {
+            initiativeId: row.initiativeId ?? row.id,
+            outcome: row.outcome,
+            pages: row.pages ?? [],
+            doneWhen: row.doneWhen ?? "",
+            reviewDate: row.reviewDate ?? null,
+            editorialRules: row.editorialRules ?? [],
+            attachedCards: row.attachedCards ?? [],
+            size: row.size ?? null,
+            priority: row.priority ?? null,
+          }
+        : {}),
     };
     return { ...item, decisionReady: decisionReady(item) };
   });

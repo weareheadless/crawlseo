@@ -100,7 +100,7 @@ export async function automateRunActions(input: {
     let status = action.status;
 
     if (input.connectorExecutor && input.connectorExecutor !== "crawlseo-agent") {
-      if (input.connectorExecutor === "helloada" && (input.autoDraft || input.autoAgent)) {
+      if (input.connectorExecutor === "weareheadless" && (input.autoDraft || input.autoAgent)) {
         if (action.preparationStatus !== "NONE") {
           skipped.push({ actionId: action.id, reason: `preparation_already_${String(action.preparationStatus).toLowerCase()}` });
           continue;

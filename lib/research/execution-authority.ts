@@ -2,13 +2,13 @@ import { db } from "@/lib/db";
 
 /**
  * The only executor that approves, prepares, publishes or dismisses owner work
- * from CrawlSEO itself. Any other active executor (currently `helloada`) owns
+ * from CrawlSEO itself. Any other active executor (currently `weareheadless`) owns
  * those decisions in its own review surface.
  */
 export const LOCAL_EXECUTION_EXECUTOR = "crawlseo-agent";
 
 export const EXTERNAL_EXECUTION_MESSAGE =
-  "This Action is managed in HelloAda. Approve, dismiss or publish it there.";
+  "This Action is managed in the weareheadless platform. Approve, dismiss or publish it there.";
 
 export type ConnectorAuthority = {
   status?: string | null;

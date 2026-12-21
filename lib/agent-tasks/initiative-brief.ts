@@ -122,6 +122,21 @@ export function composeInitiativeInstructions(
 export type InitiativeBriefDb = Pick<PrismaClient, "businessKnowledgeDocument">;
 
 /**
+ * Every editorial rule a project's work carries: the owner's own knowledge
+ * first, then the shared defaults every tenant gets. Used both for the task
+ * instructions and for the platform's initiative brief, so a rule cannot be in
+ * one and missing from the other.
+ */
+export async function projectEditorialRules(
+  db: InitiativeBriefDb,
+  projectId: string | null | undefined,
+): Promise<string[]> {
+  const reader = (db as { businessKnowledgeDocument?: { findUnique?: unknown } }).businessKnowledgeDocument;
+  const fields = reader?.findUnique ? await businessKnowledgeFields(db, projectId) : null;
+  return [...editorialRules(fields), ...SHARED_WRITING_RULES];
+}
+
+/**
  * The same block, read from the project's accepted business knowledge.
  */
 export async function initiativeOperatorInstructions(

@@ -52,7 +52,7 @@ describe("Wix Blog exact candidate approval", () => {
 
   it("does not approve a Wix candidate when HelloAda owns site execution", async () => {
     mocks.findUnique.mockResolvedValue(draft);
-    mocks.bindingFindUnique.mockResolvedValue({ executor: "helloada", status: "ACTIVE" });
+    mocks.bindingFindUnique.mockResolvedValue({ executor: "weareheadless", status: "ACTIVE" });
     await expect(approveWixBlogUpdateForDraft("draft-1", "owner-1"))
       .rejects.toMatchObject({ name: "WixBlogDeliveryError", status: 409 });
     expect(mocks.updateMany).not.toHaveBeenCalled();
@@ -60,7 +60,7 @@ describe("Wix Blog exact candidate approval", () => {
 
   it("does not create a Wix Blog draft when HelloAda owns site execution", async () => {
     mocks.findUnique.mockResolvedValue({ ...draft, site: { id: "site-1", domain: "example.com" } });
-    mocks.bindingFindUnique.mockResolvedValue({ executor: "helloada", status: "ACTIVE" });
+    mocks.bindingFindUnique.mockResolvedValue({ executor: "weareheadless", status: "ACTIVE" });
     await expect(createWixBlogDraftForDraft("draft-1"))
       .rejects.toMatchObject({ name: "WixBlogDeliveryError", status: 409 });
   });

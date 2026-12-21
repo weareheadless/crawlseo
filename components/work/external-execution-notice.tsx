@@ -7,7 +7,7 @@ export function ExternalExecutionNotice({
   reviewOrigin: string | null;
   compact?: boolean;
 }) {
-  const label = executor === "helloada" ? "HelloAda" : executor ?? "the connected review workspace";
+  const label = executor === "weareheadless" ? "We Are Headless" : executor ?? "the connected review workspace";
   return (
     <section className={compact ? "rounded-lg border border-border/60 bg-muted/10 p-4" : "panel p-5"}>
       <div className="flex flex-wrap items-center gap-2">

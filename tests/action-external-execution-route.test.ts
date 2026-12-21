@@ -33,7 +33,7 @@ describe("cookie Action routes on externally managed sites", () => {
   it("refuses local status mutations with a managed-elsewhere conflict", async () => {
     const response = await PATCH(request(), params);
     expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toMatchObject({ error: expect.stringContaining("managed in HelloAda") });
+    await expect(response.json()).resolves.toMatchObject({ error: expect.stringContaining("managed in the weareheadless platform") });
     expect(mocks.updateResearchAction).not.toHaveBeenCalled();
   });
 

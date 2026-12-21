@@ -10,7 +10,7 @@ import { withOpportunityAnchor, type OpportunityAnchor } from "@/lib/connectors/
  *
  * Its own class rather than the connector's, because these checks are not connector checks:
  * they apply to any executor with a project scope, whether or not the site is bound to the
- * HelloAda runtime. Importing the connector error would tie a general capability to one
+ * weareheadless runtime. Importing the connector error would tie a general capability to one
  * integration's lifecycle.
  */
 export class ExecutionError extends Error {

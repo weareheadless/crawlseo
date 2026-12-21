@@ -69,7 +69,7 @@ async function mutate(
       // An exact completed request remains replayable after a transfer. Only a
       // new effect needs the current executor generation.
       const binding = await tx.connectorBinding.findUnique({ where: { siteId: input.siteId } });
-      if (!binding || binding.status !== "ACTIVE" || binding.executor !== "helloada" || binding.generation !== input.generation) {
+      if (!binding || binding.status !== "ACTIVE" || binding.executor !== "weareheadless" || binding.generation !== input.generation) {
         throw new ConnectorError("Connector executor/generation changed; refresh before confirming", 409);
       }
       const result = { schemaVersion: "1.0", projectId: principal.projectId, siteId: input.siteId,

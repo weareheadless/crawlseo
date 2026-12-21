@@ -24,7 +24,7 @@ export type ProvisionProjectInput = {
   /** Optional least-privilege service identity for a project-specific agent. */
   serviceCredentialName?: string;
   serviceCredentialScopes?: string[];
-  connectorExecutor?: "helloada" | "crawlseo-agent" | "wix" | "webflow";
+  connectorExecutor?: "weareheadless" | "crawlseo-agent" | "wix" | "webflow";
   googleOAuthUserEmail?: string;
   googleImpersonatedUserEmail?: string;
   operatorUserEmail?: string;
@@ -224,11 +224,11 @@ export async function provisionProject(
   if (!externalOrganizationId || !externalProjectId) {
     throw new Error("External organization and project IDs are required");
   }
-  const connectorExecutor = input.connectorExecutor ?? "helloada";
-  if (!["helloada", "crawlseo-agent", "wix", "webflow"].includes(connectorExecutor)) {
+  const connectorExecutor = input.connectorExecutor ?? "weareheadless";
+  if (!["weareheadless", "crawlseo-agent", "wix", "webflow"].includes(connectorExecutor)) {
     throw new Error("Connector executor is invalid");
   }
-  if (connectorExecutor !== "helloada" && connectorExecutor !== "crawlseo-agent") {
+  if (connectorExecutor !== "weareheadless" && connectorExecutor !== "crawlseo-agent") {
     throw new Error(`The ${connectorExecutor} execution adapter is not implemented and cannot be provisioned`);
   }
 
@@ -300,7 +300,7 @@ export async function provisionProject(
       "connector:write",
     ], {
       idempotencyKey: `provision:${input.serviceCredentialIdempotencyKey}:connector-runtime`,
-      principalName: "helloada-runtime",
+      principalName: "weareheadless-runtime",
       reissueIfReused: input.reissueCredential === true,
     });
     return {
@@ -700,7 +700,7 @@ export async function provisionProject(
     "connector:write",
   ], {
     idempotencyKey: `provision:${input.serviceCredentialIdempotencyKey}:connector-runtime`,
-    principalName: "helloada-runtime",
+    principalName: "weareheadless-runtime",
     reissueIfReused: input.reissueCredential === true,
   });
 

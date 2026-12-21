@@ -30,9 +30,9 @@ describe("connector owner approval and publication boundary", () => {
     vi.clearAllMocks();
     mocks.site.findFirst.mockResolvedValue({ id: "site-1", projectId: "project-1", domain: "example.com",
       project: { id: "project-1", externalProjectId: "external-1", workspaceId: "workspace-1" },
-      connectorBinding: { projectId: "project-1", generation: 2, status: "ACTIVE", executor: "helloada" } });
+      connectorBinding: { projectId: "project-1", generation: 2, status: "ACTIVE", executor: "weareheadless" } });
     mocks.connectorBinding.findUnique.mockResolvedValue({ projectId: "project-1", generation: 2,
-      status: "ACTIVE", executor: "helloada" });
+      status: "ACTIVE", executor: "weareheadless" });
     mocks.$queryRaw.mockResolvedValue([]);
     mocks.researchAction.findFirst.mockResolvedValue(action);
     mocks.connectorExecutionState.findUnique.mockResolvedValue({ status: "owner_decision", ownerDecision: "declined",
@@ -199,13 +199,13 @@ describe("connector owner approval and publication boundary", () => {
   it("uses the Action's site binding when the project has multiple sites", async () => {
     const sites = [
       { id: "site-1", projectId: "project-1", domain: "first.example", project: { id: "project-1" },
-        connectorBinding: { projectId: "project-1", generation: 2, status: "ACTIVE", executor: "helloada" } },
+        connectorBinding: { projectId: "project-1", generation: 2, status: "ACTIVE", executor: "weareheadless" } },
       { id: "site-2", projectId: "project-1", domain: "example.com", project: { id: "project-1" },
-        connectorBinding: { projectId: "project-1", generation: 7, status: "ACTIVE", executor: "helloada" } },
+        connectorBinding: { projectId: "project-1", generation: 7, status: "ACTIVE", executor: "weareheadless" } },
     ];
     mocks.site.findFirst.mockImplementation(async ({ where }) => sites.find((site) => !where.id || site.id === where.id));
     mocks.connectorBinding.findUnique.mockResolvedValue({ projectId: "project-1", generation: 7,
-      status: "ACTIVE", executor: "helloada" });
+      status: "ACTIVE", executor: "weareheadless" });
     mocks.researchAction.findFirst.mockResolvedValue({ ...action, siteId: "site-2", site: { id: "site-2", domain: "example.com" },
       finding: { evidenceSourceIds: [] } });
     mocks.connectorExecutionState.findUnique.mockResolvedValue(null);

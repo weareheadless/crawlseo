@@ -65,7 +65,7 @@ describe("workspace-wide access", () => {
 
   it("reports an owner-visible Action on an externally managed site as external", async () => {
     mockDb.researchAction.findFirst.mockResolvedValue({
-      site: { userId: "user-1", connectorBinding: { status: "ACTIVE", executor: "helloada" } },
+      site: { userId: "user-1", connectorBinding: { status: "ACTIVE", executor: "weareheadless" } },
     });
     await expect(researchActionAccess("action-1", "user-1")).resolves.toBe("external");
   });
@@ -82,7 +82,7 @@ describe("workspace-wide access", () => {
       site: { id: "site-legacy", projectId: "project-1", domain: "oceanicvibes.com", userId: "user-1", connectorBinding: null },
     });
     mockDb.site.findMany.mockResolvedValue([
-      { projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "ACTIVE", executor: "helloada" },
+      { projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "ACTIVE", executor: "weareheadless" },
         connectorContext: { capabilities: {} } },
     ]);
     await expect(researchActionAccess("action-1", "user-1")).resolves.toBe("external");
@@ -97,7 +97,7 @@ describe("workspace-wide access", () => {
 
   it("answers for an Action created under another account in the same workspace", async () => {
     mockDb.researchAction.findFirst.mockResolvedValue({
-      site: { userId: "user-1", connectorBinding: { status: "ACTIVE", executor: "helloada" } },
+      site: { userId: "user-1", connectorBinding: { status: "ACTIVE", executor: "weareheadless" } },
     });
     await expect(researchActionAccess("action-1", "user-2")).resolves.toBe("external");
   });

@@ -17,9 +17,9 @@
  *     initiative itself becomes the action.
  *
  * The executor can be another product. A site whose owner work is managed in
- * HelloAda still records the decision and the accepted cards here, but the task
- * itself belongs there, so this reports that instead of failing the acceptance
- * or leaving a prepared action behind.
+ * the weareheadless platform still records the decision and the accepted cards
+ * here, but the task itself belongs there, so this reports that instead of
+ * failing the acceptance or leaving a prepared action behind.
  */
 import type { PrismaClient } from "@prisma/client";
 

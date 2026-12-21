@@ -18,7 +18,7 @@ const confirmation = { siteId: "site", generation: 2, idempotencyKey: "request",
 describe("Opportunity/Task connector", () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    mocks.site.mockResolvedValue({ id: "site", connectorBinding: { status: "ACTIVE", executor: "helloada", generation: 2 } });
+    mocks.site.mockResolvedValue({ id: "site", connectorBinding: { status: "ACTIVE", executor: "weareheadless", generation: 2 } });
   });
 
   it("reads current Opportunities, not legacy ResearchActions, with explicit pagination", async () => {
@@ -64,7 +64,7 @@ describe("Opportunity/Task connector", () => {
     const task = { id: "task", opportunityId: "op", status: "delivered", updatedAt: at,
       opportunity: { projectId: "project", status: "delivered" } };
     const tx = {
-      $queryRaw: vi.fn(), connectorBinding: { findUnique: vi.fn(async () => ({ status: "ACTIVE", executor: "helloada", generation: 2 })) },
+      $queryRaw: vi.fn(), connectorBinding: { findUnique: vi.fn(async () => ({ status: "ACTIVE", executor: "weareheadless", generation: 2 })) },
       connectorOperationReceipt: { findUnique: vi.fn(async () => null), create: vi.fn() },
       task: { findFirst: vi.fn(async () => task), findUnique: vi.fn(async () => task),
         updateMany: vi.fn(async () => ({ count: 1 })) },
@@ -93,7 +93,7 @@ describe("Opportunity/Task connector", () => {
     const input = { ...confirmation, opportunityId: "op", status: "verified_outcome" as const, expectedStatus: "delivered" as const };
     const first = await confirmConnectorTask(principal, "task", input);
     tx.connectorOperationReceipt.findUnique.mockImplementation(async () => receipt as never);
-    tx.connectorBinding.findUnique.mockResolvedValue({ status: "ACTIVE", executor: "helloada", generation: 3 });
+    tx.connectorBinding.findUnique.mockResolvedValue({ status: "ACTIVE", executor: "weareheadless", generation: 3 });
     expect(await confirmConnectorTask(principal, "task", input)).toEqual(first);
     expect(tx.task.updateMany).toHaveBeenCalledOnce();
     await expect(confirmConnectorTask(principal, "task", { ...input, confirmedBy: "different-owner" })).rejects.toMatchObject({ status: 409 });
@@ -101,7 +101,7 @@ describe("Opportunity/Task connector", () => {
 
   it("fences a transferred executor generation before writing", async () => {
     const tx = transaction();
-    tx.connectorBinding.findUnique.mockResolvedValue({ status: "ACTIVE", executor: "helloada", generation: 3 });
+    tx.connectorBinding.findUnique.mockResolvedValue({ status: "ACTIVE", executor: "weareheadless", generation: 3 });
     await expect(confirmConnectorTask(principal, "task", { ...confirmation, opportunityId: "op", status: "verified_outcome", expectedStatus: "delivered" })).rejects.toMatchObject({ status: 409 });
     expect(tx.task.updateMany).not.toHaveBeenCalled();
   });

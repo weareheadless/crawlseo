@@ -573,7 +573,7 @@ export async function createResearchAction(
   if (!site) throw new ResearchServiceError("Site not found", 404);
   if (await isSupersededByExternalAuthority(siteId)) {
     throw new ResearchServiceError(
-      "This site is superseded by a HelloAda-managed site for the same domain; owner work belongs there",
+      "This site is superseded by a weareheadless-managed site for the same domain; owner work belongs there",
       409,
     );
   }
@@ -784,9 +784,9 @@ export async function updateResearchAction(
 
   if (isExternallyManaged(action.site.connectorBinding)) {
     if (["APPROVED", "DELIVERY_APPROVED"].includes(input.status ?? "")) {
-      throw new ResearchServiceError("HelloAda owns exact owner approval for this site", 409);
+      throw new ResearchServiceError("The weareheadless platform owns exact owner approval for this site", 409);
     }
-    throw new ResearchServiceError("This Action is managed in HelloAda and cannot be changed here", 409);
+    throw new ResearchServiceError("This Action is managed in the weareheadless platform and cannot be changed here", 409);
   }
 
   if (input.status && !canTransitionActionStatus(action.status, input.status)) {

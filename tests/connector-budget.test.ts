@@ -15,7 +15,7 @@ vi.mock("@/lib/db", () => ({ db: mockDb }));
 import { ConnectorError, reserveConnectorBudget, reserveProjectConnectorBudget, projectConnectorBudget, settleConnectorBudget, updateConnectorBudgetPolicy } from "@/lib/connectors/service";
 
 const principal = { credentialId: "credential-1", servicePrincipalId: "principal-1", workspaceId: "workspace-1", projectId: "project-1", scopes: ["connector:read", "connector:write"] };
-const site = { id: "site-1", projectId: "project-1", domain: "example.com", project: { id: "project-1", externalProjectId: "external-1", workspaceId: "workspace-1" }, connectorBinding: { projectId: "project-1", status: "ACTIVE", generation: 1, executor: "helloada" } };
+const site = { id: "site-1", projectId: "project-1", domain: "example.com", project: { id: "project-1", externalProjectId: "external-1", workspaceId: "workspace-1" }, connectorBinding: { projectId: "project-1", status: "ACTIVE", generation: 1, executor: "weareheadless" } };
 const month = () => {
   const parts = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "2-digit" }).formatToParts(new Date());
   return `${parts.find((part) => part.type === "year")?.value}-${parts.find((part) => part.type === "month")?.value}`;

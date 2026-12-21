@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
 import { readWorkBrief } from "@/lib/opportunities/board";
+import { readInitiativeWorkBrief } from "@/lib/opportunities/monthly-initiative-platform";
 import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
 
 /**
@@ -20,7 +21,12 @@ export async function GET(
     return noStore(brief);
   } catch (error) {
     const status = (error as { status?: number }).status;
-    if (status === 404) return noStore({ error: "Opportunity not found in this project" }, 404);
+    if (status === 404) {
+      // An accepted monthly initiative is served by the same endpoint under its own id.
+      const initiative = await readInitiativeWorkBrief(db, projectId, opportunityId);
+      if (initiative) return noStore(initiative);
+      return noStore({ error: "Opportunity not found in this project" }, 404);
+    }
     throw error;
   }
 }

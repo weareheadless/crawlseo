@@ -8,7 +8,7 @@
  *
  * The rule is a fact, not a tenant: a site that is live, belongs to an ACTIVE project in an
  * ACTIVE workspace, and already has an ACTIVE Google grant is a site meant to be measured. It
- * gets the same binding provisioning would have written: `helloada`, generation 1, ACTIVE.
+ * gets the same binding provisioning would have written: `weareheadless`, generation 1, ACTIVE.
  *
  * Bindings that exist but are not ACTIVE are reported, never reactivated: a suspended or
  * transferred binding is a decision, and this script does not undo decisions.
@@ -18,7 +18,7 @@
  */
 import { PrismaClient } from "@prisma/client";
 
-const EXECUTOR = "helloada";
+const EXECUTOR = "weareheadless";
 
 async function main(): Promise<void> {
   const apply = process.argv.includes("--apply");

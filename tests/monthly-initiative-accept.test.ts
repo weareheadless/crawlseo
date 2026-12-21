@@ -296,7 +296,7 @@ describe("accepting a monthly initiative", () => {
     const { db, initiativeUpdates, opportunityUpdates } = makeDb({
       cards: [card({ id: "card-lead" })],
     });
-    const injected = deps({ authority: vi.fn(async () => ({ managed: true, executor: "helloada" })) });
+    const injected = deps({ authority: vi.fn(async () => ({ managed: true, executor: "weareheadless" })) });
 
     const result = await acceptMonthlyInitiativeForSite(
       db as never,

@@ -22,8 +22,8 @@ describe("external execution authority", () => {
   it("treats only the local executor as locally executable", () => {
     expect(isExternallyManaged(null)).toBe(false);
     expect(isExternallyManaged({ status: "ACTIVE", executor: "crawlseo-agent" })).toBe(false);
-    expect(isExternallyManaged({ status: "INACTIVE", executor: "helloada" })).toBe(false);
-    expect(isExternallyManaged({ status: "ACTIVE", executor: "helloada" })).toBe(true);
+    expect(isExternallyManaged({ status: "INACTIVE", executor: "weareheadless" })).toBe(false);
+    expect(isExternallyManaged({ status: "ACTIVE", executor: "weareheadless" })).toBe(true);
   });
 
   it("normalizes scheme, www, path, port and case to one host identity", () => {
@@ -34,11 +34,11 @@ describe("external execution authority", () => {
   });
 
   it("surfaces the review origin only for an externally managed binding", () => {
-    expect(executionAuthority({ status: "ACTIVE", executor: "helloada" }, {
+    expect(executionAuthority({ status: "ACTIVE", executor: "weareheadless" }, {
       reviewOrigin: "https://helloada.example/admin/review/1",
     })).toEqual({
       managed: true,
-      executor: "helloada",
+      executor: "weareheadless",
       reviewOrigin: "https://helloada.example/admin/review/1",
     });
     expect(executionAuthority({ status: "ACTIVE", executor: "crawlseo-agent" }, {
@@ -48,7 +48,7 @@ describe("external execution authority", () => {
 
   it("does not treat an externally managed site as superseded by itself", async () => {
     mockDb.site.findUnique.mockResolvedValue({ id: "site-1", projectId: "project-1", domain: "oceanicvibes.com",
-      connectorBinding: { status: "ACTIVE", executor: "helloada" } });
+      connectorBinding: { status: "ACTIVE", executor: "weareheadless" } });
     await expect(isSupersededByExternalAuthority("site-1")).resolves.toBe(false);
     expect(mockDb.site.findMany).not.toHaveBeenCalled();
   });
@@ -57,8 +57,8 @@ describe("external execution authority", () => {
     mockDb.site.findUnique.mockResolvedValue({ id: "site-legacy", projectId: "project-1", domain: "https://www.oceanicvibes.com/",
       connectorBinding: null });
     mockDb.site.findMany.mockResolvedValue([
-      { projectId: "project-1", domain: "other.example", connectorBinding: { status: "ACTIVE", executor: "helloada" } },
-      { projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "ACTIVE", executor: "helloada" } },
+      { projectId: "project-1", domain: "other.example", connectorBinding: { status: "ACTIVE", executor: "weareheadless" } },
+      { projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "ACTIVE", executor: "weareheadless" } },
     ]);
     await expect(isSupersededByExternalAuthority("site-legacy")).resolves.toBe(true);
   });
@@ -67,8 +67,8 @@ describe("external execution authority", () => {
     mockDb.site.findUnique.mockResolvedValue({ id: "site-legacy", projectId: "project-1", domain: "oceanicvibes.com",
       connectorBinding: null });
     mockDb.site.findMany.mockResolvedValue([
-      { projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "INACTIVE", executor: "helloada" } },
-      { projectId: "project-1", domain: "other.example", connectorBinding: { status: "ACTIVE", executor: "helloada" } },
+      { projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "INACTIVE", executor: "weareheadless" } },
+      { projectId: "project-1", domain: "other.example", connectorBinding: { status: "ACTIVE", executor: "weareheadless" } },
     ]);
     await expect(isSupersededByExternalAuthority("site-legacy")).resolves.toBe(false);
   });
@@ -80,12 +80,12 @@ describe("external execution authority", () => {
       connectorContext: null,
     });
     mockDb.site.findMany.mockResolvedValue([
-      { projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "ACTIVE", executor: "helloada" },
+      { projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "ACTIVE", executor: "weareheadless" },
         connectorContext: { capabilities: { reviewOrigin: "https://helloada.example/admin" } } },
     ]);
     await expect(getSiteExecutionAuthority("site-legacy")).resolves.toEqual({
       managed: true,
-      executor: "helloada",
+      executor: "weareheadless",
       reviewOrigin: "https://helloada.example/admin",
     });
   });
@@ -94,13 +94,13 @@ describe("external execution authority", () => {
     mockDb.researchAction.findUnique.mockResolvedValue({
       site: {
         id: "site-1", projectId: "project-1", domain: "oceanicvibes.com",
-        connectorBinding: { status: "ACTIVE", executor: "helloada" },
+        connectorBinding: { status: "ACTIVE", executor: "weareheadless" },
         connectorContext: { capabilities: { reviewOrigin: "https://helloada.example/review/9" } },
       },
     });
     await expect(getActionExecutionAuthority("action-1")).resolves.toEqual({
       managed: true,
-      executor: "helloada",
+      executor: "weareheadless",
       reviewOrigin: "https://helloada.example/review/9",
     });
     mockDb.researchAction.findUnique.mockResolvedValue(null);
@@ -114,7 +114,7 @@ describe("superseded duplicate sites", () => {
     id,
     projectId: "project-1",
     domain,
-    connectorBinding: { status: "ACTIVE", executor: "helloada" },
+    connectorBinding: { status: "ACTIVE", executor: "weareheadless" },
   });
 
   it("supersedes every same-domain local row when an external binding exists", () => {
@@ -130,7 +130,7 @@ describe("superseded duplicate sites", () => {
     expect(supersededSiteIds([
       local("a", "oceanicvibes.com"),
       { id: "b", projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "ACTIVE", executor: "crawlseo-agent" } },
-      { id: "c", projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "INACTIVE", executor: "helloada" } },
+      { id: "c", projectId: "project-1", domain: "oceanicvibes.com", connectorBinding: { status: "INACTIVE", executor: "weareheadless" } },
     ]).size).toBe(0);
   });
 
@@ -145,7 +145,7 @@ describe("superseded duplicate sites", () => {
     const sites = [
       local("project-one-local", "https://www.shared.example/", "project-one"),
       { id: "project-two-bound", projectId: "project-two", domain: "shared.example",
-        connectorBinding: { status: "ACTIVE", executor: "helloada" } },
+        connectorBinding: { status: "ACTIVE", executor: "weareheadless" } },
     ];
     expect(supersededSiteIds(sites)).toEqual(new Set());
   });
@@ -154,7 +154,7 @@ describe("superseded duplicate sites", () => {
     const unassigned = [
       { id: "owner-one", projectId: null, domain: "shared.example", connectorBinding: null },
       { id: "owner-two", projectId: null, domain: "shared.example",
-        connectorBinding: { status: "ACTIVE", executor: "helloada" } },
+        connectorBinding: { status: "ACTIVE", executor: "weareheadless" } },
     ];
     expect(supersededSiteIds(unassigned)).toEqual(new Set());
   });

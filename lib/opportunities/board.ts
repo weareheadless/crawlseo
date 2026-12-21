@@ -181,7 +181,7 @@ export async function readPageEvidence(
  *
  * ## Why this does not reuse `listConnectorOpportunities`
  *
- * That function is correct for what it serves — the HelloAda runtime — but it sits behind
+ * That function is correct for what it serves — the weareheadless runtime — but it sits behind
  * `requireConnectorSite`, which demands an *active* `ConnectorBinding` with a specific
  * executor. An MCP client is not that executor, and tying the board to one integration's
  * binding state would mean the board went dark whenever the binding was transferred or
@@ -219,6 +219,14 @@ export type BoardFilters = {
   ready?: boolean;
   limit: number;
   cursor?: string;
+  /**
+   * Rows from another source that share this board's order and filters. The
+   * platform projection uses this for accepted monthly initiatives: one item
+   * per initiative, not one per attached card.
+   */
+  extraRows?: BoardRow[];
+  /** Card ids that belong to an initiative and must not also appear as rows. */
+  excludeIds?: string[];
 };
 
 export type BoardRow = {
@@ -242,6 +250,16 @@ export type BoardRow = {
   executions: ExecutionRecord[];
   firstDetectedAt: string;
   updatedAt: string;
+  /** Present for a monthly initiative projection; absent on an ordinary card. */
+  initiativeId?: string;
+  outcome?: string;
+  pages?: string[];
+  doneWhen?: string;
+  reviewDate?: string;
+  editorialRules?: string[];
+  attachedCards?: Array<{ id: string; title: string; status: string; type?: string | null }>;
+  size?: string;
+  priority?: string;
 };
 
 /**
@@ -298,7 +316,8 @@ export async function readOpportunityBoard(
   // The filters are applied after the sort for the same reason — a filtered page must be a
   // slice of the board's own order, never a re-sorted subset. The whole set is read so the
   // counts and the "ready" tally are the project's, not the page's.
-  const rows = await db.opportunity.findMany({
+  const excluded = new Set(filters.excludeIds ?? []);
+  const rows = (await db.opportunity.findMany({
     where: { projectId },
     select: {
       id: true,
@@ -314,9 +333,9 @@ export async function readOpportunityBoard(
       firstDetectedAt: true,
       updatedAt: true,
     },
-  });
+  })).filter((row) => !excluded.has(row.id));
 
-  const ordered = rows
+  const orderedRows = rows
     .sort((a, b) => {
       const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
       if (classDelta !== 0) return classDelta;
@@ -351,6 +370,14 @@ export async function readOpportunityBoard(
       };
       return { ...projected, decisionReady: decisionReady(projected) };
     });
+
+  const ordered = [...orderedRows, ...(filters.extraRows ?? [])].sort((a, b) => {
+    const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
+    if (classDelta !== 0) return classDelta;
+    const scoreDelta = (b.score ?? 0) - (a.score ?? 0);
+    if (scoreDelta !== 0) return scoreDelta;
+    return Date.parse(a.firstDetectedAt) - Date.parse(b.firstDetectedAt);
+  });
 
   const matched = ordered.filter(
     (row) =>
@@ -450,6 +477,20 @@ export type WorkBrief = {
   /** The measurement window for `pageQueries`, so a reader knows what "28 days" means here. */
   pageQueryWindowDays: number;
   executions: ExecutionRecord[];
+  /**
+   * A monthly initiative, when this brief is one rather than a single card.
+   * The one outcome spans several pages; these fields carry the plan the owner
+   * accepted so the platform can render one instruction for all of it.
+   */
+  initiativeId?: string;
+  outcome?: string;
+  pages?: string[];
+  doneWhen?: string;
+  reviewDate?: string;
+  editorialRules?: string[];
+  attachedCards?: Array<{ id: string; title: string; status: string; type?: string | null }>;
+  size?: string;
+  priority?: string;
 };
 
 /**

@@ -9,7 +9,7 @@ describe("connector credential scope discovery", () => {
     vi.clearAllMocks();
     mocks.site.findFirst.mockResolvedValue({
       id: "site-1", projectId: "project-1", project: { id: "project-1" },
-      connectorBinding: { executor: "helloada", generation: 1, status: "ACTIVE" },
+      connectorBinding: { executor: "weareheadless", generation: 1, status: "ACTIVE" },
     });
   });
 

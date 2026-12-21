@@ -32,7 +32,7 @@ describe("HelloAda-owned Action automation", () => {
     mocks.researchAction.findMany.mockResolvedValue([action(state)]);
     const result = await automateRunActions({ runId: "run-1", siteDomain: "example.com",
       autoDraft: true, autoAgent: true,
-        hasDelivery: true, connectorExecutor: "helloada" });
+        hasDelivery: true, connectorExecutor: "weareheadless" });
 
     expect(result.skipped).toContainEqual({ actionId: "action-1", reason: `preparation_already_${state.toLowerCase()}` });
     expect(mocks.researchAction.updateMany).not.toHaveBeenCalled();
@@ -44,7 +44,7 @@ describe("HelloAda-owned Action automation", () => {
   it("claims eligibility once from NONE and emits one connector event", async () => {
     const result = await automateRunActions({ runId: "run-1", siteDomain: "example.com",
       autoDraft: true, autoAgent: true,
-        hasDelivery: true, connectorExecutor: "helloada" });
+        hasDelivery: true, connectorExecutor: "weareheadless" });
 
     expect(result).toMatchObject({ drafts: [], agentTasks: [], skipped: [] });
     expect(mocks.researchAction.updateMany).toHaveBeenCalledWith({
