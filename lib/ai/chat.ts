@@ -2,15 +2,30 @@
  * Chat-completions client with backoff, used by research synthesis and business
  * knowledge extraction.
  *
+ * Every call walks the host provider chain (`provider-chain.ts`): through the
+ * Cloudflare AI Gateway when `AI_GATEWAY_URL` and `AI_GATEWAY_TOKEN` are set,
+ * otherwise the old per-provider keys from `/SOCIAL/configs/llm.env`.
+ *
  * The provider rate-limits (HTTP 429) under bursts, and the previous code treated
  * that as terminal: a research run failed with "rate-limited" after a single
  * attempt. This retries 429/5xx with exponential backoff and jitter, honours
  * `Retry-After`, and serialises calls in-process so a run does not open several
  * requests at once.
  */
-import { llmChainConfigs } from "@/lib/ai/provider-chain";
+import { llmChainConfigs, gatewayModelName } from "@/lib/ai/provider-chain";
+import { assembleSse, gatewayHeaders, isGatewayExhausted } from "@/lib/ai/gateway";
 
-export type ChatConfig = { apiKey: string; baseUrl: string; model: string };
+export type ChatConfig = {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  /** Provider id in the chain (OPENCODE, OPEN_DESIGN, COMMANDCODE, OPENROUTER). */
+  provider?: string;
+  /** True when apiKey is the AI Gateway token and baseUrl the gateway URL. */
+  gateway?: boolean;
+  /** Prefix for an AI Gateway model name. */
+  gatewayPrefix?: string;
+};
 
 export type ChatAttemptRecord = {
   attempt: number;
@@ -20,15 +35,19 @@ export type ChatAttemptRecord = {
   responseText?: string | null;
   /** The model that actually answered or refused this attempt. */
   model?: string;
+  /** The provider account that answered or refused this attempt. */
+  provider?: string;
 };
 
 export type ChatJsonInput = {
-  config: ChatConfig;
+  /** Explicit account; when omitted the host chain is used. */
+  config?: ChatConfig;
   /**
-   * The ordered accounts to try. Defaults to `config` followed by the host
-   * chain in `/SOCIAL/configs/llm.env` (commandcode → openrouter → opencode).
-   * An account that refuses for billing, an expired key or an unusable model
-   * moves to the next one; a bad request does not.
+   * The ordered accounts to try. Defaults to the host chain (AI Gateway when
+   * configured, otherwise `/SOCIAL/configs/llm.env`) in its shared order
+   * (opencode → open-design → commandcode → openrouter). An account that
+   * refuses for billing, an expired key or an unusable model moves to the next
+   * one; a bad request does not.
    */
   chain?: ChatConfig[];
   system: string;
@@ -49,6 +68,12 @@ export type ChatJsonInput = {
   /** Ask the provider for a JSON object. Disable for providers that return an empty body in JSON mode. */
   jsonMode?: boolean;
   /**
+   * Called with the assistant text instead of the default JSON parser. The
+   * writer uses this so its own control-character repair still sees the raw
+   * answer while the chain and transport stay shared.
+   */
+  parseContent?: (content: string, finishReason?: string | null) => unknown;
+  /**
    * Called immediately before every transport attempt, inside the serialised
    * queue. Throw to stop before dispatch; the caller uses this to charge a shared
    * budget per actual request.
@@ -65,6 +90,8 @@ export type ChatJsonInput = {
 
 export type ChatUsage = {
   model: string;
+  /** Provider account that answered, when the call came from the chain. */
+  provider?: string;
   promptTokens: number;
   completionTokens: number;
   /** What the provider charged for this answer, when it reports a cost. */
@@ -80,7 +107,9 @@ export class ChatError extends Error {
      * The provider refused for billing, not for load. This is not retryable: no
      * amount of backoff adds credit to the key.
      */
-    readonly billing = false
+    readonly billing = false,
+    /** The account cannot answer this request; the chain may try the next one. */
+    readonly fallback = false
   ) {
     super(message);
     this.name = "ChatError";
@@ -114,8 +143,29 @@ function backoffMs(attempt: number, retryAfterMs?: number): number {
   return Math.min(2 ** attempt * 2_000, 60_000) + Math.floor(Math.random() * 1_000);
 }
 
+function providerLabel(config: ChatConfig): string {
+  if (config.gateway) return config.provider ?? "gateway";
+  return config.baseUrl;
+}
+
+function costMicrosFromUsage(usage: unknown): number | undefined {
+  if (!usage || typeof usage !== "object") return undefined;
+  const row = usage as {
+    cost?: unknown;
+    total_cost?: unknown;
+  };
+  let cost: number | undefined;
+  if (typeof row.cost === "number") cost = row.cost;
+  else if (row.cost && typeof row.cost === "object") {
+    const nested = (row.cost as { total_cost?: unknown }).total_cost;
+    if (typeof nested === "number") cost = nested;
+  } else if (typeof row.total_cost === "number") cost = row.total_cost;
+  return cost === undefined ? undefined : Math.round(cost * 1_000_000);
+}
+
 /** One chat completion that returns parsed JSON, retrying transient failures. */
 async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<unknown> {
+  const gateway = config.gateway === true;
   const attempts = Math.max(1, Math.min(input.attempts ?? 5, 6));
   let lastError: Error = new ChatError("The model could not be reached");
 
@@ -129,7 +179,11 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
     let attemptRecorded = false;
     const record = (entry: ChatAttemptRecord): void => {
       attemptRecorded = true;
-      input.onAttempt?.({ model: config.model, ...entry });
+      input.onAttempt?.({
+        model: config.model,
+        ...(config.provider ? { provider: config.provider } : {}),
+        ...entry,
+      });
     };
     try {
       return await serialise(async () => {
@@ -139,6 +193,117 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
         input.beforeAttempt?.();
         const remaining = deadlineAt != null ? Math.max(1, deadlineAt - Date.now()) : (input.timeoutMs ?? 120_000);
         const timeoutMs = Math.max(1, Math.min(input.timeoutMs ?? 120_000, remaining));
+        const messages = input.messages ?? [
+          { role: "system", content: input.system },
+          { role: "user", content: input.user },
+        ];
+
+        if (gateway) {
+          let response: Response;
+          try {
+            response = await fetch(`${config.baseUrl.replace(/\/+$/, "")}/compat/chat/completions`, {
+              method: "POST",
+              headers: gatewayHeaders(config.apiKey, config.provider ?? ""),
+              body: JSON.stringify({
+                model: gatewayModelName(config),
+                temperature: input.temperature ?? 0.2,
+                max_tokens: tokenBudget,
+                stream: true,
+                ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
+                ...(config.provider?.toUpperCase() === "OPENROUTER" ? { usage: { include: true } } : {}),
+                messages,
+              }),
+              signal: AbortSignal.timeout(timeoutMs),
+            });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            record({ attempt: attempt + 1, status: "error", error: message });
+            throw new ChatError(
+              `${providerLabel(config)} could not be reached: ${message.slice(0, 200)}`,
+              undefined,
+              undefined,
+              false,
+              true
+            );
+          }
+          if (!response.ok) {
+            const retryAfter = Number(response.headers.get("retry-after"));
+            const body = (await response.text().catch(() => "")).slice(0, 4_000);
+            record({
+              attempt: attempt + 1,
+              status: "error",
+              error: `HTTP ${response.status}`,
+              responseText: body.slice(0, 500),
+            });
+            if (isGatewayExhausted(response.status, body)) {
+              throw new ChatError(
+                `${providerLabel(config)} is unavailable for this account (HTTP ${response.status})${body ? `: ${body.slice(0, 300)}` : ""}`,
+                response.status,
+                Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1_000 : undefined,
+                false,
+                true
+              );
+            }
+            throw new ChatError(`The model returned HTTP ${response.status}`, response.status);
+          }
+          const text = await response.text();
+          let assembled: ReturnType<typeof assembleSse>;
+          try {
+            assembled = assembleSse(text);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            record({ attempt: attempt + 1, status: "error", error: `stream error: ${message}`, responseText: text.slice(0, 500) });
+            throw new ChatError(
+              `${providerLabel(config)} stream ended without a completion: ${message.slice(0, 200)}`,
+              502,
+              undefined,
+              false,
+              true
+            );
+          }
+          const usage = assembled.usage;
+          const costMicros = costMicrosFromUsage(usage);
+          input.onUsage?.({
+            model: config.model,
+            ...(config.provider ? { provider: config.provider } : {}),
+            promptTokens: typeof usage?.prompt_tokens === "number" ? usage.prompt_tokens : 0,
+            completionTokens: typeof usage?.completion_tokens === "number" ? usage.completion_tokens : 0,
+            ...(costMicros !== undefined ? { costMicros } : {}),
+          });
+          const content = assembled.message.content;
+          const finish = assembled.finishReason;
+          if (typeof content !== "string" || !content.trim()) {
+            record({
+              attempt: attempt + 1,
+              status: "error",
+              error: finish ? `empty response (finish_reason: ${finish})` : "empty response",
+              responseText: null,
+            });
+            throw new ChatError(
+              finish === "length"
+                ? "The model returned an empty response: it spent the whole token budget before answering"
+                : "The model returned an empty response"
+            );
+          }
+          try {
+            const parsed = (input.parseContent ?? parseJson)(content, finish);
+            record({ attempt: attempt + 1, status: "ok" });
+            return parsed;
+          } catch (error) {
+            const truncated = finish === "length";
+            const message = truncated
+              ? `The model returned a truncated JSON response: ${error instanceof Error ? error.message.slice(0, 200) : "unparseable"}`
+              : "The model returned non-JSON content";
+            record({
+              attempt: attempt + 1,
+              status: "error",
+              error: message,
+              responseText: content.slice(0, 4_000),
+            });
+            throw new ChatError(message);
+          }
+        }
+
         const response = await fetch(`${config.baseUrl}/chat/completions`, {
           method: "POST",
           headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
@@ -147,10 +312,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             temperature: input.temperature ?? 0.2,
             max_tokens: tokenBudget,
             ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
-            messages: input.messages ?? [
-              { role: "system", content: input.system },
-              { role: "user", content: input.user },
-            ],
+            messages,
           }),
           signal: AbortSignal.timeout(timeoutMs),
         });
@@ -188,7 +350,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
               `${config.model} is temporarily unaffordable while its other requests settle (HTTP ${response.status})`,
               429,
               Math.max(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1_000 : 0, 15_000),
-              false,
+              false
             );
           }
           throw new ChatError(
@@ -214,6 +376,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
         };
         input.onUsage?.({
           model: config.model,
+          ...(config.provider ? { provider: config.provider } : {}),
           promptTokens: typeof body.usage?.prompt_tokens === "number" ? body.usage.prompt_tokens : 0,
           completionTokens: typeof body.usage?.completion_tokens === "number" ? body.usage.completion_tokens : 0,
           ...(typeof body.usage?.cost?.total_cost === "number" ? { costMicros: Math.round(body.usage.cost.total_cost * 1_000_000) } : {}),
@@ -234,7 +397,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
           );
         }
         try {
-          const parsed = parseJson(content);
+          const parsed = (input.parseContent ?? parseJson)(content, finish);
           record({ attempt: attempt + 1, status: "ok" });
           return parsed;
         } catch (error) {
@@ -259,6 +422,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
       if (!attemptRecorded) {
         record({ attempt: attempt + 1, status: "error", error: failure.message });
       }
+      if (failure instanceof ChatError && failure.fallback) throw failure;
       lastError = failure;
       // A timeout is transient like a 5xx: the upstream was slow, not wrong.
       const timedOut = failure.name === "TimeoutError" || /aborted|timeout/i.test(failure.message);
@@ -279,11 +443,26 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
       }
     }
   }
+  if (gateway) {
+    // The account answered with an unusable completion after every attempt; the
+    // next account in the chain may answer.
+    const message = lastError.message;
+    throw new ChatError(message, lastError instanceof ChatError ? lastError.status : undefined, undefined, false, true);
+  }
   throw lastError;
 }
 
 function configKey(config: ChatConfig): string {
-  return `${config.baseUrl}\u0000${config.apiKey}\u0000${config.model}`;
+  // In gateway mode the endpoint and token are shared by every provider, so the
+  // provider (and its model prefix) is part of the account identity.
+  return [
+    config.gateway ? "gateway" : "direct",
+    config.provider ?? "",
+    config.gatewayPrefix ?? "",
+    config.baseUrl,
+    config.apiKey,
+    config.model,
+  ].join("\u0000");
 }
 
 /**
@@ -292,27 +471,30 @@ function configKey(config: ChatConfig): string {
  * An account that refused for credit a minute ago is usually still empty, and
  * paying a 429 round-trip on every model call adds seconds to a research run
  * that makes many. The declared order is still the fallback: a remembered
- * account that now refuses is dropped for the rest of this call.
+ * account that now refuses is dropped for the rest of this call. Inside a tool
+ * loop every turn therefore stays on the account that answered the last one.
  */
 let lastGoodAccount: string | null = null;
 
 /**
  * One JSON completion over the host's ordered accounts. `config` is the
- * caller's explicit choice; the host chain from `/SOCIAL/configs/llm.env`
- * follows it. A bad request stops immediately: it is the request that is wrong,
- * not the account, and retrying it on three accounts would produce three copies
- * of the same error.
+ * caller's explicit choice; the host chain (AI Gateway when configured,
+ * otherwise `/SOCIAL/configs/llm.env`) follows it. A bad request stops
+ * immediately: it is the request that is wrong, not the account, and retrying
+ * it on three accounts would produce three copies of the same error.
  */
 export async function chatJson(input: ChatJsonInput): Promise<unknown> {
   const seen = new Set<string>();
-  const candidates = (input.chain ?? [input.config, ...llmChainConfigs()]).filter((config) => {
+  const candidates = (input.chain ?? (input.config ? [input.config, ...llmChainConfigs()] : llmChainConfigs())).filter((config) => {
     const key = configKey(config);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
   if (candidates.length === 0) {
-    throw new ChatError("No model account is configured: set CONTENT_LLM_API_KEY or the host LLM chain");
+    throw new ChatError(
+      "No model account is configured: set AI_GATEWAY_URL and AI_GATEWAY_TOKEN, or the host LLM chain / CONTENT_LLM_API_KEY"
+    );
   }
   const remembered = lastGoodAccount
     ? candidates.find((config) => configKey(config) === lastGoodAccount)
@@ -330,8 +512,8 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
       // A bad request is the request, not the account: repeating it on three
       // accounts produces three copies of the same error and spends two more
       // accounts' quota for nothing.
-      if (!(error instanceof ChatError) || !error.billing) throw error;
-      failures.push(`${config.baseUrl}: ${error.message.slice(0, 300)}`);
+      if (!(error instanceof ChatError) || !(error.billing || error.fallback)) throw error;
+      failures.push(`${providerLabel(config)}: ${error.message.slice(0, 300)}`);
     }
   }
   // Name every account that refused, not only the last one. A single message
@@ -342,7 +524,7 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
       : `Every model account refused. ${failures.join(" | ")}`,
     402,
     undefined,
-    true,
+    true
   );
 }
 

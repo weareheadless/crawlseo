@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ContentAction } from "@/lib/ai-seo/action-plan";
+import { chatJson } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import {
   classifyEditorialTarget,
@@ -273,18 +274,6 @@ export function deterministicEditorialReview(
   });
 }
 
-function extractJson(content: string): unknown {
-  const trimmed = content.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start >= 0 && end > start) return JSON.parse(trimmed.slice(start, end + 1));
-    throw new Error("Editorial model returned unreadable JSON");
-  }
-}
-
 function parseLlmReview(
   raw: unknown,
   fallback: EditorialReview,
@@ -393,32 +382,16 @@ export async function reviewSeoOpportunity(
   ].join("\n");
 
   try {
-    const response = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${config.apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: config.model,
-        temperature: 0.2,
-        max_tokens: 1_500,
-        response_format: { type: "json_object" },
-        messages: [
-          {
-            role: "system",
-            content: "You make editorial decisions about SEO work. You do not write the article itself.",
-          },
-          { role: "user", content: prompt },
-        ],
-      }),
-      signal: AbortSignal.timeout(45_000),
+    const raw = await chatJson({
+      config,
+      system: "You make editorial decisions about SEO work. You do not write the article itself.",
+      user: prompt,
+      temperature: 0.2,
+      maxTokens: 1_500,
+      timeoutMs: 45_000,
+      attempts: 1,
     });
-    if (!response.ok) return fallback;
-    const body = await response.json() as { choices?: Array<{ message?: { content?: unknown } }> };
-    const content = body.choices?.[0]?.message?.content;
-    if (typeof content !== "string" || !content.trim()) return fallback;
-    return parseLlmReview(extractJson(content), fallback, config.model, config.baseUrl, allowedTargets);
+    return parseLlmReview(raw, fallback, config.model, config.provider ?? config.baseUrl, allowedTargets);
   } catch {
     return fallback;
   }

@@ -1,4 +1,6 @@
 import type { ContentAction } from "@/lib/ai-seo/action-plan";
+import { ChatError, chatJson, type ChatConfig } from "@/lib/ai/chat";
+import { llmChainConfigs } from "@/lib/ai/provider-chain";
 
 export type GeneratedContentDraft = {
   title: string;
@@ -12,13 +14,7 @@ export type GeneratedContentDraft = {
   provider: string;
 };
 
-export type WriterConfig = {
-  apiKey: string;
-  baseUrl: string;
-  model: string;
-};
-
-import { llmChainConfigs } from "@/lib/ai/provider-chain";
+export type WriterConfig = ChatConfig;
 
 export class ContentWriterError extends Error {
   constructor(message: string) {
@@ -28,6 +24,11 @@ export class ContentWriterError extends Error {
 }
 
 export function contentWriterConfig(): WriterConfig | null {
+  const chain = llmChainConfigs();
+  // With the AI Gateway configured, every model call goes through the gateway
+  // over the shared chain. The per-key path below is only the fallback when the
+  // gateway env is absent.
+  if (chain[0]?.gateway) return chain[0];
   const apiKey = (process.env.CONTENT_LLM_API_KEY || process.env.OPENAI_API_KEY || "").trim();
   if (apiKey) {
     const baseUrl = (process.env.CONTENT_LLM_BASE_URL || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
@@ -36,7 +37,7 @@ export function contentWriterConfig(): WriterConfig | null {
   }
   // No explicit override: the host chain is the router. `chatJson` walks the
   // rest of the chain when this account refuses for billing or an expired key.
-  return llmChainConfigs()[0] ?? null;
+  return chain[0] ?? null;
 }
 
 export function contentWriterConfigured(): boolean {
@@ -219,7 +220,7 @@ export async function generateContentDraft(input: {
   const config = contentWriterConfig();
   if (!config) {
     throw new ContentWriterError(
-      "No model account is configured. Set the host LLM chain (LLM_ENV_FILE, default /SOCIAL/configs/llm.env) or CONTENT_LLM_API_KEY (optionally CONTENT_LLM_BASE_URL / CONTENT_LLM_MODEL).",
+      "No model account is configured. Set AI_GATEWAY_URL and AI_GATEWAY_TOKEN, the host LLM chain (LLM_ENV_FILE, default /SOCIAL/configs/llm.env), or CONTENT_LLM_API_KEY (optionally CONTENT_LLM_BASE_URL / CONTENT_LLM_MODEL).",
     );
   }
 
@@ -283,73 +284,56 @@ export async function generateContentDraft(input: {
           "Return exactly one JSON object and nothing else. Escape every newline inside a string as \\n.",
           "Keep the same evidence and the same draft; change only the formatting.",
         ].join("\n");
-    let response: Response;
+    let raw: unknown;
     try {
-      response = await fetch(`${config.baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${config.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: config.model,
-          temperature: attempt === 0 ? 0.4 : 0.2,
-          max_tokens: 6_000,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: systemPrompt() },
-            { role: "user", content: repair ? `${userPrompt}\n\n${repair}` : userPrompt },
-          ],
-        }),
-        signal: AbortSignal.timeout(timeout),
+      raw = await chatJson({
+        config,
+        system: systemPrompt(),
+        user: repair ? `${userPrompt}\n\n${repair}` : userPrompt,
+        maxTokens: 6_000,
+        temperature: attempt === 0 ? 0.4 : 0.2,
+        attempts: 1,
+        timeoutMs: timeout,
+        deadlineAt: Math.min(deadline, Date.now() + timeout),
+        // The writer's own extractor repairs literal newlines inside a JSON
+        // string, which the shared parser deliberately does not guess at.
+        parseContent: (content) => content,
       });
     } catch (error) {
+      if (error instanceof ChatError) {
+        if (error.status === 429) {
+          throw new ContentWriterError("The content writer is rate-limited (HTTP 429). Try again shortly.");
+        }
+        if (error.status === 401 || error.status === 403) {
+          throw new ContentWriterError(`The content writer rejected its credentials (HTTP ${error.status})`);
+        }
+        if (error.status !== undefined && error.status >= 500) {
+          throw new ContentWriterError(`The content writer is temporarily unavailable (HTTP ${error.status})`);
+        }
+        if (/empty response|token budget/.test(error.message)) {
+          lastError = new ContentWriterError(
+            /token budget/.test(error.message)
+              ? "The content writer ran out of room before it wrote the draft. Try again, or shorten the brief."
+              : "The content writer returned an empty draft",
+          );
+          continue;
+        }
+        if (/non-JSON|truncated JSON/.test(error.message)) {
+          lastError = new ContentWriterError("The content writer returned an unreadable draft");
+          continue;
+        }
+        throw new ContentWriterError(
+          error.status !== undefined ? `The content writer returned HTTP ${error.status}` : "The content writer could not be reached",
+        );
+      }
       throw new ContentWriterError(
         error instanceof Error && /timeout|aborted/i.test(error.message)
           ? "The content writer timed out"
           : "The content writer could not be reached",
       );
     }
-
-    if (!response.ok) {
-      if (response.status === 429) {
-        throw new ContentWriterError("The content writer is rate-limited (HTTP 429). Try again shortly.");
-      }
-      if (response.status === 401 || response.status === 403) {
-        throw new ContentWriterError(`The content writer rejected its credentials (HTTP ${response.status})`);
-      }
-      if (response.status >= 500) {
-        throw new ContentWriterError(`The content writer is temporarily unavailable (HTTP ${response.status})`);
-      }
-      throw new ContentWriterError(`The content writer returned HTTP ${response.status}`);
-    }
-
-    let body: unknown;
-    try {
-      body = await response.json();
-    } catch {
-      throw new ContentWriterError("The content writer returned an unreadable response");
-    }
-
-    const choice = (body as { choices?: Array<{ message?: { content?: unknown }; finish_reason?: string }> }).choices?.[0];
-    const content = choice?.message?.content;
-    const raw = typeof content === "string"
-      ? content
-      : Array.isArray(content)
-        ? content
-          .map((part) => {
-            if (typeof part === "string") return part;
-            if (part && typeof part === "object" && "text" in part) return String((part as { text?: unknown }).text ?? "");
-            return "";
-          })
-          .join("")
-        : "";
-    if (!raw.trim()) {
-      lastError = new ContentWriterError(
-        choice?.finish_reason === "length"
-          ? "The content writer ran out of room before it wrote the draft. Try again, or shorten the brief."
-          : "The content writer returned an empty draft",
-      );
+    if (typeof raw !== "string" || !raw.trim()) {
+      lastError = new ContentWriterError("The content writer returned an empty draft");
       continue;
     }
     try {

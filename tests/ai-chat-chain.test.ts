@@ -164,12 +164,24 @@ OPENCODE=oc
 `)).toEqual({ COMMANDCODE: "cc", OPENROUTER: "or", OPENCODE: "oc" });
   });
 
-  it("returns the three accounts in the router's order", () => {
+  it("returns the four accounts in the shared router's order", () => {
     const configs = llmChainConfigs({
       env: {},
-      read: () => "COMMANDCODE=cc\nOPENROUTER=or\nOPENCODE=oc\n",
+      read: () => "COMMANDCODE=cc\nOPENROUTER=or\nOPENCODE=oc\nOPEN_DESIGN=od\n",
     });
-    expect(configs).toEqual([commandcode, openrouter, opencode]);
+    expect(configs.map((config) => config.provider)).toEqual(["OPENCODE", "OPEN_DESIGN", "COMMANDCODE", "OPENROUTER"]);
+    expect(configs.map((config) => config.model)).toEqual([
+      "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash",
+      "deepseek/deepseek-v4.1-flash",
+      "deepseek/deepseek-v4.1-flash",
+    ]);
+    expect(configs.map((config) => config.gatewayPrefix)).toEqual([
+      "custom-opencode-go",
+      "custom-open-design",
+      "custom-commandcode",
+      "openrouter",
+    ]);
   });
 
   it("skips an account with no key and applies host overrides", () => {
@@ -184,6 +196,8 @@ OPENCODE=oc
       apiKey: "or",
       baseUrl: "https://openrouter.example/v1",
       model: "deepseek/override",
+      provider: "OPENROUTER",
+      gatewayPrefix: "openrouter",
     }]);
   });
 

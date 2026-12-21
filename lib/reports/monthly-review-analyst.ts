@@ -14,6 +14,7 @@
  */
 import { chatJson } from "@/lib/ai/chat";
 import type { ChatAttemptRecord, ChatConfig } from "@/lib/ai/chat";
+import { analystLlmChainConfigs } from "@/lib/ai/provider-chain";
 import { fetchGoogleSerp } from "@/lib/dataforseo/serp";
 import { readCompetitorPage } from "@/lib/funnel/competitor-page-gap";
 import { readCitation } from "@/lib/reports/monthly-site-review-pack";
@@ -899,7 +900,12 @@ export type MonthlyReviewRunInput = {
   pack: MonthlyReviewPack;
   openCards: OpenCard[];
   brief: unknown;
-  config: ChatConfig;
+  /**
+   * Explicit account override (tests and fixtures). Normal runs leave this out:
+   * the shared analyst chain (`analystLlmChainConfigs`) supplies the provider
+   * order and the strong analyst model for every tenant.
+   */
+  config?: ChatConfig;
   chain?: ChatConfig[];
   deps: AnalystToolDeps;
   maxTokens?: number;
@@ -923,6 +929,8 @@ export type MonthlyReviewRunResult = {
   promptChars: number;
   turns: number;
   model: string;
+  /** Provider account that answered the last turn, when known. */
+  provider: string | null;
 };
 
 /**
@@ -933,6 +941,18 @@ export type MonthlyReviewRunResult = {
 export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<MonthlyReviewRunResult> {
   const spend: ToolSpend = { toolCalls: 0, paidCalls: 0, costMicros: 0 };
   const usage = { promptTokens: 0, completionTokens: 0, costMicros: 0 };
+  const chain = input.chain && input.chain.length > 0
+    ? input.chain
+    : input.config
+      ? [input.config, ...analystLlmChainConfigs()]
+      : analystLlmChainConfigs();
+  if (chain.length === 0) {
+    throw new Error(
+      "No model account is configured for the monthly analyst: set AI_GATEWAY_URL and AI_GATEWAY_TOKEN, or the host LLM chain"
+    );
+  }
+  let answeredModel = chain[0]!.model;
+  let answeredProvider: string | null = chain[0]!.provider ?? null;
   const citations = (input.pack.citations ?? {}) as Record<string, number | string>;
   const citationLabels = (input.pack as { citation_labels?: Record<string, string> }).citation_labels;
   const openCardIds = input.openCards.map((card) => card.id);
@@ -1017,8 +1037,8 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
   while (turns < ANALYST_MAX_TURNS) {
     turns += 1;
     const answer = await chatJson({
-      config: input.config,
-      chain: input.chain,
+      config: chain[0],
+      chain,
       messages,
       system: SYSTEM_PROMPT,
       user: "",
@@ -1030,6 +1050,8 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
         usage.promptTokens += reported.promptTokens;
         usage.completionTokens += reported.completionTokens;
         usage.costMicros += reported.costMicros ?? 0;
+        answeredModel = reported.model;
+        answeredProvider = reported.provider ?? answeredProvider;
       },
     });
     raw = answer;
@@ -1061,7 +1083,18 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
         ...(citationLabels ? { citationLabels } : {}),
       });
       if (result.ok) {
-        return { status: "valid", review: result.review, raw: answer, issues: [], spend, usage, promptChars, turns, model: input.config.model };
+        return {
+          status: "valid",
+          review: result.review,
+          raw: answer,
+          issues: [],
+          spend,
+          usage,
+          promptChars,
+          turns,
+          model: answeredModel,
+          provider: answeredProvider,
+        };
       }
       lastIssues = result.issues;
       input.onRepair?.(result.issues);
@@ -1092,6 +1125,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
     usage,
     promptChars,
     turns,
-    model: input.config.model,
+    model: answeredModel,
+    provider: answeredProvider,
   };
 }

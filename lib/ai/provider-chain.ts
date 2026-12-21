@@ -5,17 +5,17 @@ import type { ChatConfig } from "@/lib/ai/chat";
 /**
  * The host LLM chain.
  *
- * Model calls are shell configuration, not tenant configuration. The three
- * accounts live in `/SOCIAL/configs/llm.env` and are tried in a fixed order;
- * an account that has run out of credit, expired or cannot use the model moves
- * to the next one. This is the same rule as `editorial/providers/llm.py` and
- * `mcp_server/llm_chain.py`, kept identical on purpose: three copies of a
- * provider order that drift would produce three different answers to "which
- * account answered this run".
+ * Model calls are shell configuration, not tenant configuration. When
+ * `AI_GATEWAY_URL` and `AI_GATEWAY_TOKEN` are set, every call goes through the
+ * Cloudflare AI Gateway over the shared provider order (opencode → open-design
+ * → commandcode → openrouter) using one gateway token; provider keys live in
+ * the gateway. When the gateway is not configured, the old per-provider path
+ * from `/SOCIAL/configs/llm.env` is kept as a fallback, in the same order.
  *
- * The direct DeepSeek API is not part of this chain. It is reserved for the
- * DeepSeek research API (`/v1/tools/search` and `/v1/tools/fetch`), which is a
- * different capability with a different job.
+ * The order, provider model prefixes and exhausted-account rules match
+ * `headless-platform`'s `llm.ts` and `editorial/providers/llm.py`. The direct
+ * DeepSeek API is not part of this chain: it is reserved for the DeepSeek
+ * research API (`/v1/tools/search` and `/v1/tools/fetch`).
  */
 
 export const DEFAULT_LLM_ENV_FILE = "/SOCIAL/configs/llm.env";
@@ -25,28 +25,92 @@ export type LlmChainProvider = {
   keyEnv: string;
   baseUrl: string;
   model: string;
+  /** Provider prefix in an AI Gateway model name. */
+  gatewayPrefix: string;
 };
 
 export const LLM_CHAIN_PROVIDERS: ReadonlyArray<LlmChainProvider> = [
   {
-    name: "commandcode",
-    keyEnv: "COMMANDCODE",
-    baseUrl: "https://api.commandcode.ai/provider/v1",
-    model: "deepseek/deepseek-v4.1-flash",
-  },
-  {
-    name: "openrouter",
-    keyEnv: "OPENROUTER",
-    baseUrl: "https://openrouter.ai/api/v1",
-    model: "deepseek/deepseek-v4.1-flash",
-  },
-  {
-    name: "opencode",
+    name: "OPENCODE",
     keyEnv: "OPENCODE",
     baseUrl: "https://opencode.ai/inference/openai/v1",
     model: "deepseek-v4.1-flash",
+    gatewayPrefix: "custom-opencode-go",
+  },
+  {
+    name: "OPEN_DESIGN",
+    keyEnv: "OPEN_DESIGN",
+    baseUrl: "https://amr-link.open-design.ai/v1",
+    model: "deepseek-v4.1-flash",
+    gatewayPrefix: "custom-open-design",
+  },
+  {
+    name: "COMMANDCODE",
+    keyEnv: "COMMANDCODE",
+    baseUrl: "https://api.commandcode.ai/provider/v1",
+    model: "deepseek/deepseek-v4.1-flash",
+    gatewayPrefix: "custom-commandcode",
+  },
+  {
+    name: "OPENROUTER",
+    keyEnv: "OPENROUTER",
+    baseUrl: "https://openrouter.ai/api/v1",
+    model: "deepseek/deepseek-v4.1-flash",
+    gatewayPrefix: "openrouter",
   },
 ];
+
+/** Provider prefixes in AI Gateway model names. */
+export const LLM_GATEWAY_PREFIX: Record<string, string> = Object.fromEntries(
+  LLM_CHAIN_PROVIDERS.map((provider) => [provider.name, provider.gatewayPrefix]),
+);
+
+export function gatewayModelName(config: Pick<ChatConfig, "gatewayPrefix" | "provider" | "model">): string {
+  const name = (config.provider ?? "").toUpperCase();
+  const prefix =
+    config.gatewayPrefix ??
+    LLM_GATEWAY_PREFIX[name] ??
+    LLM_GATEWAY_PREFIX[config.provider ?? ""] ??
+    name.toLowerCase();
+  return `${prefix}/${config.model}`;
+}
+
+/**
+ * The monthly analyst's shared strong-model setting, one model per gateway
+ * provider (the providers spell the same model differently). Every tenant uses
+ * the analyst path and therefore this one setting.
+ *
+ * Chosen from models actually served through the gateway on 2026-12-21:
+ * - OPENCODE serves deepseek-v4-pro (the pro sibling of deepseek-v4.1-flash)
+ *   and answered a real call through the gateway.
+ * - OPEN_DESIGN serves gpt-5.6-sol (the replay's previous default); the account
+ *   is currently out of balance (402) so the chain skips it.
+ * - COMMANDCODE serves deepseek/deepseek-v4-pro; the account is currently out
+ *   of credits (429) so the chain skips it.
+ * - OPENROUTER serves openai/gpt-5.6-sol; its balance is currently too small
+ *   for a 64-token call (402) so the chain skips it.
+ *
+ * Overrides (shell configuration, same for every tenant):
+ *   ANALYST_LLM_MODEL                    — one model id for every provider
+ *   ANALYST_LLM_<PROVIDER>_MODEL         — one provider's model id (wins)
+ */
+export const ANALYST_MODELS: Record<string, string> = {
+  OPENCODE: "deepseek-v4-pro",
+  OPEN_DESIGN: "gpt-5.6-sol",
+  COMMANDCODE: "deepseek/deepseek-v4-pro",
+  OPENROUTER: "openai/gpt-5.6-sol",
+};
+
+export type GatewayConfig = { url: string; token: string };
+
+export function gatewayConfig(
+  env: Record<string, string | undefined> = process.env,
+): GatewayConfig | null {
+  const url = (env.AI_GATEWAY_URL ?? "").trim().replace(/\/+$/, "");
+  const token = (env.AI_GATEWAY_TOKEN ?? "").trim();
+  if (url && token) return { url, token };
+  return null;
+}
 
 /**
  * Parse the shared key file. Values are unquoted: a quoted secret sent verbatim
@@ -66,17 +130,24 @@ export function parseLlmEnv(text: string): Record<string, string> {
   return values;
 }
 
+function envName(name: string): string {
+  return name.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+}
+
 function modelOverride(env: Record<string, string | undefined>, provider: LlmChainProvider): string {
-  return (env[`LLM_${provider.name.toUpperCase()}_MODEL`] ?? "").trim() || provider.model;
+  return (env[`LLM_${envName(provider.name)}_MODEL`] ?? "").trim() || provider.model;
 }
 
 function baseOverride(env: Record<string, string | undefined>, provider: LlmChainProvider): string {
-  return ((env[`LLM_${provider.name.toUpperCase()}_BASE_URL`] ?? "").trim() || provider.baseUrl).replace(/\/+$/, "");
+  return ((env[`LLM_${envName(provider.name)}_BASE_URL`] ?? "").trim() || provider.baseUrl).replace(/\/+$/, "");
 }
 
 /**
- * The accounts this host can actually try, in order. A provider with no key in
- * the file is skipped, not carried as a certainty of failure: the file is
+ * The accounts this host can actually try, in order.
+ *
+ * With the AI Gateway configured, every provider in the shared order is
+ * available using the one gateway token. Without it, a provider with no key in
+ * the host file is skipped, not carried as a certainty of failure: the file is
  * shared and one account missing from one host is a normal state.
  */
 export function llmChainConfigs(options: {
@@ -85,6 +156,18 @@ export function llmChainConfigs(options: {
   read?: (path: string) => string;
 } = {}): ChatConfig[] {
   const env = options.env ?? process.env;
+  const gateway = gatewayConfig(env);
+  if (gateway) {
+    return LLM_CHAIN_PROVIDERS.map((provider) => ({
+      apiKey: gateway.token,
+      baseUrl: gateway.url,
+      model: modelOverride(env, provider),
+      provider: provider.name,
+      gateway: true,
+      gatewayPrefix: provider.gatewayPrefix,
+    }));
+  }
+
   const file = options.envFile ?? env.LLM_ENV_FILE ?? DEFAULT_LLM_ENV_FILE;
   let text = "";
   try {
@@ -101,7 +184,28 @@ export function llmChainConfigs(options: {
       apiKey,
       baseUrl: baseOverride(env, provider),
       model: modelOverride(env, provider),
+      provider: provider.name,
+      gatewayPrefix: provider.gatewayPrefix,
     });
   }
   return configs;
+}
+
+/**
+ * The monthly analyst's chain: the same provider order and transport as the
+ * host chain, but each provider is asked for its strong analyst model.
+ */
+export function analystLlmChainConfigs(options: {
+  envFile?: string;
+  env?: Record<string, string | undefined>;
+  read?: (path: string) => string;
+} = {}): ChatConfig[] {
+  const env = options.env ?? process.env;
+  const shared = (env.ANALYST_LLM_MODEL ?? "").trim();
+  return llmChainConfigs(options).map((config) => {
+    const provider = (config.provider ?? "").toUpperCase();
+    const perProvider = (env[`ANALYST_LLM_${envName(provider)}_MODEL`] ?? "").trim();
+    const model = perProvider || shared || ANALYST_MODELS[provider] || config.model;
+    return { ...config, model };
+  });
 }

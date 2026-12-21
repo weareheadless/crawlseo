@@ -22,12 +22,12 @@
  *     [--model openai/gpt-5.6-sol] [--out docs/reviews/x.md] \
  *     [--dry-pack] [--no-write] [--minutes 45]
  */
-import { execFileSync } from "node:child_process";
-import { readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 import { DATAFORSEO_LOCATION_CODES } from "@/lib/dataforseo/locale";
 import { db } from "@/lib/db";
+import { analystLlmChainConfigs } from "@/lib/ai/provider-chain";
 import { buildSiteBrief } from "@/lib/site/brief";
 import { runMonthlyReview } from "@/lib/reports/monthly-review-analyst";
 import type { MonthlyReview, OpenCard } from "@/lib/reports/monthly-review-analyst";
@@ -37,9 +37,8 @@ import { saveMonthlyReview } from "@/lib/reports/monthly-review-store";
 type Args = {
   site: string;
   cutoff: string;
+  /** Optional model override; empty uses each provider's shared analyst model. */
   model: string;
-  provider: string;
-  baseUrl: string;
   out: string | null;
   dryPack: boolean;
   write: boolean;
@@ -64,9 +63,7 @@ function parseArgs(argv: string[]): Args {
   return {
     site: values.site ?? "www.susimacdonald.com",
     cutoff: values.cutoff ?? "2026-12-17",
-    model: values.model ?? process.env.REPLAY_MODEL ?? "gpt-5.6-sol",
-    provider: values.provider ?? process.env.REPLAY_PROVIDER ?? "open-design",
-    baseUrl: values["base-url"] ?? process.env.REPLAY_BASE_URL ?? "https://amr-link.open-design.ai/v1",
+    model: values.model ?? process.env.REPLAY_MODEL ?? "",
     out: values.out ?? null,
     dryPack: flags.has("dry-pack"),
     write: !flags.has("no-write"),
@@ -81,30 +78,6 @@ function databaseName(url: string): string | null {
   } catch {
     return null;
   }
-}
-
-/** The provider key the host already holds, read from opencode's own stores; never printed. */
-function resolveChatKey(provider: string): string {
-  const fromEnv = process.env.REPLAY_API_KEY?.trim() ?? process.env.OPENROUTER_API_KEY?.trim();
-  if (fromEnv) return fromEnv;
-  const path = "/home/admin/.local/share/opencode/auth.json";
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, { key?: string; type?: string } | undefined>;
-  if (parsed[provider]?.key) return parsed[provider]!.key!;
-  // Some providers are connected through OpenChamber's credential store rather
-  // than the CLI's auth file. The row holds the same `{type:"key",key:"…"}` JSON.
-  const dbPath = "/home/admin/.local/share/opencode/opencode.db";
-  if (existsSync(dbPath) && /^[a-z0-9-]+$/.test(provider)) {
-    const value = execFileSync(
-      "sqlite3",
-      ["-readonly", dbPath, `select value from credential where integration_id = '${provider}' and active = 1 order by time_updated desc limit 1;`],
-      { encoding: "utf8" }
-    ).trim();
-    if (value) {
-      const parsedValue = JSON.parse(value) as { key?: string };
-      if (parsedValue.key) return parsedValue.key;
-    }
-  }
-  throw new Error(`no key for provider ${provider}: set REPLAY_API_KEY or connect it in opencode`);
 }
 
 function cutoffDate(value: string): Date {
@@ -327,6 +300,20 @@ async function main() {
   );
   /** Every transport attempt, so a refused or malformed answer is visible after the run. */
   const attempts: string[] = [];
+  // Same chain and transport as production: AI Gateway when configured, then
+  // the shared analyst model for each provider. No opencode credential store.
+  const analystChain = analystLlmChainConfigs();
+  if (analystChain.length === 0) {
+    throw new Error(
+      "No model account is configured: set AI_GATEWAY_URL and AI_GATEWAY_TOKEN, or the host LLM chain (/SOCIAL/configs/llm.env)"
+    );
+  }
+  const chain = args.model.trim()
+    ? analystChain.map((config) => ({ ...config, model: args.model.trim() }))
+    : analystChain;
+  console.log(
+    `chain: ${chain.map((config) => `${config.provider ?? "configured"}=${config.model}`).join(" -> ")}`
+  );
   const run = await runMonthlyReview({
     projectId: site.projectId,
     siteId: site.id,
@@ -334,13 +321,9 @@ async function main() {
     pack,
     openCards,
     brief,
-    config: {
-      apiKey: resolveChatKey(args.provider),
-      baseUrl: args.baseUrl,
-      model: args.model,
-    },
+    chain,
     onAttempt: (record) => {
-      const line = `${new Date().toISOString()} attempt ${record.attempt} ${record.status}${record.error ? ` ${record.error}` : ""}`;
+      const line = `${new Date().toISOString()} attempt ${record.attempt} ${record.status}${record.provider ? ` [${record.provider}]` : ""}${record.error ? ` ${record.error}` : ""}`;
       attempts.push(line);
       if (record.status === "error" && record.responseText) attempts.push(`  body: ${record.responseText.slice(0, 3_000)}`);
       console.log(`  ${line}`);
@@ -368,7 +351,8 @@ async function main() {
   console.log(
     `run: status=${run.status} turns=${run.turns} prompt=${run.promptChars} chars tools=${run.spend.toolCalls} paid=${run.spend.paidCalls} ` +
       `dataforseo=${money(run.spend.costMicros)} model=${money(run.usage.costMicros)} ` +
-      `tokens=${run.usage.promptTokens}/${run.usage.completionTokens} in ${elapsed}s`
+      `tokens=${run.usage.promptTokens}/${run.usage.completionTokens} ` +
+      `answered=${run.provider ? `${run.provider}/` : ""}${run.model} in ${elapsed}s`
   );
   if (run.issues.length > 0) {
     console.log("issues:");
@@ -397,7 +381,7 @@ async function main() {
   const markdown = reviewMarkdown({
     site: site.domain,
     cutoff: args.cutoff,
-    model: args.model,
+    model: run.model,
     review: run.review,
     pack,
     spend: run.spend,
