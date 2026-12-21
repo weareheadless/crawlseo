@@ -40,7 +40,7 @@ const INVENTORY_PAGES = 150;
  * it. 150 is a listing bound, and the pack reports how many more there were.
  */
 const ZERO_CLICK_PAGES = 150;
-const PAGE_TEXT_LIMIT = 5_000;
+const PAGE_TEXT_LIMIT = 3_500;
 const PAGE_TEXT_PAGES = 45;
 /**
  * Path-prefix sections are a fact table, so the only reason to bound them is

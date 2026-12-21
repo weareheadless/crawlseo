@@ -538,14 +538,14 @@ describe("buildMonthlyReviewPack", () => {
     const pack = await buildPack();
     const textPage = pack.page_text.pages.find((page) => page.url === A)!;
     expect(textPage.status).toBe("stored");
-    expect(textPage.text).toHaveLength(5_000);
+    expect(textPage.text).toHaveLength(3_500);
     expect(pack.page_text.crawl_id).toBe("crawl-1");
 
     // One channel list over the kept limit, one page text over the character
     // limit: both must be named, with the amount that was left out.
     expect(pack.truncations).toEqual([
       { what: "ga4.channels", kept: 12, dropped: 1 },
-      { what: "page_text:/blog/a", kept: 5_000, dropped: 1_000 },
+      { what: "page_text:/blog/a", kept: 3_500, dropped: 2_500 },
     ]);
   });
 
