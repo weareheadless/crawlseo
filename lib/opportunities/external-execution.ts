@@ -1,9 +1,11 @@
 import { stat as stat_path } from "node:fs/promises";
 import { join as join_path, resolve as resolve_path } from "node:path";
 
-import type { Prisma, PrismaClient } from "@prisma/client";
+import type { PrismaClient } from "@prisma/client";
 
 import { withOpportunityAnchor, type OpportunityAnchor } from "@/lib/connectors/opportunity-anchor";
+import { taskPlanFromOpportunity } from "@/lib/funnel/join";
+import { readBaseline } from "@/lib/funnel/outcome-measurement";
 
 /**
  * A refusal an external executor can act on.
@@ -69,9 +71,16 @@ export type ReportedWork = {
   schemaVersion: "1.0";
   projectId: string;
   siteId: string;
+  /** The opportunity id, or the monthly initiative id when the report named one. */
   opportunityId: string;
+  /** The first execution row created (for an initiative, the first attached card's). */
   executionId: string;
-  /** The status the opportunity now holds. */
+  /** Present when the reported id was a monthly initiative. */
+  initiativeId?: string;
+  /** Every execution row created; one per attached card when the id was an initiative. */
+  executionIds?: string[];
+  cardsReported?: number;
+  /** The status the opportunity (or initiative's attached cards) now holds. */
   status: string;
   /** What was recorded, echoed so a client can confirm what it claimed. */
   recorded: {
@@ -87,6 +96,12 @@ export type ReportedWork = {
 
 /** Statuses that may receive a delivery. A parked or closed row is not quietly re-opened. */
 const DELIVERABLE_STATUSES = ["accepted", "in_progress", "delivered"] as const;
+
+/** Statuses an attached card of a pending/accepted initiative can be moved from. */
+const INITIATIVE_CARD_STATUSES = ["detected", "accepted", "in_progress", "delivered"] as const;
+
+export type ReportWorkDb = Pick<PrismaClient, "opportunity" | "opportunityExecution"> &
+  Partial<Pick<PrismaClient, "monthlyInitiative" | "task" | "baseline" | "evidenceRecord" | "site">>;
 
 /** A bare 7–40 character hex commit, or a full ref. Rejects prose. */
 const COMMIT = /^[0-9a-f]{7,40}$/i;
@@ -132,8 +147,141 @@ function optionalCommit(value: string | null | undefined): string | null {
  * execution whose status change was lost would claim work the board does not show, and a
  * status change with no record would claim work nobody can trace. Either both, or neither.
  */
+type ReportCard = {
+  id: string;
+  status: string;
+  title: string;
+  summary?: string | null;
+  dedupKey?: string | null;
+  scoreInputs?: unknown;
+  recommendationDecision?: unknown;
+};
+
+type TaskStore = {
+  findFirst?: (args: unknown) => Promise<{ id: string; status: string } | null>;
+  create?: (args: unknown) => Promise<{ id: string }>;
+  update?: (args: unknown) => Promise<unknown>;
+};
+
+type BaselineSnapshotValue = {
+  position: number | null;
+  competitorDomain: string | null;
+  competitorPosition: number | null;
+  url: string | null;
+  query: string | null;
+  impressions: number | null;
+  clicks: number | null;
+  observedAt: Date | null;
+  unobserved: boolean;
+  reason: string | null;
+  scope: "query" | "page" | null;
+};
+
+/**
+ * Keep the task ledger in step with a delivered/reported card.
+ *
+ * Existing acceptance creates a task and baseline before work begins. An external
+ * executor may report a card that was never accepted through that path (an attached
+ * card of a monthly initiative, for example), so the same task record and baseline
+ * are created here when absent and an existing task is moved to the reported status.
+ * The existing outcome measurement sweeps delivered tasks, so every delivered card
+ * is measurable without a second measurement system.
+ */
+async function ensureTaskForCard(
+  db: ReportWorkDb,
+  projectId: string,
+  card: ReportCard,
+  status: DeliveryStatus,
+  executorId: string
+): Promise<void> {
+  const tasks = (db as { task?: TaskStore }).task;
+  if (!tasks?.findFirst || !tasks?.create) return;
+  const existing = await tasks.findFirst({
+    where: { opportunityId: card.id },
+    orderBy: { createdAt: "asc" },
+    select: { id: true, status: true },
+  });
+  if (existing) {
+    if (existing.status !== "verified_outcome" && existing.status !== status && tasks.update) {
+      await tasks.update({ where: { id: existing.id }, data: { status } });
+    }
+    return;
+  }
+
+  const plan = taskPlanFromOpportunity({
+    title: card.title,
+    summary: card.summary ?? "",
+    scoreInputs: card.scoreInputs ?? {},
+    recommendationDecision: card.recommendationDecision ?? null,
+  });
+  const created = await tasks.create({
+    data: {
+      opportunityId: card.id,
+      title: card.title,
+      assignedTo: executorId,
+      status,
+      plan: plan as never,
+    },
+    select: { id: true },
+  });
+
+  const baselines = (db as { baseline?: { create?: (args: unknown) => Promise<unknown> } }).baseline;
+  if (!baselines?.create) return;
+  const evidence = (db as { evidenceRecord?: { findMany?: (args: unknown) => Promise<unknown> } }).evidenceRecord;
+  let baseline: BaselineSnapshotValue = {
+    position: null,
+    competitorDomain: null,
+    competitorPosition: null,
+    url: null,
+    query: null,
+    impressions: null,
+    clicks: null,
+    observedAt: null,
+    unobserved: true,
+    reason: "The delivery did not have access to the evidence store, so no baseline was captured.",
+    scope: null,
+  };
+  if (evidence?.findMany && card.dedupKey) {
+    const sites = (db as { site?: { findFirst?: (args: unknown) => Promise<{ domain: string } | null> } }).site;
+    const site = sites?.findFirst
+      ? await sites.findFirst({ where: { projectId }, select: { domain: true } })
+      : null;
+    baseline = await readBaseline(
+      { evidenceRecord: evidence } as never,
+      { projectId, dedupKey: card.dedupKey, siteDomain: site?.domain ?? "" }
+    );
+  }
+  await baselines.create({
+    data: {
+      taskId: created.id,
+      observedAt: baseline.observedAt ?? new Date(),
+      metrics: {
+        unobserved: baseline.unobserved,
+        reason: baseline.reason,
+        query: baseline.query,
+        position: baseline.position,
+        competitorDomain: baseline.competitorDomain,
+        competitorPosition: baseline.competitorPosition,
+        url: baseline.url,
+        impressions: baseline.impressions,
+        clicks: baseline.clicks,
+        scope: baseline.scope,
+      } as never,
+    },
+  });
+}
+
+/**
+ * Record a delivery and move the opportunity, in one call.
+ *
+ * When the id names a monthly initiative rather than one card, the owner's
+ * Implement-it is recorded on the initiative (accepted, decidedBy the executor)
+ * and every attached card receives its own delivery record and status move. The
+ * card rows carry the evidence and a note naming the initiative; the initiative
+ * brief lists them.
+ */
 export async function reportOpportunityWork(
-  db: Pick<PrismaClient, "opportunity" | "opportunityExecution">,
+  db: ReportWorkDb,
   projectId: string,
   input: ReportWorkInput
 ): Promise<ReportedWork> {
@@ -166,11 +314,118 @@ export async function reportOpportunityWork(
     );
   }
 
-  const opportunity = await db.opportunity.findFirst({
+  const opportunity = (await db.opportunity.findFirst({
     where: { id: input.opportunityId, projectId },
-    select: { id: true, status: true, title: true },
-  });
-  if (!opportunity) throw new ExecutionError("Opportunity not found in this project", 404);
+    select: {
+      id: true,
+      status: true,
+      title: true,
+      summary: true,
+      dedupKey: true,
+      scoreInputs: true,
+      recommendationDecision: true,
+    },
+  })) as ReportCard | null;
+
+  if (!opportunity) {
+    const monthlyInitiative = db.monthlyInitiative;
+    const initiative = monthlyInitiative?.findFirst
+      ? await monthlyInitiative.findFirst({
+          where: {
+            id: input.opportunityId,
+            review: { projectId, siteId: input.siteId, status: "valid" },
+          },
+          select: {
+            id: true,
+            key: true,
+            decision: true,
+            opportunities: {
+              select: {
+                id: true,
+                status: true,
+                title: true,
+                summary: true,
+                dedupKey: true,
+                scoreInputs: true,
+                recommendationDecision: true,
+              },
+              orderBy: { id: "asc" },
+            },
+          },
+        })
+      : null;
+    if (!initiative) throw new ExecutionError("Opportunity not found in this project", 404);
+    if (initiative.decision !== "pending" && initiative.decision !== "accepted") {
+      throw new ExecutionError(
+        `initiative is ${initiative.decision}; only a pending or accepted initiative can receive work`,
+        409
+      );
+    }
+    const cards = (initiative.opportunities ?? []).filter((card: ReportCard) =>
+      (INITIATIVE_CARD_STATUSES as readonly string[]).includes(card.status)
+    );
+    if (status === "in_progress" && cards.some((card: ReportCard) => card.status === "delivered")) {
+      throw new ExecutionError("opportunity is already delivered; report a further delivery instead", 409);
+    }
+
+    await monthlyInitiative!.update({
+      where: { id: initiative.id },
+      data: {
+        decision: "accepted",
+        decidedBy: executorId,
+        decidedAt: new Date(),
+        decisionReason: null,
+      },
+    });
+
+    const executionIds: string[] = [];
+    for (const card of cards as ReportCard[]) {
+      const cardNote = `${note} — ${status === "delivered" ? "delivered" : "in progress"} as part of initiative ${initiative.key}`;
+      const execution = await db.opportunityExecution.create({
+        data: {
+          opportunityId: card.id,
+          siteId: input.siteId,
+          projectId,
+          executorKind: "external_agent",
+          executorId,
+          workKind,
+          commitSha,
+          pullRequestUrl,
+          deployedUrl,
+          note: cardNote,
+          resultingStatus: status,
+        },
+        select: { id: true },
+      });
+      if (card.status !== status) {
+        await db.opportunity.update({ where: { id: card.id }, data: { status } });
+      }
+      await ensureTaskForCard(db, projectId, card, status, executorId);
+      executionIds.push(execution.id);
+    }
+
+    return {
+      schemaVersion: "1.0",
+      projectId,
+      siteId: input.siteId,
+      opportunityId: initiative.id,
+      executionId: executionIds[0] ?? "",
+      initiativeId: initiative.id,
+      executionIds,
+      cardsReported: executionIds.length,
+      status,
+      recorded: {
+        executorKind: "external_agent",
+        executorId,
+        workKind,
+        commitSha,
+        pullRequestUrl,
+        deployedUrl,
+        note,
+      },
+    };
+  }
+
   if (!(DELIVERABLE_STATUSES as readonly string[]).includes(opportunity.status)) {
     throw new ExecutionError(
       `opportunity is ${opportunity.status}; accept it before reporting work against it`,
@@ -212,6 +467,7 @@ export async function reportOpportunityWork(
       data: { status },
     });
   }
+  await ensureTaskForCard(db, projectId, opportunity, status, executorId);
 
   return {
     schemaVersion: "1.0",
@@ -245,6 +501,32 @@ export type ExecutionRecord = {
   createdAt: string;
 };
 
+function executionRecord(row: {
+  id: string;
+  executorKind: string;
+  executorId: string;
+  workKind: string;
+  commitSha: string | null;
+  pullRequestUrl: string | null;
+  deployedUrl: string | null;
+  note: string;
+  resultingStatus: string;
+  createdAt: Date;
+}): ExecutionRecord {
+  return {
+    id: row.id,
+    executorKind: row.executorKind,
+    executorId: row.executorId,
+    workKind: row.workKind,
+    commitSha: row.commitSha,
+    pullRequestUrl: row.pullRequestUrl,
+    deployedUrl: row.deployedUrl,
+    note: row.note,
+    resultingStatus: row.resultingStatus,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
 /** The deliveries recorded against one opportunity, newest first. */
 export async function listOpportunityExecutions(
   db: Pick<PrismaClient, "opportunityExecution">,
@@ -256,18 +538,26 @@ export async function listOpportunityExecutions(
     orderBy: { createdAt: "desc" },
     take: 50,
   });
-  return rows.map((row) => ({
-    id: row.id,
-    executorKind: row.executorKind,
-    executorId: row.executorId,
-    workKind: row.workKind,
-    commitSha: row.commitSha,
-    pullRequestUrl: row.pullRequestUrl,
-    deployedUrl: row.deployedUrl,
-    note: row.note,
-    resultingStatus: row.resultingStatus,
-    createdAt: row.createdAt.toISOString(),
-  }));
+  return rows.map(executionRecord);
+}
+
+/**
+ * The deliveries recorded against any of a set of opportunities (an
+ * initiative's attached cards), newest first.
+ */
+export async function listExecutionsForOpportunities(
+  db: Pick<PrismaClient, "opportunityExecution">,
+  projectId: string,
+  opportunityIds: string[],
+  limit = 50
+): Promise<ExecutionRecord[]> {
+  if (opportunityIds.length === 0) return [];
+  const rows = await db.opportunityExecution.findMany({
+    where: { opportunityId: { in: opportunityIds }, projectId },
+    orderBy: { createdAt: "desc" },
+    take: limit,
+  });
+  return rows.map(executionRecord);
 }
 
 /**

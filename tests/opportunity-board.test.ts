@@ -76,10 +76,10 @@ describe("the board orders by evidence, then score", () => {
     expect(board.opportunities.map((o) => o.id)).toEqual(["b", "c", "a"]);
   });
 
-  it("keeps extra rows (monthly initiatives) first in their given order ahead of cards", async () => {
+  it("sorts extra rows (monthly initiatives) in the same evidence-then-score order", async () => {
     const extra = [
-      row({ id: "initiative-2", type: "monthly_initiative", status: "detected", scoreValue: null, evidenceClass: "measured" }),
-      row({ id: "initiative-1", type: "monthly_initiative", status: "detected", scoreValue: null, evidenceClass: "measured" }),
+      row({ id: "initiative-high", type: "monthly_initiative", status: "detected", score: 90, evidenceClass: "measured" }),
+      row({ id: "initiative-low", type: "monthly_initiative", status: "detected", score: 20, evidenceClass: "measured" }),
     ];
     const board = await readOpportunityBoard(
       db([
@@ -89,7 +89,7 @@ describe("the board orders by evidence, then score", () => {
       "p1",
       { ...filters, extraRows: extra as never }
     );
-    expect(board.opportunities.map((o) => o.id)).toEqual(["initiative-2", "initiative-1", "card-high", "card-low"]);
+    expect(board.opportunities.map((o) => o.id)).toEqual(["initiative-high", "card-high", "initiative-low", "card-low"]);
   });
 });
 

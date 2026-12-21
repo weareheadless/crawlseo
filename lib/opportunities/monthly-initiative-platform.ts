@@ -9,19 +9,21 @@
  * initiative id; its brief is read from the same table.
  *
  * Every initiative of the latest valid review is projected: a pending proposal
- * is a row awaiting the owner's decision (status `detected`, decision-ready so
- * the platform offers Accept and Dismiss), an accepted initiative is the
- * accepted outcome. Rejected and parked initiatives are dropped; their
- * attached cards and cards closed by the review never appear as standalone
- * cards.
+ * is a row awaiting the owner's decision (status `detected`, decision-ready),
+ * an accepted initiative is the accepted outcome. Rejected and parked
+ * initiatives are dropped; their attached cards and cards closed by the review
+ * never appear as standalone cards. The platform's editor implements the work
+ * and reports it back through the existing report-work intake; this projection
+ * does not decide acceptance.
  *
- * This is a projection, not a second proposal: accepting changes only
- * `MonthlyInitiative.decision`, and the platform sees the decision on its next
- * read. Nothing here guesses a score or a page the review did not name.
+ * An initiative row's `score` is the highest score among its attached cards (or
+ * null), so the platform's existing evidence-then-score order applies honestly.
+ * Nothing here guesses a score or a page the review did not name.
  */
 import type { PrismaClient } from "@prisma/client";
 
 import { projectEditorialRules } from "@/lib/agent-tasks/initiative-brief";
+import { listExecutionsForOpportunities } from "@/lib/opportunities/external-execution";
 import { decisionReady } from "@/lib/platform/decision-ready";
 import {
   readPageQueries,
@@ -34,7 +36,7 @@ export type InitiativeProjectionDb = Pick<
   PrismaClient,
   "monthlyInitiative" | "opportunity" | "businessKnowledgeDocument"
 > &
-  Partial<Pick<PrismaClient, "site" | "keyword">>;
+  Partial<Pick<PrismaClient, "site" | "keyword" | "opportunityExecution">>;
 
 export type AttachedCardRef = {
   id: string;
@@ -76,6 +78,17 @@ function firstPageUrl(pages: string[], domain: string): string | null {
     if (url) return url;
   }
   return null;
+}
+
+/** The highest card score behind an initiative, or null when no card has one. */
+function highestCardScore(rows: unknown): number | null {
+  if (!Array.isArray(rows)) return null;
+  return rows.reduce<number | null>((highest, entry) => {
+    if (!isRecord(entry) || typeof entry.scoreValue !== "number" || !Number.isFinite(entry.scoreValue)) {
+      return highest;
+    }
+    return highest == null ? entry.scoreValue : Math.max(highest, entry.scoreValue);
+  }, null);
 }
 
 function attachedCards(rows: unknown): AttachedCardRef[] {
@@ -142,7 +155,7 @@ export async function readPlatformInitiativeProjection(
       createdAt: true,
       review: { select: { cutoff: true, review: true } },
       opportunities: {
-        select: { id: true, title: true, status: true, type: true },
+        select: { id: true, title: true, status: true, type: true, scoreValue: true },
         orderBy: { id: "asc" },
       },
     },
@@ -187,7 +200,7 @@ export async function readPlatformInitiativeProjection(
 
   const editorialRules = await projectEditorialRules(db, input.projectId);
   const rows: BoardRow[] = [];
-  for (const [position, initiative] of ordered.entries()) {
+  for (const initiative of ordered) {
     const pages = strings(initiative.pages);
     const pageUrl = firstPageUrl(pages, input.domain);
     const cards = attachedCards(initiative.opportunities).filter((card) => !closed.has(card.id));
@@ -202,6 +215,14 @@ export async function readPlatformInitiativeProjection(
       action: initiative.outcome,
       successMeasure: initiative.successMeasure,
     });
+    const executions =
+      db.opportunityExecution?.findMany
+        ? await listExecutionsForOpportunities(
+            { opportunityExecution: db.opportunityExecution },
+            input.projectId,
+            initiative.opportunities.map((card) => card.id),
+          )
+        : [];
     rows.push({
       id: initiative.id,
       title: initiative.title,
@@ -209,13 +230,10 @@ export async function readPlatformInitiativeProjection(
       status,
       type: "monthly_initiative",
       evidenceClass: "measured",
-      // The platform's own priority sort ranks a measured, ready row as Now
-      // (score >= 60) and then by score descending (priority.ts:23-31, 50-70).
-      // The review's order is a fact of its document, so it is carried in the
-      // score above the detector's 0-100 range: initiatives stay in review
-      // order ahead of standalone cards without the platform re-deciding any
-      // grouping.
-      score: 1_000 - position,
+      // An initiative's score is the highest score among its attached cards
+      // (null when none has one), so the platform's existing order applies
+      // without a score this projection invented.
+      score: highestCardScore(initiative.opportunities),
       pageUrl,
       newPage: false,
       queries: [],
@@ -223,7 +241,7 @@ export async function readPlatformInitiativeProjection(
       successMeasure: initiative.successMeasure,
       decisionReady: ready,
       evidence: null,
-      executions: [],
+      executions,
       firstDetectedAt,
       updatedAt,
       initiativeId: initiative.id,
@@ -294,6 +312,14 @@ export async function readInitiativeWorkBrief(
       : { queries: [] as PageQuery[], windowDays: 28, totalQueries: 0 };
   const editorialRules = await projectEditorialRules(db, projectId);
   const cards = attachedCards(initiative.opportunities);
+  const executions =
+    db.opportunityExecution?.findMany
+      ? await listExecutionsForOpportunities(
+          { opportunityExecution: db.opportunityExecution },
+          projectId,
+          initiative.opportunities.map((card) => card.id),
+        )
+      : [];
   const targetPages = pages
     .map((page) => absoluteInitiativePage(page, domain))
     .filter((url): url is string => Boolean(url));
@@ -314,7 +340,7 @@ export async function readInitiativeWorkBrief(
     pageQueries: measured.queries,
     pageQueryCount: measured.totalQueries,
     pageQueryWindowDays: measured.windowDays,
-    executions: [],
+    executions,
     initiativeId: initiative.id,
     outcome: initiative.outcome,
     pages,

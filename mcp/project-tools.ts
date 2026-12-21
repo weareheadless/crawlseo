@@ -34,6 +34,7 @@ import {
   reportOpportunityWork,
 } from "@/lib/opportunities/external-execution";
 import { readOpportunityBoard, readWorkBrief } from "@/lib/opportunities/board";
+import { readInitiativeWorkBrief, readPlatformInitiativeProjection } from "@/lib/opportunities/monthly-initiative-platform";
 import { readOutcomeRecord } from "@/lib/opportunities/outcomes";
 import { decideOpportunityAsExecutor } from "@/lib/opportunities/decide";
 import { projectSite } from "@/lib/projects/project-site";
@@ -686,7 +687,8 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
     {
       description:
         "List this project's opportunities in board order (evidence class, then score, then oldest first), "
-        + "with the page and queries each is about and any deliveries already reported against it.",
+        + "including each monthly initiative as one opportunity, with the page and queries each is about and "
+        + "any deliveries already reported against it.",
       inputSchema: {
         status: z
           .enum(["detected", "accepted", "in_progress", "delivered", "parked", "rejected", "closed"])
@@ -704,6 +706,11 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
       try {
         requireProjectScope(principal, "connector:read");
         const site = await projectSite(projectId);
+        const initiatives = await readPlatformInitiativeProjection(db as never, {
+          projectId,
+          siteId: site.id,
+          domain: site.domain,
+        });
         return success(
           await readOpportunityBoard(db as never, projectId, {
             siteId: site.id,
@@ -711,6 +718,8 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
             evidenceClass: evidence_class,
             limit,
             cursor,
+            extraRows: initiatives.rows,
+            excludeIds: initiatives.excludeIds,
           })
         );
       } catch (error) {
@@ -723,14 +732,21 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
     "seo_get_opportunity",
     {
       description:
-        "Read one opportunity as a work brief: the page, the queries, the change the recommendation asks for, "
-        + "how success is measured, and any deliveries already reported.",
-      inputSchema: { opportunity_id: z.string().min(1).max(120) },
+        "Read one opportunity or monthly initiative as a work brief: the page, the queries, the change the "
+        + "recommendation asks for, how success is measured, and any deliveries already reported.",
+      inputSchema: { opportunity_id: z.string().min(1).max(120).describe("Opportunity or monthly initiative id.") },
     },
     async ({ opportunity_id }) => {
       try {
         requireProjectScope(principal, "connector:read");
-        return success(await readWorkBrief(db as never, projectId, opportunity_id));
+        try {
+          return success(await readWorkBrief(db as never, projectId, opportunity_id));
+        } catch (error) {
+          if (!(error instanceof ExecutionError) || error.status !== 404) throw error;
+          const initiative = await readInitiativeWorkBrief(db as never, projectId, opportunity_id);
+          if (!initiative) throw error;
+          return success(initiative);
+        }
       } catch (error) {
         return failure(error);
       }
@@ -833,11 +849,13 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
     "seo_report_work",
     {
       description:
-        "Report work you have done for one opportunity, and move it to delivered. Requires who did it, what kind of "
-        + "work it was, why it closes the opportunity, and at least one locator (commit, PR or live URL) so the claim "
-        + "can be checked. Attributed as an external agent; this never records a human confirmation.",
+        "Report work you have done for one opportunity or monthly initiative, and move it to delivered. For an "
+        + "initiative this records the owner's Implement-it (accepted), moves every attached card, and records one "
+        + "delivery on each card. Requires who did it, what kind of work it was, why it closes the opportunity, and "
+        + "at least one locator (commit, PR or live URL) so the claim can be checked. Attributed as an external agent; "
+        + "this never records a human confirmation.",
       inputSchema: {
-        opportunity_id: z.string().min(1).max(120),
+        opportunity_id: z.string().min(1).max(120).describe("Opportunity or monthly initiative id."),
         executor_id: z
           .string()
           .min(1)

@@ -49,7 +49,7 @@ const initiativeRow = {
       card_placements: [{ card_id: CARD, placement: "attached", initiative_key: "recover-buying-pages", reason: "same work" }],
     },
   },
-  opportunities: [{ id: CARD, title: "Explain the deposit", status: "accepted", type: "O3_content_gap" }],
+  opportunities: [{ id: CARD, title: "Explain the deposit", status: "accepted", type: "O3_content_gap", scoreValue: 54 }],
 };
 
 function auth(token = TOKEN): Request {
@@ -121,6 +121,7 @@ describe("accepted monthly initiative on the platform endpoints", () => {
       id: INITIATIVE,
       type: "monthly_initiative",
       status: "accepted",
+      score: 54,
       title: initiativeRow.title,
       outcome: initiativeRow.outcome,
       pages: initiativeRow.pages,
@@ -267,7 +268,7 @@ describe("the latest review's initiatives reach the platform in review order", (
         decision: "accepted",
         title: "Rows are first in the review",
         createdAt: new Date("2026-12-19T11:00:00Z"),
-        opportunities: [{ id: CARD_A, title: "Card A", status: "detected", type: "O3_content_gap" }],
+        opportunities: [{ id: CARD_A, title: "Card A", status: "detected", type: "O3_content_gap", scoreValue: 95 }],
       }),
       reviewRow({
         id: INIT_SECOND,
@@ -275,7 +276,7 @@ describe("the latest review's initiatives reach the platform in review order", (
         decision: "pending",
         title: "Pending initiative shown too",
         createdAt: new Date("2026-12-19T09:00:00Z"),
-        opportunities: [{ id: CARD_B, title: "Card B", status: "detected", type: "O3_content_gap" }],
+        opportunities: [{ id: CARD_B, title: "Card B", status: "detected", type: "O3_content_gap", scoreValue: 94 }],
       }),
       reviewRow({
         id: INIT_PARKED,
@@ -283,7 +284,7 @@ describe("the latest review's initiatives reach the platform in review order", (
         decision: "parked",
         title: "Parked initiative is dropped",
         createdAt: new Date("2026-12-19T10:00:00Z"),
-        opportunities: [{ id: CARD_PARKED_INITIATIVE, title: "Card on parked initiative", status: "detected", type: "O3_content_gap" }],
+        opportunities: [{ id: CARD_PARKED_INITIATIVE, title: "Card on parked initiative", status: "detected", type: "O3_content_gap", scoreValue: 99 }],
       }),
       reviewRow({
         id: "initiative-rejected",
@@ -310,8 +311,8 @@ describe("the latest review's initiatives reach the platform in review order", (
       items: Array<Record<string, unknown>>;
     };
     expect(body.items.map((item) => item.id)).toEqual([INIT_FIRST, INIT_SECOND, CARD_STANDALONE]);
-    expect(body.items[0]).toMatchObject({ status: "accepted", decisionReady: true });
-    expect(body.items[1]).toMatchObject({ status: "detected", decisionReady: true, type: "monthly_initiative" });
+    expect(body.items[0]).toMatchObject({ status: "accepted", decisionReady: true, score: 95 });
+    expect(body.items[1]).toMatchObject({ status: "detected", decisionReady: true, type: "monthly_initiative", score: 94 });
     expect(body.items[1]?.attachedCards).toEqual([
       { id: CARD_B, title: "Card B", status: "detected", type: "O3_content_gap" },
     ]);
@@ -323,15 +324,62 @@ describe("the latest review's initiatives reach the platform in review order", (
     expect(body.items.at(-1)).toMatchObject({ id: CARD_STANDALONE, score: 81 });
   });
 
+  it("lists the delivery executions recorded on an initiative's attached cards in its brief", async () => {
+    mockDb.opportunityExecution.findMany.mockResolvedValue([
+      {
+        id: "exec-2",
+        opportunityId: CARD_B,
+        executorKind: "external_agent",
+        executorId: "mcp:claude-code",
+        workKind: "content",
+        commitSha: null,
+        pullRequestUrl: null,
+        deployedUrl: "https://example.test/buy/",
+        note: "Updated the page — delivered as part of initiative second",
+        resultingStatus: "delivered",
+        createdAt: new Date("2026-12-21T10:00:00Z"),
+      },
+      {
+        id: "exec-1",
+        opportunityId: CARD_A,
+        executorKind: "external_agent",
+        executorId: "mcp:claude-code",
+        workKind: "content",
+        commitSha: "abc1234",
+        pullRequestUrl: null,
+        deployedUrl: null,
+        note: "Updated the guide — delivered as part of initiative first",
+        resultingStatus: "delivered",
+        createdAt: new Date("2026-12-21T09:00:00Z"),
+      },
+    ]);
+    mockDb.monthlyInitiative.findFirst.mockResolvedValue({
+      ...initiativeRow,
+      id: INIT_SECOND,
+      decision: "accepted",
+      opportunities: [{ id: CARD_B, title: "Card B", status: "delivered", type: "O3_content_gap", scoreValue: 94 }],
+    });
+    const response = await brief(auth(), {
+      params: Promise.resolve({ projectId: PROJECT, opportunityId: INIT_SECOND }),
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { executions: Array<Record<string, unknown>> };
+    expect(body.executions.map((execution) => execution.id)).toEqual(["exec-2", "exec-1"]);
+    expect(body.executions[0]).toMatchObject({
+      resultingStatus: "delivered",
+      note: expect.stringContaining("delivered as part of initiative second"),
+    });
+  });
+
   it("marks a pending initiative decision-ready and serves its brief too", async () => {
     const list = await readPlatformInitiativeProjection(mockDb as never, {
       projectId: PROJECT,
       siteId: SITE,
       domain: "example.test",
     });
-    expect(list.rows.map((row) => [row.id, row.status, row.decisionReady])).toEqual([
-      [INIT_FIRST, "accepted", true],
-      [INIT_SECOND, "detected", true],
+    expect(list.rows.map((row) => [row.id, row.status, row.decisionReady, row.score])).toEqual([
+      [INIT_FIRST, "accepted", true, 95],
+      [INIT_SECOND, "detected", true, 94],
     ]);
     expect(list.excludeIds).toEqual(expect.arrayContaining([CARD_A, CARD_B, CARD_CLOSED, CARD_PARKED_INITIATIVE]));
 
@@ -339,7 +387,7 @@ describe("the latest review's initiatives reach the platform in review order", (
       ...initiativeRow,
       id: INIT_SECOND,
       decision: "pending",
-      opportunities: [{ id: CARD_B, title: "Card B", status: "detected", type: "O3_content_gap" }],
+      opportunities: [{ id: CARD_B, title: "Card B", status: "detected", type: "O3_content_gap", scoreValue: 94 }],
     });
     const response = await brief(auth(), {
       params: Promise.resolve({ projectId: PROJECT, opportunityId: INIT_SECOND }),

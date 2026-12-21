@@ -189,6 +189,174 @@ describe("a delivery is refused when it cannot be checked or attributed", () => 
   });
 });
 
+describe("a monthly initiative is reported as one decision and one execution per attached card", () => {
+  function initiativeDb(input: {
+    decision?: string;
+    cards?: Array<Record<string, unknown>>;
+    existingTask?: { id: string; status: string } | null;
+  } = {}) {
+    const initiativeUpdates: Array<Record<string, unknown>> = [];
+    const cardUpdates: Array<Record<string, unknown>> = [];
+    const executions: Array<Record<string, unknown>> = [];
+    const taskCreates: Array<Record<string, unknown>> = [];
+    const taskUpdates: Array<Record<string, unknown>> = [];
+    const baselines: Array<Record<string, unknown>> = [];
+    const cards = input.cards ?? [
+      { id: "card-1", status: "detected", title: "Card one", summary: "s", dedupKey: "O3:https://example.test/a:GAP", scoreInputs: {}, recommendationDecision: {} },
+      { id: "card-2", status: "accepted", title: "Card two", summary: "s", dedupKey: "O3:https://example.test/b:GAP", scoreInputs: {}, recommendationDecision: {} },
+      { id: "card-parked", status: "parked", title: "Parked card", summary: "s", dedupKey: "O3:https://example.test/c:GAP", scoreInputs: {}, recommendationDecision: {} },
+    ];
+    return {
+      initiativeUpdates,
+      cardUpdates,
+      executions,
+      taskCreates,
+      taskUpdates,
+      baselines,
+      db: {
+        opportunity: {
+          findFirst: async () => null,
+          update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+            cardUpdates.push({ id: where.id, ...data });
+            return { id: where.id };
+          },
+        },
+        monthlyInitiative: {
+          findFirst: async () => ({
+            id: "init-1",
+            key: "recover-pages",
+            decision: input.decision ?? "pending",
+            opportunities: cards,
+          }),
+          update: async ({ data }: { data: Record<string, unknown> }) => {
+            initiativeUpdates.push(data);
+            return { id: "init-1" };
+          },
+        },
+        opportunityExecution: {
+          create: async ({ data }: { data: Record<string, unknown> }) => {
+            executions.push(data);
+            return { id: `exec-${executions.length}` };
+          },
+        },
+        task: {
+          findFirst: async () => input.existingTask ?? null,
+          create: async ({ data }: { data: Record<string, unknown> }) => {
+            taskCreates.push(data);
+            return { id: `task-${taskCreates.length}` };
+          },
+          update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+            taskUpdates.push({ id: where.id, ...data });
+            return { id: where.id };
+          },
+        },
+        baseline: {
+          create: async ({ data }: { data: Record<string, unknown> }) => {
+            baselines.push(data);
+            return { id: `baseline-${baselines.length}` };
+          },
+        },
+        evidenceRecord: { findMany: async () => [] },
+        site: { findFirst: async () => ({ domain: "example.test" }) },
+      } as never,
+    };
+  }
+
+  it("marks the initiative accepted as the owner's Implement-it and moves every attached card", async () => {
+    const store = initiativeDb();
+    const result = await reportOpportunityWork(store.db, "project-1", {
+      ...base,
+      opportunityId: "init-1",
+    });
+    expect(result).toMatchObject({
+      opportunityId: "init-1",
+      initiativeId: "init-1",
+      status: "delivered",
+      cardsReported: 2,
+      executionIds: ["exec-1", "exec-2"],
+    });
+    expect(store.initiativeUpdates).toHaveLength(1);
+    expect(store.initiativeUpdates[0]).toMatchObject({
+      decision: "accepted",
+      decidedBy: "mcp:claude-code",
+      decisionReason: null,
+    });
+    expect(store.initiativeUpdates[0]?.decidedAt).toBeInstanceOf(Date);
+    // The parked card is not revived; the other two move and each has its own record.
+    expect(store.cardUpdates).toEqual([
+      { id: "card-1", status: "delivered" },
+      { id: "card-2", status: "delivered" },
+    ]);
+    expect(store.executions).toHaveLength(2);
+    expect(store.executions[0]).toMatchObject({
+      opportunityId: "card-1",
+      executorKind: "external_agent",
+      executorId: "mcp:claude-code",
+      commitSha: "abc1234",
+      resultingStatus: "delivered",
+    });
+    expect(String(store.executions[0]?.note)).toContain("delivered as part of initiative recover-pages");
+    expect(String(store.executions[0]?.note)).toContain(base.note);
+    expect(store.executions[1]).toMatchObject({ opportunityId: "card-2", resultingStatus: "delivered" });
+  });
+
+  it("records in_progress on an initiative the same way", async () => {
+    const store = initiativeDb();
+    const result = await reportOpportunityWork(store.db, "project-1", {
+      ...base,
+      opportunityId: "init-1",
+      status: "in_progress",
+    });
+    expect(result.status).toBe("in_progress");
+    expect(store.initiativeUpdates[0]).toMatchObject({ decision: "accepted", decidedBy: "mcp:claude-code" });
+    expect(store.cardUpdates.map((update) => update.status)).toEqual(["in_progress", "in_progress"]);
+    expect(store.executions.map((execution) => execution.resultingStatus)).toEqual(["in_progress", "in_progress"]);
+    expect(String(store.executions[0]?.note)).toContain("in progress as part of initiative recover-pages");
+  });
+
+  it("keeps delivered tasks/baselines in step so delivered cards are measurable", async () => {
+    const store = initiativeDb();
+    await reportOpportunityWork(store.db, "project-1", { ...base, opportunityId: "init-1" });
+    expect(store.taskCreates.map((task) => [task.opportunityId, task.status, task.assignedTo])).toEqual([
+      ["card-1", "delivered", "mcp:claude-code"],
+      ["card-2", "delivered", "mcp:claude-code"],
+    ]);
+    expect(store.baselines).toHaveLength(2);
+    expect(store.baselines[0]?.taskId).toBe("task-1");
+  });
+
+  it("updates an existing task instead of creating a second one", async () => {
+    const store = initiativeDb({ existingTask: { id: "task-existing", status: "in_progress" } });
+    await reportOpportunityWork(store.db, "project-1", { ...base, opportunityId: "init-1" });
+    expect(store.taskCreates).toHaveLength(0);
+    expect(store.taskUpdates).toEqual(expect.arrayContaining([{ id: "task-existing", status: "delivered" }]));
+    expect(store.baselines).toHaveLength(0);
+  });
+
+  it("refuses a parked or rejected initiative, a delivered card moving backwards, and missing locators", async () => {
+    const parked = initiativeDb({ decision: "parked" });
+    await expect(
+      reportOpportunityWork(parked.db, "project-1", { ...base, opportunityId: "init-1" })
+    ).rejects.toThrow(/initiative is parked/);
+    expect(parked.executions).toHaveLength(0);
+    expect(parked.initiativeUpdates).toHaveLength(0);
+
+    const deliveredCard = initiativeDb({
+      cards: [{ id: "card-1", status: "delivered", title: "Card one", dedupKey: "O3:x", scoreInputs: {}, recommendationDecision: {} }],
+    });
+    await expect(
+      reportOpportunityWork(deliveredCard.db, "project-1", { ...base, opportunityId: "init-1", status: "in_progress" })
+    ).rejects.toThrow(/already delivered/);
+    expect(deliveredCard.executions).toHaveLength(0);
+
+    const missingLocator = initiativeDb();
+    await expect(
+      reportOpportunityWork(missingLocator.db, "project-1", { ...base, opportunityId: "init-1", commitSha: null })
+    ).rejects.toThrow(/point at its evidence/);
+    expect(missingLocator.initiativeUpdates).toHaveLength(0);
+  });
+});
+
 describe("the execution config reports every lane, so a caller takes the one it can use", () => {
   /**
    * The correction this encodes: an agent session running on this host is the common

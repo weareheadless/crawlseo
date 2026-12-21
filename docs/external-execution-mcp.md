@@ -28,15 +28,16 @@ All four are project-scoped: one credential is one tenant. See §6.
 
 | Tool | Scope | Does |
 | --- | --- | --- |
-| `seo_list_opportunities` | `connector:read` | The board, in product order, with page/queries and delivery history |
-| `seo_get_opportunity` | `connector:read` | One row as a work brief: action, success measure, target pages |
+| `seo_list_opportunities` | `connector:read` | The board, in product order, with page/queries and delivery history; a monthly initiative is one row |
+| `seo_get_opportunity` | `connector:read` | One row (or monthly initiative) as a work brief: action, success measure, target pages, executions |
 | `seo_get_execution_config` | `connector:read` | Repository, branch, deploy doc, adapters — and what is missing |
 | `seo_decide_opportunity` | `connector:write` | Accept, park or reject — with the person who decided |
-| `seo_report_work` | `connector:write` | Records a delivery and moves the opportunity |
+| `seo_report_work` | `connector:write` | Records a delivery and moves the opportunity, or accepts a monthly initiative and moves every attached card |
 
 The read order is deliberate and is not the caller's to change: **evidence class, then
 score, then oldest first.** A client that re-sorted by score would put a projection above a
-measurement, which is the inversion `evidenceClass` exists to prevent.
+measurement, which is the inversion `evidenceClass` exists to prevent. An initiative row's
+score is the highest score among its attached cards (null when none has one).
 
 ## 3. The loop
 
@@ -48,6 +49,13 @@ seo_decide_opportunity <id>       → accept (creates the task), or park/reject 
         ... the client does the work in the site's own checkout ...
 seo_report_work                   → commit / PR / live URL + why, and the row moves
 ```
+
+A monthly initiative is reported with its own id too. The report is the owner's Implement-it:
+the initiative becomes `accepted` with `decidedBy` the executor, every attached card moves to
+the reported status, and each card gets its own `OpportunityExecution` whose note names the
+initiative. Cards already parked stay parked. The initiative's brief lists those executions,
+and the attached cards carry delivered tasks/baselines so the existing outcome measurement
+sweeps them like any other delivered card.
 
 Step 3 is not optional decoration. A site's deployment process is documented *in that site's
 repository* (`DEPLOYMENT.md`, `AGENTS.md`), and that document is the authority. CrawlSEO

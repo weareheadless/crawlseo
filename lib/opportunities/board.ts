@@ -236,6 +236,10 @@ export type BoardRow = {
   status: string;
   type: string;
   evidenceClass: string;
+  /**
+   * The detector's strength for a card. For a monthly initiative row this is
+   * the highest score among its attached cards, or null when none has one.
+   */
   score: number | null;
   pageUrl: string | null;
   newPage: boolean | null;
@@ -371,9 +375,13 @@ export async function readOpportunityBoard(
       return { ...projected, decisionReady: decisionReady(projected) };
     });
 
-  // Initiatives are one plan each and stay in the review's own order ahead of
-  // standalone cards; cards keep the board's order (evidence class, score, oldest).
-  const ordered = [...(filters.extraRows ?? []), ...orderedRows];
+  const ordered = [...orderedRows, ...(filters.extraRows ?? [])].sort((a, b) => {
+    const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
+    if (classDelta !== 0) return classDelta;
+    const scoreDelta = (b.score ?? 0) - (a.score ?? 0);
+    if (scoreDelta !== 0) return scoreDelta;
+    return Date.parse(a.firstDetectedAt) - Date.parse(b.firstDetectedAt);
+  });
 
   const matched = ordered.filter(
     (row) =>
@@ -428,7 +436,7 @@ export async function readOpportunityBoard(
     opportunities: page.map((row) => ({
       ...row,
       evidence: row.pageUrl ? evidenceByPage.get(row.pageUrl) ?? null : null,
-      executions: deliveriesByRow.get(row.id) ?? [],
+      executions: deliveriesByRow.get(row.id) ?? row.executions,
     })),
     counts: {
       total: ordered.length,
