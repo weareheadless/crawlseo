@@ -11,7 +11,7 @@ import { reassessLegacyFindings } from "@/lib/research/reassess-findings";
 import type { OpportunityDb } from "@/lib/funnel/opportunity";
 
 /**
- * Evidence backfill (docs/seo-funnel-spine-plan.md §6 cutover).
+ * Evidence backfill.
  *
  * The funnel starts clean, but "clean" does not mean empty: detectors backfill
  * opportunities from stored evidence that is already usable. This module

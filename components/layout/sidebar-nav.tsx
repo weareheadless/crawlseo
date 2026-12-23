@@ -24,7 +24,7 @@ export type PipelineNavItem = { href: string; label: string; icon: LucideIcon; e
 export type PipelineNavGroup = { label: string; items: PipelineNavItem[] };
 
 /**
- * Navigation is the funnel (docs/seo-funnel-spine-plan.md §5).
+ * Navigation is the funnel.
  *
  * The primary group is the five funnel stages in order. Tools are demoted to a
  * single "Evidence sources" group because they produce evidence, not work.

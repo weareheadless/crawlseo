@@ -30,7 +30,7 @@ describe("pipeline UI integration", () => {
     // Wave 6 archived the legacy screens: they are URL-only now, so the nav
     // carries no Legacy group.
     expect(labels).toEqual(["Workspace", "Funnel", "Context", "Evidence sources", "Settings"]);
-    // The funnel group is the five stages of docs/seo-funnel-spine-plan.md §5, in order.
+    // The funnel group is the five funnel stages, in order.
     const funnel = groups.find((group) => group.label === "Funnel")!;
     expect(funnel.items.map((item) => item.label)).toEqual([
       "Overview",

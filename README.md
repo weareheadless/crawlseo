@@ -1,27 +1,23 @@
 # CrawlSEO
 
-The SEO and search-intelligence service behind HelloAda / site-agent tenants. For
-each site it collects first-party evidence (Google Search Console, GA4, a crawl,
-Core Web Vitals) and a capped monthly bundle of DataForSEO market data. It turns
-that evidence into a scored opportunity board, writes a monthly analyst review
-with initiatives the owner accepts, and hands accepted work to delivery (agent
-tasks, Wix packets, editorial articles), then measures outcomes.
-
-It started from the open-source CrawlSEO dashboard; the product has since moved
-on, and the old README's feature table, Docker instructions and "10 MCP tools"
-no longer describe it.
+The SEO service behind the weareheadless platform. For each site it maps the pages
+onto the owner's accepted brand story, keeps a long-term plan built from the gaps,
+and every month measures that plan against Google Search Console and GA4 and
+proposes what to do next. Its evidence is first-party (Search Console, GA4, a crawl,
+Core Web Vitals) plus one capped monthly bundle of DataForSEO market data. The
+owner accepts the work; accepted work goes to delivery (agent tasks, Wix pages,
+editorial articles) and is measured.
 
 ## Where to read
 
 | You want | Read |
 | --- | --- |
+| Where it is going, and the rules | [`docs/SPEC.md`](docs/SPEC.md) |
 | What the code does today, how it runs, known gaps | [`docs/STATE.md`](docs/STATE.md) |
-| What the product must do (authoritative) | [`docs/crawlseo-product-operating-model.md`](docs/crawlseo-product-operating-model.md) |
-| How the board is scored | [`docs/architecture/opportunity-board.md`](docs/architecture/opportunity-board.md) |
 | Rules for agents and contributors | [`AGENTS.md`](AGENTS.md) |
 | Local setup and tests | [`DEVELOPMENT.md`](DEVELOPMENT.md), [`TESTING.md`](TESTING.md) |
-| Production release | [`deploy/README.md`](deploy/README.md) and "Release process" in `docs/STATE.md` |
-| The doc index | [`docs/README.md`](docs/README.md) |
+| Production release | [`deploy/README.md`](deploy/README.md) |
+| Everything else | [`docs/README.md`](docs/README.md) |
 
 ## Stack
 

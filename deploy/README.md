@@ -34,8 +34,9 @@ paths. It copies the standalone server, `.next/static`, and `public` into a new
 release directory, copies the runtime env file as `.env` with mode `0600`,
 validates the staged server and build ID, and refuses any pre-existing release
 path. It does not print env contents or build with the runtime env file. The
-startup script resolves the configured slot and launches `server.js` from that
-directory without copying or changing release assets. If
+startup script resolves the configured slot and execs `scripts/cluster-server.cjs`
+(which runs `server.js` in the slot, or in `.next/standalone` on the fallback
+path) without copying or changing release assets. If
 `CRAWLSEO_WEB_RELEASE_DIR` is set but invalid, startup fails closed. If it is
 unset, the old in-place startup path remains available for backwards
 compatibility.

@@ -31,7 +31,7 @@ import {
 import { readPendingWorkAdvice, type WorkAdviceView } from "@/lib/reports/monthly-work-advice";
 
 /**
- * Funnel read models (docs/seo-funnel-spine-plan.md §5).
+ * Funnel read models.
  *
  * Every surface reads from here, so the UI is a projection of the schema rather
  * than a second interpretation of it. Read-only by contract: no paid calls, no

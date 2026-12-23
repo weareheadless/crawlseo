@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 
 /**
- * Correction guard (docs/ds-02-run-unification.md).
+ * Correction guard.
  *
  * The site-scoped SEO research path is NOT dead: `mcp/project-tools.ts` exposes
  * `requestResearchReport`, `getResearchReportStatus` and `listResearchReports` as
@@ -25,12 +25,5 @@ describe("DS-02: the site-scoped research path is reachable through MCP", () => 
     for (const name of ["requestResearchReport", "getResearchReportStatus", "listResearchReports"]) {
       expect(tools).toContain(name);
     }
-  });
-
-  it("records the correction so the claim is not repeated", () => {
-    const spec = readFileSync("docs/ds-02-run-unification.md", "utf8");
-    expect(spec).toContain("**Correction (2026-11-03).**");
-    expect(spec).toContain("crawlseo-mcp");
-    expect(spec).not.toContain("The site-scoped SEO research path is dead code");
   });
 });

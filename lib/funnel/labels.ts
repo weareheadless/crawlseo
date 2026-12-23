@@ -1,7 +1,7 @@
 import type { OpportunityDimension, OpportunityType } from "@prisma/client";
 
 /**
- * One vocabulary for the funnel UI (docs/seo-funnel-spine-plan.md §3).
+ * One vocabulary for the funnel UI.
  * The type names are the plan's taxonomy; the short labels are what a person
  * reads on the board. Keeping them in one place stops each screen inventing
  * its own wording for the same thing.

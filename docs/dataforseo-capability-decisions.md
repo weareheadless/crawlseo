@@ -23,17 +23,17 @@ proposal nobody can execute is not an opportunity, it is a queue of regrets.
 
 | Product | Decision | Consumer that justifies it | Estimate | Revisit when |
 | --- | --- | --- | --- | --- |
-| `keyword_overview` (volume, CPC, competition, KD, `monthly_searches`) | buy | `provider:*` evidence → topic map → opportunity scoring | 1,500 micros/query, 12,000 minimum per batch of 20 | never for volume; the trend half is currently discarded (#199) |
+| `keyword_overview` (volume, CPC, competition, KD, `monthly_searches`) | buy | `provider:*` evidence → topic map → opportunity scoring | 1,500 micros/query, 12,000 minimum per batch of 20 | never for volume; the trend half is currently discarded |
 | keyword discovery (`related_keywords`, `keyword_suggestions`) | buy | `keyword_discovery` section → hypotheses → new topics | 24,000 micros/seed | when a discovery pass stops producing accepted topics |
-| SERP snapshots (`serp/google/organic/live/advanced`) | buy | `serp_snapshot` evidence → `O3_content_gap` detector; currently stops there (#198) | 2,000 micros/query | when the brief consumes the ranked list, the value per call goes up, not down |
+| SERP snapshots (`serp/google/organic/live/advanced`) | buy | `serp_snapshot` evidence → `O3_content_gap` detector; currently stops there | 4,000 micros/query | when the brief consumes the ranked list, the value per call goes up, not down |
 | AI Overview (`ai_visibility_observation`, `google_ai_overview`) | buy | `O4_aeo_citation_gap`, `O5_aeo_presence_gap` | 2,500 micros/question | when a question set stops yielding a gap either way |
 | Perplexity (`perplexity_api`) | buy | `lib/aeo/surface.ts` evaluation, citation projections | per-request API price | when AI-answer citations show attributable referral traffic |
-| keyword difficulty | keep (inside `keyword_overview`) | opportunity gate (#201) | zero marginal | when the gate stops changing what reaches Ready |
-| trend / seasonality | keep (inside `keyword_overview`) | proposal payload and timing (#199) | zero marginal | not a purchase question: we already pay and discard it |
-| competitor per-page keyword gaps (`ranked_keywords`, `serp_competitors` scope) | buy, bounded | refresh-versus-new proposals (#200) | bounded by the research budget guard; first real run states its spend | if a cycle's gaps never change a proposal |
+| keyword difficulty | keep (inside `keyword_overview`) | opportunity gate | zero marginal | when the gate stops changing what reaches Ready |
+| trend / seasonality | keep (inside `keyword_overview`) | proposal payload and timing | zero marginal | not a purchase question: we already pay and discard it |
+| competitor per-page keyword gaps (`ranked_keywords`, `serp_competitors` scope) | buy, bounded | refresh-versus-new proposals | bounded by the research budget guard; first real run states its spend | if a cycle's gaps never change a proposal |
 | OnPage crawl (120+ metrics) | not buying | none. The first-party crawler feeds `onpage_crawl`, `O6`, `O7`, `O8` | n/a | only if the first-party crawler stops producing a check we rely on |
 | Backlinks (`backlinks/summary`, `O9_backlink_gap`) | not buying, not a candidate | none, and none is possible: link acquisition is not an action this system can take | n/a | not applicable |
-| `llm_mentions` | monthly snapshot only | market mention check | 101,000 micros/call vs 600 for `llm_responses` | see `lib/dataforseo/ai-mentions-cadence.ts` |
+| `llm_mentions` | monthly snapshot only | market mention check | 101,000 micros/call vs 600 for `llm_responses` | see `lib/dataforseo/ai-visibility-adapter.ts` |
 | Extra AI chat surfaces (ChatGPT, Gemini, Claude, AI Mode) | not buying | none yet | 100,000+ micros/question | when a cited page has referral traffic we can attribute |
 
 ## Parked code this table refers to
@@ -61,7 +61,6 @@ reading the wrong signal.
 
 ## Adjacent gaps this table does not cover
 
-Recorded here so the list of what is missing lives somewhere other than a chat:
-`#198` SERP evidence into the brief, `#199` trend into the proposal, `#200`
-per-page competitor gaps, `#201` difficulty as a gate, `#202` per-opportunity
-outcome verdict, `#204` internal links as an actionable proposal.
+Known gaps not covered by this table: SERP evidence into the brief, trend into
+the proposal, per-page competitor gaps, difficulty as a gate, per-opportunity
+outcome verdict, and internal links as an actionable proposal.

@@ -9,8 +9,7 @@ import {
 
 /**
  * Funnel badges. Every number and every state in the new surfaces renders
- * through one of these, so provenance and lifecycle are always visible
- * (docs/seo-funnel-spine-plan.md §5 UI invariants).
+ * through one of these, so provenance and lifecycle are always visible.
  */
 
 const TONES = {

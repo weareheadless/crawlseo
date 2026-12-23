@@ -113,7 +113,7 @@ enum AIVisibilitySourceKind {
   operator_manual
 }
 
-// ============ FUNNEL SPINE (seo-funnel-spine-plan.md, wave 0) ============
+// ============ FUNNEL SPINE ============
 
 enum EvidenceRecordKind {
   keyword_rank
@@ -531,8 +531,7 @@ model DemandMapCluster {
   projectId         String
   slug              String
   /// Stable identity derived from the members (shared phrase, hub query or
-  /// question hash) — never from the display name. See
-  /// docs/demand-map-cluster-discovery.md §3.
+  /// question hash) — never from the display name.
   identityKey       String
   name              String
   topicSummary      String

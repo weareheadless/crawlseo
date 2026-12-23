@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 /**
- * Wave 6 ledger guard (docs/wave6-cleanup-ledger.md).
+ * Wave 6 cleanup guard.
  *
  * The cleanup is only real if it stays done: this test fails if a deleted item
  * comes back, if a still-gated item is deleted without its cutover, or if the
@@ -36,13 +36,13 @@ const GATED: string[] = [];
 describe("wave 6 cleanup ledger", () => {
   it("keeps every deleted item deleted", () => {
     for (const file of DELETED) {
-      expect(exists(file), `${file} came back; see docs/wave6-cleanup-ledger.md`).toBe(false);
+      expect(exists(file), `${file} came back`).toBe(false);
     }
   });
 
   it("does not delete an item that still has a read consumer", () => {
     for (const file of GATED) {
-      expect(exists(file), `${file} was deleted before its cutover; see docs/wave6-cleanup-ledger.md`).toBe(true);
+      expect(exists(file), `${file} was deleted before its cutover`).toBe(true);
     }
   });
 
@@ -63,18 +63,6 @@ describe("wave 6 cleanup ledger", () => {
     const ported = read("tests/funnel-crawl-gap-lifecycle.test.ts");
     expect(ported).toContain("acceptOpportunityIntoTask");
     expect(ported).toContain("recordDeliveryOutcome");
-  });
-
-  it("documents both lists so the ledger cannot drift silently", () => {
-    const doc = read("docs/wave6-cleanup-ledger.md");
-    for (const file of [...DELETED, ...GATED]) {
-      expect(doc).toContain(path.basename(file));
-    }
-  });
-
-  it("keeps the legacy freeze switch documented as the cutover step", () => {
-    const doc = read("docs/wave6-cleanup-ledger.md");
-    expect(doc).toContain("CRAWLSEO_LEGACY_FUNNEL_FREEZE=strict");
   });
 
   it("removes the legacy route trees and redirects them in next.config", () => {
@@ -113,9 +101,7 @@ describe("wave 6 cleanup ledger", () => {
     }
   });
 
-  it("records the dropped table and the reversible migration", () => {
-    const doc = read("docs/wave6-cleanup-ledger.md");
-    expect(doc).toContain("20261103120000_drop_rank_snapshot");
+  it("keeps the reversible migration for the dropped table", () => {
     expect(exists("prisma/migrations/20261103120000_drop_rank_snapshot/down.sql")).toBe(true);
     // The model is gone from the schema; a down migration restores it.
     const schema = read("prisma/schema.prisma");
@@ -130,7 +116,5 @@ describe("wave 6 cleanup ledger", () => {
     for (const table of FROZEN_TABLES) {
       expect(byTable[table] ?? [], `${table} is frozen but still written`).toHaveLength(0);
     }
-    const doc = read("docs/wave6-cleanup-ledger.md");
-    expect(doc).toContain("prelaunchResearchRequest");
   });
 });

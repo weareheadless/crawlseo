@@ -99,7 +99,7 @@ if (process.argv[1]?.endsWith("legacy-write-watch.ts")) {
       process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
       if (!report.clean) {
         process.stderr.write(
-          "\nNot clean: legacy rows are still being created, or a crawl ran outside the job queue. See docs/wave6-cleanup-ledger.md.\n"
+          "\nNot clean: legacy rows are still being created, or a crawl ran outside the job queue.\n"
         );
         process.exitCode = 2;
       }

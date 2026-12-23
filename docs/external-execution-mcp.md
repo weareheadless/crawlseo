@@ -3,7 +3,7 @@
 How an agent outside CrawlSEO finds work, does it in a site's own repository, and reports
 back — without pretending a person confirmed anything.
 
-Companion to `docs/site-agent-connector-contract.md`, which covers the HelloAda runtime
+Companion to `docs/site-agent-connector-contract.md`, which covers the site-agent runtime
 connector. This document covers the **MCP** surface, which is project-scoped and is what a
 developer's own agent (Claude Code, Cursor, an internal tool) connects to.
 
@@ -24,7 +24,7 @@ second entry point — `scripts/opportunity.ts` — over the same library functi
 
 ## 2. The tools
 
-All four are project-scoped: one credential is one tenant. See §6.
+All five are project-scoped: one credential is one tenant. See §6.
 
 | Tool | Scope | Does |
 | --- | --- | --- |
@@ -144,22 +144,16 @@ first:
 | 4 | the bridge's shared `docs/PAGE_DELIVERY.md` | `bridge_shared` |
 
 **The deploy method belongs to the bridge, not to each site.** Every site the bridge delivers
-uses the same lane — a custom element in the page, a HEAD packet via `create-snippet`, then
-`publish-site` — and the bridge states that once, for all of them. A site with no document of
-its own is therefore not undocumented; it uses the shared method, and the config says so with
-`bridge_shared`.
+uses the same lane, described in [Wix delivery](wix-delivery.md) and the bridge's
+`docs/PAGE_DELIVERY.md`. A site with no document of its own is therefore not undocumented; it
+uses the shared method, and the config says so with `bridge_shared`.
 
 Copying that document into each site would be the duplication this project refuses: N copies
 that drift, and the one that drifts is the one an agent reads. A per-site document is an
 *override* for a site whose process genuinely differs.
 
-Live state as of this writing:
-
-| Site | Lane | Deploy authority | Executable |
-| --- | --- | --- | --- |
-| susimacdonald | local, verified | `bridge_site` | yes |
-| atelier-harmonie | local, verified | `bridge_shared` | yes |
-| the other six | none | none | not configured |
+Which of these paths a site uses is resolved from its config at read time and is reported per
+site; no site is listed here as a special case.
 
 ## 8. The local executor
 

@@ -1,7 +1,7 @@
 import { type EdgeEndpointType, type EdgeRelation, type PrismaClient } from "@prisma/client";
 
 /**
- * Typed lineage edges (docs/seo-funnel-spine-plan.md §4). This *is* the funnel
+ * Typed lineage edges. This *is* the funnel
  * lineage; no IDs inside JSON. Edge writes are idempotent.
  */
 

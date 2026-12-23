@@ -1,29 +1,15 @@
 # Agent Instructions
 
-- Read CLAUDE.md for project-level context before starting work.
-- **Read `docs/crawlseo-product-operating-model.md` first.** It is the authoritative
-  product requirements document: weekly crawl/opportunity/business-update research,
-  monthly DataForSEO bundle, system proposes and human accepts, board lanes, AEO/GEO
-  from measured DataForSEO observations. If another plan conflicts on cadence or
-  priority, the product operating model wins.
-- **Then read `docs/crawlseo-simplified-execution-plan.md`.** It is the active
-  implementation plan: data layers, multiple AI calls, minimal validation, pilot
-  phases. Do not rebuild the old packet/decision/shadow machinery.
-- **A Wix page delivery is three artifacts, not one embed:** the component
-  source in the site repository, a HEAD early packet that registers the element,
-  and a BODY_END mount that places it. Those writes are drafts until the site is
-  published, so a delivery ends with the bridge's `publish-site`, then the
-  page's SEO title and meta description through `seo-tags`, then a read of the
-  live page that proves both. Every pushed page gets this check: a page without
-  its own title and description is written one from its copy, and a translated
-  page sets its own from the component because Wix writes the primary language
-  only. Read `docs/wix-page-delivery-contract.md` and the bridge's
-  `docs/PAGE_DELIVERY.md` before changing delivery code or docs.
-- **Do not use archived docs as requirements.** `docs/README.md` lists the active
-  set. Everything in `docs/archive/` is historical; read it only for audit or
-  provenance.
+- **`docs/SPEC.md` is the only plan**: the goal, the rules, who owns what, the
+  story-led spine and the build phases. `docs/STATE.md` says what the code does
+  today. No other document sets direction; old plans live in git history. When work
+  changes direction, change SPEC in the same commit.
+- **Wix delivery is HEAD-only**: packets in HEAD and no `BODY_END` mount, then the
+  page's title and description with `seo-tags`, then `publish-site --apply` after
+  every write, then a check of the live page. Read `docs/wix-delivery.md` and the
+  bridge's `docs/PAGE_DELIVERY.md` before changing delivery code.
 - This project uses Next.js (App Router), TypeScript, Prisma, and Tailwind CSS v4.
-- Check existing code patterns in `src/` before introducing new conventions.
+  Follow the patterns in `lib/`, `app/` and `components/` before adding new ones.
 
 ## AI owns context; code owns facts and contract
 
@@ -89,13 +75,10 @@ rejected, even when it works. A general rule may still be imperfect for a
 tenant; the model and the human review handle that context. Do not encode the
 exception.
 
-**Exception: the Wix delivery connector is tenant-wired on purpose.** The
-packet formats and component wiring for the Atelier Harmonie and Susi MacDonald
-Wix sites live in `lib/delivery/`, `lib/bridge/` and their tests deliberately.
-Those sites expose different packet formats and component contracts and the
-connector must speak each one. Do not remove or "generalize" that wiring as a
-universality cleanup: new tenants use the generic path, and the existing
-tenant connectors stay.
+There is no tenant exception. `lib/delivery/` and its tests still carry
+tenant-named Wix packet formats; that is debt (STATE, "Known gaps"). Do not extend
+it: new work uses the generic path, and an old format goes when its page is
+re-delivered.
 
 ## Release identity and deployment
 
@@ -113,17 +96,9 @@ before calling the release done.
 
 ## Agent task coordination
 
-For UI/OPS implementation work, follow `docs/agent-coordination.md`: claim one
-Ready issue with the actual run ID and bounded plan, keep an early draft PR,
-record real tests and hand off for latest-diff manager review. Scope changes
-require explicit replanning; agents stop before merge or deployment. Reuse the
-shared key and existing Project, issues and CI; do not add a bot-management system.
-
-On the shared coding host, the GitHub key is in `/SOCIAL/configs/github.env`: load
-`GITHUB_PROJECTS_TOKEN` as `GH_TOKEN`. See
-`docs/architecture/centralized-intelligence/agent-workflow.md` for commands. Never
-print or commit the key. UI-001/UI-013 bootstrap uses `contract: null`; claims
-are exclusive per issue, not across unrelated tasks.
+Issue and pull-request coordination is optional: use it when the work comes as a
+GitHub issue or someone asks for a PR. `docs/agent-coordination.md` has the claim
+command and the shared key. Never print or commit the key.
 
 ## No silent truncation
 

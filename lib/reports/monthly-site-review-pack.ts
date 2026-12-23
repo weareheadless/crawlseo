@@ -1,5 +1,5 @@
 /**
- * The monthly site review's data pack (§1 of docs/opportunities-improvement-plan.md).
+ * The monthly site review's data pack (docs/SPEC.md §4).
  *
  * One deterministic object, identical for every tenant, computed from data
  * CrawlSEO already stores. It is the analyst's whole world: everything the

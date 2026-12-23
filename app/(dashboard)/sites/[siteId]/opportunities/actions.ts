@@ -21,7 +21,7 @@ import { prepareOpportunityWithAgent } from "@/lib/agent-tasks/opportunity-task"
 
 /**
  * Funnel actions. Detection is automatic; these are the human decisions the
- * plan reserves for a person (docs/seo-funnel-spine-plan.md §3):
+ * spec reserves for a person (docs/SPEC.md, "From acceptance to outcome"):
  * refresh evidence, accept/park an opportunity, and confirm execution steps.
  * None of them spends money or calls a paid provider.
  */

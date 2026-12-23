@@ -1,5 +1,5 @@
 /**
- * DS-05: one semantic per field (docs/seo-funnel-spine-plan.md §4, invariant 7).
+ * DS-05: one semantic per field.
  *
  * Every metric the product displays declares four things:
  *   - `source`  who produced it (Search Console, our crawler, DataForSEO, …)

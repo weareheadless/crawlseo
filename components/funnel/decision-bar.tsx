@@ -9,7 +9,7 @@ import {
 
 /**
  * The human decision on an opportunity. Accepting is the only path that
- * creates a task (docs/seo-funnel-spine-plan.md §3).
+ * creates a task (docs/SPEC.md, "From acceptance to outcome").
  */
 export function OpportunityDecisionBar({
   siteId,

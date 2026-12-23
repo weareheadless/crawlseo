@@ -35,7 +35,7 @@ interface Props {
 }
 
 /**
- * One page per opportunity (docs/seo-funnel-spine-plan.md §5, surface 5).
+ * One page per opportunity.
  * The funnel is the page: why it exists → the plan → research → delivery →
  * outcome. No tabs, no second page. A stage that has not happened renders its
  * lifecycle reason instead of disappearing.

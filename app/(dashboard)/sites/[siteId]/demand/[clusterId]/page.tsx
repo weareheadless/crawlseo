@@ -35,7 +35,7 @@ const SIGNAL_LABELS: Record<string, string> = {
 };
 
 /**
- * Cluster page (docs/demand-map-cluster-discovery.md §7): the reason the
+ * Cluster page: the reason the
  * cluster exists, its members with our position, its coverage, and the work
  * inside it.
  */

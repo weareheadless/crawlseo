@@ -1,7 +1,7 @@
 # CrawlSEO development
 
 For what the system does and how production runs, read
-[`docs/STATE.md`](docs/STATE.md) first. Rules for changes are in
+[`docs/SPEC.md`](docs/SPEC.md) and [`docs/STATE.md`](docs/STATE.md) first. Rules for changes are in
 [`AGENTS.md`](AGENTS.md).
 
 ## Setup

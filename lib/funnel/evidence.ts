@@ -10,7 +10,7 @@ export { EVIDENCE_KINDS, EVIDENCE_REGISTRY };
 export type { EvidenceKindSpec, EvidenceWindow } from "@/lib/funnel/evidence-registry";
 
 /**
- * Evidence store for the funnel spine (docs/seo-funnel-spine-plan.md §4).
+ * Evidence store for the funnel spine.
  * One envelope for both evidence legs (business and search).
  *
  * Invariants enforced here:

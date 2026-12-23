@@ -1,10 +1,10 @@
 /**
- * Blind replay of the monthly review (§2) for one site as of one date.
+ * Blind replay of the monthly review for one site as of one date.
  *
- * This is the acceptance harness for docs/opportunities-improvement-plan.md: it
+ * This is the acceptance harness for the monthly review (docs/SPEC.md): it
  * builds the data pack exactly as the scheduled job would, hands it to a strong
  * model with the read-only tools, validates the answer, stores it, and writes the
- * review to markdown so a human can judge it against the plan's criteria.
+ * review to markdown so a human can judge it against SPEC's checks.
  *
  * Two rules make the replay honest, and the script enforces both:
  *
@@ -19,11 +19,12 @@
  * Usage:
  *   npx tsx scripts/monthly-review-replay.ts \
  *     --site www.susimacdonald.com --cutoff 2026-12-17 \
- *     [--model openai/gpt-6.2-sol] [--out docs/reviews/x.md] \
+ *     [--model openai/gpt-6.2-sol] [--out <file.md>, default <os tmpdir>/crawlseo-replays/] \
  *     [--dry-pack] [--no-write] [--allow-production-db] [--minutes 45]
  */
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 import { db } from "@/lib/db";
 import type { MonthlyReview, OpenCard } from "@/lib/reports/monthly-review-analyst";
@@ -363,7 +364,7 @@ async function main() {
 
   if (run.status !== "valid" || !run.review) {
     const failedPath = resolve(
-      (args.out ?? `docs/reviews/${site.domain}-monthly-review-${args.cutoff}.md`).replace(/\.md$/i, ".failed.json"),
+      (args.out ?? defaultReplayOut(site.domain, args.cutoff)).replace(/\.md$/i, ".failed.json"),
     );
     mkdirSync(dirname(failedPath), { recursive: true });
     writeFileSync(failedPath, JSON.stringify({ issues: run.issues, raw: run.raw }, null, 2));
@@ -383,10 +384,15 @@ async function main() {
     turns: run.turns,
     openCards,
   });
-  const outPath = resolve(args.out ?? `docs/reviews/${site.domain}-monthly-review-${args.cutoff}.md`);
+  const outPath = resolve(args.out ?? defaultReplayOut(site.domain, args.cutoff));
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, markdown);
   console.log(`review written to ${outPath}`);
+}
+
+/** Replays stay out of the repository unless `--out` says otherwise. */
+function defaultReplayOut(domain: string, cutoff: string): string {
+  return join(tmpdir(), "crawlseo-replays", `${domain}-monthly-review-${cutoff}.md`);
 }
 
 main().catch((error) => {

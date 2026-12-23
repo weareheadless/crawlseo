@@ -1,19 +1,36 @@
 # Agent task coordination
 
-Use the [shared pickup, review and manager commands](https://github.com/weareheadless/site-agent/blob/21f1bc35e1fd9ebb537667489ce41d5370cdc13a/docs/agent-coordination.md).
-This repo pins that one checker; it does not maintain another coordinator implementation.
+Optional. Use it when work comes as a GitHub issue or someone asks for a pull
+request; direct work in a session needs none of it. Direction comes from
+[`SPEC.md`](SPEC.md), never from an issue or a board.
 
-Give the agent its issue URL. It records a bounded claim and an early draft PR,
-uses the PR template, runs this repo's tests, and stops for manager review.
-The manager checks real readiness/dependencies and current-head CI, then reviews
-the actual diff before merge. Scope changes need an explicit reviewed replan.
+The protocol and manager commands are the
+[shared coordinator](https://github.com/weareheadless/site-agent/blob/21f1bc35e1fd9ebb537667489ce41d5370cdc13a/docs/agent-coordination.md);
+this repository pins it and keeps no coordinator of its own. A claim names the
+issue, the real run ID, the branch, the scope and the baseline; keep an early draft
+PR (template in `.github/PULL_REQUEST_TEMPLATE.md`), report the tests you actually
+ran, and stop before merge or deployment. Claims are exclusive per issue. Merged
+does not mean verified, and nothing here authorizes a release.
 
-One shared key is sufficient; run IDs distinguish cooperating agents, not
-independent authenticated identities. No new service, dispatcher or credential
-system is introduced. Personal keys are not added to CI. Existing release and
-customer approval rules remain binding. Merged does not mean Verified.
+## Shared GitHub key on this host
 
-The automatic format workflow applies to UI/OPS task markers and is active after
-its PR merges. It checks the pinned shared code and never executes the task
-branch. The manager command publishes Agent coordination after its live checks;
-that status still does not replace code review or authorize deployment.
+The key is `GITHUB_PROJECTS_TOKEN` in `/SOCIAL/configs/github.env`. Load it as
+`GH_TOKEN` without printing it:
+
+```bash
+set +x; set -a; . /SOCIAL/configs/github.env; set +a
+export GH_TOKEN="${GITHUB_PROJECTS_TOKEN:?missing}"
+```
+
+Never print it, put it in an `.env` file or commit it.
+
+## Claim
+
+From the pinned copy of Site-Agent `21f1bc35` at `/SEO/.agent-tools/site-agent`
+(its git link is broken, so `git` cannot confirm the commit), with the run ID,
+baseline, branch and scope in a plan file:
+
+```bash
+node /SEO/.agent-tools/site-agent/tools/agent-coordination/cli.mjs claim --plan /path/to/plan.json --dry-run
+node /SEO/.agent-tools/site-agent/tools/agent-coordination/cli.mjs claim --plan /path/to/plan.json
+```

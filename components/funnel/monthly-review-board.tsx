@@ -13,7 +13,7 @@ import { sb7ElementLabel, SB7_ELEMENTS } from "@/lib/brandscript/story";
 import { cn } from "@/lib/utils";
 
 /**
- * The monthly review as a board (§3 of docs/opportunities-improvement-plan.md).
+ * The monthly review as a board (docs/SPEC.md §5).
  *
  * The review is read top to bottom the way a person reads it: what happened and
  * why, then the initiatives as work with attached cards beneath each, then the

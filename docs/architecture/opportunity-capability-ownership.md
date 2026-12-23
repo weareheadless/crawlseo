@@ -5,7 +5,7 @@ capability cannot run. This is the contract; `lib/funnel/capabilities.ts` is its
 implementation, and `tests/opportunity-capability-ownership.test.ts` plus
 `tests/capability-ownership-bound.test.ts` are what stop it drifting.
 
-Read `docs/architecture/opportunity-board.md` first for the D1–D5 board contract. This document
+The board itself (order, scoring, lifecycle) is in [`STATE.md`](../STATE.md#board). This document
 covers the layer underneath it: which producer is accountable for which row.
 
 ## The problem this exists to prevent

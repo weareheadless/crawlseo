@@ -5,7 +5,7 @@ import { computeScore, type ScoreInputs } from "@/lib/funnel/scoring";
 import { ASSESSMENT_VERSION } from "@/lib/funnel/scoring";
 
 /**
- * Opportunity store (docs/seo-funnel-spine-plan.md §2/§4).
+ * Opportunity store.
  *
  * Invariants enforced here:
  *  - an opportunity requires at least one supporting evidence edge;

@@ -14,7 +14,7 @@ import { resolveWinProbability } from "@/lib/funnel/win-probability";
 import { opportunityOrder } from "@/lib/funnel/opportunity-order";
 
 /**
- * Automatic opportunity detectors (docs/seo-funnel-spine-plan.md §2/§3).
+ * Automatic opportunity detectors.
  * Every detector has a stated rule and a stated threshold; detection is
  * automatic, acceptance is human. Detectors read EvidenceRecord only — they
  * never see raw payloads, never make paid calls.

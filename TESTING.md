@@ -12,9 +12,12 @@ Vitest runs everything under `tests/` (`vitest.config.ts` excludes release slots
 deploy checkouts and agent worktrees). Most tests mock `@/lib/db`; none needs a
 database by default.
 
-On 2026-12-22 (`cleanup/clean-slate`) the suite was 314 files passed, 10 skipped,
-2665 tests passed, 26 skipped. The skipped files are the Postgres integration
-tests below.
+The pass and skip counts come from the run itself. The skipped files are the
+Postgres integration tests below.
+
+When you change `contracts/business-knowledge-v1.schema.json` or its fixtures, also
+run `python3 contracts/check_business_knowledge_v1.py` (needs `jsonschema`): it reads
+the fixtures the way a Python consumer of the published contract would.
 
 ## Postgres integration tests
 

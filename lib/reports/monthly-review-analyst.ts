@@ -1,5 +1,5 @@
 /**
- * The monthly analyst run (§2 of docs/opportunities-improvement-plan.md).
+ * The monthly analyst run (docs/SPEC.md §4; today's behaviour in docs/STATE.md).
  *
  * One strong model reads the pack, the site brief and the business knowledge, may
  * spend a fixed number of read-only tool calls, and writes a review with a fixed

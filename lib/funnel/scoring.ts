@@ -5,7 +5,7 @@ import { intentMultiplier, type ScoreIntent } from "@/lib/funnel/value";
 import { ESTIMATED_VALUE_CONFIDENCE } from "@/lib/funnel/click-value";
 
 /**
- * Scoring model (docs/seo-funnel-spine-plan.md §2.3).
+ * Scoring model.
  *
  *   score = worth × win_probability / effort      (0–100, with components)
  *

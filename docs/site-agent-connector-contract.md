@@ -2,7 +2,7 @@
 
 CrawlSEO is the shared research authority for a project. Site-Agent remains
 the only owner-facing approval and website executor when a site's binding is
-`helloada`. The connector never publishes content.
+`weareheadless`. The connector never publishes content.
 
 ## Authentication and scope
 
@@ -72,7 +72,7 @@ The Action endpoints below remain for existing Action-bound work; they are not a
 fallback or a second identity for a new Opportunity. The new capabilities are
 `opportunities.read`, `opportunities.decide`, `tasks.read`, `tasks.confirm` and
 `analytics.read`. Read operations require `connector:read`; human-decision writes
-require `connector:write` and the active `helloada` binding generation.
+require `connector:write` and the active `weareheadless` binding generation.
 
 Every new endpoint requires an explicit registered `siteId` in an active project
 and workspace with an active connector binding. Opportunities belong to the
@@ -153,7 +153,7 @@ after verified publication. These receipts report state; they do not authorize
 the next transition.
 
 Each accepted preparation request has a unique `preparationRequestId` derived
-from its operation idempotency key. HelloAda must echo it with `preparation_ready`
+from its operation idempotency key. The `weareheadless` executor must echo it with `preparation_ready`
 or `preparation_blocked`; CrawlSEO rejects reports from an earlier retry. A
 network retry of the same owner click reuses the key, while a deliberate retry
 after a blocked attempt creates a new key.
@@ -204,24 +204,24 @@ the project's configured IANA timezone calendar month, including scheduled
 and failed runs. `maxSources` limits
 saved sources per run. Unsupported providers are reported explicitly; they do
 not silently produce results. This run-count limit is separate from the
-HelloAda paid-provider allowance ledger, which reserves and settles billable
+weareheadless paid-provider allowance ledger, which reserves and settles billable
 DataForSEO work before/after provider dispatch. The shared budget policy also
 requires an explicit per-operation reservation ceiling for paid requests. The
 DataForSEO worker requires a USD policy so provider receipts are not compared
 against another currency without conversion. An uncertain provider response
 remains held until its actual receipt is reconciled.
 
-The currently implemented execution adapters are `helloada` and
+The currently implemented execution adapters are `weareheadless` and
 `crawlseo-agent`. Provisioning and executor transfer reject `wix` and `webflow`
 until each platform adapter has passed its preparation, owner-review, receipt
 and verification pilot. The capability response lists the implemented set;
 existing unsupported bindings cannot accept preparation or execution reports,
-and the protected migration inventory blocks their cutover. HelloAda's declared
+and the protected migration inventory blocks their cutover. The `weareheadless` adapter's declared
 `site_metadata.robots` and `site_metadata.sitemap` capabilities are restricted
 to the exact source paths and canonical routes supplied by its current site
 context. Source-file Actions must cite one of those exact paths, request the
 matching capability, and target `/robots.txt` or `/sitemap.xml` on the canonical
-origin. The declaration is a narrow HelloAda capability and does not advertise
+origin. The declaration is a narrow `weareheadless` capability and does not advertise
 general source-code execution for other connectors.
 
 The current RSS runner plans at most five normalized topic/question queries,
@@ -249,26 +249,3 @@ These references are not ResearchSource records and do not assert research
 freshness. The connector resolves each reference against the selected site's
 database rows before returning it as complete. Legacy crawl Actions are never
 backfilled by matching titles, URLs, or dates.
-
-**Removed in wave 6.** The legacy
-`POST /api/internal/sites/{siteId}/technical-actions/reassess` endpoint was removed.
-Technical reassessment now happens in the funnel: a crawl refreshes the evidence
-store and the O7/O8 detectors raise or re-score the opportunity themselves, so no
-legacy Action is created or revised. The paragraph below is kept as the record of
-what the endpoint did while it existed.
-
-It accepted an exact crawl ID and unique issue IDs. Reassessment requires an active `helloada`
-binding, current context, an explicit operator request ID and reason, and an
-exact group of persisted issue IDs. Reusing an operator request ID with changed
-inputs conflicts. Updating a legacy Action requires its explicit ID and current
-revision, and is blocked if it has review, preparation, execution, candidate,
-delivery, draft, owner-decision, or active task state.
-
-Preparable targets are limited to exact robots/sitemap source files with their
-declared metadata capability, or one current Payload route with
-`content.prepare` for missing or duplicate title and description observations.
-The content proposal names one exact target page; duplicate-group evidence does
-not claim that editing one page resolves the other pages. Other technical issue
-types remain evidence for assessment only and cannot be converted into a
-Payload preparation. This path does not grant research or paid provider
-authority.

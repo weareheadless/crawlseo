@@ -1,9 +1,8 @@
 /**
  * Wave 6 checklist, executable.
  *
- * The ledger (docs/wave6-cleanup-ledger.md) is prose; this turns the three steps
- * into a status report with evidence, so drift shows up as a failing check rather
- * than a stale document.
+ * Turns the three wave 6 steps into a status report with evidence, so drift
+ * shows up as a failing check.
  *
  *   npx tsx scripts/wave6-status.ts           # report
  *   npx tsx scripts/wave6-status.ts --strict  # exit non-zero unless every step is complete
@@ -150,7 +149,7 @@ export async function wave6Status(db: PrismaClient, opts: { root?: string; hours
     detail:
       stillGrowing.length === 0
         ? `no legacy table grows from a scheduled job; fully frozen: [${FROZEN_NOW.join(", ")}], creates blocked: [${FROZEN_CREATES.join(", ")}]`
-        : `creates blocked on [${createBlocked.join(", ") || "none"}]; legacy families still growing: [${stillGrowing.join(", ")}] (DS-02, docs/ds-02-run-unification.md)${spineStillGrowing.length ? `; spine models, not legacy: [${spineStillGrowing.join(", ")}]` : ""}${ledgerStillGrowing.length ? `; intentional ledger: [${ledgerStillGrowing.join(", ")}]` : ""}`,
+        : `creates blocked on [${createBlocked.join(", ") || "none"}]; legacy families still growing: [${stillGrowing.join(", ")}] (DS-02)${spineStillGrowing.length ? `; spine models, not legacy: [${spineStillGrowing.join(", ")}]` : ""}${ledgerStillGrowing.length ? `; intentional ledger: [${ledgerStillGrowing.join(", ")}]` : ""}`,
   });
   checks.push({
     step: 2,
@@ -201,7 +200,7 @@ export async function wave6Status(db: PrismaClient, opts: { root?: string; hours
   // neither is used to imply the other.
   const blockedBy: Wave6Status["blockedBy"] = stillGrowing.map((table) => ({
     item: `${table} still receives creates from a scheduled job`,
-    reason: "DS-02 run-family unification — docs/ds-02-run-unification.md",
+    reason: "DS-02 run-family unification (STATE.md, Research: Runs)",
   }));
   if (exists("lib/dataforseo/article-research.ts")) {
     blockedBy.push({

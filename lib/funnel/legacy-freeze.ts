@@ -77,7 +77,7 @@ export function createBlockedModelsFor(strict: boolean): readonly string[] {
 export class LegacyFunnelWriteError extends Error {
   readonly model: string;
   constructor(model: string) {
-    super(`legacy funnel table "${model}" is frozen read-only (seo-funnel-spine-plan §6); write rejected`);
+    super(`legacy funnel table "${model}" is frozen read-only; write rejected`);
     this.name = "LegacyFunnelWriteError";
     this.model = model;
   }

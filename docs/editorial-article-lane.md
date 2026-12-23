@@ -89,9 +89,13 @@ second time.
 ```bash
 EDITORIAL_URL=http://127.0.0.1:8790
 EDITORIAL_TOKEN=...
-# Optional; defaults to the tenant prefix (atelier-harmonie -> atelier)
+# Optional fallback for the voice; see the precedence below
 EDITORIAL_VOICE=
 ```
+
+Voice precedence in `lib/editorial-service/brief.ts` is: the business-knowledge
+`voice` fact first, then `EDITORIAL_VOICE`, then the tenant prefix (the bridge
+alias before its first `-`), then `default`.
 
 With no URL or token, `editorialEnabled()` is false and the article lane keeps
 the previous in-app writer. That makes this switch safe to deploy before the

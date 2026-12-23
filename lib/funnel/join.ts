@@ -13,7 +13,7 @@ import {
 } from "@/lib/opportunities/target-existence";
 
 /**
- * Missing-leg join scheduler (docs/seo-funnel-spine-plan.md §2.3).
+ * Missing-leg join scheduler.
  *
  * Opportunities detected with one leg are valid but score lower. This module
  * (a) classifies what follow-up collection would join the missing leg and

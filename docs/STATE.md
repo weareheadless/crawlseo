@@ -1,261 +1,270 @@
 # CrawlSEO — current state
 
-Written 2026-12-22 against `66680d9` (the deployed `review-actions` release) plus the
-`cleanup/clean-slate` branch. This page describes what the code does **today**. For
-what the product should do, read
-[`crawlseo-product-operating-model.md`](crawlseo-product-operating-model.md); for the
-board's scoring contracts, read
-[`architecture/opportunity-board.md`](architecture/opportunity-board.md). When this
-page and the code disagree, the code wins: fix this page.
+What the code does today. What it must do, and the build order, is
+[`SPEC.md`](SPEC.md). When this page and the code disagree, the code wins: fix this
+page.
 
-## What the product does
+## What it does
 
-CrawlSEO is the SEO and search-intelligence service behind HelloAda/site-agent
-tenants. For every site it:
+CrawlSEO is the SEO service behind the weareheadless platform (WAH) tenants:
+site-agent sites and Wix sites. For every site it:
 
-1. collects first-party evidence (Search Console, GA4, a crawl, Core Web Vitals);
-2. buys a capped monthly bundle of market evidence from DataForSEO (rankings, SERPs,
-   keyword volumes, competitors) and runs research providers (buyer voice, news, AI
-   answer engines);
-3. turns that evidence into scored **opportunities** (14 types, `O1`–`O14` in
-   `prisma/schema.prisma`) on an opportunity board;
+1. collects first-party evidence: Search Console, GA4, a crawl, Core Web Vitals;
+2. buys one capped monthly bundle of DataForSEO market data (rankings, SERPs,
+   volumes, competitors, AI surfaces) and runs research providers;
+3. turns evidence into scored **opportunities** (`O1`–`O14`, `OpportunityType` in
+   `prisma/schema.prisma`) on a board;
 4. once a month, has one analyst model write a **monthly site review** with
    initiatives the owner accepts or parks;
-5. hands accepted work to delivery: an agent task in the site's own repository, a
-   Wix packet, or an editorial article, and later measures the outcome.
+5. hands accepted work to delivery (an agent task in the site's repository, a Wix
+   page, an editorial article) and measures the outcome.
 
 It is multi-tenant: a tenant is a `Workspace` → `Project` → `Site` row with its own
-credentials and mappings. No code path may branch on a tenant (see `AGENTS.md`,
-"Universality is non-negotiable").
+credentials and mappings.
 
-## Processes and where they run
+## Processes
 
-| Process | What | How it runs in production |
+| Process | What | How it runs |
 | --- | --- | --- |
-| `crawlseo` (web) | Next.js 16 app under base path `/crawlseo`, port 3001, clustered by `scripts/cluster-server.cjs` | PM2, launcher `/SEO/scripts/start-production.sh`, release slot `/SEO/.releases/web/current` |
-| `crawlseo-mcp` | Streamable-HTTP MCP server (`mcp/http-server.ts` → `mcp/project-tools.ts`), `127.0.0.1:3006` | PM2, launcher `/SEO/scripts/start-mcp-production.sh`, worker slot |
-| worker | `scripts/job-worker.ts`: claims `Job` rows, runs the site cycle on a timer | **systemd**, not PM2: `crawlseo-worker.timer` (00:00, 03:35), `crawlseo-worker-wake.timer` (every 5 min, `CRAWLSEO_WORKER_DRAIN_ONLY=1`), `crawlseo-worker-drain.timer` (every 10 min). Working dir `/SEO`, release slot `/SEO/.releases/worker/current` |
-| cron (user crontab) | `sync-all-sites.ts` 03:30, `measure-delivery-outcomes.ts` 06:00, `sync-aeo-evaluation.ts` Mon 05:30 | runs **from the `/SEO` checkout**, not a release slot |
-| stdio MCP | `mcp/server.ts` (11 site tools) | local agents only |
-
-`deploy/ecosystem.config.cjs` still declares a `crawlseo-worker` PM2 app. It is not
-started; systemd owns the worker. See "Known gaps".
+| `crawlseo` (web) | Next.js 16, base path `/crawlseo`, port 3001, clustered by `scripts/cluster-server.cjs` | PM2, launcher `/SEO/scripts/start-production.sh`, slot `/SEO/.releases/web/current` |
+| `crawlseo-mcp` | Streamable-HTTP MCP (`mcp/http-server.ts` → `mcp/project-tools.ts`, 26 tools), `127.0.0.1:3006` | PM2, launcher `/SEO/scripts/start-mcp-production.sh`, worker slot |
+| worker | `scripts/job-worker.ts`: claims `Job` rows, runs the site cycle | **systemd**: `crawlseo-worker.timer` (00:00, 03:35), `crawlseo-worker-wake.timer` (every 5 min, drain only), `crawlseo-worker-drain.timer` (every 10 min); slot `/SEO/.releases/worker/current` |
+| cron | `sync-all-sites.ts` 03:30, `measure-delivery-outcomes.ts` 06:00, `sync-aeo-evaluation.ts` Mon 05:30, `reap-release-dirs.sh` hourly | user crontab, **from the `/SEO` checkout**, not a slot |
+| stdio MCP | `mcp/server.ts`, 11 site tools | local agents only |
 
 ## Subsystems (`lib/`)
 
-| Area | Directories | Notes |
+| Area | Where | Notes |
 | --- | --- | --- |
-| Auth | `local-auth.ts`, `session-helper.ts`, `auth/` | Local sessions plus a Google OAuth handler at `app/api/auth/[...nextauth]/route.ts`. The path name is historical; next-auth is not used. Service principals (`auth/service-credentials.ts`) authenticate platform and connector calls. |
-| First-party data | `google/`, `workers/gsc-sync.ts`, `analytics/`, `crawler/`, `integrations/google/` | GSC, GA4, PageSpeed, crawler |
-| Market data | `dataforseo/` | Client, collection, bundle; paid calls reserve against a budget (`ResearchBudgetReservation`) |
-| Research | `research/` | Research runs, providers (`research/providers/`), findings, the topic map / job map / taxonomy, the monthly bundle, weekly refresh |
-| Funnel and board | `funnel/`, `opportunities/`, `seo-opportunities.ts` | Evidence registry, detectors, scoring, opportunity lifecycle, outcome measurement |
-| Monthly review | `reports/` | Pack, analyst, store, interventions, schedule |
+| Auth | `local-auth.ts`, `session-helper.ts`, `auth/` | Local sessions and a Google OAuth handler at `app/api/auth/[...nextauth]` (the name is historical; next-auth is not used). Service principals authenticate platform and connector calls |
+| First-party data | `google/`, `workers/gsc-sync.ts`, `analytics/`, `crawler/`, `integrations/google/` | GSC, GA4, PageSpeed, crawler (internal links in `AuditLink`) |
+| Market data | `dataforseo/` | Paid calls reserve against `ResearchBudgetReservation` |
+| Research | `research/` | Runs, providers, findings, job map and taxonomy, monthly bundle, weekly refresh |
+| Board | `funnel/`, `opportunities/`, `seo-opportunities.ts` | Evidence registry, detectors, scoring, lifecycle, outcomes |
+| Monthly review | `reports/` | Pack, analyst, store, interventions, work advice, schedule |
+| Story | `brandscript/` | `story.ts` (the one reader, SB7 checklist), `draft.ts` (the drafter) |
 | Business knowledge | `projects/business-knowledge*.ts`, `site/context.ts`, `site/brief.ts` | See below |
 | AEO | `aeo/` | Question sets and runs against AI answer engines |
-| Delivery | `agent-tasks/`, `delivery/`, `bridge/`, `site-delivery/`, `editorial-service/`, `editorial/` | Agent tasks, Wix packets via the wix-site-bridge, editorial articles |
-| Platform and connector | `platform/`, `connectors/`, `tenants/`, `projects/provision-project.ts` | site-agent/HelloAda integration, project provisioning |
+| Delivery | `agent-tasks/`, `delivery/`, `bridge/`, `site-delivery/`, `editorial-service/`, `editorial/` | Agent tasks, Wix pages through the wix-site-bridge, editorial articles |
+| Platform | `platform/`, `connectors/`, `tenants/`, `projects/provision-project.ts` | WAH and site-agent integration, provisioning |
 | Jobs | `jobs/queue.ts`, `jobs/site-cycle.ts`, `jobs/research-pipeline-job.ts` | Queue and the one scheduler |
-| Social | `social/`, `editorial-service/social.ts` | Dormant: no process or cron runs it |
+| Social | `social/`, `editorial-service/social.ts` | Dormant: nothing runs it |
 
-## Jobs
+## Jobs and the site cycle
 
-`JobKind` and the worker's `executeJob` in `scripts/job-worker.ts`:
-
-| Kind | Runs |
+| `JobKind` | Runs |
 | --- | --- |
 | `GSC_SYNC`, `GA4_SYNC`, `VITALS_SYNC` | First-party syncs |
-| `CRAWL` | Site crawl, then evidence backfill |
-| `SEO_RESEARCH`, `ARTICLE_KEYWORD_RESEARCH` | DataForSEO keyword/SERP research (project-level jobs) |
-| `RESEARCH_RUN` | One research run; or, with payload `pipeline: "monthly"`, the staged research pipeline (`lib/research/pipeline.ts`). No code queues the pipeline form any more |
+| `CRAWL` | Crawl (500 pages), then evidence backfill |
+| `SEO_RESEARCH`, `ARTICLE_KEYWORD_RESEARCH` | DataForSEO keyword and SERP research |
+| `RESEARCH_RUN` | One research run (the `pipeline: "monthly"` form is never queued) |
 | `BUNDLE` | Monthly paid bundle (`research/monthly-bundle.ts`) |
-| `MONTHLY_REVIEW` | Monthly site review (`reports/monthly-review-run.ts`) |
-| `AGENT_TASK` | Agent task, or `wix_page` task |
-| `WIX_DELIVERY` | Wix packet delivery |
-| `EDITORIAL_ARTICLE` | Editorial article lane |
+| `MONTHLY_REVIEW` | Monthly review (`reports/monthly-review-run.ts`) |
+| `AGENT_TASK`, `WIX_DELIVERY`, `EDITORIAL_ARTICLE` | Delivery lanes |
 
-The **site cycle** (`lib/jobs/site-cycle.ts`) is the only scheduler. The worker runs it
-every `MONTHLY_CYCLE_INTERVAL_MS` (default 6 h). Its stages:
+The **site cycle** (`lib/jobs/site-cycle.ts`) is the only scheduler; the worker runs
+it every `MONTHLY_CYCLE_INTERVAL_MS` (6 h):
 
-- daily: knowledge, crawl
-- weekly: search-console, weekly sweep, outcomes, research
-- monthly: topic map (a reviewed step), bundle, monthly review (on or after the 2nd,
-  covering the previous month)
+- daily: knowledge, crawl;
+- weekly: Search Console, weekly sweep, outcomes, research;
+- monthly: topic map, then the bundle (the bundle waits for the map, one retry);
+  the monthly review on or after the 2nd, for the previous month.
 
 ## Data flow
 
 ```
 GSC / GA4 / crawl / vitals ─┐
-DataForSEO bundle ──────────┼─► EvidenceRecord (+ RawProviderResponse) ─► funnel detectors ─► Opportunity ─► board
-research findings ──────────┘                                                   │
-                                                                                 ▼
-business knowledge + site brief ─────────────────────────────► monthly review pack ─► analyst ─► MonthlySiteReview
-                                                                                                     │ MonthlyInitiative
-                                                                                                     ▼
-                                                                   accept ─► Task / AgentTask / Delivery ─► OutcomeObservation
+DataForSEO bundle ──────────┼─► EvidenceRecord (+ RawProviderResponse) ─► detectors ─► Opportunity ─► board
+research findings ──────────┘                                                │
+                                                                              ▼
+owner record (WAH) ─► business knowledge + brandscript ─► site brief ─► monthly review pack ─► analyst
+                                                                              │ MonthlySiteReview, MonthlyInitiative,
+                                                                              ▼ MonthlyWorkAdvice
+                                                     accept ─► Task / AgentTask / Delivery ─► OutcomeObservation
 ```
 
-## Monthly review and the opportunity board
+## Research
 
-- **Board.** `Opportunity` rows are produced by the detectors in `lib/funnel/` (and
-  research drafting) and scored by `lib/funnel/scoring.ts`. Owners decide in the UI
-  (`components/funnel/decision-bar.tsx`, `app/(dashboard)/sites/[siteId]/opportunities/`)
-  or over MCP (`seo_decide_opportunity`). The architecture doc lists the four scoring
-  paths and which one the product reads.
-- **Monthly review.** `MONTHLY_REVIEW` builds a pack (`reports/monthly-site-review-pack.ts`),
-  the site brief (`site/brief.ts`) and the open cards, then makes one analyst call
-  (`reports/monthly-review-analyst.ts`, provider chain `ANALYST_LLM_*`). Code checks every
-  cited number against the pack. A failed review is stored as failed and never
-  published. Interventions become `MonthlyInitiative` rows, which accept into tasks
-  (`funnel/monthly-initiative-accept.ts`). Rationale: [`opportunities-improvement-plan.md`](opportunities-improvement-plan.md).
+- **Plan contract.** A run carries `research-plan/1` on `ResearchRun.plan`; findings
+  carry `lens`, `questionId` and `implication`. Providers include buyer voice, trend
+  delta (from the bundle) and first-party voice. Smoke charters:
+  `npm run research:smoke` (`scripts/research-smoke.ts`).
+- **Recovery.** `lib/research/recovery.ts` reaps stuck runs every 10 minutes.
+- **Job map** (`lib/research/job-map.ts`, stored in
+  `SiteProfile.constraints.jobMap`): the model proposes jobs (who, stage `research` /
+  `compare` / `buy` / `after_sale`, market, business fit, one topic per job, the
+  owning page) and a verdict per query (`demand`, `context`, `noise`,
+  `out_of_market`), sent in tranches; unsent queries carry over as deferred. The
+  taxonomy is projected from it, money before content. An automatic review marker
+  is kept in `lib/research/taxonomy-review.ts`.
+- **Monthly bundle.** One per site per month, idempotent. `demandQueries` come from
+  the map; 20 % of the budget is held for research candidates
+  (`lib/research/monthly-bundle.ts`). SERP is estimated at 4,000 micros a query. A
+  site without an audience market is refused (`BUNDLE_REFUSED_2`).
+- **Demand clusters.** `DemandMapCluster` rows keep an `identityKey`; a new cluster
+  supersedes an old one at Jaccard ≥ 0.2.
+- **Runs.** `ResearchRun` holds the unified columns; article research dual-writes
+  the legacy tables, and the keyword-research read falls back to them. The legacy
+  tables are still live.
+- **AI providers.** `lib/ai/provider-chain.ts`, chains in `/SOCIAL/configs/llm.env`
+  (`LLM_*`, `ANALYST_LLM_*`, `CONTENT_LLM_*`).
+
+## Board
+
+- `Opportunity` rows come from the detectors in `lib/funnel/` and research
+  drafting. The board order is `opportunityOrder()`
+  (`lib/funnel/opportunity-order.ts`): evidence class, then score, then age.
+  Research ideas are ordered by `comparePriority` (`lib/research/priority.ts`:
+  money, content and foundation tracks; foundations lead while `foundationsGate`
+  says the site is too invisible).
+- Scores are recomputed at the end of a pipeline run and nightly
+  (`scripts/rescore-nightly.ts`). `lib/funnel/legacy-freeze.ts` blocks writes to the
+  legacy tables, `researchRun` included.
+- Who may produce or change each opportunity type:
+  [`architecture/opportunity-capability-ownership.md`](architecture/opportunity-capability-ownership.md).
+- Owners decide in the UI (`components/funnel/decision-bar.tsx`) or over MCP
+  (`seo_decide_opportunity`).
+
+## Monthly review
+
+- **Run.** `MONTHLY_REVIEW` builds the pack (`reports/monthly-site-review-pack.ts`),
+  the site brief and the open cards, drafts a brandscript first when the site has
+  none (unconfirmed), then makes one analyst call (`ANALYST_LLM_*`; Flash first,
+  temperature 0). The analyst may call read-only tools: at most 40 calls, 6 of them
+  paid.
+- **Checks.** Every cited number is checked against the pack; a failed review is
+  stored as failed and never published. Each card gets a disposition with a
+  `target_check` quote; implementing needs a quoted defect on the stored copy, and
+  work that creates a page stays `investigate`. A citation with no date, page text
+  older than the review period, or evidence older than the page's last change or
+  delivery is stale: the intervention must verify it first.
+- **Output.** 3–5 initiatives (`MonthlyInitiative`), interventions per page (with
+  segment, SB7 element and checklist score, all information only), `card_placements`
+  (attached, kept or closed), and the review's own `Opportunity` rows, de-duplicated
+  against open cards. Stop, close or change advice on owner-accepted work is stored
+  as `MonthlyWorkAdvice` for the owner to accept or dismiss; nothing changes by
+  itself.
+- **Order today.** `orderMonthlyReviewDeterministically` sorts initiatives by: a
+  lead or money page (home, service, category, product) with a loss first, then
+  click loss, then impression loss, then key. SPEC phase 3 replaces this.
+- **Schedule.** On or after the 2nd; the first reviewed month is 2026-12. Only a
+  valid review whose cutoff is on or after the month's last day stands as that
+  month's review. The save runs in one transaction with a 120 s ceiling.
+- **After.** Accepting an initiative dispatches its task
+  (`funnel/monthly-initiative-accept.ts`); the weekly sweep attaches new cards to
+  accepted initiatives (`funnel/monthly-initiative-attach.ts`).
+- **Replay.** `scripts/monthly-review-replay.ts` runs a review without saving.
 
 ## Business knowledge
 
 ### Storage
 
-- `BusinessKnowledgeDocument`: one per project; compare-and-swap head with
-  `revision` and `acceptedRevision`.
-- `BusinessKnowledgeRevision`: immutable full snapshots, each with reason and changed
-  fields.
-- `BusinessKnowledgeAcceptance`: append-only acceptance history.
-- `BusinessKnowledgeReceipt`: idempotency receipts.
+- `BusinessKnowledgeDocument`: one per project; compare-and-swap head with `revision`
+  and `acceptedRevision`.
+- `BusinessKnowledgeRevision`: immutable full snapshots with reason, changed field
+  paths, service principal, and up to 100 affected pending `ResearchAction` ids.
+- `BusinessKnowledgeAcceptance`: append-only acceptance history;
+  `BusinessKnowledgeReceipt`: idempotency receipts.
 
-Shape: `business-knowledge/1`. Each field is a fact
-`{ value, provenance{kind,status,evidenceUri,…}, publicationUse, locale? }`. The
-validating schema is `businessKnowledgeFieldsSchema` in
-`lib/projects/business-knowledge.ts`, and it is strict. Read helpers live in
-`lib/projects/business-knowledge-facts.ts`.
+Shape `business-knowledge/1`: each field is a fact `{ value, provenance { kind,
+status, evidenceUri, … }, publicationUse, locale? }`, validated by the strict
+`businessKnowledgeFieldsSchema` (`lib/projects/business-knowledge.ts`). The published
+contract is `contracts/business-knowledge-v1.schema.json`; it matches the code.
 
-### Fields
+### Fields (17)
 
-| Field | Type | Who writes it | Who reads it |
-| --- | --- | --- | --- |
-| businessName | text | extract, proposal, API | AEO brand/questions, research seeds, topic map, monthly bundle, weekly refresh |
-| services | list | extract, proposal, API | AEO, topic map/job map, research seeds (the editorial brief reads `SiteProfile.services` instead, see below) |
-| location | text | extract, proposal, API | AEO, topic map |
-| serviceArea | list | extract, proposal, API | AEO, topic map, research seeds, monthly bundle, site context |
-| differentiators | list | extract, proposal, API | AEO, topic map/job map, tenant analysis |
-| verifiedTrustEvidence | list | API only | AEO question set |
-| audienceMotivations | list | extract, **proposal**, API | topic map (also as the `audience` fallback), job map, monthly bundle (`audience`), AEO |
-| concerns | list | extract, **proposal**, API | topic map/job map, AEO, initiative brief ("the reader's own concerns") |
-| conversionGoals | list | extract, proposal, API | nothing beyond the site brief |
-| voice | text | extract, proposal, API | initiative brief (editorial rules) |
-| prohibitedClaims | list | proposal, API | initiative brief (editorial rules) |
-| market, audienceMarket | text | API, business page (`components/business/audience-editor.tsx`) | site context resolver (`site/context.ts`), research policy, pipeline configuration; a bundle is refused without a market (`BUNDLE_REFUSED_2`) |
-| audienceMarkets, audienceLanguages | list | API, business page | site context, research plan, topic map |
-| contentLanguage | (not in schema) | extract computes it and uses it, never stores it | tenant analysis, scripts |
-
-Every field also reaches **every analysis prompt** through the site brief
-(`lib/site/brief.ts`). The brief takes the accepted revision, or the working one when
-none is accepted, and drops only facts marked `publicationUse: "prohibited"`. The
-research synthesizer, the monthly analyst and the recommendation packet
-(`recommendation/packet.ts`) all read it.
+| Field | Written by | Read by |
+| --- | --- | --- |
+| businessName, services, location, serviceArea, differentiators | extraction, research proposal, API | AEO, job map, research seeds, bundle; `services` also the editorial brief |
+| verifiedTrustEvidence | API | AEO question set |
+| audienceMotivations, concerns | extraction, research proposal, API | job map, AEO, bundle (`audience`), initiative brief |
+| conversionGoals, prohibitedClaims | extraction, proposal, API | site brief, initiative brief |
+| voice | extraction, proposal, API | editorial brief (before `EDITORIAL_VOICE`) |
+| market, audienceMarket, audienceMarkets, audienceLanguages | API, business page (`components/business/audience-editor.tsx`) | site context (`site/context.ts`), research policy and plan, job map; the bundle needs a market |
+| ownerStatements | WAH Settings (owner) | site brief, brandscript drafter (proof) |
+| brandscript | drafter (unconfirmed); WAH Settings on accept (owner) | `readBrandscriptStory`: analyst, interventions, editor briefs, the read-only business page |
 
 ### Writers
 
-1. **Extraction**: `ensureBusinessKnowledge` in `projects/business-knowledge-extract.ts`.
-   The site cycle's daily knowledge stage calls it once per project from the site's own
-   crawled pages. Provenance is `ai_observation`.
-2. **Research proposal**: `proposeKnowledgeFromResearch` in `research/knowledge-proposal.ts`,
-   called at the end of every research run (`research/runner.ts`). A model rewrites up to
-   10 fields from the run's findings: `research_observation` / `advised` / `internal_only`.
-   It never overwrites a confirmed fact, but it does write a new working revision.
-3. **Project API**: `app/api/projects/knowledge/route.ts` and `…/correction/route.ts`.
-   Service credential with `document:write`, used by site-agent/HelloAda.
-4. **Business page**: `app/(dashboard)/sites/[siteId]/business/page.tsx` (market and audience).
-Project registration (`projects/register-project.ts`) issues the `business-knowledge`
-credential scope that writer 3 uses; it does not write fields.
+1. **Extraction**: `ensureBusinessKnowledge` (`projects/business-knowledge-extract.ts`),
+   daily, from crawled pages; provenance `ai_observation`.
+2. **Research proposal**: `proposeKnowledgeFromResearch`
+   (`research/knowledge-proposal.ts`) at the end of each research run, up to 10
+   fields, `research_observation` / `advised`; never over a confirmed fact.
+3. **Project API**: `app/api/projects/knowledge/route.ts` and `…/correction`, with a
+   `document:write` credential bound to the project. WAH's `publishOwnerKnowledge`
+   uses it; owner edits carry `owner_input` / `owner_confirmed`.
+4. **Business page**: market and audience fields.
+5. **Brandscript drafter**: `draftBrandscriptForSite` (`brandscript/draft.ts`, CLI
+   `scripts/draft-brandscript.ts`, also before a monthly review when none exists).
+   Proof may cite only trusted facts.
 
-There are no MCP tools that read or write business knowledge.
+`SiteProfile.topics`, `.audience` and `.constraints` are research targeting, written
+by `research/policy.ts` and `connectors/service.ts`, not business facts.
+`ConnectorContextSnapshot.businessFacts` is an observed crawl snapshot.
 
-### Known misuse
+### Trust
 
-The research proposal (writer 2) is a model reading research findings: buyer
-questions, search phrases and evidence summaries. Its prompt names the allowed fields
-but does not define them, so `audienceMotivations` collects search queries and
-`concerns` collects analyst-style evidence notes. Those values then reach the topic
-map, the AEO question set, the initiative brief's editorial rules and, through the site
-brief, every analysis prompt, all as business facts. Because the brief falls back to
-the working revision, unaccepted proposals reach prompts too.
+The site brief (`site/brief.ts`) splits knowledge into `facts` (trusted:
+`isTrustedKnowledgeFact`, owner-written or owner-confirmed, or carried by an accepted
+revision) and `unconfirmedFacts` (AI observations, research proposals). Prompts
+treat unconfirmed facts as leads only. The brandscript reads as `trusted`
+(owner-accepted), `unconfirmed` (AI draft) or `none`.
 
-Other overlaps a brandscript has to settle:
+## Integrations
 
-- `SiteProfile.audience`, `.topics` and `.services` are research targeting, not business
-  facts (`docs/business-knowledge-writers.md`). The editorial brief
-  (`editorial-service/brief.ts`) and the platform context route still read
-  `SiteProfile.services`, not the document.
-- The editorial voice comes from the `EDITORIAL_VOICE` env var or the tenant name
-  prefix, not from the `voice` fact.
-- The published contract `contracts/business-knowledge-v1.schema.json` lists 11 fields;
-  the code accepts 15 (`market`, `audienceMarket`, `audienceMarkets` and
-  `audienceLanguages` are missing from the contract).
+- **WAH and site-agent**: `app/api/internal/platform/*` (projects, jobs, analytics,
+  site context, research) with service tokens; connector v1 under
+  `app/api/connector/v1/*` ([`site-agent-connector-contract.md`](site-agent-connector-contract.md)).
+- **MCP**: [`external-execution-mcp.md`](external-execution-mcp.md).
+- **Wix**: `lib/bridge/client.ts` and `lib/delivery/`; [`wix-delivery.md`](wix-delivery.md).
+- **Editorial**: `EDITORIAL_URL` / `EDITORIAL_TOKEN`; the brief is the contract
+  ([`editorial-article-lane.md`](editorial-article-lane.md)).
 
-## Platform and MCP integrations
+## Release, as practised
 
-- **site-agent / HelloAda platform**: `app/api/internal/platform/*` (projects, jobs,
-  analytics, site context, research). Uses service tokens (`INTERNAL_SERVICE_TOKEN`,
-  `SITE_INTEL_INTERNAL_TOKEN`).
-- **Connector v1**: `app/api/connector/v1/*` (actions, budget, capabilities, context,
-  events, findings, opportunities, policy, research profile, tasks). Contract:
-  [`site-agent-connector-contract.md`](site-agent-connector-contract.md).
-- **Project MCP** (`mcp/project-tools.ts`, served on 3006): project, search and analytics
-  summaries, monthly evidence, article keyword/SERP research, research reports,
-  DataForSEO reports, crawl, opportunities, outcome records, execution config,
-  `seo_decide_opportunity`, `seo_report_work`.
-  See [`external-execution-mcp.md`](external-execution-mcp.md).
-- **Wix**: the wix-site-bridge (`lib/bridge/client.ts`) and delivery lanes in
-  `lib/delivery/`. See [`wix-delivery-loop.md`](wix-delivery-loop.md) and
-  [`wix-page-delivery-contract.md`](wix-page-delivery-contract.md).
-- **Editorial service**: `EDITORIAL_URL` / `EDITORIAL_TOKEN`; the brief is the whole
-  contract. See [`editorial-article-lane.md`](editorial-article-lane.md).
-- **AI providers**: `lib/ai/provider-chain.ts` (`LLM_*`, `ANALYST_LLM_*`, `CONTENT_LLM_*`, DeepSeek).
+`deploy/README.md` has the commands.
 
-## Release process, as practised
-
-`deploy/README.md` has the commands. In practice:
-
-1. Build from an isolated checkout of the release SHA (`npm ci`, `npx prisma generate`,
-   `npm run build`); never in `/SEO`.
+1. Build in an isolated checkout of the release commit (`npm ci`,
+   `npx prisma generate`, `npm run build`), never in `/SEO`.
 2. **Web**: `node scripts/stage-production-web.mjs --source … --build-dir .next
-   --release-dir /SEO/.releases/web/<shortsha>-<utc> --env-file <the installed slot's .env>`,
-   then the atomic swap `ln -s … current.next && mv -Tf current.next current`, then
-   `pm2 reload deploy/ecosystem.config.cjs --only crawlseo`.
-3. **Worker/MCP**: `node scripts/stage-production-worker.mjs <src> /SEO/.releases/worker/<sha> <sha>`,
-   then the atomic swap of `/SEO/.releases/worker/current`, then reload `crawlseo-mcp`. Stage with `--env-file "$(readlink -f /SEO/.releases/worker/current)/.env"`.
-   systemd picks up the worker on its next timer; the unit derives
-   `CRAWLSEO_WORKER_EXPECTED_SHA` from the `current` symlink.
+   --release-dir /SEO/.releases/web/<shortsha>-<utc> --env-file <installed slot's .env>`,
+   atomic swap of `current`, `pm2 reload deploy/ecosystem.config.cjs --only crawlseo`.
+3. **Worker and MCP**: `node scripts/stage-production-worker.mjs <src>
+   /SEO/.releases/worker/<sha> <sha> --env-file "$(readlink -f /SEO/.releases/worker/current)/.env"`,
+   atomic swap, reload `crawlseo-mcp`. systemd takes the slot on its next timer and
+   derives the expected SHA from the `current` link.
 4. **Smoke**: `CRAWLSEO_WORKER_RELEASE_DIR=/SEO/.releases/worker/current
-   /SEO/scripts/start-worker-production.sh --smoke` (the expected SHA is derived from the slot name; never set it)
-   (a no-site `SEO_RESEARCH` job must end `FAILED / AGENT_SITE_REQUIRED`), then
-   `curl https://crawlseo.helloada.app/crawlseo/api/health`.
-5. Rollback: point `current` back at the previous slot and reload. A user cron
-   (`reap-release-dirs.sh`) prunes old slots hourly.
+   /SEO/scripts/start-worker-production.sh --smoke` (a no-site `SEO_RESEARCH` job must
+   end `FAILED / AGENT_SITE_REQUIRED`), then `curl
+   https://crawlseo.helloada.app/crawlseo/api/health`.
+5. Write `/SEO/.releases/ROLLBACK-<date>.txt` before the swap. Rollback points
+   `current` back and reloads.
 
-No script in this repository applies migrations. The worker refuses a slot whose
-generated Prisma client does not match that slot's `prisma/schema.prisma`.
+No script applies migrations: `npx prisma migrate deploy` runs by hand from the
+slot. The worker refuses a slot whose generated client does not match its schema.
 
 ## Known gaps
 
-- **Cron runs from the mutable `/SEO` checkout.** `/SEO` is on
-  `release/analytics-totals-20261209` with uncommitted changes. The 04:30
-  `sync-seo-actions.ts` entry fails daily because the script was deleted in 4c721b6. The
-  launchers PM2 and systemd execute (`/SEO/scripts/start-*.sh`, `cluster-server.cjs`)
-  also come from that checkout, not from a slot.
-- `deploy/ecosystem.config.cjs` still declares a `crawlseo-worker` PM2 app that
-  systemd replaced (left in place; removing it is a decision). The systemd units live
-  outside this repository.
-- The weekly AEO evaluation fails about half its questions (see
-  `~/.local/share/crawlseo-aeo-evaluation.log`). The delivery-outcomes cron logs only `[]`.
-- Research jobs pile up as `JOB_FAILED` in worker recovery. A bundle is refused for a
-  site without an audience market (`BUNDLE_REFUSED_2`).
-- Two topic-map implementations: `research/topic-map-run.ts` (site cycle, CLI) and
-  `research/topic-map-stage.ts` (only via `research/pipeline.ts`, whose job form nothing
-  queues).
-- Business knowledge misuse (above).
-- `lib/social` is dormant.
-- The Prisma models `ConnectorBindingTransfer`, `LegacyBudgetImportReceipt` and
-  `LegacyBudgetSourceFreezeReceipt` have no reader or writer in code.
-- Wix delivery (`lib/delivery/wix-early-packet.ts`) still creates a site-wide
-  `BODY_END` mount next to the HEAD packet, as `AGENTS.md` describes. The bridge's
-  current page-delivery rule is HEAD-only (a mount re-renders after first paint and
-  costs CLS). Changing the lane is a product decision.
+- Cron and the launchers run from the mutable `/SEO` checkout, so `/SEO` must stay
+  on the released branch.
+- Wix delivery still creates a site-wide `BODY_END` mount and publishes before
+  writing `seo-tags`; SPEC phase 0 removes both.
+- `lib/delivery/` and its tests carry tenant-named packet formats (Atelier, and
+  Susi's retired Wix site). Nothing new may use them; removing Atelier's needs its
+  live page re-delivered.
+- The research proposal fills `audienceMotivations` with queries and `concerns`
+  with analyst notes; the trust split keeps them out of `facts`.
+- The brandscript is not re-offered when evidence contradicts it, and drafts are
+  not scored on the SB7 checklist (SPEC phase 5).
+- Research jobs expire after about 21 days queued; the weekly AEO evaluation fails
+  about half its questions (`~/.local/share/crawlseo-aeo-evaluation.log`); the
+  outcomes cron logs only `[]`.
+- `research/pipeline.ts` and `research/topic-map-stage.ts` are unreachable.
+- `normalizeSiteDomain` exists three times (`dataforseo/serp-attribution.ts`,
+  `dataforseo/serp-competitors.ts`, `research/execution-authority.ts`).
+- `ConnectorBindingTransfer`, `LegacyBudgetImportReceipt` and
+  `LegacyBudgetSourceFreezeReceipt` have no reader or writer.
+- `deploy/ecosystem.config.cjs` declares an unused `crawlseo-worker` PM2 app.
+- The production database lists two migrations not in the repository
+  (`20261111140000_agenda_snapshot` and its `_meta`); `migrate deploy` works.
