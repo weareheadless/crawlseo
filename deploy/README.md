@@ -63,7 +63,7 @@ https://www.googleapis.com/auth/webmasters.readonly
 ```
 
 Set `CRAWLSEO_GOOGLE_IMPERSONATED_USER_EMAIL` to that Workspace user's email
-when running `npm run provision:oceanicvibes`. The service account impersonates
+when running `npm run provision:project`. The service account impersonates
 that user for GSC requests. GA4 continues to use the service account directly,
 so grant the service-account email Viewer access to the GA4 property.
 
