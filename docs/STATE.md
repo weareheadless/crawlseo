@@ -221,11 +221,11 @@ Other overlaps a brandscript has to settle:
    then the atomic swap `ln -s … current.next && mv -Tf current.next current`, then
    `pm2 reload deploy/ecosystem.config.cjs --only crawlseo`.
 3. **Worker/MCP**: `node scripts/stage-production-worker.mjs <src> /SEO/.releases/worker/<sha> <sha>`,
-   then the atomic swap of `/SEO/.releases/worker/current`, then reload `crawlseo-mcp`.
+   then the atomic swap of `/SEO/.releases/worker/current`, then reload `crawlseo-mcp`. Stage with `--env-file "$(readlink -f /SEO/.releases/worker/current)/.env"`.
    systemd picks up the worker on its next timer; the unit derives
    `CRAWLSEO_WORKER_EXPECTED_SHA` from the `current` symlink.
 4. **Smoke**: `CRAWLSEO_WORKER_RELEASE_DIR=/SEO/.releases/worker/current
-   CRAWLSEO_WORKER_EXPECTED_SHA=<sha> /SEO/scripts/start-worker-production.sh --smoke`
+   /SEO/scripts/start-worker-production.sh --smoke` (the expected SHA is derived from the slot name; never set it)
    (a no-site `SEO_RESEARCH` job must end `FAILED / AGENT_SITE_REQUIRED`), then
    `curl https://crawlseo.helloada.app/crawlseo/api/health`.
 5. Rollback: point `current` back at the previous slot and reload. A user cron

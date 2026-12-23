@@ -27,7 +27,6 @@ module.exports = {
       env: {
         NODE_ENV: "production", MCP_HTTP_HOST: "127.0.0.1", MCP_HTTP_PORT: "3006",
         CRAWLSEO_WORKER_RELEASE_DIR: "/SEO/.releases/worker/current",
-        CRAWLSEO_WORKER_EXPECTED_SHA: process.env.CRAWLSEO_WORKER_EXPECTED_SHA,
       },
       kill_timeout: 10000,
       listen_timeout: 10000,
@@ -40,7 +39,6 @@ module.exports = {
       env: {
         NODE_ENV: "production",
         CRAWLSEO_WORKER_RELEASE_DIR: "/SEO/.releases/worker/current",
-        CRAWLSEO_WORKER_EXPECTED_SHA: process.env.CRAWLSEO_WORKER_EXPECTED_SHA,
       },
       kill_timeout: 30000,
       listen_timeout: 10000,

@@ -363,6 +363,59 @@ describe("timely drafting", () => {
     expect(result.proposals[0].sources[0].url).toBe("https://news.example/fresh");
     expect(Date.parse(result.proposals[0].expiresAt ?? "")).toBeGreaterThan(now.getTime());
   });
+
+  it("keeps market findings separate from literal quotes and excludes findings on undated sources", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({ summary: "No proposal.", proposals: [] });
+    const freshDate = new Date(now.getTime() - 2 * 86_400_000).toISOString();
+    await draftTimelyProposals(
+      input({
+        news: [
+          {
+            id: "n1",
+            title: "Fresh story",
+            url: "https://news.example/fresh",
+            publishedAt: freshDate,
+            excerpt: "Literal fresh quote.",
+          },
+          {
+            id: "n2",
+            title: "Undated story",
+            url: "https://news.example/undated",
+            publishedAt: null,
+            excerpt: "Undated source text.",
+          },
+        ],
+        marketFindings: [
+          {
+            findingId: "f1",
+            statement: "Model statement about the fresh story.",
+            sourceIds: ["n1"],
+            sources: [{ sourceId: "n1", url: "https://news.example/fresh", title: "Fresh story", publishedAt: freshDate }],
+          },
+          {
+            findingId: "f2",
+            statement: "Model statement about the undated story.",
+            sourceIds: ["n2"],
+            sources: [{ sourceId: "n2", url: "https://news.example/undated", title: "Undated story", publishedAt: null }],
+          },
+        ],
+      })
+    );
+    const call = mocks.chatJson.mock.calls[0][0] as { user: string };
+    const payload = JSON.parse(call.user) as {
+      news: Array<{ url: string; excerpt: string | null }>;
+      marketFindings: Array<{ findingId: string; statement: string; sourceIds: string[] }>;
+    };
+    expect(payload.news.find((item) => item.url === "https://news.example/fresh")?.excerpt).toBe("Literal fresh quote.");
+    expect(payload.news.some((item) => item.excerpt === "Model statement about the fresh story.")).toBe(false);
+    expect(payload.marketFindings).toEqual([{
+      findingId: "f1",
+      statement: "Model statement about the fresh story.",
+      sourceIds: ["n1"],
+      sources: [{ sourceId: "n1", url: "https://news.example/fresh", title: "Fresh story", publishedAt: freshDate }],
+    }]);
+  });
 });
 
 describe("taxonomy review guard", () => {

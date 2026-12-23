@@ -95,30 +95,50 @@ isolated checkout matching the web release SHA after `npm ci` and
 
 ```bash
 SHA="$(git rev-parse HEAD)"
-node scripts/stage-production-worker.mjs "$PWD" "/SEO/.releases/worker/$SHA" "$SHA"
+# Stage runtime env from the previous release, never /SEO/.env.local.
+node scripts/stage-production-worker.mjs "$PWD" "/SEO/.releases/worker/$SHA" "$SHA" \
+  --env-file "$(readlink -f /SEO/.releases/worker/current)/.env"
 ln -s "/SEO/.releases/worker/$SHA" /SEO/.releases/worker/current.next
 mv -Tf /SEO/.releases/worker/current.next /SEO/.releases/worker/current
-CRAWLSEO_WORKER_EXPECTED_SHA="$SHA" pm2 reload deploy/ecosystem.config.cjs --only crawlseo-mcp
-# The systemd worker derives CRAWLSEO_WORKER_EXPECTED_SHA from the current link and
+pm2 reload deploy/ecosystem.config.cjs --only crawlseo-mcp
+# The systemd worker derives the expected SHA from the resolved slot name and
 # picks up the new slot on its next timer run.
-CRAWLSEO_WORKER_RELEASE_DIR=/SEO/.releases/worker/current CRAWLSEO_WORKER_EXPECTED_SHA="$SHA" /SEO/scripts/start-worker-production.sh --smoke
+CRAWLSEO_WORKER_RELEASE_DIR=/SEO/.releases/worker/current /SEO/scripts/start-worker-production.sh --smoke
 ```
 
-The deploy/release automation must set `CRAWLSEO_WORKER_EXPECTED_SHA` to the
-exact staged source SHA in the PM2 environment, run this smoke command after
-reload, and treat its nonzero exit as release failure. The web release steps
-above are unchanged.
+Worker staging requires an explicit `--env-file` whose file defines a non-empty
+`DATABASE_URL`; a missing env file or an empty database URL fails staging. The
+stager writes the runtime env as the release's `.env` with mode `0600` created
+before any secret is written, appends only keys missing from the explicit file
+from a sibling `.env.local` (the release file wins and `NODE_ENV` is never
+imported), and never prints env contents. A release without `.env` must not be
+promoted: startup refuses to launch the worker or smoke check when
+`DATABASE_URL` is missing after sourcing the release env once.
 
-The PM2 release identity is the full `CRAWLSEO_WORKER_EXPECTED_SHA`; both
-processes resolve `CRAWLSEO_WORKER_RELEASE_DIR` and refuse to run from `/SEO`.
-Startup checks the slot's `RELEASE_SHA`, required runtime files and generated
-`node_modules/.prisma/client/schema.prisma` against the release's migrated
-`prisma/schema.prisma`; mismatch is a hard startup failure. The smoke enqueues a
-unique project-level `SEO_RESEARCH` job with `siteId=NULL`, lets the worker
-process the normal no-site validation path and requires persisted `FAILED`
-status with `AGENT_SITE_REQUIRED` (the worker's intentional contract for a
-site-bound task). This proves nullable siteId was read and handled by the
+The release workflow must reload `crawlseo-mcp` after moving `current` so the
+running MCP process starts the new slot, run this smoke command after reload,
+and treat its nonzero exit or an MCP startup failure as release failure. Do not
+store `CRAWLSEO_WORKER_EXPECTED_SHA` in PM2, the ecosystem file, env files, or
+deploy commands. The web release steps above are unchanged. The nightly systemd
+worker unit uses the same start script and immutable slot contract: it resolves
+`CRAWLSEO_WORKER_RELEASE_DIR` and derives the expected SHA from the resolved
+slot name before calling the start script, and does not require changes to the
+live unit or env files.
+
+The PM2 release identity is the resolved slot directory name, a full
+40-character SHA. Both `start-mcp-production.sh` and `start-worker-production.sh`
+resolve `CRAWLSEO_WORKER_RELEASE_DIR`, unset any inherited
+`CRAWLSEO_WORKER_EXPECTED_SHA`, and let `check-worker-release.mjs` derive the
+expected SHA from that resolved slot name; they refuse to run from `/SEO`. No
+`CRAWLSEO_WORKER_EXPECTED_SHA` environment variable is read or left in the
+server or worker runtime. Startup checks the slot's `RELEASE_SHA`, required runtime files and
+generated `node_modules/.prisma/client/schema.prisma` against the release's
+migrated `prisma/schema.prisma`; mismatch is a hard startup failure. The smoke
+enqueues a unique project-level `SEO_RESEARCH` job with `siteId=NULL`, lets the
+worker process the normal no-site validation path and requires persisted
+`FAILED` status with `AGENT_SITE_REQUIRED` (the worker's intentional contract
+for a site-bound task). This proves nullable siteId was read and handled by the
 generated client; a crash/schema error or any other outcome fails deployment.
-It requires an existing project/database. Run it after reloading the new worker and
-before considering that release successful. MCP uses the same verified slot.
-Web staging remains the independent `stage-production-web.mjs` flow above.
+It requires an existing project/database. Run it after reloading the new worker
+and before considering that release successful. MCP uses the same verified
+slot. Web staging remains the independent `stage-production-web.mjs` flow above.
