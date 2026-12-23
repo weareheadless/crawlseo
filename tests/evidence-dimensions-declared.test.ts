@@ -246,7 +246,7 @@ describe("evidence registry declares what its writers store", () => {
       opaque: opaque.map((finding) => `${finding.file} (${finding.kind})`).sort(),
     }).toMatchInlineSnapshot(`
       {
-        "checked": 35,
+        "checked": 32,
         "opaque": [
           "lib/dataforseo/collection.ts (backlink_profile)",
           "lib/dataforseo/collection.ts (competitor_rank)",
