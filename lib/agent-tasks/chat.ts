@@ -23,14 +23,6 @@ export async function addAgentMessage(
   });
 }
 
-export async function listAgentArtifacts(taskId: string) {
-  return db.agentTaskArtifact.findMany({
-    where: { taskId },
-    orderBy: { createdAt: "desc" },
-    take: 100,
-  });
-}
-
 export async function addAgentArtifact(
   taskId: string,
   input: { kind: string; content?: string | null; url?: string | null; maxChars?: number },

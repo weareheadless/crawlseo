@@ -60,15 +60,6 @@ export async function latestKeywordDate(db: PerformanceDb, siteId: string): Prom
   return row?.date ?? null;
 }
 
-export async function latestPageDate(db: PerformanceDb, siteId: string): Promise<Date | null> {
-  const row = await db.page.findFirst({
-    where: { siteId },
-    orderBy: { date: "desc" },
-    select: { date: true },
-  });
-  return row?.date ?? null;
-}
-
 export async function readQueryPagePerformance(
   db: PerformanceDb,
   siteId: string,

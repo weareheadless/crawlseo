@@ -487,33 +487,6 @@ export async function readBaseline(
 }
 
 /**
- * Record the baseline on a task.
- *
- * Called when a task is accepted, in the same transaction, so a task can never exist
- * without either a baseline or a recorded reason it has none.
- */
-export async function captureBaseline(
-  db: Pick<PrismaClient, "baseline">,
-  input: { taskId: string; baseline: BaselineSnapshot; at?: Date }
-): Promise<void> {
-  await db.baseline.create({
-    data: {
-      taskId: input.taskId,
-      observedAt: input.baseline.observedAt ?? input.at ?? new Date(),
-      metrics: {
-        unobserved: input.baseline.unobserved,
-        reason: input.baseline.reason,
-        query: input.baseline.query,
-        position: input.baseline.position,
-        competitorDomain: input.baseline.competitorDomain,
-        competitorPosition: input.baseline.competitorPosition,
-        url: input.baseline.url,
-      } as never,
-    },
-  });
-}
-
-/**
  * Measure one delivered task.
  *
  * `now` is passed rather than read so the 28-day gate can be tested at its boundary.

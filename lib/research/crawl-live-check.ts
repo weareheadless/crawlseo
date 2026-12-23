@@ -103,17 +103,6 @@ export function identityJsonLdMatchesAcceptedRevision(input: string | SchemaAudi
   return { passed: nodes.length > 0 && mismatchedFields.length === 0, mismatchedFields, requiredFields };
 }
 
-const LIVE_CHECKABLE = new Set([
-  "MISSING_H1",
-  "MULTIPLE_H1",
-  "MISSING_TITLE",
-  "MISSING_DESCRIPTION",
-  "MISSING_CANONICAL",
-  "MISSING_SCHEMA",
-  "MISSING_ALT",
-]);
-const LIVE_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
-
 export type CrawlLiveCheck = {
   checked_at: string;
   status: number | null;
@@ -176,87 +165,5 @@ export function liveCheckFromHtml(issueType: string, html: string): Omit<CrawlLi
     images_missing_alt: imagesMissingAlt,
     image_count: imgTags.length,
     issue_reproduced: issueReproduced,
-  };
-}
-
-export async function verifyCrawlDraftLive(
-  draft: CrawlActionDraft,
-  options: { fetchImpl?: typeof fetch } = {},
-): Promise<CrawlLiveCheck | null> {
-  if (!LIVE_CHECKABLE.has(draft.issueType)) return null;
-  const checkedAt = new Date().toISOString();
-  const evidenceUrls = Array.isArray(draft.evidence.urls)
-    ? draft.evidence.urls.filter((url): url is string => typeof url === "string")
-    : [];
-  const urls = draft.evidence.batch === true
-    ? [...new Set([draft.targetUrl, ...evidenceUrls])].slice(0, 6)
-    : [draft.targetUrl];
-  let unverified: CrawlLiveCheck | null = null;
-
-  for (const url of urls) {
-    try {
-      const response = await (options.fetchImpl ?? fetch)(url, {
-        redirect: "follow",
-        headers: {
-          "User-Agent": LIVE_UA,
-          Accept: "text/html,application/xhtml+xml",
-        },
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (!response.ok) {
-        unverified ??= {
-          checked_at: checkedAt,
-          status: response.status,
-          issue_type: draft.issueType,
-          issue_reproduced: null,
-          reproduced_url: null,
-          checked_urls: urls,
-          reason: `Live page returned HTTP ${response.status} for ${url}`,
-        };
-        continue;
-      }
-      const html = await response.text();
-      const check = liveCheckFromHtml(draft.issueType, html);
-      if (check.issue_reproduced === true) {
-        return {
-          checked_at: checkedAt,
-          status: response.status,
-          issue_type: draft.issueType,
-          reproduced_url: url,
-          checked_urls: urls,
-          ...check,
-        };
-      }
-      if (check.issue_reproduced === null) {
-        unverified ??= {
-          checked_at: checkedAt,
-          status: response.status,
-          issue_type: draft.issueType,
-          reproduced_url: null,
-          checked_urls: urls,
-          ...check,
-        };
-      }
-    } catch (error) {
-      unverified ??= {
-        checked_at: checkedAt,
-        status: null,
-        issue_type: draft.issueType,
-        issue_reproduced: null,
-        reproduced_url: null,
-        checked_urls: urls,
-        reason: error instanceof Error ? error.message.slice(0, 200) : "Live check failed",
-      };
-    }
-  }
-
-  if (unverified) return unverified;
-  return {
-    checked_at: checkedAt,
-    status: 200,
-    issue_type: draft.issueType,
-    issue_reproduced: false,
-    reproduced_url: null,
-    checked_urls: urls,
   };
 }

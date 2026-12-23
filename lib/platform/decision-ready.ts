@@ -112,15 +112,6 @@ function interventionEntries(reviewDocument: unknown): Array<Record<string, unkn
   );
 }
 
-/**
- * Whether a review stores validated page-level interventions. This checks only
- * the explicit field: old reviews omit it, and an empty array means no
- * intervention was recorded rather than a guessed plan from the prose.
- */
-export function reviewHasInterventions(reviewDocument: unknown): boolean {
-  return interventionEntries(reviewDocument).length > 0;
-}
-
 function interventionPlans(reviewDocument: unknown): ReviewInterventionPlan[] {
   const plans: ReviewInterventionPlan[] = [];
   for (const entry of interventionEntries(reviewDocument)) {
@@ -241,18 +232,6 @@ export async function readReviewDecisionContext(
     siteDomain: input.siteDomain ?? null,
   });
   return { ...context, targetExistence };
-}
-
-/**
- * Read the latest valid review's investigate/monitor card blocks for one site.
- * Kept optional so callers/tests without the relation simply get an empty map.
- */
-export async function readReviewDecisionBlocks(
-  db: unknown,
-  input: { projectId: string; siteId: string },
-): Promise<Map<string, "investigate" | "monitor">> {
-  if (!input.siteId) return new Map();
-  return (await readReviewDecisionContext(db, input)).blocks;
 }
 
 export function isMonthlyInterventionDecision(recommendationDecision: unknown): boolean {

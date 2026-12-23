@@ -185,17 +185,6 @@ export async function readReviewCardOrder(
 }
 
 /**
- * Kept as the platform route's entry point; it now returns the card order and
- * exclusions rather than one row per initiative.
- */
-export async function readPlatformInitiativeProjection(
-  db: InitiativeProjectionDb,
-  input: { projectId: string; siteId: string; domain: string },
-): Promise<ReviewCardOrder> {
-  return readReviewCardOrder(db, { projectId: input.projectId, siteId: input.siteId });
-}
-
-/**
  * One monthly initiative as the brief the platform renders for its decision.
  * A pending proposal is readable too (status `detected`), so its fields render
  * before the owner accepts it; acceptance changes only the stored decision.

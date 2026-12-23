@@ -1,7 +1,5 @@
 import { createHash } from "node:crypto";
 import type { ContentAction } from "@/lib/ai-seo/action-plan";
-import { chatJson } from "@/lib/ai/chat";
-import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import {
   classifyEditorialTarget,
   type EditorialTargetClass,
@@ -45,15 +43,6 @@ const STOPWORDS = new Set([
   "when", "where", "which", "who", "why", "with", "you", "your",
 ]);
 
-const DECISIONS = new Set<EditorialDecisionValue>([
-  "update_page",
-  "add_section",
-  "new_article",
-  "metadata_only",
-  "dismiss",
-]);
-const PAGE_FITS = new Set<PageFit>(["strong", "partial", "none"]);
-
 function normalizeWord(token: string): string {
   const normalized = token
     .normalize("NFKD")
@@ -78,16 +67,6 @@ function tokenMatches(a: string, b: string): boolean {
     return a.startsWith(b.slice(0, 5)) || b.startsWith(a.slice(0, 5));
   }
   return false;
-}
-
-function text(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function clampInt(value: unknown, fallback = 60): number {
-  return typeof value === "number" && Number.isFinite(value)
-    ? Math.max(0, Math.min(100, Math.round(value)))
-    : fallback;
 }
 
 export function editorialFingerprint(
@@ -272,126 +251,4 @@ export function deterministicEditorialReview(
     mustPreserve: ["existing useful facts", "existing URL"],
     targetUrl: action.targetUrl,
   });
-}
-
-function parseLlmReview(
-  raw: unknown,
-  fallback: EditorialReview,
-  model: string,
-  provider: string,
-  allowedTargets: Set<string>,
-): EditorialReview {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
-  const row = raw as Record<string, unknown>;
-  const decision = text(row.decision) as EditorialDecisionValue;
-  const pageFit = text(row.page_fit) as PageFit;
-  const title = text(row.title);
-  const scope = text(row.scope);
-  const rationale = text(row.rationale);
-  const requestedTarget = text(row.target_url);
-  if (!DECISIONS.has(decision) || !PAGE_FITS.has(pageFit) || !title || !scope || rationale.length < 10) {
-    return fallback;
-  }
-  if (decision !== "dismiss" && decision !== "new_article" && requestedTarget && !allowedTargets.has(requestedTarget)) {
-    return fallback;
-  }
-  const targetUrl = requestedTarget && allowedTargets.has(requestedTarget)
-    ? requestedTarget
-    : fallback.targetUrl;
-  const mustPreserve = Array.isArray(row.must_preserve)
-    ? row.must_preserve.filter((item): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 8)
-    : fallback.mustPreserve;
-  return {
-    decision,
-    pageFit,
-    title: title.slice(0, 200),
-    scope: scope.slice(0, 2_000),
-    rationale: rationale.slice(0, 2_000),
-    confidence: clampInt(row.confidence, fallback.confidence),
-    mustPreserve,
-    fingerprint: fallback.fingerprint,
-    targetUrl: decision === "new_article" || decision === "dismiss" ? null : targetUrl,
-    originalTargetUrl: fallback.originalTargetUrl,
-    targetClass: classifyEditorialTarget(targetUrl).targetClass,
-    model,
-    provider,
-  };
-}
-
-export async function reviewSeoOpportunity(
-  action: ContentAction,
-  options: { landingPages?: EditorialCandidatePage[] } = {},
-): Promise<EditorialReview> {
-  const landingPages = options.landingPages ?? [];
-  const fallback = deterministicEditorialReview(action, options);
-  const config = contentWriterConfig();
-  if (!config || process.env.EDITORIAL_LLM_ENABLED === "false") return fallback;
-
-  const allowedTargets = new Set([
-    ...(action.targetUrl ? [action.targetUrl] : []),
-    ...landingPages.map((page) => page.url),
-  ]);
-  const payload = {
-    site: action.targetUrl ? new URL(action.targetUrl).hostname : null,
-    query: action.primaryQuery,
-    candidate_title: action.title,
-    candidate_kind: action.kind,
-    candidate_format: action.format,
-    target_url: action.targetUrl,
-    target_class: fallback.targetClass,
-    target_class_reason: classifyEditorialTarget(action.targetUrl).reason,
-    candidate_landing_pages: landingPages.slice(0, 40),
-    page: action.page ? {
-      url: action.page.url,
-      title: action.page.title,
-      description: action.page.description,
-      word_count: action.page.wordCount,
-      content_score: action.page.contentScore,
-    } : null,
-    evidence: action.evidence,
-    signals: action.signals,
-    intent: action.intent,
-    expected_clicks: action.expectedClicks,
-    confidence: action.confidence,
-    deterministic_hint: fallback,
-  };
-
-  const prompt = [
-    "You are the editorial reviewer for CrawlSEO.",
-    "Decide whether this opportunity should update a durable landing page, add a focused section, create a new article, change metadata only, or be dismissed.",
-    "Product pages, individual listing pages, and system pages are not editorial targets. If the current target is one of those, choose a durable category or landing page from candidate_landing_pages, or create a new article.",
-    "Only use the supplied query, page, metrics, signals, and candidates. Do not invent search data or page content.",
-    "Prefer a focused section over a full-page rewrite when the query only partially matches the page.",
-    "Never recommend forcing an exact keyword into an article. The scope should describe the reader intent and the specific change.",
-    "target_url must be null or one of the supplied candidate target URLs.",
-    "Return exactly one JSON object.",
-    "",
-    JSON.stringify(payload, null, 2),
-    "",
-    "OUTPUT CONTRACT:",
-    JSON.stringify({
-      decision: "update_page|add_section|new_article|metadata_only|dismiss",
-      page_fit: "strong|partial|none",
-      title: "short action title",
-      scope: "specific editorial brief for the writer",
-      rationale: "why this action",
-      target_url: "one of the supplied URLs or null",
-      confidence: 0,
-      must_preserve: ["existing facts or sections to keep"],
-    }, null, 2),
-  ].join("\n");
-
-  try {
-    const raw = await chatJson({
-      config,
-      system: "You make editorial decisions about SEO work. You do not write the article itself.",
-      user: prompt,
-      temperature: 0.2,
-      timeoutMs: 45_000,
-      attempts: 1,
-    });
-    return parseLlmReview(raw, fallback, config.model, config.provider ?? config.baseUrl, allowedTargets);
-  } catch {
-    return fallback;
-  }
 }

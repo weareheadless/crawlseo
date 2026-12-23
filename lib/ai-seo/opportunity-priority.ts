@@ -123,18 +123,3 @@ export function opportunityPriorityForAction(action: {
     finalPriority: action.priority,
   };
 }
-
-export function opportunitySignalLabel(signal: string): string {
-  switch (signal) {
-    case "striking_distance":
-      return "Striking distance";
-    case "low_ctr":
-      return "Low CTR";
-    case "content_decay":
-      return "Content decay";
-    case "cannibalization":
-      return "Cannibalization";
-    default:
-      return signal.replaceAll("_", " ");
-  }
-}

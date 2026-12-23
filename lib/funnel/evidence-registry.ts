@@ -295,13 +295,3 @@ export const EVIDENCE_REGISTRY: Record<EvidenceRecordKind, EvidenceKindSpec> = {
 
 /** Derived, so a consumer iterating kinds never changes. */
 export const EVIDENCE_KINDS: readonly EvidenceRecordKind[] = Object.keys(EVIDENCE_REGISTRY) as EvidenceRecordKind[];
-
-/** Every metric label any kind may store, for the contract test. */
-export function declaredMetricLabels(): Set<string> {
-  return new Set(Object.values(EVIDENCE_REGISTRY).flatMap((spec) => spec.metrics));
-}
-
-/** Metric labels a detector or view reads, by kind, for the contract test. */
-export function kindAcceptsMetric(kind: EvidenceRecordKind, label: string): boolean {
-  return EVIDENCE_REGISTRY[kind]?.metrics.includes(label) ?? false;
-}

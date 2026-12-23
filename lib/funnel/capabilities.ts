@@ -80,8 +80,3 @@ export const ALL_CAPABILITIES = Object.keys(CAPABILITY_PRODUCER) as OpportunityT
 export function capabilitiesOwnedBy(producer: CapabilityProducer): OpportunityType[] {
   return ALL_CAPABILITIES.filter((type) => CAPABILITY_PRODUCER[type] === producer);
 }
-
-/** The producer of record for one capability. */
-export function ownerOf(type: OpportunityType): CapabilityProducer {
-  return CAPABILITY_PRODUCER[type];
-}

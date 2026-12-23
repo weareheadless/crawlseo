@@ -1,6 +1,5 @@
 import { IntegrationProvider } from "@prisma/client";
 import { db } from "@/lib/db";
-import { getSupersededSiteIds } from "@/lib/research/execution-authority";
 import {
   fetchPageAnalytics,
   fetchSearchAnalytics,
@@ -255,27 +254,4 @@ export async function syncGSCDataForProject(
       error: safeError(error),
     };
   }
-}
-
-/** Syncs all legacy user-owned sites sequentially. */
-export async function syncAllUserSites(userId: string): Promise<
-  Array<{ siteId: string; domain: string; result: SyncResult }>
-> {
-  const [queriedSites, superseded] = await Promise.all([
-    db.site.findMany({
-      where: { userId },
-      select: { id: true, domain: true },
-    }),
-    getSupersededSiteIds(),
-  ]);
-  const sites = queriedSites.filter((site) => !superseded.has(site.id));
-  const results: Array<{ siteId: string; domain: string; result: SyncResult }> = [];
-  for (const site of sites) {
-    results.push({
-      siteId: site.id,
-      domain: site.domain,
-      result: await syncGSCDataForSite(userId, site.id),
-    });
-  }
-  return results;
 }

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { projectSite as resolveProjectSite } from "@/lib/projects/project-site";
 import {
   closedPeriod,
@@ -181,12 +180,6 @@ export async function getMonthlySiteEvidence(projectId: string, period: string) 
     historicalEvidence(site.id, period),
   ]);
   return boundedEvidence(period, firstParty, history);
-}
-
-export function monthlyEvidenceHash(evidence: unknown): string {
-  return createHash("sha256")
-    .update(JSON.stringify(evidence), "utf8")
-    .digest("hex");
 }
 
 export type MonthlySiteEvidence = ReturnType<typeof boundedEvidence>;

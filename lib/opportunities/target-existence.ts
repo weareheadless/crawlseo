@@ -128,20 +128,6 @@ export function targetEligibility(
   return { eligible: true, reason: null };
 }
 
-/** True when the row is a structured create that the current crawl rejects. */
-export function targetExistsForCreate(
-  recommendationDecision: unknown,
-  context: TargetExistenceContext | null | undefined,
-): boolean {
-  const decision = structuredNewAssetTarget(recommendationDecision);
-  if (!decision?.targetUrl) return false;
-  const parsed = parseTargetUrl(decision.targetUrl);
-  if (!parsed) return false;
-  const host = parsed.host ?? context?.siteHost ?? null;
-  if (!host || !context) return false;
-  return context.pages.has(sameSiteKey(host, parsed.identity));
-}
-
 export type TargetExistenceDb = Partial<Pick<PrismaClient, "site" | "crawl" | "auditPage">>;
 
 type SiteReader = {

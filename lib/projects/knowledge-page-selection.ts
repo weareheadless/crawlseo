@@ -1,4 +1,3 @@
-import type { PrismaClient } from "@prisma/client";
 
 /**
  * Which of a site's own pages carry its business facts.
@@ -157,38 +156,4 @@ export function selectPagesForExtraction(
     .join("; ");
 
   return { selected, skipped: { pages: skippedPages, reason }, locales };
-}
-
-/**
- * Read the crawl's stored pages for a site.
- *
- * One crawl, the latest completed one: text from an older crawl describes a site
- * that may no longer exist, and mixing two crawls would attribute a fact to a
- * page whose current content does not contain it.
- */
-export async function readCrawledPages(
-  db: Pick<PrismaClient, "crawl" | "auditPage">,
-  siteId: string
-): Promise<{ crawlId: string; pages: CrawlPageCandidate[] } | null> {
-  const crawl = await db.crawl.findFirst({
-    where: { siteId, status: "COMPLETED" },
-    orderBy: { finishedAt: "desc" },
-    select: { id: true },
-  });
-  if (!crawl) return null;
-  const rows = await db.auditPage.findMany({
-    where: { crawlId: crawl.id, statusCode: 200, indexable: true },
-    select: { url: true, title: true, wordCount: true, contentText: true },
-    orderBy: { url: "asc" },
-  });
-  const pages = rows.flatMap((row) => {
-    let pathValue: string;
-    try {
-      pathValue = new URL(row.url).pathname.replace(/\/+$/, "") || "/";
-    } catch {
-      return [];
-    }
-    return [{ url: row.url, path: pathValue, title: row.title, wordCount: row.wordCount, contentText: row.contentText }];
-  });
-  return { crawlId: crawl.id, pages };
 }

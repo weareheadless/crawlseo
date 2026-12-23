@@ -280,17 +280,3 @@ export function requireProjectScope(
     throw new ServiceAuthError("Service credential lacks required scope", 403);
   }
 }
-
-export async function revokeServiceCredential(
-  credentialId: string,
-  projectId: string
-): Promise<void> {
-  await db.serviceCredential.updateMany({
-    where: {
-      id: credentialId,
-      servicePrincipal: { projectId },
-      revokedAt: null,
-    },
-    data: { revokedAt: new Date() },
-  });
-}

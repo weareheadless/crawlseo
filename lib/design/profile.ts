@@ -146,13 +146,6 @@ export async function extractDesignProfileFromRepo(repoPath: string): Promise<Si
   return toProfile(collected, "repo", repoPath);
 }
 
-/** Extract the same facts from a rendered page when no repository is configured. */
-export function extractDesignProfileFromHtml(html: string, liveUrl: string | null): SiteDesignProfile {
-  const collected: Collected = { colors: new Map(), fonts: new Map(), scanned: 1, skipped: 0 };
-  collect(html, collected);
-  return toProfile(collected, "live", liveUrl);
-}
-
 export async function getStoredDesignProfile(siteId: string): Promise<SiteDesignProfile | null> {
   const profile = await db.siteProfile.findUnique({ where: { siteId }, select: { design: true } });
   const value = profile?.design;

@@ -146,13 +146,3 @@ export class UserOAuthCredentialProvider implements GoogleCredentialProvider {
     return refreshed.accessToken;
   }
 }
-
-export class OAuthCredentialProvider implements GoogleCredentialProvider {
-  constructor(
-    private readonly getToken: (scopes: string[]) => Promise<string>
-  ) {}
-
-  getAccessToken(scopes: string[]): Promise<string> {
-    return this.getToken([...new Set(scopes.filter(Boolean))]);
-  }
-}

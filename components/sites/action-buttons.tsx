@@ -152,22 +152,3 @@ export function IndexCheckButton({ siteId }: { siteId: string }) {
     </div>
   );
 }
-
-export function ExportLinks({ siteId }: { siteId: string }) {
-  return (
-    <div className="flex flex-wrap gap-2">
-      <a
-        href={`/crawlseo/api/sites/${siteId}/export?type=keywords`}
-        className="inline-flex h-8 items-center rounded-lg border border-border bg-card px-3 text-atom-caption font-medium text-muted-foreground shadow-[var(--shadow-1)] transition hover:bg-muted hover:text-foreground"
-      >
-        Export keywords CSV
-      </a>
-      <a
-        href={`/crawlseo/api/sites/${siteId}/export?type=pages`}
-        className="inline-flex h-8 items-center rounded-lg border border-border bg-card px-3 text-atom-caption font-medium text-muted-foreground shadow-[var(--shadow-1)] transition hover:bg-muted hover:text-foreground"
-      >
-        Export pages CSV
-      </a>
-    </div>
-  );
-}

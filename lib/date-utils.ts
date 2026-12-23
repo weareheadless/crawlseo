@@ -34,24 +34,3 @@ export function calculatePercentChange(
   if (previous === 0) return current > 0 ? 100 : 0;
   return Math.round(((current - previous) / previous) * 100 * 100) / 100;
 }
-
-/**
- * Returns the approximate latest date (YYYY-MM-DD) for which GSC data
- * is available. Google typically has a ~3-day lag.
- */
-export function getDataLagDate(): string {
-  return getDateDaysAgo(3);
-}
-
-/**
- * Format large numbers with K/M suffix
- */
-export function formatLargeNumber(num: number): string {
-  if (num >= 1000000) {
-    return (num / 1000000).toFixed(1) + "M";
-  }
-  if (num >= 1000) {
-    return (num / 1000).toFixed(1) + "K";
-  }
-  return num.toString();
-}

@@ -114,21 +114,6 @@ function isAllowedSiteCode(file: string, targetSourcePath: string): boolean {
     || /^scripts\/test-[^/]+\.mjs$/i.test(file);
 }
 
-/**
- * Correct a completed delivery.
- *
- * A closed task is re-opened through the same claim, commit, merge, publish
- * and packet-update path as a first release, but the corrected target is named
- * explicitly. This is the recovery path for a release that published the code
- * and updated the wrong embed; it is never used to bypass review.
- */
-export async function reReleaseAgentTask(taskId: string, targetKey: string) {
-  if (!targetKey.trim()) {
-    throw new ResearchServiceError("A re-release must name the embed target it corrects", 409);
-  }
-  return approveAndReleaseAgentTask(taskId, targetKey.trim(), { reRelease: true });
-}
-
 export async function approveAndReleaseAgentTask(
   taskId: string,
   requestedTargetKey?: string,

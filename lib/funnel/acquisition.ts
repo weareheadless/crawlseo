@@ -1,6 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
 
-import { readQueryPagePerformance } from "@/lib/funnel/gsc-performance";
 import type { PerformanceWindow, QueryPagePerformance } from "@/lib/funnel/performance-window";
 
 /**
@@ -358,13 +357,4 @@ async function recordNoData(
   } catch {
     // A cache write failure must not fail the acquisition pass.
   }
-}
-
-/** The current window's performance, read for planning only. */
-export async function observedPerformance(
-  db: AcquisitionDb,
-  siteId: string,
-  window: PerformanceWindow
-): Promise<QueryPagePerformance[]> {
-  return readQueryPagePerformance(db, siteId, window);
 }

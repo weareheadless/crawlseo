@@ -65,19 +65,6 @@ export const PROVIDER_COLLECTED_KINDS: ReadonlySet<string> = new Set([
   "ai_visibility_observation",
 ]);
 
-/**
- * Provenance rule: evidence is "paid" when any stored metric declares
- * `source: "provider"`. Paid evidence must point at the raw response and its
- * recorded cost. The same kind can be collected first-party (GSC ranks, our
- * crawler) and then needs no raw provider payload — so the rule is driven by
- * the declared metric source, not by the kind alone.
- */
-export function requiresPaidProvenance(metrics: Record<string, MetricValue>): boolean {
-  return Object.values(metrics).some((metric) => metric.source === "provider");
-}
-
-
-
 export function computeObservationHash(payload: EvidenceRecordPayload): string {
   const canonical = JSON.stringify({
     projectId: payload.projectId,
@@ -152,7 +139,6 @@ export function validateAgainstRegistry(input: EvidenceRecordPayload): void {
     }
   }
 }
-
 
 /** Every row at the newest observed instant. The one `sampled_point` rule. */
 export function latestSample<T extends { observedAt: Date }>(rows: T[]): T[] {
@@ -499,25 +485,6 @@ export async function currentEvidence(db: EvidenceDb, options: CurrentEvidenceOp
     out.push(...latest.values());
   }
   return out;
-}
-
-/**
- * The comparison window for rolling-window kinds, using the same rule as
- * `currentEvidence`. Empty when the writer has only ever stored one window.
- */
-export async function previousWindowEvidenceFromStore(
-  db: EvidenceDb,
-  options: { projectId: string; kinds?: EvidenceRecordKind[]; asOf?: Date }
-): Promise<EvidenceRecord[]> {
-  const rows = await db.evidenceRecord.findMany({
-    where: {
-      projectId: options.projectId,
-      kind: { in: (options.kinds ?? ["keyword_rank"]) as never },
-      supersededById: null,
-      observedAt: options.asOf ? { lte: options.asOf } : undefined,
-    },
-  });
-  return partitionByWindowRole(rows).previous;
 }
 
 export type EvidenceDb = Pick<PrismaClient, "evidenceRecord" | "rawProviderResponse">;export type StoredEvidenceRecord = {

@@ -1,12 +1,5 @@
-import { ExternalLink, FileSearch, Link2, ShieldCheck } from "lucide-react";
-import {
-  isSafeHttpUrl,
-  selectEvidenceSources,
-  sourceHost,
-  sourceProviderLabel,
-  sourcePublisher,
-  type ResearchEvidenceSource,
-} from "@/lib/research/evidence";
+import { ExternalLink, ShieldCheck } from "lucide-react";
+import { isSafeHttpUrl, sourceHost, sourceProviderLabel, sourcePublisher, type ResearchEvidenceSource } from "@/lib/research/evidence";
 
 function dateLabel(value: Date | string | null | undefined): string | null {
   if (!value) return null;
@@ -120,44 +113,5 @@ function SourceCard({ source, index }: { source: ResearchEvidenceSource; index: 
         </div>
       </div>
     </li>
-  );
-}
-
-export function SourceCitations({
-  sources,
-  sourceIds,
-  emptyText = "No linked sources.",
-}: {
-  sources: ResearchEvidenceSource[];
-  sourceIds: string[];
-  emptyText?: string;
-}) {
-  const selected = selectEvidenceSources(sources, sourceIds);
-  if (selected.length === 0) {
-    return <p className="text-xs text-muted-foreground">{emptyText}</p>;
-  }
-  return (
-    <div className="flex flex-wrap gap-1.5">
-      {selected.map((source) => {
-        const title = sourceTitle(source);
-        return isSafeHttpUrl(source.url) ? (
-          <a
-            key={source.id}
-            href={source.url}
-            target="_blank"
-            rel="noreferrer noopener"
-            className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/60 bg-background px-2 py-1 text-[11px] text-muted-foreground transition hover:border-primary/40 hover:text-foreground"
-            title={title}
-          >
-            <Link2 className="size-3 shrink-0" />
-            <span className="truncate">{title}</span>
-          </a>
-        ) : (
-          <span key={source.id} className="inline-flex items-center gap-1 rounded-md border border-border/60 px-2 py-1 text-[11px] text-muted-foreground">
-            <FileSearch className="size-3" /> {title}
-          </span>
-        );
-      })}
-    </div>
   );
 }

@@ -263,8 +263,3 @@ export async function assessRecommendation(
 
   return { kind: "failure", errors: lastErrors, raw, attempts, rawAttempts, history };
 }
-
-/** A small deterministic check used by tests and callers that already have a decision. */
-export function decisionIsValid(decision: RecommendationDecision, packet: EvidencePacket): boolean {
-  return validateDecision(decision, packet).ok;
-}

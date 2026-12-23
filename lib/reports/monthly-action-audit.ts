@@ -631,12 +631,3 @@ export function auditMonthlyActions(input: MonthlyActionAuditInput): MonthlyActi
     },
   };
 }
-
-/**
- * The stored review's card placements, for callers that need to compare the
- * review document with the initiative rows. Kept here so the script does not
- * invent a second parser.
- */
-export function reviewPlacements(reviewDocument: unknown): AuditPlacement[] {
-  return [...readPlacements(reviewDocument).values()];
-}

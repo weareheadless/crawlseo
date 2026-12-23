@@ -24,12 +24,6 @@ export const GOOGLE_CORE_UPDATES: GoogleCoreUpdate[] = [
   { name: "November 2026 core update", startDate: "2026-11-10", endDate: "2026-11-24" },
 ];
 
-/** Core updates whose rollout overlaps the given day (UTC). */
-export function coreUpdatesOn(day: string): GoogleCoreUpdate[] {
-  const date = day.slice(0, 10);
-  return GOOGLE_CORE_UPDATES.filter((update) => date >= update.startDate && date <= update.endDate);
-}
-
 /**
  * The updates that touched a calendar month, and whether the rollout covered the
  * whole month. A month an update ended in is "touched", not "covered": the fall

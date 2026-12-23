@@ -1,4 +1,4 @@
-export const profileFields = ["audience", "topics", "services", "competitors", "brandVoice", "constraints", "country", "language"] as const;
+
 export function profileValue(value: unknown): string {
   if (value == null || value === "") return "Not recorded";
   if (Array.isArray(value)) return value.length ? value.map(String).join(", ") : "Not recorded";

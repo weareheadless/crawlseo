@@ -1,4 +1,4 @@
-import { type EdgeRelation, type EvidenceLeg, type OpportunityDimension, type OpportunityStatus, type OpportunityType, type Prisma, type PrismaClient } from "@prisma/client";
+import { type EvidenceLeg, type OpportunityDimension, type OpportunityStatus, type OpportunityType, type Prisma, type PrismaClient } from "@prisma/client";
 
 import { addEdge, type EdgeDb } from "@/lib/funnel/edges";
 import { computeScore, type ScoreInputs } from "@/lib/funnel/scoring";
@@ -282,9 +282,4 @@ export async function decideOpportunity(
     data: { status: decision, decidedBy, decidedAt: new Date(), parkReason: reason ?? null },
   });
   if (updated.count !== 1) throw new Error("Opportunity changed or does not belong to this project; refresh before deciding");
-}
-
-export async function edgesSupportingOpportunity(db: EdgeDb, opportunityId: string, relation: EdgeRelation = "supporting") {
-  const { incoming } = await (await import("@/lib/funnel/edges")).edgesFor(db, { type: "opportunity", id: opportunityId });
-  return incoming.filter((edge) => edge.relation === relation);
 }

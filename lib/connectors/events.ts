@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
-import { db } from "@/lib/db";
 
 type ConnectorTransaction = Prisma.TransactionClient;
 
@@ -43,8 +42,4 @@ export async function emitConnectorEvent(
       payload: input.payload as Prisma.InputJsonValue,
     },
   });
-}
-
-export async function recordConnectorEvent(input: Parameters<typeof emitConnectorEvent>[1]): Promise<void> {
-  await db.$transaction((tx) => emitConnectorEvent(tx, input));
 }

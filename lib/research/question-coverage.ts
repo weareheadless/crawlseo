@@ -13,8 +13,6 @@ export type CoverageInput = {
   revalidated?: boolean;
 };
 
-export function hashSection(content: string) { return createHash("sha256").update(content).digest("hex"); }
-
 export function normalizeQuestion(question: string) {
   return question.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
 }

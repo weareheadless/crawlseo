@@ -68,27 +68,6 @@ export function readOfferValues(scope: MarketScopeConfig | unknown): OfferValue[
 }
 
 /**
- * Normalise what the owner typed into the market scope so the value survives a save.
- *
- * `parseMarketScope` bounds and validates the offer list, and it deliberately ignores keys
- * it does not know about. The value fields have to be read back out here rather than added
- * to that parser, because the scope is a market-geography concept and its parser should
- * keep its own shape. This function is the one bridge.
- */
-export function readOfferValueInput(raw: unknown): Array<{ offer: string; value: unknown; currency: unknown; conversionRate: unknown }> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
-  const row = raw as { offers?: unknown };
-  if (!Array.isArray(row.offers)) return [];
-  return row.offers.slice(0, 24).flatMap((entry) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
-    const typed = entry as Record<string, unknown>;
-    const offer = typeof typed.offer === "string" ? typed.offer.trim() : "";
-    if (!offer) return [];
-    return [{ offer, value: typed.value, currency: typed.currency, conversionRate: typed.conversionRate }];
-  });
-}
-
-/**
  * Build the `clickValue` score input from whatever the site has.
  *
  * One function, because two producers read it — the detectors and the topic-map proposal

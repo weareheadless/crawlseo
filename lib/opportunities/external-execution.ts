@@ -1002,20 +1002,6 @@ function executionRecord(row: {
   };
 }
 
-/** The deliveries recorded against one opportunity, newest first. */
-export async function listOpportunityExecutions(
-  db: Pick<PrismaClient, "opportunityExecution">,
-  projectId: string,
-  opportunityId: string
-): Promise<ExecutionRecord[]> {
-  const rows = await db.opportunityExecution.findMany({
-    where: { opportunityId, projectId },
-    orderBy: { createdAt: "desc" },
-    take: 50,
-  });
-  return rows.map(executionRecord);
-}
-
 /**
  * The deliveries recorded against any of a set of opportunities (an
  * initiative's attached cards), newest first.

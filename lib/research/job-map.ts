@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 
 import type { PrismaClient } from "@prisma/client";
 
@@ -697,13 +696,6 @@ export async function proposeJobMap(
 /** Verdicts keyed by query, for the topic map's demand arithmetic. */
 export function jobVerdictIndex(jobMap: JobMap | null | undefined): Map<string, JobVerdict> {
   return new Map((jobMap?.verdicts ?? []).map((verdict) => [verdict.query, verdict]));
-}
-
-export function jobMapChecksum(jobMap: JobMap): string {
-  return createHash("sha256")
-    .update(JSON.stringify({ jobs: jobMap.jobs, verdicts: jobMap.verdicts }))
-    .digest("hex")
-    .slice(0, 16);
 }
 
 export async function loadJobMap(db: JobMapDb, siteId: string): Promise<JobMap | null> {
