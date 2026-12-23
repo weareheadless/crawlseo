@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 
-import { applyJoin, computeFollowUps, type FollowUpRequest, type JoinDb } from "@/lib/funnel/join";
+import { applyJoin, computeFollowUps, type JoinDb } from "@/lib/funnel/join";
 import type { ScoreInputs } from "@/lib/funnel/scoring";
 
 /**

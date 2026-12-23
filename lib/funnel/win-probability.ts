@@ -218,7 +218,6 @@ export async function resolveWinProbability(
     now?: Date;
   }
 ): Promise<ResolvedWinProbability> {
-  const now = input.now ?? new Date();
   const source: WinProbabilityProvenance["source"] = {
     rankDistance: input.rankDistance == null ? "assumed" : "measured",
     authorityGap: "assumed",

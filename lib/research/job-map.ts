@@ -340,7 +340,6 @@ export function parseJobMap(
   // a query it already owned in a previous cycle, so carried jobs survive a
   // cycle whose tranche is full of newer demand.
   const sample = tranche ?? sampleForJobs(input.queries);
-  const sampleByKey = new Map(sample.map((query) => [query.query.toLowerCase(), query.query]));
   const citeableByKey = new Map([...(citeable ?? sample)].map((query) => [query.query.toLowerCase(), query.query]));
   const pageSet = new Set(input.pages.map((page) => pathKey(page.path)));
   const offerKeys = new Set(input.offers.map((offer) => offer.offer));

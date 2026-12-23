@@ -211,10 +211,6 @@ function iso(value: Date | null | undefined): string | null {
   return value instanceof Date && !Number.isNaN(value.getTime()) ? value.toISOString() : null;
 }
 
-function finite(value: unknown): number | null {
-  const n = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(n) ? n : null;
-}
 
 function parseDecision(value: unknown): Record<string, unknown> | null {
   if (typeof value === "string") {

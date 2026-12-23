@@ -24,7 +24,6 @@ import {
   ScoreBadge,
   SourceChip,
   StatusChip,
-  VerdictChip,
   relativeTime,
   scoreHint,
 } from "@/components/funnel/badges";
@@ -390,16 +389,3 @@ function Leg({
   );
 }
 
-function MetricList({ metrics }: { metrics: unknown }) {
-  const entries = Object.entries((metrics ?? {}) as Record<string, { value?: number; unit?: string }>);
-  if (entries.length === 0) return <p className="text-muted-foreground">no metrics recorded</p>;
-  return (
-    <div className="flex flex-wrap gap-1">
-      {entries.map(([label, metric]) => (
-        <span key={label} className="rounded bg-muted/50 px-1.5 py-0.5 font-mono text-[11px]">
-          {label.split(":").slice(1).join(":")} {metric.value ?? "—"} {metric.unit ?? ""}
-        </span>
-      ))}
-    </div>
-  );
-}

@@ -5,14 +5,6 @@ export type EmbedTargetCandidate = {
   componentTag: string | null;
 };
 
-function words(value: string): string[] {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .split(/\s+/)
-    .filter((word) => word.length > 2);
-}
-
 export function scoreEmbedTarget(
   target: EmbedTargetCandidate,
   action: { title?: string | null; targetUrl?: string | null },

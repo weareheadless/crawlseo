@@ -98,13 +98,6 @@ async function passageFor(source: {
   }
 }
 
-/** Providers ordered by how much a passage from them is worth as evidence. */
-const PROVIDER_RANK: Array<[RegExp, number]> = [
-  [/^dataforseo_labs$/, 3],
-  [/^dataforseo_serp$/, 2],
-  [/google_news_rss/, 1],
-  [/reddit/, 0],
-];
 
 function providerWeight(url: string): number {
   if (url.includes("news.google.com")) return 1;

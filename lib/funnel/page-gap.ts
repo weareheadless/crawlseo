@@ -125,7 +125,6 @@ export function pageGap(input: {
   competitors: PageProfile[];
   now?: Date;
 }): PageGapResult {
-  const now = input.now ?? new Date();
   const readable = input.competitors.filter((page) => !page.unreadable);
   const unreadable = input.competitors
     .filter((page) => page.unreadable)

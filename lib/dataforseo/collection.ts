@@ -9,7 +9,7 @@ import {
   REFERRING_DOMAINS_LIMIT,
 } from "@/lib/dataforseo/client";
 import { ingestAiVisibility, type AiVisibilityObservation } from "@/lib/dataforseo/ai-visibility-adapter";
-import { normalizeSiteDomain, resolveRankedResult, sameSite, type ResolvedResult } from "@/lib/dataforseo/serp-attribution";
+import { resolveRankedResult, type ResolvedResult } from "@/lib/dataforseo/serp-attribution";
 import { extractSerpCompetitors } from "@/lib/dataforseo/serp-competitors";
 import { storeEvidenceRecord, type EvidenceDimensions } from "@/lib/funnel/evidence";
 import { decryptCredential } from "@/lib/encryption";

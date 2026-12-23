@@ -77,7 +77,6 @@ export function extractJsonObjectLiterals(source: string): Array<{ name: string;
  */
 export function extractConfigVariants(source: string): ConfigVariant[] {
   const literals = extractJsonObjectLiterals(source);
-  const byName = new Map(literals.map((literal) => [literal.name, literal]));
 
   const referenced = new Set<string>();
   const inlineVariants: ConfigVariant[] = [];

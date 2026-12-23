@@ -2,7 +2,7 @@ import type { EvidenceLeg } from "@prisma/client";
 
 import { assessImpact, TARGET_POSITION, type ImpactAssessment } from "@/lib/funnel/impact";
 import { intentMultiplier, type ScoreIntent } from "@/lib/funnel/value";
-import { ESTIMATED_VALUE_CONFIDENCE, type ValueBasis } from "@/lib/funnel/click-value";
+import { ESTIMATED_VALUE_CONFIDENCE } from "@/lib/funnel/click-value";
 
 /**
  * Scoring model (docs/seo-funnel-spine-plan.md §2.3).

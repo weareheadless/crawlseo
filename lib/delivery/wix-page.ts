@@ -1,8 +1,6 @@
-import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import { db } from "@/lib/db";
 import { getSiteDeliveryConfig } from "@/lib/site-delivery/config";
 import {
@@ -16,7 +14,6 @@ import { probeWixRoute, renderPageDom } from "@/lib/delivery/wix-render";
 
 export { probeWixRoute, renderPageDom };
 
-const execFileAsync = promisify(execFile);
 const MANAGED_PREFIX = "CrawlSEO ";
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 

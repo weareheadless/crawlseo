@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { db } from "@/lib/db";
 import { projectSite as resolveProjectSite } from "@/lib/projects/project-site";
 import {
   closedPeriod,

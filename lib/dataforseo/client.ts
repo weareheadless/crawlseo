@@ -1,7 +1,6 @@
 import { db } from "@/lib/db";
 import { decrypt, decryptCredential } from "@/lib/encryption";
 import {
-  resolveDataForSeoLocaleFromCatalog,
   resolveDataForSeoLocaleWithFallback,
   type DataForSeoLocaleCatalogEntry,
   type ResolvedDataForSeoLocale,

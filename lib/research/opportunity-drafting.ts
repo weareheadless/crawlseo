@@ -227,7 +227,6 @@ function bool(value: unknown): boolean | null {
 const LANES: ProposalLane[] = ["timely", "content_business", "aeo_geo", "technical"];
 const KINDS: ProposalKind[] = ["article", "update", "cluster_hub", "business", "aeo", "technical"];
 const EFFORTS: ProposalEffort[] = ["small", "medium", "large", "unknown"];
-const CONFIDENCES: ProposalConfidence[] = ["high", "medium", "low"];
 
 /**
  * CMP-003: the evidence rows a cluster payload sends, with competitor rows kept.
