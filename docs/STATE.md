@@ -100,7 +100,9 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   pages, every other page has its own entry; a failed contract re-proposes once
   and stores what still fails. A job lists every segment it serves, highest
   priority first; its slot takes the highest-priority segment at read time.
-  Old stored string `excludePaths` read with a fallback reason.
+  The job-map call receives each trusted segment's key, name, desire and external
+  problem; only segment keys are stored. Old stored string `excludePaths` read
+  with a fallback reason.
   The taxonomy is projected from it, money before content. The brandscript drafter
   classifies money pages from the job map's page types and no longer writes
   `searchStages`; old stored stories carrying it read without them. An automatic

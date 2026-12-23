@@ -348,8 +348,8 @@ describe("tranche accumulation", () => {
 describe("story map contract", () => {
   const story = {
     segments: [
-      { key: "buyers", name: "Buyers" },
-      { key: "investors", name: "Investors" },
+      { key: "buyers", name: "Buyers", desire: "A first home", externalProblem: "Prices rose" },
+      { key: "investors", name: "Investors", desire: "A yield", externalProblem: "Low returns" },
     ],
   };
   const pages = [
@@ -388,6 +388,8 @@ describe("story map contract", () => {
     );
     expect(jobMap.storyMapIssues).toEqual([]);
     expect(jobMap.jobs[0]?.segments).toEqual(["buyers"]);
+    expect(JSON.stringify(jobMap)).not.toContain("A first home");
+    expect(JSON.stringify(jobMap)).not.toContain("Low returns");
     expect(jobMap.pages[0]).toMatchObject({
       pattern: "/products/*",
       segments: ["buyers", "investors"],

@@ -7,6 +7,7 @@ import {
   matchCardStory,
   readBrandscriptStory,
   scoreSb7Checklist,
+  trustedStorySegments,
   type BrandscriptValueShape,
 } from "@/lib/brandscript/story";
 
@@ -100,6 +101,22 @@ describe("reading a brandscript with its trust state", () => {
     expect(draft.status).toBe("unconfirmed");
     expect(draft.source).toBe("ai_draft");
     expect(draft.label).toBe("draft story, unconfirmed");
+  });
+
+  it("passes the trusted segments' desire and external problem to the job-map call", () => {
+    const story = brandscriptStoryFromSplit({
+      trustedFields: { brandscript: ownerFact(brandscriptValue()) },
+      unconfirmedFields: {},
+    });
+    expect(trustedStorySegments(story)).toEqual([
+      {
+        key: "design-led-homeowners",
+        name: "Design-led homeowners",
+        desire: "A lamp made for the room",
+        externalProblem: "Rooms look flat",
+      },
+    ]);
+    expect(trustedStorySegments({ ...story, status: "unconfirmed" })).toBeNull();
   });
 
   it("prefers the trusted brandscript over a later unconfirmed working value", () => {

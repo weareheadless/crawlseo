@@ -218,14 +218,26 @@ export function storyJobSlug(recommendationDecision: unknown): string | null {
   return typeof slug === "string" && slug.trim() ? slug.trim() : null;
 }
 
+export type TrustedStorySegment = {
+  key: string;
+  name: string;
+  desire: string;
+  externalProblem: string;
+};
+
 /** The trusted story's segments as a job-map input (never the unconfirmed draft). */
 export function trustedStorySegments(
   story: BrandscriptStory | null | undefined
-): Array<{ key: string; name: string }> | null {
+): TrustedStorySegment[] | null {
   if (!story || story.status !== "trusted") return null;
   const segments = story.value?.segments ?? [];
   if (segments.length === 0) return null;
-  return segments.map((segment) => ({ key: segment.key, name: segment.name }));
+  return segments.map((segment) => ({
+    key: segment.key,
+    name: segment.name,
+    desire: segment.desire,
+    externalProblem: segment.problem.external,
+  }));
 }
 
 export type StoryContext = {

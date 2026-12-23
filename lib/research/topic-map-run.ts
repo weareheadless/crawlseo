@@ -125,6 +125,7 @@ export async function buildJobMapProposalContext(
     demandQueries.push({ query: form, impressions: 0, volume: null });
   }
   const story = await readBrandscriptStory(db, site.projectId);
+  const storySegments = trustedStorySegments(story);
   const input: JobMapInput = {
     domain: site.domain,
     language: rawData.context.language,
@@ -158,7 +159,7 @@ export async function buildJobMapProposalContext(
       h1: page.h1,
       wordCount: page.wordCount,
     })),
-    story: trustedStorySegments(story) ? { segments: trustedStorySegments(story)! } : null,
+    story: storySegments ? { segments: storySegments } : null,
     queries: demandQueries,
     previous,
   };
