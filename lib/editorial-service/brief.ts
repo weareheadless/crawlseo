@@ -2,7 +2,8 @@ import { db } from "@/lib/db";
 import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
 import { ResearchServiceError } from "@/lib/research/service";
 import { readBusinessKnowledgeSplit } from "@/lib/site/context";
-import { brandscriptStoryFromSplit, buildStorySlice } from "@/lib/brandscript/story";
+import { brandscriptStoryFromSplit, buildStorySlice, storyJobSlug } from "@/lib/brandscript/story";
+import { loadJobMap, type JobMap } from "@/lib/research/job-map";
 
 /**
  * Translate a CrawlSEO article proposal into an editorial brief.
@@ -246,14 +247,20 @@ export async function buildEditorialBrief(input: {
     actionRecord.kind === "create_article" ||
     actionRecord.format === "article" ||
     actionRecord.format === "blog_post";
-  const extraQueries = [
-    ...(Array.isArray((decision as { queries?: unknown }).queries) ? ((decision as { queries: unknown[] }).queries) : []),
-    ...(Array.isArray((evidence as { queries?: unknown }).queries) ? ((evidence as { queries: unknown[] }).queries) : []),
-  ].filter((value): value is string => typeof value === "string" && Boolean(value.trim()));
+  let jobMap: JobMap | null = null;
+  if ((db as { siteProfile?: { findUnique?: unknown } }).siteProfile?.findUnique) {
+    try {
+      jobMap = await loadJobMap(db as never, action.site.id);
+    } catch {
+      // The story map is optional context for the editorial brief.
+    }
+  }
   const brandscript = buildStorySlice({
     story,
     trustedFields: knowledge,
-    queries: [query, action.primaryQuery ?? "", ...extraQueries],
+    jobMap,
+    pageUrl: action.targetUrl ?? (typeof record(decision.target).url === "string" ? String(record(decision.target).url) : null),
+    jobSlug: storyJobSlug(decision),
     answerFirst,
   });
 

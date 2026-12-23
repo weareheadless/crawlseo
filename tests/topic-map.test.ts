@@ -47,6 +47,7 @@ function data(overrides: Partial<TopicMapData> = {}): TopicMapData {
       { type: "service", pattern: "/tapisserie-restauration" },
     ],
     excludePaths: ["/conditions-generales", "/livraison"],
+    indexablePages: [],
     marketScope: { default: "local", offers: [] },
     context: { language: "fr", country: "FR" } as never,
     fields: {

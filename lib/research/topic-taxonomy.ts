@@ -490,7 +490,7 @@ export function projectTopicTaxonomy(jobMap: JobMap): TopicTaxonomy {
     generatedAt: jobMap.generatedAt,
     topics: projectTopicsFromJobs(jobMap.jobs),
     pageTypeRules: jobMap.pageTypeRules,
-    excludePaths: jobMap.excludePaths,
+    excludePaths: jobMap.excludePaths.map((entry) => entry.path),
     newsQueries: jobMap.newsQueries,
     summary: jobMap.summary,
   };

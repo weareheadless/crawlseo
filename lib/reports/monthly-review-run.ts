@@ -37,7 +37,7 @@ import { draftBrandscriptForSite, type BrandscriptDraftResult } from "@/lib/bran
 import {
   loadStoryContext,
   matchCardStory,
-  readStoryQueriesByPage,
+  storyJobSlug,
 } from "@/lib/brandscript/story";
 
 export type MonthlyReviewSiteRef = {
@@ -438,35 +438,23 @@ export async function loadMonthlyReviewInputs(input: {
   })) as unknown as MonthlyCardEvidenceRow[];
 
   const cardEvidence: MonthlyCardEvidenceResult = buildMonthlyCardEvidence(cardRows);
-  // Story labels are information on every card the analyst sees: match the
-  // card's declared/measured queries to segment search stages and use the
-  // stored taxonomy only for the page's money/content stage.
+  // Story labels are information on every card the analyst sees: the stored
+  // story map answers from the card's mapped page, then its job.
   const storyContext = await loadStoryContext(client as never, {
     projectId: site.projectId,
     siteId: site.id,
   });
-  const absoluteTarget = (target: string | undefined): string | null => {
-    if (!target) return null;
-    if (/^https?:\/\//i.test(target)) return target;
-    return `https://${site.domain.replace(/^https?:\/\//i, "").replace(/\/+$/, "")}${target.startsWith("/") ? target : `/${target}`}`;
-  };
-  const cardTargets = cardEvidence.cards.map((card) => absoluteTarget(card.target));
-  const cardQueriesByPage = storyContext.story.status === "none"
-    ? new Map<string, string[]>()
-    : await readStoryQueriesByPage(client as never, site.id, cardTargets);
-  const openCards = cardEvidence.cards.map((card, index) => {
+  const jobSlugByCard = new Map(
+    cardRows.map((row) => [row.id, storyJobSlug(row.recommendationDecision)])
+  );
+  const openCards = cardEvidence.cards.map((card) => {
     if (storyContext.story.status === "none") return card;
-    const targetUrl = cardTargets[index] ?? null;
-    const queries = [
-      ...(targetUrl ? cardQueriesByPage.get(targetUrl) ?? [] : []),
-      ...(card.queries ?? []),
-    ];
     const label = matchCardStory({
       story: storyContext.story,
-      queries,
-      pageUrl: card.target ?? targetUrl,
-      moneyPages: storyContext.moneyPages,
-      contentPages: storyContext.contentPages,
+      jobMap: storyContext.jobMap,
+      pageUrl: card.target ?? null,
+      newPage: card.newPage === true,
+      jobSlug: jobSlugByCard.get(card.id) ?? null,
     });
     return label ? { ...card, story: label } : card;
   });

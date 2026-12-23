@@ -8,7 +8,7 @@ import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { storeEvidenceRecord, type MetricValue } from "@/lib/funnel/evidence";
 import { businessKnowledgeFields, providerCountry, resolveSiteContext } from "@/lib/site/context";
 import { distinctVolume } from "@/lib/research/keyword-identity";
-import { jobVerdictIndex, type JobMap } from "@/lib/research/job-map";
+import { isIndexableAuditPage, jobVerdictIndex, type JobMap } from "@/lib/research/job-map";
 import {
   parseMarketScope,
   marketScopeForTopic,
@@ -348,6 +348,8 @@ export type TopicMapData = {
   taxonomy: TopicDefinition[];
   pageTypeRules: TopicPageTypeRule[];
   excludePaths: string[];
+  /** Every indexable page of the latest completed crawl, for the story map. */
+  indexablePages: Array<{ url: string; path: string; title: string; h1: string; wordCount: number }>;
   context: Awaited<ReturnType<typeof resolveSiteContext>>;
   fields: Record<string, unknown>;
   marketScope: MarketScopeConfig;
@@ -886,13 +888,45 @@ export async function loadTopicMapData(
 
   const auditPages = crawl
     ? await db.auditPage.findMany({
-        where: { crawlId: crawl.id, statusCode: 200 },
-        select: { url: true, title: true, description: true, h1s: true, wordCount: true, contentText: true, byteSize: true },
+        where: { crawlId: crawl.id },
+        select: {
+          url: true,
+          title: true,
+          description: true,
+          statusCode: true,
+          indexable: true,
+          canonical: true,
+          h1s: true,
+          wordCount: true,
+          contentText: true,
+          byteSize: true,
+        },
         orderBy: { url: "asc" },
       })
     : [];
 
+  const indexablePages = auditPages.flatMap((page) => {
+    if (!isIndexableAuditPage(page)) return [];
+    let path: string;
+    try {
+      path = new URL(page.url).pathname.replace(/\/$/, "") || "/";
+    } catch {
+      return [];
+    }
+    const h1s = Array.isArray(page.h1s)
+      ? page.h1s.filter((value): value is string => typeof value === "string")
+      : [];
+    return [{
+      url: page.url,
+      path,
+      title: page.title ?? "",
+      h1: h1s.join(" | "),
+      wordCount: page.wordCount,
+    }];
+  });
+
   const pages: TopicPage[] = auditPages.flatMap((page) => {
+    if (page.statusCode !== 200) return [];
     let path: string;
     try {
       path = new URL(page.url).pathname.replace(/\/$/, "") || "/";
@@ -961,6 +995,7 @@ export async function loadTopicMapData(
     taxonomy: taxonomy?.topics ?? [],
     pageTypeRules: taxonomy?.pageTypeRules ?? [],
     excludePaths: taxonomy?.excludePaths ?? [],
+    indexablePages,
     context,
     fields,
     marketScope,

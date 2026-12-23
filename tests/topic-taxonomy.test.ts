@@ -343,6 +343,7 @@ describe("topic projection from jobs", () => {
       },
       queries: ["tulum condos for sale"],
       page: "/tulum-condos",
+      segment: null,
       reason: "Buyers name the place and the property.",
       ...overrides,
     };

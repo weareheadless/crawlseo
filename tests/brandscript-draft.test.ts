@@ -59,7 +59,6 @@ const segment = (overrides: Record<string, unknown> = {}) => ({
   transitionalCta: "Read the care guide",
   stakes: "A forgettable room",
   success: "A room that feels finished and personal",
-  searchStages: ["handmade ceramic lamps"],
   ...overrides,
 });
 
@@ -116,6 +115,25 @@ const taxonomy = {
   summary: null,
 };
 
+const jobMap = {
+  version: 1,
+  proposedBy: "ai",
+  model: "fixture",
+  generatedAt: "2026-12-22T10:00:00.000Z",
+  jobs: [],
+  verdicts: [],
+  summary: null,
+  pageTypeRules: [
+    { type: "category", pattern: "/lampes" },
+    { type: "blog", pattern: "/post" },
+  ],
+  pages: [],
+  excludePaths: [],
+  storyMapIssues: [],
+  newsQueries: [],
+  counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
+};
+
 type FakeOptions = {
   fields?: Record<string, unknown>;
   acceptedRevision?: number | null;
@@ -147,7 +165,7 @@ function fakeDb(options: FakeOptions = {}) {
         acceptedRevision: options.acceptedRevision ?? null,
         revisions,
       };
-  const constraints = options.withTaxonomy === false ? {} : { topicTaxonomy: taxonomy };
+  const constraints = options.withTaxonomy === false ? {} : { topicTaxonomy: taxonomy, jobMap };
   const db = {
     site: {
       findUnique: vi.fn(async () => ({ id: "site-1", domain: "studio.example", projectId: "project-1" })),
@@ -398,6 +416,16 @@ describe("brandscript drafter ownership and writes", () => {
       publicationUse: "internal_only",
     });
     expect(businessKnowledgeFieldsSchema.safeParse(written.changes).success).toBe(true);
+  });
+
+  it("drops searchStages from the drafted brandscript even when the model emits them", async () => {
+    mocks.chatJson.mockResolvedValue(
+      draftBrandscript({ searchStages: ["handmade ceramic lamps"] })
+    );
+    const db = fakeDb();
+    const result = await draftBrandscriptForSite({ db, siteId: "site-1", dryRun: true, chain });
+    expect(result.status).toBe("dry_run");
+    expect(result.brandscript?.segments[0]).not.toHaveProperty("searchStages");
   });
 
   it("does not write in a dry run", async () => {

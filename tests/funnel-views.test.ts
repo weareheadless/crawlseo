@@ -13,7 +13,6 @@ import {
   listTasks,
 } from "@/lib/funnel/views";
 import { OPPORTUNITY_LABELS } from "@/lib/funnel/labels";
-import { ATELIER_TAXONOMY } from "./fixtures/atelier-taxonomy";
 
 const evidence = (overrides: Record<string, unknown> = {}) => ({
   id: "ev-1",
@@ -500,7 +499,7 @@ describe("funnel views follow the review's executable decision", () => {
 
 describe("opportunity cards carry a deterministic story label", () => {
   function brandscriptFact() {
-    const segment = (key: string, stages: string[]) => ({
+    const segment = (key: string) => ({
       key,
       name: key,
       desire: "A result",
@@ -511,15 +510,11 @@ describe("opportunity cards carry a deterministic story label", () => {
       directCta: "Book a call",
       stakes: "Stakes",
       success: "Success",
-      searchStages: stages,
     });
     return {
       value: {
         oneLiner: "One-liner.",
-        segments: [
-          segment("heritage-owners", ["retapisser un fauteuil"]),
-          segment("investors", ["rendement locatif"]),
-        ],
+        segments: [segment("heritage-owners"), segment("investors")],
       },
       provenance: {
         kind: "owner_input",
@@ -538,6 +533,68 @@ describe("opportunity cards carry a deterministic story label", () => {
   }
 
   function storyClient(rows: Array<Record<string, unknown>>) {
+    const jobMap = {
+      version: 1,
+      proposedBy: "ai",
+      model: "fixture",
+      generatedAt: "2026-12-22T10:00:00.000Z",
+      jobs: [
+        {
+          slug: "rendement-locatif",
+          statement: "I want a rental investment",
+          who: "investor",
+          stage: "compare",
+          language: "fr",
+          market: { scope: "national", places: ["France"] },
+          businessFit: "serves",
+          topic: {
+            name: "Rendement locatif",
+            kind: "market",
+            intent: "commercial",
+            relevance: "high",
+            coverageKind: "product",
+            offerKey: "Investissement",
+            needTerms: ["rendement locatif"],
+            localIntent: [],
+            actionHint: "",
+          },
+          queries: [],
+          page: null,
+          segment: "investors",
+          reason: "",
+        },
+      ],
+      verdicts: [],
+      summary: null,
+      pageTypeRules: [],
+      pages: [
+        {
+          url: "https://site.test/tapisserie-restauration",
+          segments: ["heritage-owners"],
+          role: "offer",
+          next: "https://site.test/contact",
+          reason: "Offer page",
+        },
+        {
+          url: "https://site.test/contact",
+          segments: ["heritage-owners"],
+          role: "action",
+          next: null,
+          reason: "Contact action",
+        },
+        {
+          url: "https://site.test/les-tissus",
+          segments: ["heritage-owners"],
+          role: "guide",
+          next: "https://site.test/contact",
+          reason: "Guide page",
+        },
+      ],
+      excludePaths: [],
+      storyMapIssues: [],
+      newsQueries: [],
+      counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
+    };
     return db({
       opportunity: {
         findMany: vi.fn().mockResolvedValue(rows),
@@ -547,19 +604,7 @@ describe("opportunity cards carry a deterministic story label", () => {
       site: { findFirst: vi.fn().mockResolvedValue({ id: "site-1" }), findUnique: vi.fn() },
       siteProfile: {
         findUnique: vi.fn().mockResolvedValue({
-          constraints: {
-            topicTaxonomy: {
-              version: 1,
-              proposedBy: "ai",
-              model: "fixture",
-              generatedAt: "2026-12-22T10:00:00.000Z",
-              topics: ATELIER_TAXONOMY,
-              pageTypeRules: [],
-              excludePaths: [],
-              newsQueries: [],
-              summary: null,
-            },
-          },
+          constraints: { jobMap },
         }),
       },
       businessKnowledgeDocument: {
@@ -580,7 +625,7 @@ describe("opportunity cards carry a deterministic story label", () => {
     });
   }
 
-  it("labels money pages direct-CTA, query matches guide-plan and content pages problem-aware, leaving unmatched valid", async () => {
+  it("labels cards from their mapped page or job role and leaves unmatched valid", async () => {
     const rows = [
       opportunity({
         id: "money",
@@ -588,14 +633,14 @@ describe("opportunity cards carry a deterministic story label", () => {
       }),
       opportunity({
         id: "guide",
-        recommendationDecision: {
-          ...proposal({ target: { url: "https://site.test/les-tissus", newAsset: false, section: null } }),
-          queries: ["retapisser un fauteuil"],
-        },
+        recommendationDecision: proposal({ target: { url: "https://site.test/les-tissus", newAsset: false, section: null } }),
       }),
       opportunity({
-        id: "content",
-        recommendationDecision: proposal({ target: { url: "https://site.test/les-tissus", newAsset: false, section: null } }),
+        id: "job",
+        recommendationDecision: proposal({
+          topicSlug: "rendement-locatif",
+          target: { url: "https://site.test/nouveau-guide", newAsset: true, section: null },
+        }),
       }),
       opportunity({
         id: "unmatched",
@@ -611,17 +656,20 @@ describe("opportunity cards carry a deterministic story label", () => {
     const byId = new Map(result.map((row) => [row.id, row]));
     expect(byId.get("money")?.story).toMatchObject({
       segmentKey: "heritage-owners",
-      stage: "direct-CTA",
+      role: "offer",
+      source: "page-map",
       informationalOnly: true,
     });
     expect(byId.get("guide")?.story).toMatchObject({
       segmentKey: "heritage-owners",
-      stage: "guide-plan",
+      role: "guide",
+      source: "page-map",
       informationalOnly: true,
     });
-    expect(byId.get("content")?.story).toMatchObject({
-      segmentKey: null,
-      stage: "problem-aware",
+    expect(byId.get("job")?.story).toMatchObject({
+      segmentKey: "investors",
+      role: "guide",
+      source: "job-map",
       informationalOnly: true,
     });
     expect(byId.get("unmatched")?.story ?? null).toBeNull();

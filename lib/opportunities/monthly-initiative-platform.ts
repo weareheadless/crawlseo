@@ -16,6 +16,7 @@ import type { PrismaClient } from "@prisma/client";
 
 import { projectEditorialRules } from "@/lib/agent-tasks/initiative-brief";
 import { brandscriptStoryFromSplit, buildStorySlice } from "@/lib/brandscript/story";
+import { loadJobMap, type JobMap } from "@/lib/research/job-map";
 import { readBusinessKnowledgeSplit } from "@/lib/site/context";
 import {
   emptyReviewCardOrder,
@@ -30,7 +31,7 @@ export type InitiativeProjectionDb = Pick<
   PrismaClient,
   "monthlyInitiative" | "opportunity" | "businessKnowledgeDocument"
 > &
-  Partial<Pick<PrismaClient, "site" | "keyword" | "opportunityExecution">>;
+  Partial<Pick<PrismaClient, "site" | "keyword" | "siteProfile" | "opportunityExecution">>;
 
 export type AttachedCardRef = {
   id: string;
@@ -241,13 +242,22 @@ export async function readInitiativeWorkBrief(
   const editorialRules = await projectEditorialRules(db, projectId);
   const knowledgeSplit = await readBusinessKnowledgeSplit(db as never, projectId);
   const story = brandscriptStoryFromSplit(knowledgeSplit);
+  let jobMap: JobMap | null = null;
+  if (site && db.siteProfile?.findUnique) {
+    try {
+      jobMap = await loadJobMap(db as never, site.id);
+    } catch {
+      // The story map is optional context for the brief.
+    }
+  }
   const brandscript =
     story.status === "none"
       ? null
       : buildStorySlice({
           story,
           trustedFields: knowledgeSplit?.trustedFields ?? {},
-          queries: measured.queries.map((entry) => entry.query),
+          jobMap,
+          pageUrl,
         });
   const cards = attachedCards(initiative.opportunities);
   const executions =

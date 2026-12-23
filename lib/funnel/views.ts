@@ -25,7 +25,7 @@ import { parsePersistedDecision, type RecommendationDecision } from "@/lib/recom
 import {
   loadStoryContext,
   matchCardStory,
-  readStoryQueriesByPage,
+  storyJobSlug,
   type StoryLabel,
 } from "@/lib/brandscript/story";
 import { readPendingWorkAdvice, type WorkAdviceView } from "@/lib/reports/monthly-work-advice";
@@ -137,8 +137,8 @@ export type OpportunityRow = {
    */
   initiativeId: string | null;
   /**
-   * Deterministic brandscript segment and story stage label, when the card's
-   * queries/page match one. Information only, never a gate; null is valid.
+   * Deterministic story-map segment and role label, from the card's mapped
+   * page or its job. Information only, never a gate; null is valid.
    */
   story?: StoryLabel | null;
   /**
@@ -694,9 +694,9 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
   const reviewContext =
     filter.reviewContext ?? (await reviewContextForProject(db, filter.projectId, filter.siteId));
 
-  // Story labels are information for a reader, never a filter or gate. Match
-  // card queries to segment search stages and use the stored taxonomy only to
-  // tell a money page (direct-CTA) from an informational page (problem-aware).
+  // Story labels are information for a reader, never a filter or gate. The
+  // stored story map answers from the card's mapped page, then its job. No
+  // trusted story means no story map, so the label stays null.
   let storySiteId = filter.siteId ?? null;
   if (!storySiteId && typeof db.site?.findFirst === "function") {
     const site = await db.site.findFirst({
@@ -706,32 +706,9 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
     } as never) as { id?: string } | null;
     storySiteId = typeof site?.id === "string" ? site.id : null;
   }
-  const declaredQueries = (row: { recommendationDecision: unknown; scoreInputs: unknown }): string[] => {
-    const decision = (row.recommendationDecision ?? {}) as { queries?: unknown };
-    const worth = ((row.scoreInputs ?? {}) as { worth?: { queries?: unknown } }).worth ?? {};
-    const list = (value: unknown) =>
-      Array.isArray(value)
-        ? value.filter((entry): entry is string => typeof entry === "string" && Boolean(entry.trim())).map((entry) => entry.trim())
-        : [];
-    return [...list(decision.queries), ...list(worth.queries)];
-  };
-  const provisionalPageUrl = (row: {
-    recommendationDecision: unknown;
-    scoreInputs: unknown;
-  }): string | null => {
-    const view = decisionView(row.recommendationDecision);
-    if (view.pageUrl) return view.pageUrl;
-    const worth = ((row.scoreInputs ?? {}) as { worth?: { targetPages?: unknown } }).worth ?? {};
-    const first = Array.isArray(worth.targetPages) && typeof worth.targetPages[0] === "string"
-      ? worth.targetPages[0]
-      : null;
-    return first;
-  };
-  const pageUrls = opportunities.map(provisionalPageUrl);
   const adviceSiteId = filter.siteId ?? storySiteId;
-  const [storyContext, queriesByPage, pendingAdvice] = await Promise.all([
+  const [storyContext, pendingAdvice] = await Promise.all([
     loadStoryContext(db, { projectId: filter.projectId, siteId: storySiteId }),
-    readStoryQueriesByPage(db, storySiteId, pageUrls),
     adviceSiteId && opportunities.length > 0
       ? readPendingWorkAdvice(db as never, {
           siteId: adviceSiteId,
@@ -756,17 +733,18 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
     const legacy = decisionFromScoreInputs(row.scoreInputs);
     const state = decisionStateForView(row, reviewContext);
     const proposal = redactProposalForView(state.proposal, state.executable);
+    const worthTargets = state.worth.targetPages;
     const pageUrl =
-      provisionalPageUrl(row) ??
-      (state.view.pageUrl ?? null) ??
-      (proposal?.target.url ?? null);
-    const pageQueries = pageUrl ? queriesByPage.get(pageUrl) ?? [] : [];
+      state.view.pageUrl ??
+      proposal?.target.url ??
+      (Array.isArray(worthTargets) && typeof worthTargets[0] === "string" ? worthTargets[0] : null);
+    const newPage = state.view.newPage ?? proposal?.target.newAsset ?? null;
     const story = matchCardStory({
       story: storyContext.story,
-      queries: [...pageQueries, ...declaredQueries(row)],
+      jobMap: storyContext.jobMap,
       pageUrl,
-      moneyPages: storyContext.moneyPages,
-      contentPages: storyContext.contentPages,
+      newPage,
+      jobSlug: storyJobSlug(row.recommendationDecision),
     });
     return {
       id: row.id,

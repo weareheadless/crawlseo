@@ -93,10 +93,15 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
 - **Job map** (`lib/research/job-map.ts`, stored in
   `SiteProfile.constraints.jobMap`): the model proposes jobs (who, stage `research` /
   `compare` / `buy` / `after_sale`, market, business fit, one topic per job, the
-  owning page) and a verdict per query (`demand`, `context`, `noise`,
-  `out_of_market`), sent in tranches; unsent queries carry over as deferred. The
-  taxonomy is projected from it, money before content. An automatic review marker
-  is kept in `lib/research/taxonomy-review.ts`.
+  owning page, story segment) and a verdict per query (`demand`, `context`, `noise`,
+  `out_of_market`), sent in tranches; unsent queries carry over as deferred. It also
+  carries the story map (`pages[]` and reasoned `excludePaths`) covering every
+  indexable page of the latest crawl; a failed contract re-proposes once and stores
+  what still fails. Old stored string `excludePaths` read with a fallback reason.
+  The taxonomy is projected from it, money before content. The brandscript drafter
+  classifies money pages from the job map's page types and no longer writes
+  `searchStages`; old stored stories carrying it read without them. An automatic
+  review marker is kept in `lib/research/taxonomy-review.ts`.
 - **Monthly bundle.** One per site per month, idempotent. `demandQueries` come from
   the map; 20 % of the budget is held for research candidates
   (`lib/research/monthly-bundle.ts`). SERP is estimated at 4,000 micros a query. A

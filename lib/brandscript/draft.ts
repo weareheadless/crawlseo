@@ -9,9 +9,9 @@ import {
   type BusinessKnowledgeFields,
 } from "@/lib/projects/business-knowledge";
 import { knowledgeFactMeta } from "@/lib/projects/business-knowledge-facts";
-import { loadTopicTaxonomy } from "@/lib/research/topic-taxonomy";
+import { loadJobMap } from "@/lib/research/job-map";
+import { pageType } from "@/lib/research/topic-map";
 import { readBusinessKnowledgeSplit } from "@/lib/site/context";
-import { isMoneyTopic } from "@/lib/brandscript/story";
 
 /**
  * Draft a StoryBrand brandscript from the owner's trusted facts and measured
@@ -215,10 +215,10 @@ export async function loadBrandscriptDraftInputs(
   });
   if (!site) throw new Error(`Site ${siteId} not found`);
 
-  const [profile, split, taxonomy, crawl] = await Promise.all([
+  const [profile, split, jobMap, crawl] = await Promise.all([
     db.siteProfile.findUnique({ where: { siteId }, select: { language: true, audience: true } }),
     readBusinessKnowledgeSplit(db as never, site.projectId),
-    loadTopicTaxonomy(db as never, siteId),
+    loadJobMap(db as never, siteId),
     db.crawl.findFirst({
       where: { siteId, status: "COMPLETED" },
       orderBy: { finishedAt: "desc" },
@@ -240,26 +240,17 @@ export async function loadBrandscriptDraftInputs(
   const truncations: BrandscriptDraftTruncation[] = [];
   const notes: string[] = [];
 
-  const topicPaths: Array<{ path: string; key: string }> = [];
-  if (taxonomy) {
-    for (const topic of taxonomy.topics) {
-      if (!isMoneyTopic(topic)) continue;
-      for (const path of topic.preferredPages ?? []) {
-        const normalised = normalisePath(path);
-        const key = pathKey(normalised);
-        if (!topicPaths.some((entry) => entry.key === key)) topicPaths.push({ path: normalised, key });
-      }
-    }
-  } else {
-    notes.push("no stored topic taxonomy; money pages could not be selected");
-  }
-
   const crawlPages = crawl
     ? await db.auditPage.findMany({
         where: { crawlId: crawl.id, statusCode: { gte: 200, lt: 300 } },
         select: { url: true, title: true, h1s: true, description: true },
+        orderBy: { url: "asc" },
       })
     : [];
+  const rules = jobMap?.pageTypeRules ?? [];
+  if (!jobMap) notes.push("no stored job map; money pages could not be selected");
+  else if (rules.length === 0) notes.push("job map has no pageTypeRules; only the home page is classified as a money page");
+
   const crawlByPath = new Map<string, (typeof crawlPages)[number]>();
   for (const row of crawlPages) {
     const key = pathKey(row.url);
@@ -283,15 +274,14 @@ export async function loadBrandscriptDraftInputs(
     queriesByPath.set(key, bucket);
   }
 
+  const moneyPageTypes = new Set(["home", "service", "category", "product"]);
   const moneyPageCandidates: Array<{ page: BrandscriptDraftPage; order: number; totalClicks: number }> = [];
-  let missingFromCrawl = 0;
-  for (const [order, entry] of topicPaths.entries()) {
-    const { path, key } = entry;
-    const row = crawlByPath.get(key);
-    if (!row) {
-      missingFromCrawl += 1;
-      continue;
-    }
+  let order = 0;
+  for (const row of crawlPages) {
+    const path = pagePath(row.url);
+    if (!moneyPageTypes.has(pageType(path, rules))) continue;
+    const key = pathKey(path);
+    if (!crawlByPath.has(key)) continue;
     const allQueries = queriesByPath.get(key) ?? [];
     const keptQueries = allQueries.slice(0, BRANDSCRIPT_DRAFT_BOUNDS.queriesPerPage);
     if (allQueries.length > keptQueries.length) {
@@ -309,11 +299,11 @@ export async function loadBrandscriptDraftInputs(
       text(record.primaryCta) ?? text(record.primary_cta) ?? text(record.ctaText) ?? null;
     const totalClicks = allQueries.reduce((sum, entry) => sum + entry.clicks, 0);
     moneyPageCandidates.push({
-      order,
+      order: order++,
       totalClicks,
       page: {
         url: row.url,
-        path: pagePath(row.url),
+        path,
         title: row.title ?? null,
         h1: h1s.length > 0 ? h1s.join(" | ") : null,
         meta: row.description ?? null,
@@ -322,11 +312,8 @@ export async function loadBrandscriptDraftInputs(
       },
     });
   }
-  if (missingFromCrawl > 0) {
-    truncations.push({ what: "money_pages.not_in_latest_crawl", kept: moneyPageCandidates.length, dropped: missingFromCrawl });
-  }
   // Selection by relevance: pages that already earn clicks first, then the
-  // taxonomy's own order. The bound and every drop are reported.
+  // crawl's URL order. The bound and every drop are reported.
   moneyPageCandidates.sort(
     (left, right) => right.totalClicks - left.totalClicks || left.order - right.order
   );
@@ -469,7 +456,6 @@ function cleanBrandscript(
     const plan = planRaw.map((entry) => (typeof entry === "string" ? entry.trim() : ""));
     const villain = text(rawSegment.villain);
     const transitionalCta = text(rawSegment.transitionalCta);
-    const searchStagesRaw = Array.isArray(rawSegment.searchStages) ? rawSegment.searchStages : null;
     const segment: BrandscriptSegment = {
       key: text(rawSegment.key) ?? "",
       name: text(rawSegment.name) ?? "",
@@ -483,13 +469,6 @@ function cleanBrandscript(
       ...(transitionalCta ? { transitionalCta } : {}),
       stakes: text(rawSegment.stakes) ?? "",
       success: text(rawSegment.success) ?? "",
-      ...(searchStagesRaw
-        ? {
-            searchStages: searchStagesRaw
-              .filter((entry): entry is string => typeof entry === "string" && Boolean(entry.trim()))
-              .map((entry) => entry.trim()),
-          }
-        : {}),
     };
     segments.push(segment);
   }
@@ -516,14 +495,14 @@ function buildPrompt(inputs: BrandscriptDraftInputs): { system: string; user: st
     "You draft a StoryBrand (SB7) brandscript for one business from its own trusted facts and measured search evidence.",
     "Use the language of the audience/site. Keep the owner's words where they are given. Never invent a number, price, award, guarantee or proof.",
     "Return ONLY one JSON object with this exact shape:",
-    '{"oneLiner":"problem + solution + result","segments":[{"key":"stable-id","name":"segment name","desire":"the ONE thing they want","problem":{"external":"...","internal":"...","philosophical":"..."},"villain":"optional","empathy":"we understand ...","proof":["statement [field:index]"],"plan":["step 1","step 2","step 3"],"directCta":"...","transitionalCta":"optional","stakes":"...","success":"...","searchStages":["optional buyer search phrases"]}]}',
+    '{"oneLiner":"problem + solution + result","segments":[{"key":"stable-id","name":"segment name","desire":"the ONE thing they want","problem":{"external":"...","internal":"...","philosophical":"..."},"villain":"optional","empathy":"we understand ...","proof":["statement [field:index]"],"plan":["step 1","step 2","step 3"],"directCta":"...","transitionalCta":"optional","stakes":"...","success":"..."}]}',
     "Rules:",
     "- Return 1 to 3 segments. key must match ^[A-Za-z0-9][A-Za-z0-9._:-]*$ and be a short stable id. plan must be exactly 3 steps.",
     "- proof is an array of short proof lines. EVERY proof line MUST carry a citation token at the end in the form [field:index], where field is a field name from trustedFacts and index is the 0-based index into that field's values array. Example: \"Every shade is hand-sewn in the studio [ownerStatements:0]\".",
     "- Only values listed under trustedFacts may be cited. Never cite unconfirmedFacts. If no trusted fact supports a proof line, omit that line; an empty proof array is correct when nothing is supported.",
     `- ${goalsInstruction}`,
     "- Treat unconfirmedFacts as unconfirmed leads only. Never state them as facts and never cite them.",
-    "- moneyPages and their queries are measured crawl/search evidence: use them to choose segments, their searchStages and how the story speaks to buyers, but do not treat page snippets as verified business facts.",
+    "- moneyPages and their queries are measured crawl/search evidence (classified by the job map's page types): use them to choose segments and how the story speaks to buyers, but do not treat page snippets as verified business facts.",
     "- Never state a prohibited claim. Use only the fields provided; do not add extra fields.",
     "- Output JSON only, no markdown or commentary.",
   ].join("\n");

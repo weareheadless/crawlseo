@@ -1,6 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { providerCountry } from "@/lib/site/context";
+import { readBrandscriptStory, trustedStorySegments } from "@/lib/brandscript/story";
 import {
   loadJobMap,
   proposeJobMap,
@@ -129,6 +130,8 @@ export async function runTopicMapStage(
   // one job, one topic, owner = job page.
   let jobMap: JobMap | null = await loadJobMap(db, site.id);
   const rawData = await loadTopicMapData(db, site.id, month);
+  const story = await readBrandscriptStory(db, site.projectId);
+  const storySegments = trustedStorySegments(story);
   if (!jobMap || input.refreshJobMap) {
     const proposed = await proposeJobMap({
       domain: site.domain,
@@ -152,9 +155,20 @@ export async function runTopicMapStage(
         concerns: asStringList(rawData.fields.concerns),
       },
       offers: rawData.marketScope.offers,
-      pages: [...rawData.pages]
-        .sort((a, b) => b.wordCount - a.wordCount)
-        .map((page) => ({ path: page.path, title: page.title, h1: page.h1, wordCount: page.wordCount })),
+      pages: (rawData.indexablePages ?? rawData.pages.map((page) => ({
+        url: page.url,
+        path: page.path,
+        title: page.title,
+        h1: page.h1,
+        wordCount: page.wordCount,
+      }))).map((page) => ({
+        url: page.url,
+        path: page.path,
+        title: page.title,
+        h1: page.h1,
+        wordCount: page.wordCount,
+      })),
+      story: storySegments ? { segments: storySegments } : null,
       queries: rawData.queries.map((query) => ({ query: query.query, impressions: query.impressions, volume: query.volume })),
       previous: jobMap,
     });
@@ -168,6 +182,7 @@ export async function runTopicMapStage(
     }
     jobMap = proposed.jobMap;
     for (const row of proposed.rejected) note(`job map row skipped: ${row.title} — ${row.reason}`);
+    for (const row of proposed.storyMapIssues ?? []) note(`story map issue: ${row.title} — ${row.reason}`);
     if (proposed.unassigned.length > 0) {
       note(
         `job map left ${proposed.unassigned.length} tranche queries unassigned: ${proposed.unassigned

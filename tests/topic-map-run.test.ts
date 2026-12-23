@@ -16,6 +16,8 @@ vi.mock("@/lib/research/job-map", () => ({
   loadJobMap: mocks.loadJobMap,
   proposeJobMap: mocks.proposeJobMap,
   saveJobMap: mocks.saveJobMap,
+  jobStageRole: () => "entry",
+  resolveStoryMapPage: () => ({ kind: "uncovered" }),
 }));
 vi.mock("@/lib/research/topic-map", () => ({
   loadTopicMapData: mocks.loadTopicMapData,
@@ -32,7 +34,11 @@ vi.mock("@/lib/research/topic-taxonomy", () => ({
   queryMatchesTaxonomy: () => false,
 }));
 vi.mock("@/lib/research/taxonomy-review", () => ({ recordTaxonomyApproval: mocks.recordTaxonomyApproval }));
-vi.mock("@/lib/site/context", () => ({ providerCountry: () => "FR", resolveSiteContext: vi.fn() }));
+vi.mock("@/lib/site/context", () => ({
+  providerCountry: () => "FR",
+  resolveSiteContext: vi.fn(),
+  readBusinessKnowledgeSplit: vi.fn(async () => null),
+}));
 
 import { runTopicMap } from "@/lib/research/topic-map-run";
 

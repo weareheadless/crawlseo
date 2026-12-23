@@ -16,7 +16,7 @@ import {
   buildStorySlice,
   loadStoryContext,
   matchCardStory,
-  readStoryQueriesByPage,
+  storyJobSlug,
   type StoryLabel,
   type StorySlice,
 } from "@/lib/brandscript/story";
@@ -380,6 +380,7 @@ export async function readOpportunityBoard(
   })).filter((row) => !excluded.has(row.id));
 
   const groupedIds = new Set<string>();
+  const jobSlugByRow = new Map<string, string | null>();
   const orderedRows = rows
     .sort((a, b) => {
       const classDelta = (CLASS_RANK[a.evidenceClass] ?? 9) - (CLASS_RANK[b.evidenceClass] ?? 9);
@@ -390,6 +391,7 @@ export async function readOpportunityBoard(
     })
     .map((row) => {
       const anchored = withExecutions(row, []);
+      jobSlugByRow.set(row.id, storyJobSlug(row.recommendationDecision));
       // The decision has been stored in three shapes; the view reads all of them, and the
       // board's own anchor still wins when it has one.
       const view = decisionView(row.recommendationDecision);
@@ -472,11 +474,7 @@ export async function readOpportunityBoard(
   // Evidence is read for this page of rows only, in two bounded reads. It is the measurement
   // behind the label, so a row can say "390 impressions, #29" instead of "Measured".
   const evidenceByPage = await readPageEvidence(db, site.id, page.map((row) => row.pageUrl));
-  const pageUrls = page.map((row) => row.pageUrl);
-  const [storyContext, storyQueriesByPage] = await Promise.all([
-    loadStoryContext(db, { projectId, siteId: site.id }),
-    readStoryQueriesByPage(db, site.id, pageUrls),
-  ]);
+  const storyContext = await loadStoryContext(db, { projectId, siteId: site.id });
 
   // Delivery history is read for the page, not for the project. Reading it beside every row
   // made the board take seconds on a project with a thousand findings; the list shows a page.
@@ -513,20 +511,15 @@ export async function readOpportunityBoard(
     domain: site.domain,
     opportunities: page.map((row) => {
       const evidence = row.pageUrl ? evidenceByPage.get(row.pageUrl) ?? null : null;
-      const queries = [
-        ...(row.pageUrl ? storyQueriesByPage.get(row.pageUrl) ?? [] : []),
-        ...(Array.isArray(row.queries) ? row.queries : []),
-        ...(evidence?.query ? [evidence.query] : []),
-      ];
       return {
         ...row,
         evidence,
         story: matchCardStory({
           story: storyContext.story,
-          queries,
+          jobMap: storyContext.jobMap,
           pageUrl: row.pageUrl,
-          moneyPages: storyContext.moneyPages,
-          contentPages: storyContext.contentPages,
+          newPage: row.newPage,
+          jobSlug: jobSlugByRow.get(row.id) ?? null,
         }),
         executions: deliveriesByRow.get(row.id) ?? row.executions,
       };
@@ -653,13 +646,15 @@ export async function readWorkBrief(
   const action = executable ? view.action : null;
   const successMeasure = executable ? view.successMeasure ?? text(worth.successMeasure) : null;
   const storyContext = await loadStoryContext(db, { projectId, siteId: site?.id ?? null });
-  const storyQueries = [...measured.queries.map((entry) => entry.query), ...anchored.queries];
+  const storyPageUrl = anchored.pageUrl ?? view.pageUrl;
+  const storyNewPage = anchored.newPage ?? view.newPage;
+  const storyJob = storyJobSlug(row.recommendationDecision);
   const story = matchCardStory({
     story: storyContext.story,
-    queries: storyQueries,
-    pageUrl: anchored.pageUrl ?? view.pageUrl,
-    moneyPages: storyContext.moneyPages,
-    contentPages: storyContext.contentPages,
+    jobMap: storyContext.jobMap,
+    pageUrl: storyPageUrl,
+    newPage: storyNewPage,
+    jobSlug: storyJob,
   });
   const brandscript =
     storyContext.story.status === "none"
@@ -667,8 +662,10 @@ export async function readWorkBrief(
       : buildStorySlice({
           story: storyContext.story,
           trustedFields: storyContext.trustedFields,
-          queries: storyQueries,
-          segmentKey: story?.segmentKey ?? null,
+          jobMap: storyContext.jobMap,
+          pageUrl: storyPageUrl,
+          newPage: storyNewPage,
+          jobSlug: storyJob,
         });
 
   return {

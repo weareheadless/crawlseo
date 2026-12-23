@@ -2,7 +2,13 @@ import type { PrismaClient } from "@prisma/client";
 
 import { knowledgeFactMeta } from "@/lib/projects/business-knowledge-facts";
 import { readBusinessKnowledgeSplit } from "@/lib/site/context";
-import { loadTopicTaxonomy, type TopicDefinition } from "@/lib/research/topic-taxonomy";
+import {
+  jobStageRole,
+  loadJobMap,
+  resolveStoryMapPage,
+  type JobMap,
+  type StoryMapRole,
+} from "@/lib/research/job-map";
 
 /**
  * The one reader of a site's brandscript and the story labels around it.
@@ -16,11 +22,10 @@ import { loadTopicTaxonomy, type TopicDefinition } from "@/lib/research/topic-ta
  *   "draft story, unconfirmed" — useful context, never an owner fact.
  * - `none`: no brandscript exists.
  *
- * Matching a card/query to a segment is deterministic fact matching: a
- * normalized query equals one of the segment's declared `searchStages`, and a
- * page is classified as money/content from the stored topic taxonomy exactly as
- * the brandscript drafter classified it. Unmatched cards stay valid with a null
- * label; nothing here filters or gates work.
+ * A card's segment and role come from the story map stored in the job map: the
+ * mapped page first, then the job when there is no mapped page. Old stored
+ * stories may still carry `searchStages`; they are ignored. Unmatched cards stay
+ * valid with a null label; nothing here filters or gates work.
  */
 
 export type BrandscriptValueShape = {
@@ -38,7 +43,6 @@ export type BrandscriptValueShape = {
     transitionalCta?: string;
     stakes: string;
     success: string;
-    searchStages?: string[];
   }>;
 };
 
@@ -64,14 +68,6 @@ export function isSb7Element(value: unknown): value is Sb7Element {
 export function sb7ElementLabel(element: Sb7Element): string {
   return SB7_ELEMENTS.find((row) => row.key === element)?.label ?? element;
 }
-
-export const STORY_STAGES = ["problem-aware", "guide-plan", "direct-CTA"] as const;
-export type StoryStage = (typeof STORY_STAGES)[number];
-export const STORY_STAGE_LABELS: Record<StoryStage, string> = {
-  "problem-aware": "Problem-aware",
-  "guide-plan": "Guide / plan",
-  "direct-CTA": "Direct CTA",
-};
 
 export type BrandscriptStoryStatus = "trusted" | "unconfirmed" | "none";
 export type BrandscriptStorySource = "owner_accepted" | "ai_draft" | "none";
@@ -136,7 +132,6 @@ function parseBrandscriptValue(raw: unknown): BrandscriptValueShape | null {
       ...(text(item.transitionalCta) ? { transitionalCta: text(item.transitionalCta) } : {}),
       stakes: text(item.stakes),
       success: text(item.success),
-      ...(Array.isArray(item.searchStages) ? { searchStages: textList(item.searchStages) } : {}),
     };
     segments.push(segment);
   }
@@ -217,52 +212,28 @@ export async function readBrandscriptStory(
   return brandscriptStoryFromSplit(split);
 }
 
-/** Normalize only what is a fact in every language: case, accents, punctuation and whitespace. */
-export function normalizeStoryText(value: string): string {
-  return value
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+export function storyJobSlug(recommendationDecision: unknown): string | null {
+  if (!isRecord(recommendationDecision)) return null;
+  const slug = recommendationDecision.topicSlug;
+  return typeof slug === "string" && slug.trim() ? slug.trim() : null;
 }
 
-/** A page identity used only to compare a URL/path with stored taxonomy paths. */
-export function storyPageKey(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) return "";
-  let path = trimmed;
-  try {
-    if (/^https?:\/\//i.test(trimmed)) {
-      path = new URL(trimmed).pathname || "/";
-    }
-  } catch {
-    path = trimmed;
-  }
-  path = path.split(/[?#]/)[0] || "/";
-  if (!path.startsWith("/")) path = `/${path}`;
-  path = path.length > 1 ? path.replace(/\/+$/, "") : path;
-  try {
-    return decodeURIComponent(path).toLowerCase();
-  } catch {
-    return path.toLowerCase();
-  }
-}
-
-export function isMoneyTopic(topic: TopicDefinition): boolean {
-  if (["commercial", "transactional", "local", "mixed"].includes(topic.intent)) return true;
-  return ["service", "product", "business", "brand"].includes(topic.coverageKind);
+/** The trusted story's segments as a job-map input (never the unconfirmed draft). */
+export function trustedStorySegments(
+  story: BrandscriptStory | null | undefined
+): Array<{ key: string; name: string }> | null {
+  if (!story || story.status !== "trusted") return null;
+  const segments = story.value?.segments ?? [];
+  if (segments.length === 0) return null;
+  return segments.map((segment) => ({ key: segment.key, name: segment.name }));
 }
 
 export type StoryContext = {
   story: BrandscriptStory;
   /** Trusted business fields that were read with the story. */
   trustedFields: Record<string, unknown>;
-  /** Stored taxonomy preferred pages for money topics. */
-  moneyPages: Set<string>;
-  /** Stored taxonomy preferred pages for non-money topics. */
-  contentPages: Set<string>;
+  /** The stored job map and its story map, when one exists. */
+  jobMap: JobMap | null;
 };
 
 export type StoryContextDb = BrandscriptStoryDb & {
@@ -270,9 +241,8 @@ export type StoryContextDb = BrandscriptStoryDb & {
 };
 
 /**
- * Load the brandscript plus the stored money/content page classification from
- * the topic taxonomy. Missing readers/taxonomy simply leave the page sets
- * empty; the card stays valid with a null story label.
+ * Load the brandscript plus the stored job map. Missing readers or a missing
+ * map simply leave the map null; the card stays valid with a null story label.
  */
 export async function loadStoryContext(
   db: StoryContextDb,
@@ -288,161 +258,106 @@ export async function loadStoryContext(
     story = brandscriptStoryFromSplit(split);
     trustedFields = split?.trustedFields ?? {};
   }
-  const moneyPages = new Set<string>();
-  const contentPages = new Set<string>();
+  let jobMap: JobMap | null = null;
   if (input.siteId && db.siteProfile?.findUnique) {
     try {
-      const taxonomy = await loadTopicTaxonomy(
+      jobMap = await loadJobMap(
         db as Pick<PrismaClient, "siteProfile">,
         input.siteId,
       );
-      for (const topic of taxonomy?.topics ?? []) {
-        const money = isMoneyTopic(topic);
-        for (const page of topic.preferredPages ?? []) {
-          const key = storyPageKey(page);
-          if (!key) continue;
-          (money ? moneyPages : contentPages).add(key);
-        }
-      }
     } catch {
-      // The taxonomy is optional evidence for a label; never fail a board read.
+      // The story map is optional evidence for a label; never fail a board read.
     }
   }
-  return { story, trustedFields, moneyPages, contentPages };
+  return { story, trustedFields, jobMap };
 }
 
-export type StoryLabelSource = "search-stage-query" | "money-page" | "content-page" | "single-segment";
+export type StoryLabelSource = "page-map" | "job-map";
 
 export type StoryLabel = {
   segmentKey: string | null;
   segmentName: string | null;
-  stage: StoryStage | null;
+  role: StoryMapRole | null;
   source: StoryLabelSource | null;
-  /** Human-readable label, e.g. "remote-investor · direct-CTA". */
+  /** Human-readable label, e.g. "remote-investor · offer". */
   label: string | null;
   /** Story labels are information for a reader, never a gate or filter. */
   informationalOnly: true;
 };
 
-export function storyLabelText(segmentKey: string | null, stage: StoryStage | null): string | null {
-  const parts = [segmentKey, stage].filter((part): part is string => Boolean(part));
+export function storyLabelText(segmentKey: string | null, role: StoryMapRole | null): string | null {
+  const parts = [segmentKey, role].filter((part): part is string => Boolean(part));
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
+export type StoryMapTarget = {
+  segmentKey: string | null;
+  segmentName: string | null;
+  role: StoryMapRole | null;
+  source: StoryLabelSource;
+};
+
 /**
- * Deterministic phrase matching: normalized case/accents/punctuation/whitespace
- * plus whole-phrase containment. Like the topic taxonomy's own term matcher it
- * is not a morphology engine and adds no plural, word-order or synonym rules.
+ * Resolve a card target against the story map: its page entry first (an exact
+ * url entry wins over a pattern), then its job when the card has no mapped page.
+ * Only a trusted story map answers; an untrusted draft drives nothing.
  */
-export function storyQueryMatchesStage(query: string, stage: string): boolean {
-  const q = normalizeStoryText(query);
-  const s = normalizeStoryText(stage);
-  if (!q || !s) return false;
-  if (q === s) return true;
-  return ` ${q} `.includes(` ${s} `) || ` ${s} `.includes(` ${q} `);
+export function storyMapTargetForCard(input: {
+  story: BrandscriptStory | null | undefined;
+  jobMap?: JobMap | null;
+  pageUrl?: string | null;
+  newPage?: boolean | null;
+  jobSlug?: string | null;
+}): StoryMapTarget | null {
+  if (input.story?.status !== "trusted") return null;
+  const segments = input.story.value?.segments ?? [];
+  if (segments.length === 0) return null;
+  const byKey = new Map(segments.map((segment) => [segment.key, segment]));
+  if (!input.newPage && input.pageUrl && input.jobMap) {
+    const resolution = resolveStoryMapPage(input.jobMap, input.pageUrl);
+    if (resolution.kind === "mapped") {
+      const key = resolution.entry.segments.find((entry) => byKey.has(entry)) ?? null;
+      return {
+        segmentKey: key,
+        segmentName: key ? byKey.get(key)?.name ?? null : null,
+        role: resolution.entry.role,
+        source: "page-map",
+      };
+    }
+  }
+  const slug = input.jobSlug?.trim();
+  if (slug && input.jobMap) {
+    const job = input.jobMap.jobs.find((entry) => entry.slug === slug);
+    if (job) {
+      const key = job.segment && byKey.has(job.segment) ? job.segment : null;
+      return {
+        segmentKey: key,
+        segmentName: key ? byKey.get(key)?.name ?? null : null,
+        role: jobStageRole(job.stage),
+        source: "job-map",
+      };
+    }
+  }
+  return null;
 }
 
 export function matchCardStory(input: {
   story: BrandscriptStory | null | undefined;
-  queries?: readonly (string | null | undefined)[];
+  jobMap?: JobMap | null;
   pageUrl?: string | null;
-  moneyPages?: ReadonlySet<string>;
-  contentPages?: ReadonlySet<string>;
-  segmentKey?: string | null;
+  newPage?: boolean | null;
+  jobSlug?: string | null;
 }): StoryLabel | null {
-  const segments = input.story?.value?.segments ?? [];
-  const normalizedQueries = new Set(
-    (input.queries ?? [])
-      .filter((query): query is string => typeof query === "string" && Boolean(query.trim()))
-      .map((query) => normalizeStoryText(query))
-      .filter(Boolean),
-  );
-  let segment: BrandscriptSegmentShape | null = null;
-  let source: StoryLabelSource | null = null;
-  if (input.segmentKey) {
-    segment = segments.find((entry) => entry.key === input.segmentKey) ?? null;
-    if (segment) source = "search-stage-query";
-  }
-  if (!segment) {
-    for (const candidate of segments) {
-      if (
-        (candidate.searchStages ?? []).some((stage) =>
-          [...normalizedQueries].some((query) => storyQueryMatchesStage(query, stage)),
-        )
-      ) {
-        segment = candidate;
-        source = "search-stage-query";
-        break;
-      }
-    }
-  }
-  if (!segment && segments.length === 1 && normalizedQueries.size === 0) {
-    // A single segment is unambiguous context even without a query.
-    segment = segments[0] ?? null;
-    source = segment ? "single-segment" : null;
-  }
-
-  const pageKey = input.pageUrl ? storyPageKey(input.pageUrl) : "";
-  const isMoneyPage = Boolean(pageKey && input.moneyPages?.has(pageKey));
-  const isContentPage = Boolean(pageKey && input.contentPages?.has(pageKey));
-  let stage: StoryStage | null = null;
-  if (isMoneyPage) {
-    stage = "direct-CTA";
-    source = source ?? "money-page";
-  } else if (segment) {
-    stage = "guide-plan";
-  } else if (isContentPage) {
-    stage = "problem-aware";
-    source = "content-page";
-  }
-  if (!segment && !stage) return null;
+  const target = storyMapTargetForCard(input);
+  if (!target) return null;
   return {
-    segmentKey: segment?.key ?? null,
-    segmentName: segment?.name ?? null,
-    stage,
-    source,
-    label: storyLabelText(segment?.key ?? null, stage),
+    segmentKey: target.segmentKey,
+    segmentName: target.segmentName,
+    role: target.role,
+    source: target.source,
+    label: storyLabelText(target.segmentKey, target.role),
     informationalOnly: true,
   };
-}
-
-/** Per-page queries used only to match card queries to segment search stages. */
-export async function readStoryQueriesByPage(
-  db: { keyword?: { groupBy?: unknown } },
-  siteId: string | null | undefined,
-  pageUrls: readonly (string | null | undefined)[],
-  windowDays = 28,
-): Promise<Map<string, string[]>> {
-  const pages = [...new Set(pageUrls.filter((url): url is string => typeof url === "string" && Boolean(url.trim())))];
-  const out = new Map<string, string[]>();
-  const groupBy = db.keyword?.groupBy;
-  if (!siteId || pages.length === 0 || typeof groupBy !== "function") return out;
-  const since = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000);
-  try {
-    const rows = (await (groupBy as (args: unknown) => Promise<unknown>).call(db.keyword, {
-      by: ["page", "query"],
-      where: { siteId, page: { in: pages }, date: { gte: since } },
-      _sum: { clicks: true, impressions: true },
-    })) as Array<{ page?: unknown; query?: unknown; _sum?: { clicks?: number | null; impressions?: number | null } }>;
-    const ranked = new Map<string, Array<{ query: string; impressions: number; clicks: number }>>();
-    for (const row of rows ?? []) {
-      if (typeof row.page !== "string" || typeof row.query !== "string" || !row.query.trim()) continue;
-      const list = ranked.get(row.page) ?? [];
-      list.push({
-        query: row.query.trim(),
-        impressions: row._sum?.impressions ?? 0,
-        clicks: row._sum?.clicks ?? 0,
-      });
-      ranked.set(row.page, list);
-    }
-    for (const [page, list] of ranked) {
-      list.sort((a, b) => b.impressions - a.impressions || b.clicks - a.clicks || a.query.localeCompare(b.query));
-      out.set(page, list.map((entry) => entry.query));
-    }
-  } catch {
-    // Optional evidence; a missing/failed keyword read leaves the label null.
-  }
-  return out;
 }
 
 export type StorySlice = {
@@ -452,7 +367,7 @@ export type StorySlice = {
   answerFirst: boolean;
   segmentKey: string | null;
   segmentName: string | null;
-  matchedBy: "provided" | "query" | "single-segment" | "none";
+  matchedBy: "provided" | "page-map" | "job-map" | "single-segment" | "none";
   /** The segment slice to write from, or null when nothing matched. */
   segment: {
     key: string;
@@ -467,7 +382,6 @@ export type StorySlice = {
     transitionalCta?: string;
     stakes?: string;
     success?: string;
-    searchStages?: string[];
   } | null;
   /** All segments when no single segment could be matched, for context only. */
   allSegments?: Array<{ key: string; name: string; desire: string; directCta: string; transitionalCta?: string }>;
@@ -519,20 +433,18 @@ export function trustedProofPool(
 export function buildStorySlice(input: {
   story: BrandscriptStory;
   trustedFields?: Record<string, unknown> | null;
-  queries?: readonly (string | null | undefined)[];
   segmentKey?: string | null;
+  /** Resolve the segment from the story map when no explicit key is given. */
+  jobMap?: JobMap | null;
+  pageUrl?: string | null;
+  newPage?: boolean | null;
+  jobSlug?: string | null;
   answerFirst?: boolean;
 }): StorySlice {
   const { story } = input;
   const answerFirst = input.answerFirst === true;
   const prohibitedClaims = trustedFieldList(input.trustedFields, "prohibitedClaims");
   const segments = story.value?.segments ?? [];
-  const normalizedQueries = new Set(
-    (input.queries ?? [])
-      .filter((query): query is string => typeof query === "string" && Boolean(query.trim()))
-      .map((query) => normalizeStoryText(query))
-      .filter(Boolean),
-  );
   let segment: BrandscriptSegmentShape | null = null;
   let matchedBy: StorySlice["matchedBy"] = "none";
   if (input.segmentKey) {
@@ -540,16 +452,16 @@ export function buildStorySlice(input: {
     if (segment) matchedBy = "provided";
   }
   if (!segment) {
-    for (const candidate of segments) {
-      if (
-        (candidate.searchStages ?? []).some((stage) =>
-          [...normalizedQueries].some((query) => storyQueryMatchesStage(query, stage)),
-        )
-      ) {
-        segment = candidate;
-        matchedBy = "query";
-        break;
-      }
+    const target = storyMapTargetForCard({
+      story,
+      jobMap: input.jobMap,
+      pageUrl: input.pageUrl,
+      newPage: input.newPage,
+      jobSlug: input.jobSlug,
+    });
+    if (target?.segmentKey) {
+      segment = segments.find((entry) => entry.key === target.segmentKey) ?? null;
+      if (segment) matchedBy = target.source;
     }
   }
   if (!segment && segments.length === 1) {
@@ -589,7 +501,6 @@ export function buildStorySlice(input: {
         ...(segment.transitionalCta ? { transitionalCta: segment.transitionalCta } : {}),
         stakes: segment.stakes,
         success: segment.success,
-        ...(segment.searchStages ? { searchStages: segment.searchStages } : {}),
       };
     }
   }
@@ -663,7 +574,7 @@ export function formatStorySlice(slice: StorySlice | null | undefined): string[]
     }
   } else if (slice.allSegments?.length) {
     lines.push(
-      "No query matched a segment search stage; segments available as context (do not invent a different story): " +
+      "No page or job mapped this work to a segment; segments available as context (do not invent a different story): " +
         slice.allSegments.map((entry) => `${entry.key} — ${entry.name}`).join("; "),
     );
   }

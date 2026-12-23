@@ -175,11 +175,11 @@ describe("the initiative brief", () => {
       verifiedTrustEvidence: fact(["Atelier ouvert depuis 1988"], "approved"),
       prohibitedClaims: fact(["Ne jamais promettre un délai garanti"], "prohibited"),
     };
-    const text = composeInitiativeInstructions(INITIATIVE, fields, { queries: ["retapisser un fauteuil"] });
+    const text = composeInitiativeInstructions(INITIATIVE, fields, {});
 
     expect(text).toContain("STORY SLICE");
     expect(text).toContain("Owner-accepted brandscript (trusted).");
-    expect(text).toContain("Segment: heritage-owners — Propriétaires attachés à leur mobilier (matched by query)");
+    expect(text).toContain("Segment: heritage-owners — Propriétaires attachés à leur mobilier (matched by single-segment)");
     expect(text).toContain("Direct CTA: Demander un devis");
     expect(text).toContain("TRUSTED PROOF POOL\n- Atelier ouvert depuis 1988\n- Chaque siège est retapissé à la main dans l'atelier.");
     expect(text).toContain("Prohibited claims: Ne jamais promettre un délai garanti");

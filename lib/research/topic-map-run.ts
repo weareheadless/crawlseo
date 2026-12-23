@@ -1,8 +1,9 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
+import { readBrandscriptStory, trustedStorySegments } from "@/lib/brandscript/story";
 import { demandCandidateSince, researchCandidateQueries } from "@/lib/research/demand-candidates";
-import { loadJobMap, proposeJobMap, saveJobMap, type JobMap } from "@/lib/research/job-map";
+import { loadJobMap, proposeJobMap, saveJobMap, type JobMap, type JobMapInput } from "@/lib/research/job-map";
 import {
   buildTopicMap,
   loadTopicMapData,
@@ -11,6 +12,7 @@ import {
   topicMapChecksum,
   topicMapKey,
   type TopicMap,
+  type TopicMapData,
 } from "@/lib/research/topic-map";
 import { projectTopicTaxonomy, saveTopicTaxonomy, type TopicTaxonomy } from "@/lib/research/topic-taxonomy";
 import { recordTaxonomyApproval } from "@/lib/research/taxonomy-review";
@@ -80,30 +82,23 @@ function monthOf(value: string | undefined, now: Date): string {
   return month;
 }
 
-export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): Promise<RunTopicMapResult> {
-  const now = input.now ?? new Date();
-  const month = monthOf(input.month, now);
-  const site = await db.site.findUnique({
-    where: { id: input.siteId },
-    select: { id: true, domain: true, projectId: true, retiredAt: true },
-  });
-  if (!site) throw new TopicMapRunError(`site ${input.siteId} not found`, 2);
-  if (site.retiredAt) throw new TopicMapRunError(`site ${site.domain} is retired`, 2);
-  if (!site.projectId) throw new TopicMapRunError(`site ${site.domain} is not attached to a project`, 2);
+export type JobMapProposalContext = {
+  input: JobMapInput;
+  rawData: TopicMapData;
+  formQueries: string[];
+};
 
-  const siteRef = { id: site.id, domain: site.domain, projectId: site.projectId };
-  const key = topicMapKey(site.id, month);
-  const existing = await db.researchRun.findFirst({ where: { siteId: site.id, idempotencyKey: key } });
-  if (existing && existing.status === "COMPLETED" && !input.refresh) {
-    return {
-      status: "existing", month, site: siteRef, jobMap: null, taxonomy: null, map: null,
-      runId: existing.id, report: existing.report ?? null, stored: null,
-      approvalReference: (existing.brief as { approvalReference?: string } | null)?.approvalReference ?? null,
-      warnings: [],
-    };
-  }
-
-  const warnings: string[] = [];
+/**
+ * The exact job-map input a monthly refresh sends: measured demand plus
+ * research forms, the latest crawl's indexable pages and the trusted story.
+ */
+export async function buildJobMapProposalContext(
+  db: TopicMapRunDb,
+  site: { id: string; domain: string; projectId: string },
+  month: string,
+  now: Date,
+  previous: JobMap | null
+): Promise<JobMapProposalContext> {
   const rawData = await loadTopicMapData(db, site.id, month, null);
   // A new site has no measured query and still knows what buyers ask: the research
   // findings already named it. They enter the job map as unmeasured hypotheses
@@ -129,39 +124,86 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     seenQuery.add(key);
     demandQueries.push({ query: form, impressions: 0, volume: null });
   }
+  const story = await readBrandscriptStory(db, site.projectId);
+  const input: JobMapInput = {
+    domain: site.domain,
+    language: rawData.context.language,
+    country: providerCountry(rawData.context),
+    market: rawData.context.market,
+    audienceMarket: rawData.context.audienceMarket,
+    audienceCountry: rawData.context.audienceCountry,
+    audienceCountries: rawData.context.audienceCountries,
+    audienceLanguages: rawData.context.audienceLanguages,
+    business: {
+      name: knowledgeFieldText(rawData.fields, "businessName"),
+      services: knowledgeFieldList(rawData.fields, "services"),
+      location: knowledgeFieldText(rawData.fields, "location"),
+      serviceArea: knowledgeFieldList(rawData.fields, "serviceArea"),
+      audience: rawData.context.audience ?? knowledgeFieldText(rawData.fields, "audienceMotivations"),
+      audienceMotivations: knowledgeFieldList(rawData.fields, "audienceMotivations"),
+      differentiators: knowledgeFieldList(rawData.fields, "differentiators"),
+      concerns: knowledgeFieldList(rawData.fields, "concerns"),
+    },
+    offers: rawData.marketScope.offers,
+    pages: (rawData.indexablePages ?? rawData.pages.map((page) => ({
+      url: page.url,
+      path: page.path,
+      title: page.title,
+      h1: page.h1,
+      wordCount: page.wordCount,
+    }))).map((page) => ({
+      url: page.url,
+      path: page.path,
+      title: page.title,
+      h1: page.h1,
+      wordCount: page.wordCount,
+    })),
+    story: trustedStorySegments(story) ? { segments: trustedStorySegments(story)! } : null,
+    queries: demandQueries,
+    previous,
+  };
+  return { input, rawData, formQueries };
+}
+
+export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): Promise<RunTopicMapResult> {
+  const now = input.now ?? new Date();
+  const month = monthOf(input.month, now);
+  const site = await db.site.findUnique({
+    where: { id: input.siteId },
+    select: { id: true, domain: true, projectId: true, retiredAt: true },
+  });
+  if (!site) throw new TopicMapRunError(`site ${input.siteId} not found`, 2);
+  if (site.retiredAt) throw new TopicMapRunError(`site ${site.domain} is retired`, 2);
+  if (!site.projectId) throw new TopicMapRunError(`site ${site.domain} is not attached to a project`, 2);
+
+  const siteRef = { id: site.id, domain: site.domain, projectId: site.projectId };
+  const key = topicMapKey(site.id, month);
+  const existing = await db.researchRun.findFirst({ where: { siteId: site.id, idempotencyKey: key } });
+  if (existing && existing.status === "COMPLETED" && !input.refresh) {
+    return {
+      status: "existing", month, site: siteRef, jobMap: null, taxonomy: null, map: null,
+      runId: existing.id, report: existing.report ?? null, stored: null,
+      approvalReference: (existing.brief as { approvalReference?: string } | null)?.approvalReference ?? null,
+      warnings: [],
+    };
+  }
+
+  const warnings: string[] = [];
   let jobMap: JobMap | null = await loadJobMap(db, site.id);
+  const proposalContext = await buildJobMapProposalContext(db, siteRef, month, now, jobMap);
+  const rawData: TopicMapData = proposalContext.rawData;
+  const formQueries = proposalContext.formQueries;
   if (!jobMap || input.refreshJobMap) {
-    const proposed = await proposeJobMap({
-      domain: site.domain,
-      language: rawData.context.language,
-      country: providerCountry(rawData.context),
-      market: rawData.context.market,
-      audienceMarket: rawData.context.audienceMarket,
-      audienceCountry: rawData.context.audienceCountry,
-      audienceCountries: rawData.context.audienceCountries,
-      audienceLanguages: rawData.context.audienceLanguages,
-      business: {
-        name: knowledgeFieldText(rawData.fields, "businessName"),
-        services: knowledgeFieldList(rawData.fields, "services"),
-        location: knowledgeFieldText(rawData.fields, "location"),
-        serviceArea: knowledgeFieldList(rawData.fields, "serviceArea"),
-        audience: rawData.context.audience ?? knowledgeFieldText(rawData.fields, "audienceMotivations"),
-        audienceMotivations: knowledgeFieldList(rawData.fields, "audienceMotivations"),
-        differentiators: knowledgeFieldList(rawData.fields, "differentiators"),
-        concerns: knowledgeFieldList(rawData.fields, "concerns"),
-      },
-      offers: rawData.marketScope.offers,
-      pages: [...rawData.pages]
-        .sort((a, b) => b.wordCount - a.wordCount)
-        .map((page) => ({ path: page.path, title: page.title, h1: page.h1, wordCount: page.wordCount })),
-      queries: demandQueries,
-      previous: jobMap,
-    });
+    const proposed = await proposeJobMap(proposalContext.input);
     if (!proposed.jobMap) {
       throw new TopicMapRunError(`could not propose a job map for ${site.domain}: ${proposed.error ?? "unknown error"}`);
     }
     jobMap = proposed.jobMap;
     for (const row of proposed.rejected) warnings.push(`job map row skipped: ${row.title} — ${row.reason}`);
+    for (const row of proposed.storyMapIssues ?? []) warnings.push(`story map issue: ${row.title} — ${row.reason}`);
+    if (proposed.storyMapIssuesBefore?.length) {
+      warnings.push(`story map first pass had ${proposed.storyMapIssuesBefore.length} contract issue(s); one re-proposal was run`);
+    }
     if (proposed.unassigned.length > 0) {
       warnings.push(`job map left ${proposed.unassigned.length} tranche queries unassigned: ${proposed.unassigned.slice(0, 10).join(", ")}`);
     }

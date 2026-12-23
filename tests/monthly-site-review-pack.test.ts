@@ -917,7 +917,6 @@ describe("buildMonthlyReviewPack brandscript trust state", () => {
         directCta: "Book a studio call",
         stakes: "A forgettable room",
         success: "A room that feels finished",
-        searchStages: ["handmade ceramic lamps"],
       },
     ],
   };

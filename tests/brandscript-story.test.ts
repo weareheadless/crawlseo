@@ -51,7 +51,6 @@ const brandscriptValue = (overrides: Record<string, unknown> = {}): BrandscriptV
       transitionalCta: "Read the care guide",
       stakes: "A forgettable room",
       success: "A room that feels finished and personal",
-      searchStages: ["handmade ceramic lamps", "lampes artisanales"],
       ...overrides,
     },
   ],
@@ -142,10 +141,9 @@ describe("story slice and trusted proof", () => {
     const slice = buildStorySlice({
       story,
       trustedFields,
-      queries: ["Lampes Artisanales"],
     });
     expect(slice.status).toBe("trusted");
-    expect(slice.matchedBy).toBe("query");
+    expect(slice.matchedBy).toBe("single-segment");
     expect(slice.segmentKey).toBe("design-led-homeowners");
     expect(slice.segment?.directCta).toBe("Book a studio call");
     expect(slice.cta).toEqual({ kind: "direct", text: "Book a studio call" });
@@ -174,7 +172,6 @@ describe("story slice and trusted proof", () => {
     const slice = buildStorySlice({
       story,
       trustedFields,
-      queries: ["lamps artisanales"],
       answerFirst: true,
     });
     expect(slice.answerFirst).toBe(true);
@@ -197,7 +194,7 @@ describe("story slice and trusted proof", () => {
       trustedFields,
       unconfirmedFields: { brandscript: aiFact(brandscriptValue()) },
     });
-    const slice = buildStorySlice({ story, trustedFields, queries: ["handmade ceramic lamps"] });
+    const slice = buildStorySlice({ story, trustedFields });
     expect(slice.status).toBe("unconfirmed");
     expect(slice.label).toBe("draft story, unconfirmed");
     expect(slice.segment?.proof).toEqual([]);
@@ -209,97 +206,181 @@ describe("story slice and trusted proof", () => {
   });
 });
 
-describe("opportunity cards get an informational story label", () => {
+describe("story map labels and old stored stories", () => {
   const story = brandscriptStoryFromSplit({
     trustedFields: { brandscript: ownerFact(brandscriptValue()) },
     unconfirmedFields: {},
   });
-
-  it("matches a card query to a segment search stage and a money page to direct-CTA", () => {
-    const byQuery = matchCardStory({
-      story,
-      queries: ["Lampes artisanales"],
-      pageUrl: "https://example.test/post/guide",
-      contentPages: new Set(["/post/guide"]),
-    });
-    expect(byQuery).toMatchObject({
-      segmentKey: "design-led-homeowners",
-      stage: "guide-plan",
-      source: "search-stage-query",
-      label: "design-led-homeowners · guide-plan",
-      informationalOnly: true,
-    });
-
-    const money = matchCardStory({
-      story,
-      queries: [],
-      pageUrl: "https://example.test/contact",
-      moneyPages: new Set(["/contact"]),
-    });
-    expect(money).toMatchObject({
-      segmentKey: "design-led-homeowners",
-      stage: "direct-CTA",
-      source: "single-segment",
-      label: "design-led-homeowners · direct-CTA",
-      informationalOnly: true,
-    });
-
-    const content = matchCardStory({
-      story,
-      queries: ["unmatched query"],
-      pageUrl: "https://example.test/post/guide",
-      contentPages: new Set(["/post/guide"]),
-    });
-    expect(content).toMatchObject({
-      segmentKey: null,
-      stage: "problem-aware",
-      source: "content-page",
-      label: "problem-aware",
-    });
-  });
-
-  it("matches a whole phrase inside a longer query stage without adding morphology rules", () => {
-    const question = brandscriptStoryFromSplit({
-      trustedFields: {
-        brandscript: ownerFact({
-          ...brandscriptValue(),
-          segments: [
-            {
-              ...brandscriptValue().segments[0]!,
-              key: "kit-buyers",
-              searchStages: ["kit lampe à poser"],
-            },
-          ],
-        }),
+  const jobMap = {
+    version: 1,
+    proposedBy: "ai",
+    model: "test-model",
+    generatedAt: "2026-12-22T10:00:00.000Z",
+    jobs: [
+      {
+        slug: "compare-lamps",
+        statement: "I want to compare handmade lamps",
+        who: "buyer",
+        stage: "compare",
+        language: "en",
+        market: { scope: "international", places: [] },
+        businessFit: "serves",
+        topic: {
+          name: "Handmade lamps",
+          kind: "market",
+          intent: "commercial",
+          relevance: "high",
+          coverageKind: "product",
+          offerKey: "Lamps",
+          needTerms: ["handmade lamps"],
+          localIntent: [],
+          actionHint: "",
+        },
+        queries: [],
+        page: null,
+        segment: "design-led-homeowners",
+        reason: "",
       },
-      unconfirmedFields: {},
-    });
-    expect(
-      matchCardStory({
-        story: question,
-        queries: ["kit lampe"],
-        pageUrl: "https://example.test/kit",
-      }),
-    ).toMatchObject({ segmentKey: "kit-buyers", stage: "guide-plan" });
-  });
+      {
+        slug: "buy-lamps",
+        statement: "I want to buy a handmade lamp",
+        who: "buyer",
+        stage: "buy",
+        language: "en",
+        market: { scope: "international", places: [] },
+        businessFit: "serves",
+        topic: {
+          name: "Handmade lamps",
+          kind: "market",
+          intent: "commercial",
+          relevance: "high",
+          coverageKind: "product",
+          offerKey: "Lamps",
+          needTerms: ["handmade lamps"],
+          localIntent: [],
+          actionHint: "",
+        },
+        queries: [],
+        page: "https://example.test/contact",
+        segment: "design-led-homeowners",
+        reason: "",
+      },
+    ],
+    verdicts: [],
+    summary: null,
+    pageTypeRules: [],
+    pages: [
+      {
+        url: "https://example.test/contact",
+        segments: ["design-led-homeowners"],
+        role: "offer",
+        next: null,
+        reason: "Contact page closes the sale.",
+      },
+      {
+        pattern: "/post/*",
+        segments: ["design-led-homeowners"],
+        role: "guide",
+        next: "https://example.test/contact",
+        reason: "Guides show the plan.",
+      },
+    ],
+    excludePaths: [],
+    storyMapIssues: [],
+    newsQueries: [],
+    counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
+  };
 
-  it("leaves a card with no match valid with a null label", () => {
+  it("labels a card from its mapped page entry, exact url over pattern", () => {
     expect(
       matchCardStory({
         story,
-        queries: ["something else"],
+        jobMap: jobMap as never,
+        pageUrl: "https://example.test/contact",
+      })
+    ).toMatchObject({
+      segmentKey: "design-led-homeowners",
+      segmentName: "Design-led homeowners",
+      role: "offer",
+      source: "page-map",
+      label: "design-led-homeowners · offer",
+      informationalOnly: true,
+    });
+    expect(
+      matchCardStory({
+        story,
+        jobMap: jobMap as never,
+        pageUrl: "https://example.test/post/care",
+      })
+    ).toMatchObject({
+      segmentKey: "design-led-homeowners",
+      role: "guide",
+      source: "page-map",
+    });
+  });
+
+  it("falls back to the card's job when there is no mapped page", () => {
+    expect(
+      matchCardStory({
+        story,
+        jobMap: jobMap as never,
+        pageUrl: null,
+        jobSlug: "buy-lamps",
+      })
+    ).toMatchObject({
+      segmentKey: "design-led-homeowners",
+      role: "offer",
+      source: "job-map",
+      label: "design-led-homeowners · offer",
+    });
+    expect(
+      matchCardStory({
+        story,
+        jobMap: jobMap as never,
+        pageUrl: "https://example.test/new-page",
+        newPage: true,
+        jobSlug: "compare-lamps",
+      })
+    ).toMatchObject({ segmentKey: "design-led-homeowners", role: "guide", source: "job-map" });
+  });
+
+  it("leaves a card with no mapped page or job valid with a null label", () => {
+    expect(
+      matchCardStory({
+        story,
+        jobMap: jobMap as never,
         pageUrl: "https://example.test/unknown",
-        moneyPages: new Set(),
-        contentPages: new Set(),
-      }),
+        jobSlug: null,
+      })
     ).toBeNull();
     expect(
       matchCardStory({
         story: { status: "none", source: "none", label: "no brandscript", value: null, provenanceNote: null },
-        queries: ["handmade ceramic lamps"],
-        pageUrl: "https://example.test/",
-      }),
+        jobMap: jobMap as never,
+        pageUrl: "https://example.test/contact",
+      })
     ).toBeNull();
+    expect(
+      matchCardStory({
+        story: { ...story, status: "unconfirmed", source: "ai_draft" },
+        jobMap: jobMap as never,
+        pageUrl: "https://example.test/contact",
+      })
+    ).toBeNull();
+  });
+
+  it("reads an old stored story carrying searchStages without them", () => {
+    const legacy = brandscriptValue();
+    const raw = {
+      ...legacy,
+      segments: legacy.segments.map((segment) => ({ ...segment, searchStages: ["handmade ceramic lamps"] })),
+    };
+    const parsed = brandscriptStoryFromSplit({
+      trustedFields: { brandscript: ownerFact(raw) },
+      unconfirmedFields: {},
+    });
+    expect(parsed.status).toBe("trusted");
+    expect(parsed.value?.segments[0]).not.toHaveProperty("searchStages");
   });
 
   it("scores the 7-row checklist by counting passed rows", () => {

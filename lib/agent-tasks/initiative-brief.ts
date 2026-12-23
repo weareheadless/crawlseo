@@ -24,10 +24,10 @@ import {
   brandscriptStoryFromSplit,
   buildStorySlice,
   formatStorySlice,
-  readStoryQueriesByPage,
   trustedBrandscriptStory,
   type StorySlice,
 } from "@/lib/brandscript/story";
+import { loadJobMap, type JobMap } from "@/lib/research/job-map";
 
 /** The initiative fields the brief needs; a superset of what the table stores is fine. */
 export type InitiativeBriefInput = {
@@ -92,7 +92,7 @@ export function editorialRules(fields: Record<string, unknown> | null | undefine
 export function composeInitiativeInstructions(
   initiative: InitiativeBriefInput,
   fields: Record<string, unknown> | null | undefined,
-  options: { story?: StorySlice | null; queries?: string[] } = {},
+  options: { story?: StorySlice | null } = {},
 ): string {
   const pages = initiative.pages.map((page) => page.trim()).filter(Boolean);
   const rules = editorialRules(fields);
@@ -102,7 +102,6 @@ export function composeInitiativeInstructions(
       ? buildStorySlice({
           story: trustedBrandscriptStory(fields),
           trustedFields: fields,
-          queries: options.queries,
         })
       : null);
   const storyLines = formatStorySlice(story);
@@ -140,7 +139,7 @@ export function composeInitiativeInstructions(
 }
 
 export type InitiativeBriefDb = Pick<PrismaClient, "businessKnowledgeDocument"> &
-  Partial<Pick<PrismaClient, "site" | "keyword">>;
+  Partial<Pick<PrismaClient, "site" | "keyword" | "siteProfile">>;
 
 /**
  * Every editorial rule a project's work carries: the owner's own knowledge
@@ -175,27 +174,25 @@ export async function initiativeOperatorInstructions(
   const story = brandscriptStoryFromSplit(split);
   if (story.status === "none") return composeInitiativeInstructions(initiative, fields);
   const pages = initiative.pages.map((page) => page.trim()).filter(Boolean);
-  let queries: string[] = [];
+  let jobMap: JobMap | null = null;
   const siteReader = db.site?.findFirst;
-  if (typeof siteReader === "function") {
+  if (typeof siteReader === "function" && db.siteProfile?.findUnique) {
     try {
       const site = (await siteReader.call(db.site, {
         where: { projectId },
         select: { id: true },
         orderBy: { createdAt: "asc" },
       })) as { id?: unknown } | null;
-      if (typeof site?.id === "string") {
-        const byPage = await readStoryQueriesByPage(db, site.id, pages);
-        queries = pages.flatMap((page) => byPage.get(page) ?? []);
-      }
+      if (typeof site?.id === "string") jobMap = await loadJobMap(db as never, site.id);
     } catch {
-      // Queries are optional evidence for matching a segment; no failure here.
+      // The story map is optional context for the brief; no failure here.
     }
   }
   const slice = buildStorySlice({
     story,
     trustedFields: fields,
-    queries,
+    jobMap,
+    pageUrl: pages[0] ?? null,
   });
   return composeInitiativeInstructions(initiative, fields, { story: slice });
 }
