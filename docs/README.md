@@ -6,6 +6,9 @@ requirements.
 
 ## Read first
 
+- **[Current state](STATE.md)** — what the code does today: processes, jobs, data
+  flow, business knowledge, integrations, the release process as practised and
+  known gaps. Start here.
 - **[CrawlSEO product operating model](crawlseo-product-operating-model.md)** —
   authoritative product requirements, cadence, proposal model and definition of
   done.
@@ -45,16 +48,20 @@ requirements.
   we buy, why, and what would have to change before a no-buy flips.
 - [Agent coordination](agent-coordination.md)
 - [Agent workflow](architecture/centralized-intelligence/agent-workflow.md)
-- [Business knowledge writers](business-knowledge-writers.md)
-
-## Reviews
-
-- [Analyst review — 2026-11](analyst-review-2026-11.md)
-- [SEO review — 2026-11 one-pass run](seo-review-2026-11-one-pass.md)
+- [Business knowledge writers](business-knowledge-writers.md) — storage and
+  acceptance rules; the field-by-field reader/writer map is in [STATE.md](STATE.md).
+- [Opportunity capability ownership](architecture/opportunity-capability-ownership.md)
+  — which producer owns each of the 14 opportunity types, who may change a row's
+  state, and how a capability that cannot run reports itself. Read this before
+  adding a producer, a detector or a retirement path.
+- [Opportunities improvement plan](opportunities-improvement-plan.md) — proposed
+  2026-12-20; the rationale for the monthly analyst review that is now built.
+- [Monthly reconciliation plan](monthly-reconciliation-plan.md)
+- [Platform tenant provisioning](platform-tenant-provisioning.md)
+- [Editorial article lane](editorial-article-lane.md)
 
 ## Active contracts
 
-- [Atelier monthly bundle pilot](pilot-atelier-bundle.md)
 - [Pipeline stage contract](pipeline-stage-contract.md)
 - [Pipeline lineage contract](pipeline-lineage-contract.md)
 - [Pipeline configuration contract](pipeline-configuration-contract.md)
@@ -80,14 +87,6 @@ authoritative.
   second clustering path was retired in #226.
 - [DS-02 run unification](ds-02-run-unification.md) — historical.
 - [Wave 6 cleanup ledger](wave6-cleanup-ledger.md) — historical.
-- [Opportunity capability ownership](architecture/opportunity-capability-ownership.md)
-  — which producer owns each of the 14 opportunity types, who may change a row's
-  state, and how a capability that cannot run reports itself. Read this before
-  adding a producer, a detector or a retirement path.
-- [SEO funnel spine plan](seo-funnel-spine-plan.md)
-- [Demand map cluster discovery](demand-map-cluster-discovery.md)
-- [DS-02 run unification](ds-02-run-unification.md)
-- [Wave 6 cleanup ledger](wave6-cleanup-ledger.md)
 
 ## Historical
 

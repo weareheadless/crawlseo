@@ -8,6 +8,22 @@ Archived documents are kept for audit, provenance and engineering history.
 
 ## Index
 
+### Moved here in the 2026-12 clean-slate pass
+
+- `root-plans/` — the original repository-root plans and handover: `PLAN.md`,
+  `PLAN-V2.md`, `PLAN-V3.md`, `PLAN-AI.md`, `HANDOVER.md`, `RESEARCH.md` (OpenSEO
+  comparison) and `crawlseo-prd.md`. Superseded by `../crawlseo-product-operating-model.md`
+  and `../STATE.md`.
+- `analyst-review-2026-11.md`, `seo-review-2026-11-one-pass.md` — November reviews.
+- `pilot-atelier-bundle.md` — Phase 0 bundle pilot contract.
+- `plan-board-implementation.md` — board plan; `../architecture/opportunity-board.md`
+  is authoritative.
+- `plan-monthly-tranche-and-measured-market.md` — 2026-12-03 plan.
+
+The generated per-tenant November snapshots (`*-job-map-2026-11.*`, `*-taxonomy-*`,
+`*-topic-map-*`, `*-opportunities-*`, `*-weekly-2026-W45.md`) were deleted; they are
+in git history and the live data is in the database.
+
 ### Product and engineering history
 
 - `structural-recommendation-review-2026-11-04.md`
