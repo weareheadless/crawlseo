@@ -12,7 +12,7 @@ import { hasUsableKnowledgeFields } from "@/lib/projects/business-knowledge-fact
 import { normalizeResearchCadence } from "@/lib/research/policy";
 import { researchCadenceWindow } from "@/lib/research/schedule";
 import { createResearchRun } from "@/lib/research/service";
-import { MissingSiteContextError, resolveSiteContext } from "@/lib/site/context";
+import { MissingSiteContextError, readBusinessKnowledgeSplit, resolveSiteContext } from "@/lib/site/context";
 
 /**
  * What "a tenant has been analysed" means, defined once.
@@ -89,11 +89,8 @@ async function deriveTopics(
   opts: { persist?: boolean } = {}
 ): Promise<string[]> {
   if (!projectId) return [];
-  const document = await db.businessKnowledgeDocument.findUnique({
-    where: { projectId },
-    select: { revision: true, acceptedRevision: true, revisions: { orderBy: { revision: "desc" }, take: 1, select: { fields: true } } },
-  });
-  const fields = (document?.revisions[0]?.fields ?? {}) as Record<string, { value?: unknown }>;
+  const knowledge = await readBusinessKnowledgeSplit(db, projectId);
+  const fields = (knowledge?.trustedFields ?? {}) as Record<string, { value?: unknown }>;
   const list = (key: string): string[] => {
     const value = fields[key]?.value;
     return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0) : [];
@@ -255,20 +252,11 @@ export async function inspectTenant(db: PrismaClient, siteId: string): Promise<T
     : step({ step: "topics", status: "blocked", detail: "no research topics: the run has nothing to ask about" }));
 
   // 4. Business knowledge: the why-leg's business facts.
-  const knowledge = site.projectId
-    ? await db.businessKnowledgeDocument.findUnique({
-        where: { projectId: site.projectId },
-        select: {
-          revision: true,
-          acceptedRevision: true,
-          revisions: { orderBy: { revision: "desc" }, take: 1, select: { fields: true } },
-        },
-      })
-    : null;
-  const knowledgeUsable = knowledge ? hasUsableKnowledgeFields(knowledge.revisions[0]?.fields) : false;
+  const knowledge = site.projectId ? await readBusinessKnowledgeSplit(db, site.projectId) : null;
+  const knowledgeUsable = knowledge ? hasUsableKnowledgeFields(knowledge.trustedFields) : false;
   steps.push(
     knowledge && knowledgeUsable
-      ? step({ step: "business-knowledge", status: "ok", detail: `revision ${knowledge.acceptedRevision ?? knowledge.revision}${knowledge.acceptedRevision ? " (accepted)" : " (unverified)"}` })
+      ? step({ step: "business-knowledge", status: "ok", detail: `revision ${knowledge.acceptedRevision ?? knowledge.revision ?? 0}${knowledge.acceptedRevision ? " (accepted)" : " (owner facts)"}` })
       : step({
           step: "business-knowledge",
           status: "missing",

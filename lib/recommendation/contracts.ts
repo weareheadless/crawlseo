@@ -160,6 +160,8 @@ export const EvidencePacketSchema = z.object({
       provenanceStatus: z.string(),
       publicationUse: z.string(),
       documentRevision: z.number().int().nullable(),
+      /** False for a working-revision AI observation or research proposal. */
+      trusted: z.boolean().optional(),
     })
   ).max(80),
   context: z.object({

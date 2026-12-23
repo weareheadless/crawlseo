@@ -1101,6 +1101,7 @@ Method. Do this before you write a single sentence of the review:
 Open cards carry enriched evidence, not only title and summary: \`target\`, \`newPage\`, \`action\`, \`successMeasure\`, \`rationale\`, \`queries\`, \`critique\` (verdict \`keep\`|\`revise\`|\`drop\` with reason), \`evidenceClass\`, \`evidence\` (\`demand\` with volume, impressions, positions, demand resolution and business value \`bv\`/\`bvSrc\`; \`impact\` with basis, clicks and compact \`limits\` caveats; \`clickValue\`; \`provenance\`; \`dates\`), \`priorExecution\` (decision, latest task, newest executions and \`executionsTotal\`) and \`truncations\` (each named kept/dropped bound). Read them before placing a card or attaching it to an intervention. A card with critique \`revise\` or \`drop\` is not executable as \`implement\` until resolved. A card already \`accepted\` or \`in_progress\` is in flight and must not be reissued as \`implement\`; use \`monitor\` or \`investigate\` instead. A truncated list is not complete: do not assume omitted items are absent; name anything needed but missing in \`missing_facts\`.
 
 Rules:
+- The site brief splits business knowledge into \`facts\` (trusted: accepted or owner-confirmed) and \`unconfirmedFacts\` (AI observations or research proposals). Treat \`facts\` as recorded business facts; treat \`unconfirmedFacts\` as unconfirmed leads only — never state one as a fact, and label it as unverified if you mention it.
 - Use market_evidence where available: compare dated, locale-matched observations for the exact query. Missing competitor URLs, dropped rows and unobserved queries are not evidence of absence.
 - A traffic loss identifies a page to inspect, not a change to make. Verify the specific defect before recommending an edit. Investigate conflicting commercial facts until an authoritative source resolves them, and check rendered content before treating missing initial markup as missing indexed content. Redirects require verified intent overlap, destination coverage and locale mapping. Never assign sitewide work to a convenient page.
 - Separate completion checks from traffic monitoring. For page edits, the automated follow-up compares page-level Search Console samples after 28 days. Treat this as a guardrail, not proof of factual accuracy or causation. Label any additional query, conversion or longer-window checks as separate follow-ups. Preserve the original evidence window.
@@ -1271,7 +1272,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
     {
       role: "user",
       content: [
-        "SITE BRIEF AND BUSINESS KNOWLEDGE",
+        "SITE BRIEF AND BUSINESS KNOWLEDGE (facts = trusted; unconfirmedFacts = unconfirmed, do not state as fact)",
         briefJson,
         "",
         `OPEN CARDS (${input.openCards.length}, enriched evidence; every one must be placed, and accepted/in-progress cards must not be reissued as implement)`,

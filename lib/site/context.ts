@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import { isTrustedKnowledgeFact } from "@/lib/projects/business-knowledge-facts";
 
 /**
  * The site's own facts, resolved once.
@@ -190,27 +191,115 @@ export type ContextDb = Pick<PrismaClient, "site" | "siteProfile" | "businessKno
   // profile-only context is valid, and the measured countries are additive.
   Partial<Pick<PrismaClient, "keyword">>;
 
+export type BusinessKnowledgeSplit = {
+  documentId: string | null;
+  revision: number | null;
+  acceptedRevision: number | null;
+  /** Facts a prompt may state: accepted, or the owner's own input. */
+  trustedFields: Record<string, unknown>;
+  /** AI observations and research proposals; never stated as fact. */
+  unconfirmedFields: Record<string, unknown>;
+};
+
+function fieldRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function sameFact(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((entry, index) => sameFact(entry, right[index]));
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord).filter((key) => leftRecord[key] !== undefined);
+  const rightKeys = Object.keys(rightRecord).filter((key) => rightRecord[key] !== undefined);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key) => key in rightRecord && sameFact(leftRecord[key], rightRecord[key]));
+}
+
 /**
- * Read the owner's accepted business knowledge for a project, falling back to the
- * latest revision. Returns the field map or an empty object.
+ * Read a project's business knowledge split into trusted and unconfirmed facts.
+ *
+ * A fact is trusted when it is in the accepted revision, or when it was written
+ * by the owner (`owner_input` / `owner_confirmed`) even in a working revision.
+ * Working-revision AI observations and research proposals stay unconfirmed so no
+ * prompt treats them as a business fact.
  */
-export async function businessKnowledgeFields(
+export async function readBusinessKnowledgeSplit(
   db: Pick<PrismaClient, "businessKnowledgeDocument">,
   projectId: string | null | undefined
-): Promise<Record<string, unknown>> {
-  if (!projectId) return {};
+): Promise<BusinessKnowledgeSplit | null> {
+  if (!projectId) return null;
   const document = await db.businessKnowledgeDocument.findUnique({
     where: { projectId },
     select: {
+      id: true,
+      logicalId: true,
       revision: true,
       acceptedRevision: true,
       revisions: { orderBy: { revision: "desc" }, select: { revision: true, fields: true } },
     },
   });
-  if (!document) return {};
-  const wanted = document.acceptedRevision ?? document.revision;
-  const revision = document.revisions.find((row) => row.revision === wanted) ?? document.revisions[0];
-  return (revision?.fields ?? {}) as Record<string, unknown>;
+  if (!document) return null;
+  const revisions = Array.isArray(document.revisions) ? document.revisions : [];
+  const latest = revisions.find((row) => row.revision === document.revision) ?? revisions[0] ?? null;
+  const acceptedMatch = document.acceptedRevision == null
+    ? null
+    : revisions.find((row) => row.revision === document.acceptedRevision) ?? null;
+  // Some lightweight callers hand back one snapshot without revision numbers;
+  // when it is also the accepted pin, that snapshot is the accepted revision.
+  const accepted = acceptedMatch
+    ?? (document.acceptedRevision != null && document.acceptedRevision === document.revision ? latest : null);
+  const latestFields = fieldRecord(latest?.fields);
+  const acceptedFields = fieldRecord(accepted?.fields);
+  const acceptedIsLatest = Boolean(accepted && latest && (accepted === latest || accepted.revision === latest.revision));
+  const trustedFields: Record<string, unknown> = {};
+  const unconfirmedFields: Record<string, unknown> = {};
+
+  for (const [field, value] of Object.entries(latestFields)) {
+    const acceptedValue = field in acceptedFields ? acceptedFields[field] : undefined;
+    if (acceptedIsLatest || (acceptedValue !== undefined && sameFact(acceptedValue, value))) {
+      trustedFields[field] = value;
+    } else if (isTrustedKnowledgeFact(value)) {
+      trustedFields[field] = value;
+    } else if (acceptedValue !== undefined) {
+      // The owner accepted one value; a later unconfirmed working value must not
+      // replace it in the trusted view. It is still visible as unconfirmed.
+      trustedFields[field] = acceptedValue;
+      unconfirmedFields[field] = value;
+    } else {
+      unconfirmedFields[field] = value;
+    }
+  }
+  for (const [field, value] of Object.entries(acceptedFields)) {
+    if (!(field in latestFields)) trustedFields[field] = value;
+  }
+
+  return {
+    documentId: typeof document.logicalId === "string" ? document.logicalId : typeof document.id === "string" ? document.id : null,
+    revision: typeof document.revision === "number" ? document.revision : null,
+    acceptedRevision: typeof document.acceptedRevision === "number" ? document.acceptedRevision : null,
+    trustedFields,
+    unconfirmedFields,
+  };
+}
+
+/**
+ * The trusted business facts for a project: the accepted revision plus the
+ * owner's own writes in the working revision. Prompts read this; unconfirmed
+ * observations stay out.
+ */
+export async function businessKnowledgeFields(
+  db: Pick<PrismaClient, "businessKnowledgeDocument">,
+  projectId: string | null | undefined
+): Promise<Record<string, unknown>> {
+  const split = await readBusinessKnowledgeSplit(db, projectId);
+  return split?.trustedFields ?? {};
 }
 
 /**

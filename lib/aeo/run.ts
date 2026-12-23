@@ -10,6 +10,7 @@ import type { EvaluationReceipt, RunEvaluationInput } from "./run-types";
 import type { ObservationProvider } from "./observation-types";
 import type { AeoEvaluationRun } from "@prisma/client";
 import { DATAFORSEO_LOCATION_CODES } from "@/lib/dataforseo/locale";
+import { readBusinessKnowledgeSplit } from "@/lib/site/context";
 
 type RunDb = typeof db;
 type RunDeps = {
@@ -31,15 +32,16 @@ function countryFor(profile: { country: string | null; constraints: unknown } | 
 }
 
 async function loadQuestionInput(client: RunDb, projectId: string, siteId: string): Promise<{ input: QuestionSetInput; brand: string | null; aliases: string[] }> {
-  const [business, profile, runs, site] = await Promise.all([
-    client.businessKnowledgeDocument.findUnique({ where: { projectId } }),
+  const [knowledge, profile, runs, site] = await Promise.all([
+    readBusinessKnowledgeSplit(client, projectId),
     client.siteProfile.findUnique({ where: { siteId } }),
     client.researchRun.findMany({ where: { siteId }, include: { findings: { select: { id: true, runId: true, theme: true, summary: true } } }, orderBy: { createdAt: "desc" }, take: 20 }),
     client.site.findUnique({ where: { id: siteId }, select: { domain: true, project: { select: { name: true } } } }),
   ]);
-  const revision = business?.acceptedRevision == null ? null : await client.businessKnowledgeRevision.findUnique({ where: { documentId_revision: { documentId: business.id, revision: business.acceptedRevision } } });
-  const fields = object(revision?.fields);
-  const businessInput = business ? { revision: business.revision, acceptedRevision: business.acceptedRevision, documentId: business.id, fields } : null;
+  const fields = knowledge?.trustedFields ?? {};
+  const businessInput = knowledge
+    ? { revision: knowledge.revision ?? 0, acceptedRevision: knowledge.acceptedRevision, documentId: knowledge.documentId ?? undefined, fields }
+    : null;
   const input: QuestionSetInput = { businessKnowledge: businessInput, profile: profile ? { audience: profile.audience, topics: profile.topics, services: profile.services, market: object(profile.constraints).market, country: countryFor(profile), language: profile.language, locale: profile.language } : null, research: { runs: runs.map((run) => ({ id: run.id, questions: object(run.brief).questions ?? run.topics })), findings: runs.flatMap((run) => run.findings) } };
   const identity = resolveBrandIdentity({ businessName: fields.businessName, aliases: fields.brandAliases, projectName: site?.project?.name ?? null, domain: site?.domain ?? null });
   return { input, brand: identity.name, aliases: identity.aliases };

@@ -50,7 +50,7 @@ vi.mock("@/lib/site/brief", () => ({
   buildSiteBrief: vi.fn(async () => ({
     siteId: "site-1", projectId: "project-1", domain: "example.com", language: "en", country: "US",
     market: null, audienceMarket: null, audienceCountry: null, audience: null,
-    topics: [], goals: [], facts: [], withheldFields: [],
+    topics: [], goals: [], facts: [], unconfirmedFacts: [], withheldFields: [],
   })),
 }));
 

@@ -31,6 +31,7 @@ const brief: SiteBrief = {
       sourceUrl: null,
     },
   ],
+  unconfirmedFacts: [],
   withheldFields: ["pricing_notes"],
 };
 

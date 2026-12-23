@@ -14,7 +14,8 @@ import robotsParser from "robots-parser";
 import { REMEDIATION } from "./remediation";
 import { buildIssuePriorities, computeHealthScore } from "./health";
 import { auditSchemaSemantics, schemaAuditProjection, type SchemaAuditProjection } from "@/lib/research/crawl-live-check";
-import { readBusinessKnowledge } from "@/lib/projects/business-knowledge";
+import type { BusinessKnowledgeFields } from "@/lib/projects/business-knowledge";
+import { readBusinessKnowledgeSplit } from "@/lib/site/context";
 import { persistSchemaSemanticsIssues } from "./schema-semantics-persistence";
 
 const ABSOLUTE_MAX_PAGES = 2000;
@@ -1823,16 +1824,20 @@ async function executeCrawl(
 
   /* ---- Compare published pages with the accepted canonical knowledge document ---- */
   const projectId = (await db.site.findUnique({ where: { id: siteId }, select: { projectId: true } }))?.projectId;
-  let knowledge: Awaited<ReturnType<typeof readBusinessKnowledge>> | null = null;
+  let knowledge: { fields: BusinessKnowledgeFields; revision: number | null } | null = null;
   let knowledgeReason: string | null = null;
   let knowledgeDocumentId: string | null = null;
   if (projectId) {
-    const head = await db.businessKnowledgeDocument.findUnique({ where: { projectId }, select: { logicalId: true, acceptedRevision: true } });
-    knowledgeDocumentId = head?.logicalId ?? null;
-    if (head?.logicalId && head.acceptedRevision != null) {
-      try { knowledge = await readBusinessKnowledge(projectId, head.logicalId, head.acceptedRevision, "accepted"); }
-      catch (error) { knowledgeReason = error instanceof Error ? error.message : "Canonical business knowledge could not be read"; }
-    } else knowledgeReason = head ? "No accepted business knowledge revision exists" : "Canonical business knowledge document is missing";
+    const split = await readBusinessKnowledgeSplit(db, projectId);
+    knowledgeDocumentId = split?.documentId ?? null;
+    if (split && Object.keys(split.trustedFields).length > 0) {
+      knowledge = {
+        fields: split.trustedFields as BusinessKnowledgeFields,
+        revision: split.acceptedRevision ?? split.revision,
+      };
+    } else knowledgeReason = split
+      ? "No trusted business knowledge facts exist"
+      : "Canonical business knowledge document is missing";
   } else knowledgeReason = "Site is not linked to a project with canonical business knowledge";
   for (const page of auditPages) {
     const findings = knowledge

@@ -301,7 +301,7 @@ export async function synthesizeResearch(input: {
     "Use POSITIONING_GAP when the SERP/competitor sources show an offer or angle competitors articulate and the site does not. Use COMPETITOR_GAP when they show a query set competitors cover and the site does not. Cite the source indexes.",
     "A CONTENT_GAP is any need the sources show and the site does not answer. Do not narrow it to the site's product pages: the gap may concern an audience, an occasion, a question, a place or a format, as long as the sources support it.",
     "Do not invent facts, statistics, prices, legal rules, medical advice, or business details.",
-    "BUSINESS FACTS are the site's own recorded facts. A fact whose provenance status is not a confirmed one (owner_confirmed, admin_confirmed, verified) may shape a hypothesis but must not be stated as a confirmed business fact.",
+    "BUSINESS FACTS are the site's own trusted facts (accepted or owner-confirmed). UNCONFIRMED FACTS are AI observations or research proposals: they may shape a hypothesis but must never be stated as a confirmed business fact.",
     "A finding must reference at least one source index. A single anecdote is not a market trend.",
     "Keep contradictory evidence visible instead of averaging it away.",
     "Propose content or page actions grounded in the evidence.",
@@ -331,9 +331,10 @@ export async function synthesizeResearch(input: {
     `BUSINESS GOALS: ${JSON.stringify(input.brief.goals)}`,
     `AUDIENCE: ${input.brief.audience ?? "unknown"}`,
     `MARKET: ${input.brief.market ?? "unknown"}`,
-    // Facts carry provenance status. An assumed or advised fact may shape a
-    // hypothesis but is not something the business has confirmed.
+    // Trusted facts may be stated; unconfirmed observations are a separate,
+    // clearly labelled block so the model never presents them as business facts.
     `BUSINESS FACTS (field, value, provenance status): ${JSON.stringify(input.brief.facts.map((fact) => [fact.field, fact.value, fact.status]))}`,
+    `UNCONFIRMED FACTS — DO NOT STATE AS FACT (field, value, provenance status): ${JSON.stringify((input.brief.unconfirmedFacts ?? []).map((fact) => [fact.field, fact.value, fact.status]))}`,
     `QUESTIONS: ${JSON.stringify(input.questions)}`,
     ...(input.planQuestions && input.planQuestions.length > 0
       ? [`PLAN QUESTIONS: ${JSON.stringify(input.planQuestions)}`]

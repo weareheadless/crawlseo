@@ -6,7 +6,7 @@ function brief(overrides: Partial<SiteBrief> = {}): SiteBrief {
   return {
     siteId: "site-1", projectId: "project-1", domain: "casamigo.net",
     language: "en", country: "MX", market: null, audienceMarket: null, audienceCountry: null,
-    audience: null, topics: [], goals: [], facts: [], withheldFields: [],
+    audience: null, topics: [], goals: [], facts: [], unconfirmedFacts: [], withheldFields: [],
     ...overrides,
   };
 }
@@ -217,8 +217,10 @@ describe("research synthesis business context", () => {
       brief: brief({
         topics: ["freediving"],
         facts: [
-          { field: "services", value: "Freediving courses", status: "assumed", kind: "ai_observation", sourceUrl: null },
           { field: "differentiators", value: "Small groups", status: "owner_confirmed", kind: "owner_input", sourceUrl: null },
+        ],
+        unconfirmedFacts: [
+          { field: "services", value: "Freediving courses", status: "assumed", kind: "ai_observation", sourceUrl: null },
         ],
         withheldFields: ["prohibitedClaims"],
       }),
@@ -232,6 +234,8 @@ describe("research synthesis business context", () => {
     expect(bodies[0]).toContain("Freediving courses");
     expect(bodies[0]).toContain("assumed");
     expect(bodies[0]).toContain("owner_confirmed");
+    expect(bodies[0]).toContain("UNCONFIRMED FACTS");
+    expect(bodies[0]).toContain("DO NOT STATE AS FACT");
     expect(bodies[0]).not.toContain("prohibitedClaims");
     // The contract used to show `confidence: 0`, so the model answered on a 0/1
     // scale and a "1" was later read as 100%. The scale is stated and exemplified.

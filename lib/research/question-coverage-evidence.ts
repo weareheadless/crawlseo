@@ -2,6 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 
 import { generateQuestionSet } from "@/lib/aeo/question-set";
 import { storeEvidenceRecord } from "@/lib/funnel/evidence";
+import { readBusinessKnowledgeSplit } from "@/lib/site/context";
 import {
   isBrandTopic,
   loadTopicTaxonomy,
@@ -51,15 +52,8 @@ export async function bridgeQuestionCoverageToEvidence(
   db: QuestionCoverageDb,
   opts: { projectId: string; siteId?: string | null; limit?: number; observedAt?: Date }
 ): Promise<QuestionCoverageResult> {
-  const document = await db.businessKnowledgeDocument.findUnique({
-    where: { projectId: opts.projectId },
-    select: {
-      revision: true,
-      acceptedRevision: true,
-      revisions: { orderBy: { revision: "desc" }, take: 1, select: { fields: true, createdAt: true } },
-    },
-  });
-  if (!document) return { document: false, questions: 0, stored: 0, keywords: 0, omitted: 0 };
+  const knowledge = await readBusinessKnowledgeSplit(db, opts.projectId);
+  if (!knowledge) return { document: false, questions: 0, stored: 0, keywords: 0, omitted: 0 };
 
   // Questions come from real query patterns first. Business knowledge alone
   // produces template prose ("Who offers <service> in <city>?") that nobody
@@ -125,7 +119,7 @@ export async function bridgeQuestionCoverageToEvidence(
       !queryMatchesTopics(brandTopics, keyword.query)
   );
 
-  const fields = (document.revisions[0]?.fields ?? {}) as Record<string, unknown>;
+  const fields = knowledge.trustedFields;
   const set = generateQuestionSet(
     {
       businessKnowledge: { fields },
@@ -143,7 +137,7 @@ export async function bridgeQuestionCoverageToEvidence(
     return { document: true, questions: 0, stored: 0, keywords: questionQueries.length, omitted: 0, emptyReason: set.emptyReason ?? "no_questions" };
   }
 
-  const observedAt = opts.observedAt ?? document.revisions[0]?.createdAt ?? new Date();
+  const observedAt = opts.observedAt ?? new Date();
   let stored = 0;
   let anchor: string | null = null;
   for (const question of set.questions) {

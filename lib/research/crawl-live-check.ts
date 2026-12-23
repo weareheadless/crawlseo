@@ -39,7 +39,7 @@ export function schemaAuditProjection(html: string | null | undefined): SchemaAu
 }
 
 /** Detect-only comparison of approved business facts with page-visible text and JSON-LD. */
-export function auditSchemaSemantics(input: string | SchemaAuditProjection | null | undefined, knowledge: BusinessKnowledgeDocument | null | undefined): SchemaSemanticsFinding[] {
+export function auditSchemaSemantics(input: string | SchemaAuditProjection | null | undefined, knowledge: Pick<BusinessKnowledgeDocument, "fields"> | null | undefined): SchemaSemanticsFinding[] {
   const projection = typeof input === "string" ? schemaAuditProjection(input) : input;
   if (!projection || !knowledge) return [{ code: "AUDIT_INPUT_UNAVAILABLE", field: "page/businessKnowledge", status: "unknown", evidence: !projection ? "Published page HTML is unavailable" : "Canonical business knowledge is unavailable", key: "AUDIT_INPUT_UNAVAILABLE:page/businessKnowledge", location: !projection ? "page HTML" : "business knowledge API" }];
   const visible = projection.visibleText;
@@ -52,7 +52,7 @@ export function auditSchemaSemantics(input: string | SchemaAuditProjection | nul
     return [...(Array.isArray(obj["@graph"]) ? obj["@graph"].flatMap(flatten) : []), obj];
   };
   const nodes = blocks.flatMap(flatten);
-  const mappings: Array<[keyof BusinessKnowledgeFields, string, string]> = [["businessName", "name", "name"], ["location", "address", "address"]];
+  const mappings: Array<["businessName" | "location", string, string]> = [["businessName", "name", "name"], ["location", "address", "address"]];
   const findings: SchemaSemanticsFinding[] = [];
   const valueText = (v: unknown): string => typeof v === "string" ? v : v && typeof v === "object" ? JSON.stringify(v) : "";
   for (const [field, schemaKey, label] of mappings) {
@@ -61,7 +61,7 @@ export function auditSchemaSemantics(input: string | SchemaAuditProjection | nul
     if (fact.publicationUse !== "approved" || !["owner_confirmed", "admin_confirmed", "verified"].includes(fact.provenance.status)) {
       findings.push({ code: "BUSINESS_FACT_NOT_PUBLISHABLE", field, status: "unknown", evidence: `Canonical ${field} is not approved for publication`, key: `BUSINESS_FACT_NOT_PUBLISHABLE:${field}`, location: "canonical business knowledge" }); continue;
     }
-    const expected = Array.isArray(fact.value) ? fact.value.join(", ") : fact.value;
+    const expected = Array.isArray(fact.value) ? fact.value.join(", ") : typeof fact.value === "string" ? fact.value : JSON.stringify(fact.value);
     for (const [representation, observed] of [["visible", visible], ["structuredData", nodes.map(n => valueText(n[schemaKey])).join(" ")]] as const) {
       if (!observed) { findings.push({ code: "REPRESENTATION_UNREADABLE", field, status: "unknown", evidence: `${representation} value for ${label} is unavailable`, key: `REPRESENTATION_UNREADABLE:${field}:${representation}`, location: representation }); continue; }
       if (!observed.toLocaleLowerCase().includes(expected.toLocaleLowerCase())) findings.push({ code: "BUSINESS_CONTENT_MISMATCH", field, status: "mismatch", expected, observed: observed.slice(0, 240), evidence: `${representation} did not contain the canonical approved ${label} (${expected})`, key: `BUSINESS_CONTENT_MISMATCH:${field}:${representation}`, location: representation });
@@ -71,7 +71,7 @@ export function auditSchemaSemantics(input: string | SchemaAuditProjection | nul
 }
 
 /** Verify identity JSON-LD against accepted owner facts without inferring values. */
-export function identityJsonLdMatchesAcceptedRevision(input: string | SchemaAuditProjection | null | undefined, knowledge: BusinessKnowledgeDocument | null | undefined): { passed: boolean; mismatchedFields: string[]; requiredFields: string[] } {
+export function identityJsonLdMatchesAcceptedRevision(input: string | SchemaAuditProjection | null | undefined, knowledge: Pick<BusinessKnowledgeDocument, "fields"> | null | undefined): { passed: boolean; mismatchedFields: string[]; requiredFields: string[] } {
   const projection = typeof input === "string" ? schemaAuditProjection(input) : input;
   const requiredFields = ["businessName"];
   if (!projection || !knowledge) return { passed: false, mismatchedFields: requiredFields, requiredFields };
@@ -91,7 +91,7 @@ export function identityJsonLdMatchesAcceptedRevision(input: string | SchemaAudi
   const compare = (field: "businessName" | "location", key: string) => {
     const fact = knowledge.fields[field];
     if (!fact || fact.publicationUse !== "approved" || !["owner_confirmed", "admin_confirmed", "verified"].includes(fact.provenance.status)) return;
-    const expected = Array.isArray(fact.value) ? fact.value.join(", ") : fact.value;
+    const expected = Array.isArray(fact.value) ? fact.value.join(", ") : typeof fact.value === "string" ? fact.value : JSON.stringify(fact.value);
     if (!nodes.some((node) => {
       const observed = node[key];
       const text = typeof observed === "string" ? observed : observed && typeof observed === "object" ? JSON.stringify(observed) : "";

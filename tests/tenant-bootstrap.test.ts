@@ -16,19 +16,23 @@ const extract = vi.hoisted(() =>
 vi.mock("@/lib/projects/business-knowledge-extract", () => ({
   extractBusinessKnowledgeFromSite: extract,
 }));
-vi.mock("@/lib/site/context", () => ({
-  MissingSiteContextError: class MissingSiteContextError extends Error {},
-  resolveSiteContext: vi.fn(async () => ({
-    language: "en",
-    country: "GB",
-    audienceCountry: null,
-    audience: null,
-    market: null,
-    audienceMarket: null,
-    location: null,
-    source: { country: "GB", audienceCountry: null },
-  })),
-}));
+vi.mock("@/lib/site/context", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/site/context")>();
+  return {
+    ...actual,
+    MissingSiteContextError: class MissingSiteContextError extends Error {},
+    resolveSiteContext: vi.fn(async () => ({
+      language: "en",
+      country: "GB",
+      audienceCountry: null,
+      audience: null,
+      market: null,
+      audienceMarket: null,
+      location: null,
+      source: { country: "GB", audienceCountry: null },
+    })),
+  };
+});
 
 import { ensureTenantAnalysis, inspectTenant } from "@/lib/tenants/analysis";
 
@@ -91,7 +95,13 @@ describe("tenant business-knowledge bootstrap", () => {
   });
 
   it("keeps a document with usable facts as ok", async () => {
-    const { db } = tenantDb({ services: { value: ["Fitted wardrobes"] } });
+    const { db } = tenantDb({
+      services: {
+        value: ["Fitted wardrobes"],
+        provenance: { kind: "owner_input", status: "owner_confirmed" },
+        publicationUse: "approved",
+      },
+    });
     const analysis = await inspectTenant(db as never, "s1");
     expect(analysis.steps.find((entry) => entry.step === "business-knowledge")?.status).toBe("ok");
   });

@@ -13,7 +13,7 @@ import {
 } from "@/lib/crawler/engine";
 import { htmlToText } from "@/lib/projects/business-knowledge-extract";
 import { knowledgeFactMeta, knowledgeFactValue } from "@/lib/projects/business-knowledge-facts";
-import { resolveSiteContext } from "@/lib/site/context";
+import { readBusinessKnowledgeSplit, resolveSiteContext } from "@/lib/site/context";
 import {
   RECOMMENDATION_POLICY_VERSION,
   sealPacket,
@@ -662,40 +662,41 @@ export async function buildEvidencePacket(db: PacketDb, opts: PacketOptions): Pr
     limitations.push(`language was inferred from ${context.source.language}`);
   }
 
-  const document = await db.businessKnowledgeDocument.findUnique({
-    where: { projectId: opts.projectId },
-    select: { id: true, revision: true, acceptedRevision: true },
-  });
-  const revisionNumber = document ? (document.acceptedRevision ?? document.revision) : null;
-  const revision = document && revisionNumber != null
-    ? await db.businessKnowledgeRevision.findFirst({
-        where: { documentId: document.id, revision: revisionNumber },
-        select: { fields: true },
-      })
-    : null;
+  const knowledge = await readBusinessKnowledgeSplit(db, opts.projectId);
+  const revisionNumber = knowledge ? (knowledge.acceptedRevision ?? knowledge.revision) : null;
   const businessFacts: EvidencePacket["businessFacts"] = [];
-  if (!document) {
+  if (!knowledge) {
     limitations.push("no business knowledge document exists; offer fit may be unverified");
-  } else if (revision?.fields && typeof revision.fields === "object" && !Array.isArray(revision.fields)) {
-    for (const [field, value] of Object.entries(revision.fields as Record<string, unknown>)) {
-      const values = knowledgeFactValue(value);
-      if (values.length === 0) continue;
-      const meta = knowledgeFactMeta(value);
-      if (meta.publicationUse === "prohibited") continue;
-      businessFacts.push({
-        id: factId(field),
-        field,
-        value: values.join("; "),
-        sourceUrl: meta.sourceUrl,
-        provenanceKind: meta.provenanceKind,
-        provenanceStatus: meta.provenanceStatus,
-        publicationUse: meta.publicationUse,
-        documentRevision: revisionNumber,
-      });
-    }
-    if (document.acceptedRevision == null) limitations.push("business knowledge is a working revision, not owner-accepted");
+  } else {
+    const trustedFields = new Set<string>();
+    const pushFacts = (fields: Record<string, unknown>, trusted: boolean) => {
+      for (const [field, value] of Object.entries(fields)) {
+        const values = knowledgeFactValue(value);
+        if (values.length === 0) continue;
+        const meta = knowledgeFactMeta(value);
+        if (meta.publicationUse === "prohibited") continue;
+        // A working-revision value and an accepted value for the same field
+        // must not share an id; both stay addressable as separate facts.
+        const idField = trusted || !trustedFields.has(field) ? field : `${field}:unconfirmed`;
+        if (trusted) trustedFields.add(field);
+        businessFacts.push({
+          id: factId(idField),
+          field,
+          value: values.join("; "),
+          sourceUrl: meta.sourceUrl,
+          provenanceKind: meta.provenanceKind,
+          provenanceStatus: meta.provenanceStatus,
+          publicationUse: meta.publicationUse,
+          documentRevision: revisionNumber,
+          trusted,
+        });
+      }
+    };
+    pushFacts(knowledge.trustedFields, true);
+    pushFacts(knowledge.unconfirmedFields, false);
+    if (knowledge.acceptedRevision == null) limitations.push("business knowledge is a working revision, not owner-accepted");
   }
-  if (document && businessFacts.length === 0) {
+  if (knowledge && businessFacts.length === 0) {
     limitations.push("the business knowledge document contains no usable facts; offer fit may be unverified");
   }
 

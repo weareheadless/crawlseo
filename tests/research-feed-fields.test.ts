@@ -24,7 +24,7 @@ function brief(overrides: Partial<SiteBrief> = {}): SiteBrief {
   return {
     siteId: "site-1", projectId: "project-1", domain: "northline.example",
     language: "en", country: "US", market: null, audienceMarket: null, audienceCountry: null,
-    audience: null, topics: [], goals: [], facts: [], withheldFields: [],
+    audience: null, topics: [], goals: [], facts: [], unconfirmedFacts: [], withheldFields: [],
     ...overrides,
   };
 }

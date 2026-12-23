@@ -109,6 +109,33 @@ describe("the initiative brief", () => {
     );
   });
 
+  it("reads the owner's working facts but not an unconfirmed observation", async () => {
+    const db = {
+      businessKnowledgeDocument: {
+        findUnique: vi.fn(async () => ({
+          revision: 1,
+          acceptedRevision: null,
+          revisions: [{
+            revision: 1,
+            fields: {
+              voice: fact("Plain and concrete.", "approved"),
+              concerns: {
+                value: ["AI guess: buyers worry about the price"],
+                provenance: { kind: "ai_observation", status: "assumed" },
+                publicationUse: "internal_only",
+              },
+            },
+          }],
+        })),
+      },
+    };
+
+    const text = await initiativeOperatorInstructions(db as never, "proj-1", INITIATIVE);
+
+    expect(text).toContain("Write in the owner's voice: Plain and concrete.");
+    expect(text).not.toContain("AI guess: buyers worry about the price");
+  });
+
   it("writes the shared rules only when the site has no project", async () => {
     const db = { businessKnowledgeDocument: { findUnique: vi.fn(async () => null) } };
 

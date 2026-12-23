@@ -928,6 +928,7 @@ export async function runResearchRun(runId: string) {
           ? { source: knowledge.state, document_id: knowledge.documentId, revision: knowledge.revision, extracted: knowledge.extracted }
           : null,
         fact_fields: siteBrief.facts.map((fact) => `${fact.field}:${fact.status}`),
+        unconfirmed_fact_fields: siteBrief.unconfirmedFacts.map((fact) => `${fact.field}:${fact.status}`),
         withheld_fact_fields: siteBrief.withheldFields,
       },
       providers: [

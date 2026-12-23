@@ -102,6 +102,7 @@ export const RESEARCH_SMOKE_CHARTERS: ResearchSmokeCharter[] = [
             sourceUrl: null,
           },
         ],
+        unconfirmedFacts: [],
         withheldFields: ["owner_contact_details"],
       },
       context: {
@@ -237,6 +238,7 @@ export const RESEARCH_SMOKE_CHARTERS: ResearchSmokeCharter[] = [
             sourceUrl: null,
           },
         ],
+        unconfirmedFacts: [],
         withheldFields: [],
       },
       context: {
@@ -365,6 +367,7 @@ export const RESEARCH_SMOKE_CHARTERS: ResearchSmokeCharter[] = [
             sourceUrl: null,
           },
         ],
+        unconfirmedFacts: [],
         withheldFields: [],
       },
       context: {

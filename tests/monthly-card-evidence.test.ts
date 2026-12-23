@@ -759,6 +759,7 @@ describe("monthly review input serialization", () => {
       topics: [],
       goals: [],
       facts: [],
+      unconfirmedFacts: [],
       withheldFields: [],
     });
     reviewRun.buildPack.mockResolvedValue({
@@ -840,6 +841,7 @@ describe("monthly review input serialization", () => {
       topics: [],
       goals: [],
       facts: [],
+      unconfirmedFacts: [],
       withheldFields: [],
     });
     const loaded = await loadMonthlyReviewInputs({
@@ -879,6 +881,7 @@ describe("monthly review input serialization", () => {
       topics: [],
       goals: [],
       facts: [],
+      unconfirmedFacts: [],
       withheldFields: [],
     };
     reviewRun.buildBrief.mockResolvedValue(brief);

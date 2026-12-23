@@ -305,6 +305,9 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
   const facts = brief.facts
     .map((fact) => `- ${fact.field} (${fact.status}, ${fact.kind}): ${fact.value.slice(0, 600)}`)
     .join("\n");
+  const unconfirmedFacts = (brief.unconfirmedFacts ?? [])
+    .map((fact) => `- ${fact.field} (${fact.status}, ${fact.kind}): ${fact.value.slice(0, 600)}`)
+    .join("\n");
   const withheld = brief.withheldFields.length
     ? `The owner withheld ${brief.withheldFields.length} fact field(s) from model use: ${brief.withheldFields.join(", ")}. Do not infer them.`
     : "No fact fields were withheld.";
@@ -370,6 +373,9 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
     "",
     "### Facts from the business knowledge document",
     facts || "No usable facts. Do not invent business facts; ask questions that can be answered from the market or the site.",
+    "",
+    "### Unconfirmed facts — do not state as fact",
+    unconfirmedFacts || "None.",
     withheld,
     "",
     "## First-party signals",
