@@ -46,4 +46,9 @@ describe("the opportunities board states its demand basis", () => {
     expect(PAGE).toContain("row.winnability.measured");
     expect(PAGE).toContain("winnability");
   });
+
+  it("renders a story label only as information, never as a gate", () => {
+    expect(PAGE).toContain("row.story?.label");
+    expect(PAGE).toContain("information only, never a gate");
+  });
 });

@@ -147,4 +147,68 @@ describe("the initiative brief", () => {
     expect(text).toContain("No editorial rules are stored for this business");
     expect(text).toContain(SHARED_WRITING_RULES[0]!);
   });
+
+  const brandscriptValue = () => ({
+    oneLiner: "Retapisser un fauteuil pour lui redonner sa place.",
+    segments: [
+      {
+        key: "heritage-owners",
+        name: "Propriétaires attachés à leur mobilier",
+        desire: "Garder un fauteuil qui a une histoire",
+        problem: { external: "Le tissu est usé", internal: "Je crains de devoir m'en séparer", philosophical: "Un meuble ancien mérite d'être sauvé" },
+        empathy: "Nous comprenons l'attachement à un meuble de famille.",
+        proof: ["Chaque siège est retapissé à la main dans l'atelier [ownerStatements:0]"],
+        plan: ["Décrire le siège", "Choisir le tissu", "Récupérer le fauteuil restauré"],
+        directCta: "Demander un devis",
+        transitionalCta: "Lire le guide des tissus",
+        stakes: "Un fauteuil oublié au grenier",
+        success: "Un fauteuil qui se transmet encore",
+        searchStages: ["retapisser un fauteuil"],
+      },
+    ],
+  });
+
+  it("carries the matching story slice, direct CTA, trusted proof pool and prohibited claims", () => {
+    const fields = {
+      brandscript: { value: brandscriptValue(), provenance: { kind: "owner_input", status: "owner_confirmed" }, publicationUse: "approved" },
+      ownerStatements: fact(["Chaque siège est retapissé à la main dans l'atelier."], "approved"),
+      verifiedTrustEvidence: fact(["Atelier ouvert depuis 1988"], "approved"),
+      prohibitedClaims: fact(["Ne jamais promettre un délai garanti"], "prohibited"),
+    };
+    const text = composeInitiativeInstructions(INITIATIVE, fields, { queries: ["retapisser un fauteuil"] });
+
+    expect(text).toContain("STORY SLICE");
+    expect(text).toContain("Owner-accepted brandscript (trusted).");
+    expect(text).toContain("Segment: heritage-owners — Propriétaires attachés à leur mobilier (matched by query)");
+    expect(text).toContain("Direct CTA: Demander un devis");
+    expect(text).toContain("TRUSTED PROOF POOL\n- Atelier ouvert depuis 1988\n- Chaque siège est retapissé à la main dans l'atelier.");
+    expect(text).toContain("Prohibited claims: Ne jamais promettre un délai garanti");
+  });
+
+  it("labels an AI draft story unconfirmed without promoting its proof to trusted facts", async () => {
+    const db = {
+      businessKnowledgeDocument: {
+        findUnique: vi.fn(async () => ({
+          revision: 1,
+          acceptedRevision: null,
+          revisions: [{
+            revision: 1,
+            fields: {
+              brandscript: {
+                value: brandscriptValue(),
+                provenance: { kind: "ai_observation", status: "assumed" },
+                publicationUse: "internal_only",
+              },
+              ownerStatements: fact(["Chaque siège est retapissé à la main dans l'atelier."], "approved"),
+            },
+          }],
+        })),
+      },
+    };
+    const text = await initiativeOperatorInstructions(db as never, "proj-1", INITIATIVE);
+    expect(text).toContain("Draft story, unconfirmed");
+    expect(text).toContain("Segment: heritage-owners");
+    expect(text).not.toContain("[ownerStatements:0]");
+    expect(text).toContain("TRUSTED PROOF POOL\n- Chaque siège est retapissé à la main dans l'atelier.");
+  });
 });

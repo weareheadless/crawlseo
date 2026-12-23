@@ -19,7 +19,15 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
-import { businessKnowledgeFields } from "@/lib/site/context";
+import { businessKnowledgeFields, readBusinessKnowledgeSplit } from "@/lib/site/context";
+import {
+  brandscriptStoryFromSplit,
+  buildStorySlice,
+  formatStorySlice,
+  readStoryQueriesByPage,
+  trustedBrandscriptStory,
+  type StorySlice,
+} from "@/lib/brandscript/story";
 
 /** The initiative fields the brief needs; a superset of what the table stores is fine. */
 export type InitiativeBriefInput = {
@@ -84,9 +92,20 @@ export function editorialRules(fields: Record<string, unknown> | null | undefine
 export function composeInitiativeInstructions(
   initiative: InitiativeBriefInput,
   fields: Record<string, unknown> | null | undefined,
+  options: { story?: StorySlice | null; queries?: string[] } = {},
 ): string {
   const pages = initiative.pages.map((page) => page.trim()).filter(Boolean);
   const rules = editorialRules(fields);
+  const story =
+    options.story ??
+    (fields?.brandscript
+      ? buildStorySlice({
+          story: trustedBrandscriptStory(fields),
+          trustedFields: fields,
+          queries: options.queries,
+        })
+      : null);
+  const storyLines = formatStorySlice(story);
   return lines(
     "This task delivers one accepted monthly initiative. Deliver the whole initiative, not only its first page.",
     "",
@@ -111,6 +130,7 @@ export function composeInitiativeInstructions(
     "REVIEW DATE",
     dayKey(initiative.reviewDate),
     "",
+    ...(storyLines.length > 0 ? [...storyLines, ""] : []),
     "EDITORIAL RULES",
     ...(rules.length > 0 ? rules : ["No editorial rules are stored for this business; follow the rules below."]),
     "",
@@ -119,7 +139,8 @@ export function composeInitiativeInstructions(
   ).join("\n");
 }
 
-export type InitiativeBriefDb = Pick<PrismaClient, "businessKnowledgeDocument">;
+export type InitiativeBriefDb = Pick<PrismaClient, "businessKnowledgeDocument"> &
+  Partial<Pick<PrismaClient, "site" | "keyword">>;
 
 /**
  * Every editorial rule a project's work carries: the owner's own knowledge
@@ -144,6 +165,37 @@ export async function initiativeOperatorInstructions(
   projectId: string | null | undefined,
   initiative: InitiativeBriefInput,
 ): Promise<string> {
-  const fields = await businessKnowledgeFields(db, projectId);
-  return composeInitiativeInstructions(initiative, fields);
+  const reader = (db as { businessKnowledgeDocument?: { findUnique?: unknown } }).businessKnowledgeDocument;
+  if (!projectId || !reader?.findUnique) {
+    const fields = await businessKnowledgeFields(db, projectId);
+    return composeInitiativeInstructions(initiative, fields);
+  }
+  const split = await readBusinessKnowledgeSplit(db as never, projectId);
+  const fields = split?.trustedFields ?? {};
+  const story = brandscriptStoryFromSplit(split);
+  if (story.status === "none") return composeInitiativeInstructions(initiative, fields);
+  const pages = initiative.pages.map((page) => page.trim()).filter(Boolean);
+  let queries: string[] = [];
+  const siteReader = db.site?.findFirst;
+  if (typeof siteReader === "function") {
+    try {
+      const site = (await siteReader.call(db.site, {
+        where: { projectId },
+        select: { id: true },
+        orderBy: { createdAt: "asc" },
+      })) as { id?: unknown } | null;
+      if (typeof site?.id === "string") {
+        const byPage = await readStoryQueriesByPage(db, site.id, pages);
+        queries = pages.flatMap((page) => byPage.get(page) ?? []);
+      }
+    } catch {
+      // Queries are optional evidence for matching a segment; no failure here.
+    }
+  }
+  const slice = buildStorySlice({
+    story,
+    trustedFields: fields,
+    queries,
+  });
+  return composeInitiativeInstructions(initiative, fields, { story: slice });
 }

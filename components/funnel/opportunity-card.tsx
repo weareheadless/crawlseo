@@ -61,6 +61,14 @@ export function OpportunityCard({ siteId, row }: { siteId: string; row: Opportun
             {row.measurement === "unquantified" && (
               <span className="text-[11px] text-muted-foreground">impact not quantified</span>
             )}
+            {row.story?.label && (
+              <span
+                className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground"
+                title="Story label — information only, never a gate"
+              >
+                story: {row.story.label}
+              </span>
+            )}
           </div>
 
           {row.proposal && (

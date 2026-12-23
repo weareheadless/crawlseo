@@ -34,6 +34,11 @@ import {
 import { saveMonthlyReview, type PlacementResult } from "@/lib/reports/monthly-review-store";
 import { buildSiteBrief, type SiteBrief } from "@/lib/site/brief";
 import { draftBrandscriptForSite, type BrandscriptDraftResult } from "@/lib/brandscript/draft";
+import {
+  loadStoryContext,
+  matchCardStory,
+  readStoryQueriesByPage,
+} from "@/lib/brandscript/story";
 
 export type MonthlyReviewSiteRef = {
   id: string;
@@ -433,10 +438,42 @@ export async function loadMonthlyReviewInputs(input: {
   })) as unknown as MonthlyCardEvidenceRow[];
 
   const cardEvidence: MonthlyCardEvidenceResult = buildMonthlyCardEvidence(cardRows);
+  // Story labels are information on every card the analyst sees: match the
+  // card's declared/measured queries to segment search stages and use the
+  // stored taxonomy only for the page's money/content stage.
+  const storyContext = await loadStoryContext(client as never, {
+    projectId: site.projectId,
+    siteId: site.id,
+  });
+  const absoluteTarget = (target: string | undefined): string | null => {
+    if (!target) return null;
+    if (/^https?:\/\//i.test(target)) return target;
+    return `https://${site.domain.replace(/^https?:\/\//i, "").replace(/\/+$/, "")}${target.startsWith("/") ? target : `/${target}`}`;
+  };
+  const cardTargets = cardEvidence.cards.map((card) => absoluteTarget(card.target));
+  const cardQueriesByPage = storyContext.story.status === "none"
+    ? new Map<string, string[]>()
+    : await readStoryQueriesByPage(client as never, site.id, cardTargets);
+  const openCards = cardEvidence.cards.map((card, index) => {
+    if (storyContext.story.status === "none") return card;
+    const targetUrl = cardTargets[index] ?? null;
+    const queries = [
+      ...(targetUrl ? cardQueriesByPage.get(targetUrl) ?? [] : []),
+      ...(card.queries ?? []),
+    ];
+    const label = matchCardStory({
+      story: storyContext.story,
+      queries,
+      pageUrl: card.target ?? targetUrl,
+      moneyPages: storyContext.moneyPages,
+      contentPages: storyContext.contentPages,
+    });
+    return label ? { ...card, story: label } : card;
+  });
   const fitted = fitMonthlyReviewPrompt({
     pack,
     brief,
-    openCards: cardEvidence.cards,
+    openCards,
   });
 
   return {
@@ -445,7 +482,7 @@ export async function loadMonthlyReviewInputs(input: {
     pack,
     promptPack: fitted.pack,
     packing: fitted.packing,
-    openCards: cardEvidence.cards,
+    openCards,
     cardEvidenceTruncations: cardEvidence.truncations,
   };
 }

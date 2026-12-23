@@ -22,6 +22,12 @@ import {
   type ReviewDecisionContext,
 } from "@/lib/platform/decision-ready";
 import { parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
+import {
+  loadStoryContext,
+  matchCardStory,
+  readStoryQueriesByPage,
+  type StoryLabel,
+} from "@/lib/brandscript/story";
 
 /**
  * Funnel read models (docs/seo-funnel-spine-plan.md §5).
@@ -47,7 +53,8 @@ export type FunnelDb = Pick<
   // Cluster rollups project two jsonb keys out of a tall table; reading them in
   // Postgres is the difference between 1.4 s of JSON parsing and 50 ms.
   | "$queryRaw"
->;
+> &
+  Partial<Pick<PrismaClient, "businessKnowledgeDocument" | "siteProfile" | "keyword">>;
 
 export type EvidenceLeg = "why" | "how";
 
@@ -128,6 +135,11 @@ export type OpportunityRow = {
    * maintenance.
    */
   initiativeId: string | null;
+  /**
+   * Deterministic brandscript segment and story stage label, when the card's
+   * queries/page match one. Information only, never a gate; null is valid.
+   */
+  story?: StoryLabel | null;
 };
 
 export type OpportunityDetail = OpportunityRow & {
@@ -676,6 +688,45 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
   const reviewContext =
     filter.reviewContext ?? (await reviewContextForProject(db, filter.projectId, filter.siteId));
 
+  // Story labels are information for a reader, never a filter or gate. Match
+  // card queries to segment search stages and use the stored taxonomy only to
+  // tell a money page (direct-CTA) from an informational page (problem-aware).
+  let storySiteId = filter.siteId ?? null;
+  if (!storySiteId && typeof db.site?.findFirst === "function") {
+    const site = await db.site.findFirst({
+      where: { projectId: filter.projectId },
+      select: { id: true },
+      orderBy: { createdAt: "asc" },
+    } as never) as { id?: string } | null;
+    storySiteId = typeof site?.id === "string" ? site.id : null;
+  }
+  const declaredQueries = (row: { recommendationDecision: unknown; scoreInputs: unknown }): string[] => {
+    const decision = (row.recommendationDecision ?? {}) as { queries?: unknown };
+    const worth = ((row.scoreInputs ?? {}) as { worth?: { queries?: unknown } }).worth ?? {};
+    const list = (value: unknown) =>
+      Array.isArray(value)
+        ? value.filter((entry): entry is string => typeof entry === "string" && Boolean(entry.trim())).map((entry) => entry.trim())
+        : [];
+    return [...list(decision.queries), ...list(worth.queries)];
+  };
+  const provisionalPageUrl = (row: {
+    recommendationDecision: unknown;
+    scoreInputs: unknown;
+  }): string | null => {
+    const view = decisionView(row.recommendationDecision);
+    if (view.pageUrl) return view.pageUrl;
+    const worth = ((row.scoreInputs ?? {}) as { worth?: { targetPages?: unknown } }).worth ?? {};
+    const first = Array.isArray(worth.targetPages) && typeof worth.targetPages[0] === "string"
+      ? worth.targetPages[0]
+      : null;
+    return first;
+  };
+  const pageUrls = opportunities.map(provisionalPageUrl);
+  const [storyContext, queriesByPage] = await Promise.all([
+    loadStoryContext(db, { projectId: filter.projectId, siteId: storySiteId }),
+    readStoryQueriesByPage(db, storySiteId, pageUrls),
+  ]);
+
   const rows = opportunities.map((row) => {
     const rowEdges = edges.filter((edge) => edge.toId === row.id);
     const first = rowEdges.map((edge) => evidenceById.get(edge.fromId)).find((value): value is RawEvidence => Boolean(value));
@@ -683,6 +734,18 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
     const legacy = decisionFromScoreInputs(row.scoreInputs);
     const state = decisionStateForView(row, reviewContext);
     const proposal = redactProposalForView(state.proposal, state.executable);
+    const pageUrl =
+      provisionalPageUrl(row) ??
+      (state.view.pageUrl ?? null) ??
+      (proposal?.target.url ?? null);
+    const pageQueries = pageUrl ? queriesByPage.get(pageUrl) ?? [] : [];
+    const story = matchCardStory({
+      story: storyContext.story,
+      queries: [...pageQueries, ...declaredQueries(row)],
+      pageUrl,
+      moneyPages: storyContext.moneyPages,
+      contentPages: storyContext.contentPages,
+    });
     return {
       id: row.id,
       type: row.type,
@@ -707,6 +770,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       decisionReady: state.decisionReady,
       groupedAction: state.groupedAction,
       initiativeId: row.initiativeId,
+      story,
     };
   }).filter((row) => !filter.lane || row.lane === filter.lane);
   const orderedRows = filter.cardOrder ? sortCardsInReviewOrder(rows, filter.cardOrder) : rows;

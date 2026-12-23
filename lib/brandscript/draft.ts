@@ -9,8 +9,9 @@ import {
   type BusinessKnowledgeFields,
 } from "@/lib/projects/business-knowledge";
 import { knowledgeFactMeta } from "@/lib/projects/business-knowledge-facts";
-import { loadTopicTaxonomy, type TopicDefinition } from "@/lib/research/topic-taxonomy";
+import { loadTopicTaxonomy } from "@/lib/research/topic-taxonomy";
 import { readBusinessKnowledgeSplit } from "@/lib/site/context";
+import { isMoneyTopic } from "@/lib/brandscript/story";
 
 /**
  * Draft a StoryBrand brandscript from the owner's trusted facts and measured
@@ -191,11 +192,6 @@ function pathKey(value: string): string {
   } catch {
     return path.toLowerCase();
   }
-}
-
-function isMoneyTopic(topic: TopicDefinition): boolean {
-  if (["commercial", "transactional", "local", "mixed"].includes(topic.intent)) return true;
-  return ["service", "product", "business", "brand"].includes(topic.coverageKind);
 }
 
 function normaliseCta(value: string): string {

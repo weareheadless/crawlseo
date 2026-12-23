@@ -13,6 +13,7 @@ import {
   listTasks,
 } from "@/lib/funnel/views";
 import { OPPORTUNITY_LABELS } from "@/lib/funnel/labels";
+import { ATELIER_TAXONOMY } from "./fixtures/atelier-taxonomy";
 
 const evidence = (overrides: Record<string, unknown> = {}) => ({
   id: "ev-1",
@@ -494,5 +495,137 @@ describe("funnel views follow the review's executable decision", () => {
       "blocked-without-review",
       "ready-without-review",
     ]);
+  });
+});
+
+describe("opportunity cards carry a deterministic story label", () => {
+  function brandscriptFact() {
+    const segment = (key: string, stages: string[]) => ({
+      key,
+      name: key,
+      desire: "A result",
+      problem: { external: "External", internal: "Internal", philosophical: "Philosophical" },
+      empathy: "We understand.",
+      proof: [],
+      plan: ["One", "Two", "Three"],
+      directCta: "Book a call",
+      stakes: "Stakes",
+      success: "Success",
+      searchStages: stages,
+    });
+    return {
+      value: {
+        oneLiner: "One-liner.",
+        segments: [
+          segment("heritage-owners", ["retapisser un fauteuil"]),
+          segment("investors", ["rendement locatif"]),
+        ],
+      },
+      provenance: {
+        kind: "owner_input",
+        sourceId: "owner-profile",
+        originSystem: "weareheadless",
+        originRecordId: "record-1",
+        originRevision: null,
+        actor: { type: "owner", id: "owner-1" },
+        status: "owner_confirmed",
+        recordedAt: "2026-12-22T10:00:00.000Z",
+        observedAt: "2026-12-22T10:00:00.000Z",
+        evidenceUri: null,
+      },
+      publicationUse: "approved",
+    };
+  }
+
+  function storyClient(rows: Array<Record<string, unknown>>) {
+    return db({
+      opportunity: {
+        findMany: vi.fn().mockResolvedValue(rows),
+        findUnique: vi.fn().mockResolvedValue(null),
+        groupBy: vi.fn().mockResolvedValue([]),
+      },
+      site: { findFirst: vi.fn().mockResolvedValue({ id: "site-1" }), findUnique: vi.fn() },
+      siteProfile: {
+        findUnique: vi.fn().mockResolvedValue({
+          constraints: {
+            topicTaxonomy: {
+              version: 1,
+              proposedBy: "ai",
+              model: "fixture",
+              generatedAt: "2026-12-22T10:00:00.000Z",
+              topics: ATELIER_TAXONOMY,
+              pageTypeRules: [],
+              excludePaths: [],
+              newsQueries: [],
+              summary: null,
+            },
+          },
+        }),
+      },
+      businessKnowledgeDocument: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: "doc-1",
+          logicalId: "business-project-1",
+          revision: 1,
+          acceptedRevision: 1,
+          revisions: [{ revision: 1, fields: { brandscript: brandscriptFact() } }],
+        }),
+      },
+      keyword: {
+        groupBy: vi.fn().mockResolvedValue([
+          { page: "https://site.test/tapisserie-restauration", query: "Retapisser un fauteuil", _sum: { clicks: 3, impressions: 20 } },
+        ]),
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+    });
+  }
+
+  it("labels money pages direct-CTA, query matches guide-plan and content pages problem-aware, leaving unmatched valid", async () => {
+    const rows = [
+      opportunity({
+        id: "money",
+        recommendationDecision: proposal({ target: { url: "https://site.test/tapisserie-restauration", newAsset: false, section: null } }),
+      }),
+      opportunity({
+        id: "guide",
+        recommendationDecision: {
+          ...proposal({ target: { url: "https://site.test/les-tissus", newAsset: false, section: null } }),
+          queries: ["retapisser un fauteuil"],
+        },
+      }),
+      opportunity({
+        id: "content",
+        recommendationDecision: proposal({ target: { url: "https://site.test/les-tissus", newAsset: false, section: null } }),
+      }),
+      opportunity({
+        id: "unmatched",
+        recommendationDecision: proposal({ target: { url: "https://site.test/unknown", newAsset: false, section: null } }),
+        queries: [],
+      }),
+    ];
+    const result = await listOpportunities(storyClient(rows), {
+      projectId: "p1",
+      siteId: "site-1",
+      statuses: ["detected"],
+    });
+    const byId = new Map(result.map((row) => [row.id, row]));
+    expect(byId.get("money")?.story).toMatchObject({
+      segmentKey: "heritage-owners",
+      stage: "direct-CTA",
+      informationalOnly: true,
+    });
+    expect(byId.get("guide")?.story).toMatchObject({
+      segmentKey: "heritage-owners",
+      stage: "guide-plan",
+      informationalOnly: true,
+    });
+    expect(byId.get("content")?.story).toMatchObject({
+      segmentKey: null,
+      stage: "problem-aware",
+      informationalOnly: true,
+    });
+    expect(byId.get("unmatched")?.story ?? null).toBeNull();
+    // A card without a story label is still returned and still ready to show.
+    expect(byId.get("unmatched")?.id).toBe("unmatched");
   });
 });

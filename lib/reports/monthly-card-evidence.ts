@@ -36,6 +36,7 @@ import {
   normalizeAuditPage,
   normalizeAuditQuery,
 } from "@/lib/reports/monthly-action-audit";
+import type { StoryLabel } from "@/lib/brandscript/story";
 
 export const MONTHLY_CARD_EVIDENCE_SCHEMA_VERSION = 2;
 /** Matches the query list `opportunityAnchor` already bounds; kept here so the drop is reported. */
@@ -207,6 +208,8 @@ export type MonthlyCardEvidenceCard = {
     executionsTotal?: number;
   };
   truncations?: CardEvidenceTruncation[];
+  /** Deterministic brandscript segment/stage label; information only, never a gate. */
+  story?: StoryLabel | null;
 };
 
 export type MonthlyCardEvidenceResult = {

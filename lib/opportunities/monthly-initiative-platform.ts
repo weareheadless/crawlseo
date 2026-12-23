@@ -15,6 +15,8 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { projectEditorialRules } from "@/lib/agent-tasks/initiative-brief";
+import { brandscriptStoryFromSplit, buildStorySlice } from "@/lib/brandscript/story";
+import { readBusinessKnowledgeSplit } from "@/lib/site/context";
 import {
   emptyReviewCardOrder,
   type ReviewCardContext,
@@ -237,6 +239,16 @@ export async function readInitiativeWorkBrief(
       ? await readPageQueries(db as never, site.id, pageUrl)
       : { queries: [] as PageQuery[], windowDays: 28, totalQueries: 0 };
   const editorialRules = await projectEditorialRules(db, projectId);
+  const knowledgeSplit = await readBusinessKnowledgeSplit(db as never, projectId);
+  const story = brandscriptStoryFromSplit(knowledgeSplit);
+  const brandscript =
+    story.status === "none"
+      ? null
+      : buildStorySlice({
+          story,
+          trustedFields: knowledgeSplit?.trustedFields ?? {},
+          queries: measured.queries.map((entry) => entry.query),
+        });
   const cards = attachedCards(initiative.opportunities);
   const executions =
     db.opportunityExecution?.findMany
@@ -280,5 +292,6 @@ export async function readInitiativeWorkBrief(
     attachedCards: cards,
     size: initiative.size,
     priority: initiative.priority,
+    brandscript,
   };
 }

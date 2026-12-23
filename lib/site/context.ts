@@ -234,7 +234,7 @@ export async function readBusinessKnowledgeSplit(
   db: Pick<PrismaClient, "businessKnowledgeDocument">,
   projectId: string | null | undefined
 ): Promise<BusinessKnowledgeSplit | null> {
-  if (!projectId) return null;
+  if (!projectId || !db?.businessKnowledgeDocument?.findUnique) return null;
   const document = await db.businessKnowledgeDocument.findUnique({
     where: { projectId },
     select: {

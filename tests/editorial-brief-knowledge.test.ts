@@ -96,4 +96,119 @@ describe("editorial brief business knowledge", () => {
     expect(brief.voice).toBe("Env voice");
     expect(brief.business).toMatchObject({ services: ["Service du profil"] });
   });
+
+  function brandscriptValue() {
+    return {
+      oneLiner: "Retapisser un fauteuil pour lui redonner sa place.",
+      segments: [
+        {
+          key: "heritage-owners",
+          name: "Propriétaires attachés à leur mobilier",
+          desire: "Garder un fauteuil qui a une histoire",
+          problem: { external: "Le tissu est usé", internal: "Je crains de devoir m'en séparer", philosophical: "Un meuble ancien mérite d'être sauvé" },
+          empathy: "Nous comprenons l'attachement à un meuble de famille.",
+          proof: ["Chaque siège est retapissé à la main dans l'atelier [ownerStatements:0]"],
+          plan: ["Décrire le siège", "Choisir le tissu", "Récupérer le fauteuil restauré"],
+          directCta: "Demander un devis",
+          transitionalCta: "Lire le guide des tissus",
+          stakes: "Un fauteuil oublié au grenier",
+          success: "Un fauteuil qui se transmet encore",
+          searchStages: ["retapisser un fauteuil"],
+        },
+      ],
+    };
+  }
+
+  it("carries the matched segment slice, direct CTA, trusted proof pool, prohibited claims and checklist", async () => {
+    fillAction();
+    mocks.businessKnowledgeDocument.findUnique.mockResolvedValue(knowledge({
+      brandscript: ownerFact(brandscriptValue()),
+      ownerStatements: ownerFact(["Chaque siège est retapissé à la main dans l'atelier."]),
+      verifiedTrustEvidence: ownerFact(["Atelier ouvert depuis 1988"]),
+      prohibitedClaims: { value: ["Ne jamais promettre un délai garanti"], provenance: { kind: "owner_input", status: "owner_confirmed" }, publicationUse: "prohibited" },
+      services: ownerFact(["Restauration de siège"]),
+    }));
+
+    const { brief } = await buildEditorialBrief({ actionId: "action-1" });
+    const brandscript = brief.brandscript as Record<string, unknown>;
+
+    expect(brandscript).toMatchObject({
+      status: "trusted",
+      label: "owner-accepted brandscript (trusted)",
+      segmentKey: "heritage-owners",
+      matchedBy: "query",
+      cta: { kind: "direct", text: "Demander un devis" },
+      prohibitedClaims: ["Ne jamais promettre un délai garanti"],
+    });
+    expect(brandscript.proofPool).toEqual([
+      "Atelier ouvert depuis 1988",
+      "Chaque siège est retapissé à la main dans l'atelier.",
+      "Chaque siège est retapissé à la main dans l'atelier [ownerStatements:0]",
+    ]);
+    expect((brandscript.segment as Record<string, unknown>).directCta).toBe("Demander un devis");
+    expect((brandscript.checklist as unknown[]).length).toBe(7);
+  });
+
+  it("gives an answer-first AEO article only guide proof and the transitional CTA", async () => {
+    fillAction();
+    mocks.researchAction.findUnique.mockResolvedValue({
+      id: "action-1",
+      revision: 1,
+      kind: "create_article",
+      format: "article",
+      primaryQuery: "retapisser un fauteuil",
+      title: "Retapisser un fauteuil",
+      recommendation: "Expliquer les étapes du retapissage.",
+      targetUrl: "/post/retapisser-un-fauteuil",
+      evidence: { intent: "informational" },
+      site: {
+        id: "site-1",
+        domain: "atelier.example",
+        projectId: "proj-1",
+        siteProfile: { language: "fr", country: "France", audience: "Particuliers", topics: ["tissage"], services: [] },
+        siteDeliveryConfig: { bridgeAlias: "atelier-fr", adapters: ["wix_blog"], enabled: true },
+      },
+    });
+    mocks.businessKnowledgeDocument.findUnique.mockResolvedValue(knowledge({
+      brandscript: ownerFact(brandscriptValue()),
+      ownerStatements: ownerFact(["Chaque siège est retapissé à la main dans l'atelier."]),
+      verifiedTrustEvidence: ownerFact(["Atelier ouvert depuis 1988"]),
+    }));
+
+    const { brief } = await buildEditorialBrief({ actionId: "action-1" });
+    const brandscript = brief.brandscript as Record<string, unknown>;
+    expect(brandscript).toMatchObject({
+      answerFirst: true,
+      cta: { kind: "transitional", text: "Lire le guide des tissus" },
+    });
+    expect(brandscript.segment).toEqual({
+      key: "heritage-owners",
+      name: "Propriétaires attachés à leur mobilier",
+      proof: ["Chaque siège est retapissé à la main dans l'atelier [ownerStatements:0]"],
+      transitionalCta: "Lire le guide des tissus",
+    });
+    expect(brandscript.proofPool).toContain("Chaque siège est retapissé à la main dans l'atelier.");
+  });
+
+  it("labels an AI brandscript draft unconfirmed and keeps its proof lines out of the trusted pool", async () => {
+    fillAction();
+    mocks.businessKnowledgeDocument.findUnique.mockResolvedValue(knowledge({
+      brandscript: observedFact(brandscriptValue()),
+      ownerStatements: ownerFact(["Chaque siège est retapissé à la main dans l'atelier."]),
+      verifiedTrustEvidence: ownerFact(["Atelier ouvert depuis 1988"]),
+    }));
+
+    const { brief } = await buildEditorialBrief({ actionId: "action-1" });
+    const brandscript = brief.brandscript as Record<string, unknown>;
+    expect(brandscript).toMatchObject({
+      status: "unconfirmed",
+      label: "draft story, unconfirmed",
+      segmentKey: "heritage-owners",
+    });
+    expect((brandscript.segment as Record<string, unknown>).proof).toEqual([]);
+    expect(brandscript.proofPool).toEqual([
+      "Atelier ouvert depuis 1988",
+      "Chaque siège est retapissé à la main dans l'atelier.",
+    ]);
+  });
 });

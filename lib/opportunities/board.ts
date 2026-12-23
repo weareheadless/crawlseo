@@ -12,6 +12,14 @@ import {
   sortCardsInReviewOrder,
   type ReviewCardOrder,
 } from "@/lib/opportunities/card-order";
+import {
+  buildStorySlice,
+  loadStoryContext,
+  matchCardStory,
+  readStoryQueriesByPage,
+  type StoryLabel,
+  type StorySlice,
+} from "@/lib/brandscript/story";
 
 /**
  * The queries a page is actually seen for, from Search Console.
@@ -284,6 +292,8 @@ export type BoardRow = {
   initiativeKey?: string;
   initiativeTitle?: string;
   initiativePriority?: string;
+  /** Deterministic brandscript segment/story label; information only, never a gate. */
+  story?: StoryLabel | null;
 };
 
 /**
@@ -325,7 +335,8 @@ const CLASS_RANK: Record<string, number> = { measured: 0, estimated: 1, technica
 const OPEN_STATUSES = ["detected", "accepted", "in_progress"];
 
 export async function readOpportunityBoard(
-  db: Pick<PrismaClient, "opportunity" | "opportunityExecution" | "site" | "keyword">,
+  db: Pick<PrismaClient, "opportunity" | "opportunityExecution" | "site" | "keyword"> &
+    Partial<Pick<PrismaClient, "businessKnowledgeDocument" | "siteProfile">>,
   projectId: string,
   filters: BoardFilters
 ): Promise<Board> {
@@ -461,6 +472,11 @@ export async function readOpportunityBoard(
   // Evidence is read for this page of rows only, in two bounded reads. It is the measurement
   // behind the label, so a row can say "390 impressions, #29" instead of "Measured".
   const evidenceByPage = await readPageEvidence(db, site.id, page.map((row) => row.pageUrl));
+  const pageUrls = page.map((row) => row.pageUrl);
+  const [storyContext, storyQueriesByPage] = await Promise.all([
+    loadStoryContext(db, { projectId, siteId: site.id }),
+    readStoryQueriesByPage(db, site.id, pageUrls),
+  ]);
 
   // Delivery history is read for the page, not for the project. Reading it beside every row
   // made the board take seconds on a project with a thousand findings; the list shows a page.
@@ -495,11 +511,26 @@ export async function readOpportunityBoard(
     projectId,
     siteId: site.id,
     domain: site.domain,
-    opportunities: page.map((row) => ({
-      ...row,
-      evidence: row.pageUrl ? evidenceByPage.get(row.pageUrl) ?? null : null,
-      executions: deliveriesByRow.get(row.id) ?? row.executions,
-    })),
+    opportunities: page.map((row) => {
+      const evidence = row.pageUrl ? evidenceByPage.get(row.pageUrl) ?? null : null;
+      const queries = [
+        ...(row.pageUrl ? storyQueriesByPage.get(row.pageUrl) ?? [] : []),
+        ...(Array.isArray(row.queries) ? row.queries : []),
+        ...(evidence?.query ? [evidence.query] : []),
+      ];
+      return {
+        ...row,
+        evidence,
+        story: matchCardStory({
+          story: storyContext.story,
+          queries,
+          pageUrl: row.pageUrl,
+          moneyPages: storyContext.moneyPages,
+          contentPages: storyContext.contentPages,
+        }),
+        executions: deliveriesByRow.get(row.id) ?? row.executions,
+      };
+    }),
     counts: {
       total: ordered.length,
       ready: ordered.filter((row) => row.decisionReady).length,
@@ -559,6 +590,10 @@ export type WorkBrief = {
   attachedCards?: Array<{ id: string; title: string; status: string; type?: string | null }>;
   size?: string;
   priority?: string;
+  /** Deterministic brandscript segment/story label; information only, never a gate. */
+  story?: StoryLabel | null;
+  /** Matched brandscript slice, CTA, trusted proof pool and prohibited claims. */
+  brandscript?: StorySlice | null;
 };
 
 /**
@@ -569,7 +604,8 @@ export type WorkBrief = {
  * contract — a brief that invented them would be worse than one that says it does not know.
  */
 export async function readWorkBrief(
-  db: Pick<PrismaClient, "opportunity" | "opportunityExecution" | "keyword" | "site">,
+  db: Pick<PrismaClient, "opportunity" | "opportunityExecution" | "keyword" | "site"> &
+    Partial<Pick<PrismaClient, "businessKnowledgeDocument" | "siteProfile">>,
   projectId: string,
   opportunityId: string
 ): Promise<WorkBrief> {
@@ -616,6 +652,24 @@ export async function readWorkBrief(
     : null;
   const action = executable ? view.action : null;
   const successMeasure = executable ? view.successMeasure ?? text(worth.successMeasure) : null;
+  const storyContext = await loadStoryContext(db, { projectId, siteId: site?.id ?? null });
+  const storyQueries = [...measured.queries.map((entry) => entry.query), ...anchored.queries];
+  const story = matchCardStory({
+    story: storyContext.story,
+    queries: storyQueries,
+    pageUrl: anchored.pageUrl ?? view.pageUrl,
+    moneyPages: storyContext.moneyPages,
+    contentPages: storyContext.contentPages,
+  });
+  const brandscript =
+    storyContext.story.status === "none"
+      ? null
+      : buildStorySlice({
+          story: storyContext.story,
+          trustedFields: storyContext.trustedFields,
+          queries: storyQueries,
+          segmentKey: story?.segmentKey ?? null,
+        });
 
   return {
     schemaVersion: "1.0",
@@ -647,6 +701,8 @@ export async function readWorkBrief(
     pageQueries: measured.queries,
     pageQueryCount: measured.totalQueries,
     pageQueryWindowDays: measured.windowDays,
+    story,
+    brandscript,
     executions,
   };
 }

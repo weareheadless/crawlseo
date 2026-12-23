@@ -1,7 +1,8 @@
 import { db } from "@/lib/db";
 import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
 import { ResearchServiceError } from "@/lib/research/service";
-import { businessKnowledgeFields } from "@/lib/site/context";
+import { readBusinessKnowledgeSplit } from "@/lib/site/context";
+import { brandscriptStoryFromSplit, buildStorySlice } from "@/lib/brandscript/story";
 
 /**
  * Translate a CrawlSEO article proposal into an editorial brief.
@@ -202,7 +203,9 @@ export async function buildEditorialBrief(input: {
   }
 
   const profile = action.site.siteProfile;
-  const knowledge = await businessKnowledgeFields(db, action.site.projectId);
+  const knowledgeSplit = await readBusinessKnowledgeSplit(db, action.site.projectId);
+  const knowledge = knowledgeSplit?.trustedFields ?? {};
+  const story = brandscriptStoryFromSplit(knowledgeSplit);
   const locale = profile?.language || "en";
   // The knowledge document is the business's own record; the site profile and
   // the tenant env var are only fallbacks for a site with no recorded fact.
@@ -231,6 +234,22 @@ export async function buildEditorialBrief(input: {
     .filter((value) => value.trim())
     .join("\n");
 
+  const actionRecord = action as unknown as { kind?: unknown; format?: unknown };
+  const lane = typeof decision.lane === "string" ? decision.lane : "";
+  const intent = typeof evidence.intent === "string" ? evidence.intent : "";
+  const answerFirst =
+    intent === "informational" ||
+    lane === "aeo_geo" ||
+    actionRecord.kind === "create_article" ||
+    actionRecord.format === "article" ||
+    actionRecord.format === "blog_post";
+  const brandscript = buildStorySlice({
+    story,
+    trustedFields: knowledge,
+    queries: [query, action.primaryQuery ?? ""],
+    answerFirst,
+  });
+
   const brief: EditorialBrief = {
     tenant,
     destination: { adapter: "filesystem", site_id: action.site.id, domain: action.site.domain },
@@ -247,6 +266,11 @@ export async function buildEditorialBrief(input: {
       notes,
     },
     evidence: { source_urls: sourceUrls, min_sources: Math.min(2, sourceUrls.length) },
+    // The matched brandscript slice, direct/transitional CTA, trusted proof
+    // pool, prohibited claims and the 7-row checklist the draft is scored on.
+    // No draft check step exists in this editorial flow, so the checklist travels
+    // in the brief output for the editorial check that consumes the brief.
+    brandscript,
     voice,
     // The URL the funnel proposed is where the post will live, so the writer
     // keeps its slug instead of inventing one or suffixing a retry.
