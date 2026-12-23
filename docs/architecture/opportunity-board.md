@@ -421,27 +421,25 @@ means part of the suite is testing dead code — deleting the module means delet
 its test too, and the test count will fall. That is the correct outcome, not a
 loss of coverage.
 
+Updated 2026-12-22 (clean-slate pass): `opportunity-priority`, `score-reconciliation`,
+`intelligence-view`, `intelligence-overview`, `pipeline/overview`, `pipeline/findings`,
+`work/service`, `keyword-run-view`, `ai-mentions-cadence`, `evaluation-manifest` and
+`design-tokens` were deleted with their tests. `lib/google/index.ts` and
+`lib/reports/monthly-site-evidence.ts` are imported by production code (`lib/workers/gsc-sync.ts`,
+`mcp/project-tools.ts`) and were removed from this list. What remains:
+
 | module | referenced by |
 |---|---|
-| `lib/ai-seo/opportunity-priority.ts` | its test only |
-| `lib/research/score-reconciliation.ts` | its test only (superseded by D5) |
-| `lib/research/intelligence-view.ts`, `intelligence-overview.ts` | their tests |
-| `lib/research/ai-visibility-import.ts`, `ai-visibility-capabilities.ts` | their tests |
+| `lib/research/ai-visibility-import.ts` | its tests |
 | `lib/pipeline/results.ts` | 2 tests |
-| `lib/pipeline/overview.ts`, `findings.ts` | their tests |
-| `lib/google/index.ts` | 1 test |
-| `lib/design-tokens.ts` | nothing |
-| `lib/social/publish.ts` | 2 tests |
-| `lib/work/service.ts` | 1 test |
-| `lib/reports/monthly-site-evidence.ts` | nothing |
-| `lib/dataforseo/keyword-run-view.ts`, `ai-mentions-cadence.ts` | their tests |
-| `lib/crawler/schema-semantics-persistence.ts` | 1 test |
-| `lib/recommendation/evaluation-manifest.ts` | 1 test |
-| `lib/aeo/perplexity.ts` | 2 tests — the AEO path moved to DataForSEO |
-| `lib/aeo/observation.ts`, `observation-types.ts`, `cap.ts`, `brand.ts`, `run-types.ts`, `question-set-types.ts` | their tests, or nothing |
+| `lib/social/publish.ts` | 2 tests (the social subsystem is dormant) |
 
-Twenty-seven modules. The whole `lib/aeo/` Perplexity-era set is dead: AEO now runs
-through `lib/dataforseo/google-ai-overview-collection.ts`.
+Corrections to the earlier version of this table: `ai-visibility-capabilities.ts` is
+re-exported by `lib/research/service.ts`; `schema-semantics-persistence.ts` is imported
+by `lib/crawler/engine.ts`; and `lib/aeo/` is **live**. `lib/aeo/run.ts` (with
+`perplexity.ts`, `observation.ts`, `cap.ts`, `brand.ts` and the type modules) is called
+by `app/api/sites/[siteId]/aeo/re-ask/route.ts` and by the weekly cron
+`scripts/sync-aeo-evaluation.ts`.
 
 ### 7.2 The legacy freeze is a live landmine — do not enable it
 
