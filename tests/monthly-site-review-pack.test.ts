@@ -975,3 +975,34 @@ describe("buildMonthlyReviewPack brandscript trust state", () => {
     });
   });
 });
+describe("pack determinism", () => {
+  it("produces the same pack when the same stored rows arrive in reverse order", async () => {
+    const forwardDb = makeDb();
+    const reversedDb: PackDb = {
+      ...forwardDb,
+      keyword: {
+        findMany: async (args) => {
+          const rows = await (forwardDb.keyword.findMany as (input: unknown) => Promise<KeywordRow[]>)(args);
+          return [...rows].reverse();
+        },
+      },
+      page: {
+        findMany: async (args) => {
+          const rows = await (forwardDb.page.findMany as (input: unknown) => Promise<PageRow[]>)(args);
+          return [...rows].reverse();
+        },
+      },
+    };
+    const first = await buildPack();
+    const second = await buildPack({ db: reversedDb });
+    const strip = (pack: Record<string, unknown>) => {
+      const copy = { ...pack };
+      delete copy.generated_at;
+      return copy;
+    };
+    expect(strip(second as unknown as Row)).toEqual(strip(first as unknown as Row));
+    expect((second as unknown as Row).movers.losers[0].top_queries_now.map((row: Row) => row.query)).toEqual(
+      (first as unknown as Row).movers.losers[0].top_queries_now.map((row: Row) => row.query),
+    );
+  });
+});

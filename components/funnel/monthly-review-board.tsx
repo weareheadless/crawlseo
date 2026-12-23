@@ -8,6 +8,7 @@ import type {
 import type { ReviewClaim } from "@/lib/reports/monthly-review-analyst";
 import { OpportunityCard } from "@/components/funnel/opportunity-card";
 import { MonthlyInitiativeDecisionBar } from "@/components/funnel/monthly-initiative-decision-bar";
+import { WorkAdvicePanel } from "@/components/funnel/work-advice-panel";
 import { sb7ElementLabel, SB7_ELEMENTS } from "@/lib/brandscript/story";
 import { cn } from "@/lib/utils";
 
@@ -429,6 +430,12 @@ function InitiativeCard({
           {initiative.decisionReason ? (
             <p className="mt-2 text-xs text-[var(--a-warning-700)]">Parked: {initiative.decisionReason}</p>
           ) : null}
+
+          {initiative.advice && initiative.advice.length > 0 ? (
+            <div className="mt-2">
+              <WorkAdvicePanel siteId={siteId} advice={initiative.advice} />
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -607,6 +614,26 @@ export function MonthlyReviewBoardSection({
           </p>
           <p className="mt-2 text-sm text-foreground/85">{diagnosis.cause}</p>
           <Claims claims={diagnosis.claims} />
+        </div>
+      ) : null}
+
+      {board.advice && board.advice.length > 0 ? (
+        <div className="panel px-4 py-4">
+          <p className="text-atom-caption uppercase tracking-[0.12em] text-muted-foreground">
+            Analyst advice on accepted work
+          </p>
+          <div className="mt-2 space-y-2">
+            {board.advice.map((entry) => (
+              <div key={entry.id}>
+                <p className="text-xs text-foreground/85">
+                  {entry.targetTitle ?? `Initiative ${entry.targetId}`}
+                </p>
+                <div className="mt-1">
+                  <WorkAdvicePanel siteId={siteId} advice={[entry]} />
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       ) : null}
 

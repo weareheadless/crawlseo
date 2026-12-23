@@ -30,8 +30,13 @@ import {
   monthlyInterventionPageKey,
 } from "@/lib/reports/monthly-intervention-store";
 import { isSb7Element, type Sb7Element } from "@/lib/brandscript/story";
+import {
+  readPendingWorkAdvice,
+  type WorkAdviceView,
+} from "@/lib/reports/monthly-work-advice";
 
-export type MonthlyReviewBoardDb = Pick<PrismaClient, "monthlySiteReview" | "monthlyInitiative" | "opportunity">;
+export type MonthlyReviewBoardDb = Pick<PrismaClient, "monthlySiteReview" | "monthlyInitiative" | "opportunity"> &
+  Partial<Pick<PrismaClient, "monthlyWorkAdvice">>;
 
 export const BOARD_INTERVENTION_DISPOSITIONS = ["implement", "investigate", "monitor"] as const;
 export type BoardInterventionDisposition = (typeof BOARD_INTERVENTION_DISPOSITIONS)[number];
@@ -99,6 +104,8 @@ export type BoardInitiative = {
   agentTaskId: string | null;
   /** Validated page-level work for this initiative, in the order the review wrote it. */
   interventions: BoardIntervention[];
+  /** Pending analyst proposals about this accepted initiative; owner decides. */
+  advice?: WorkAdviceView[];
   /**
    * True when this initiative has no validated interventions (or the review
    * itself is legacy): its group is history, not an executable action.
@@ -118,6 +125,11 @@ export type BoardClosedCard = {
   reason: string;
 };
 
+/** Pending advice on an accepted initiative not shown in the latest review. */
+export type BoardWorkAdvice = WorkAdviceView & {
+  targetTitle: string | null;
+};
+
 export type MonthlyReviewBoard = {
   reviewId: string | null;
   /** Last day the review could read; the review's own period ends here. */
@@ -129,6 +141,8 @@ export type MonthlyReviewBoard = {
   lastMonthVerdict: string | null;
   initiatives: BoardInitiative[];
   closed: BoardClosedCard[];
+  /** Pending advice on accepted initiatives that are not part of the latest review. */
+  advice?: BoardWorkAdvice[];
   /** True when the latest valid review predates validated page-level interventions. */
   legacy: boolean;
 };
@@ -437,6 +451,33 @@ export async function loadMonthlyReviewBoard(
       : [];
   const supportingById = new Map(supportingRows.map((row) => [row.id, row]));
 
+  const initiativeAdvice = await readPendingWorkAdvice(client as never, {
+    siteId: input.siteId,
+    projectId: input.projectId,
+    targetType: "initiative",
+  });
+  const adviceByInitiative = new Map<string, WorkAdviceView[]>();
+  for (const entry of initiativeAdvice) {
+    const list = adviceByInitiative.get(entry.targetId) ?? [];
+    list.push(entry);
+    adviceByInitiative.set(entry.targetId, list);
+  }
+  const reviewInitiativeIds = new Set(review.initiatives.map((initiative) => initiative.id));
+  const standaloneAdviceRows = initiativeAdvice.filter((entry) => !reviewInitiativeIds.has(entry.targetId));
+  let standaloneAdvice: BoardWorkAdvice[] = [];
+  if (standaloneAdviceRows.length > 0) {
+    const targetIds = [...new Set(standaloneAdviceRows.map((entry) => entry.targetId))];
+    const titles = (await client.monthlyInitiative.findMany({
+      where: { id: { in: targetIds } },
+      select: { id: true, title: true },
+    })) as Array<{ id: string; title: string }>;
+    const titleById = new Map((titles ?? []).map((row) => [row.id, row.title]));
+    standaloneAdvice = standaloneAdviceRows.map((entry) => ({
+      ...entry,
+      targetTitle: titleById.get(entry.targetId) ?? null,
+    }));
+  }
+
   const initiatives: BoardInitiative[] = review.initiatives
     .map((initiative, index) => ({ initiative, position: positionOf(initiative, index) }))
     .sort((a, b) => a.position - b.position)
@@ -481,6 +522,9 @@ export async function loadMonthlyReviewBoard(
         decisionReason: initiative.decisionReason,
         agentTaskId: initiative.agentTaskId,
         interventions,
+        ...(adviceByInitiative.get(initiative.id)?.length
+          ? { advice: adviceByInitiative.get(initiative.id) }
+          : {}),
         legacy: boardLegacy || interventions.length === 0,
       };
     });
@@ -520,6 +564,7 @@ export async function loadMonthlyReviewBoard(
     lastMonthVerdict: document.lastMonthVerdict,
     initiatives,
     closed,
+    ...(standaloneAdvice.length > 0 ? { advice: standaloneAdvice } : {}),
     legacy: boardLegacy,
   };
 }

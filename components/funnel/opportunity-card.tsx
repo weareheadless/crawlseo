@@ -12,6 +12,7 @@ import {
   StatusChip,
   relativeTime,
 } from "@/components/funnel/badges";
+import { WorkAdvicePanel } from "@/components/funnel/work-advice-panel";
 import { cn } from "@/lib/utils";
 
 /**
@@ -25,6 +26,7 @@ import { cn } from "@/lib/utils";
 export function OpportunityCard({ siteId, row }: { siteId: string; row: OpportunityRow }) {
   const label = OPPORTUNITY_LABELS[row.type];
   return (
+    <div>
     <Link
       href={`/sites/${siteId}/opportunities/${row.id}`}
       className="panel group block px-4 py-3 transition hover:border-primary/40"
@@ -156,5 +158,11 @@ export function OpportunityCard({ siteId, row }: { siteId: string; row: Opportun
         </div>
       </div>
     </Link>
+    {row.advice && row.advice.length > 0 ? (
+      <div className="mt-1.5">
+        <WorkAdvicePanel siteId={siteId} advice={row.advice} />
+      </div>
+    ) : null}
+    </div>
   );
 }

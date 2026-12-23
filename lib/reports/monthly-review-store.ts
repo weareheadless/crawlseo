@@ -23,6 +23,10 @@ import {
   type InterventionWriteResult,
   type MonthlyInterventionStoreDb,
 } from "@/lib/reports/monthly-intervention-store";
+import {
+  persistMonthlyWorkAdvice,
+  type WorkAdvice,
+} from "@/lib/reports/monthly-work-advice";
 
 export function monthlyReviewPackHash(pack: unknown): string {
   return createHash("sha256").update(JSON.stringify(pack)).digest("hex");
@@ -201,6 +205,55 @@ async function saveMonthlyReviewWithClient(
       result.kept += written.count;
     }
   }
+
+  // --- Advice on owner-accepted / in-progress work -------------------------
+  // Reconciliation above leaves decided work untouched, which is right. Any
+  // recommendation to stop, close or change it must still reach the owner: the
+  // explicit `work_advice` array is stored as proposals, and a `closed`
+  // placement aimed at an accepted/in-progress card becomes the same proposal
+  // instead of being silently skipped. Nothing on the target changes here.
+  const rawWorkAdvice = (review as { work_advice?: unknown }).work_advice;
+  const workAdvice: WorkAdvice[] = Array.isArray(rawWorkAdvice)
+    ? (rawWorkAdvice as WorkAdvice[])
+    : [];
+  const closedCardIds = review.card_placements
+    .filter((placement) => placement.placement === "closed")
+    .map((placement) => placement.card_id);
+  if (closedCardIds.length > 0 && typeof client.opportunity.findMany === "function") {
+    const protectedCards = (await client.opportunity.findMany({
+      where: {
+        projectId: input.projectId,
+        id: { in: closedCardIds },
+        status: { in: ["accepted", "in_progress"] },
+      },
+      select: { id: true },
+    })) as Array<{ id: string }>;
+    for (const card of protectedCards ?? []) {
+      const alreadyAdvised = workAdvice.some(
+        (entry) =>
+          entry.target_type === "card" &&
+          entry.target_id === card.id &&
+          (entry.action === "stop" || entry.action === "close")
+      );
+      if (alreadyAdvised) continue;
+      const placement = review.card_placements.find(
+        (entry) => entry.card_id === card.id && entry.placement === "closed"
+      );
+      if (!placement) continue;
+      workAdvice.push({
+        target_type: "card",
+        target_id: card.id,
+        action: "stop",
+        reason: placement.reason.trim() || "The analyst recommends stopping this work.",
+      });
+    }
+  }
+  await persistMonthlyWorkAdvice(client as never, {
+    projectId: input.projectId,
+    siteId: input.siteId,
+    reviewId: stored.id,
+    advice: workAdvice,
+  });
 
   // --- Interventions: executable page work becomes ordinary detected cards -
   // Legacy reviews have no `interventions` field and keep their old behaviour.

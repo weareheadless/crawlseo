@@ -15,6 +15,7 @@ import {
   decideMonthlyInitiativeForSite,
   type MonthlyInitiativeAcceptResult,
 } from "@/lib/funnel/monthly-initiative-accept";
+import { decideMonthlyWorkAdvice } from "@/lib/reports/monthly-work-advice";
 import { prepareOpportunityWithAgent } from "@/lib/agent-tasks/opportunity-task";
 
 
@@ -117,6 +118,39 @@ export async function decideMonthlyInitiativeAction(
   const decidedBy = user?.name || user?.email || userId;
   await decideMonthlyInitiativeForSite(db, { siteId, initiativeId, decision, decidedBy, reason });
   revalidatePath(`/sites/${siteId}/opportunities`);
+}
+
+/**
+ * Accept or dismiss a monthly analyst proposal about owner-accepted work.
+ * Saving a review never applies advice; this explicit owner decision does.
+ */
+export async function decideWorkAdviceAction(
+  siteId: string,
+  adviceId: string,
+  decision: "accepted" | "dismissed",
+): Promise<{ ok: true; message: string }> {
+  const userId = await getUserIdFromCookies();
+  if (!userId) redirect("/login");
+  await requireSiteAccess(siteId);
+  const user = await db.user.findUnique({ where: { id: userId }, select: { email: true, name: true } });
+  const decidedBy = user?.name || user?.email || userId;
+  const advice = await decideMonthlyWorkAdvice(db as never, {
+    siteId,
+    adviceId,
+    decision,
+    decidedBy,
+  });
+  revalidatePath(`/sites/${siteId}/opportunities`);
+  revalidatePath(`/sites/${siteId}/work`);
+  return {
+    ok: true,
+    message:
+      decision === "accepted"
+        ? advice.action === "change"
+          ? "Advice accepted. The work itself is unchanged until you edit it."
+          : "Advice accepted. The work was stopped."
+        : "Advice dismissed. The work is unchanged.",
+  };
 }
 
 /**

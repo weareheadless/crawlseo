@@ -364,7 +364,7 @@ function topQueriesForPage(
       position: bucket.impressions > 0 ? round(bucket.weighted / bucket.impressions, 2) : 0,
     }))
     .filter((row) => row.impressions > 0)
-    .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions)
+    .sort((a, b) => b.clicks - a.clicks || b.impressions - a.impressions || a.query.localeCompare(b.query))
     .slice(0, QUERIES_PER_PAGE);
 }
 
@@ -914,6 +914,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
       (from, to) =>
         client.keyword.findMany({
           where: { siteId: input.siteId, date: { gte: from, lte: to } },
+          orderBy: [{ date: "asc" }, { page: "asc" }, { query: "asc" }],
           select: { query: true, date: true, clicks: true, impressions: true, position: true, page: true },
         }) as Promise<KeywordRow[]>,
       windowStart,
@@ -923,6 +924,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
       (from, to) =>
         client.page.findMany({
           where: { siteId: input.siteId, date: { gte: from, lte: to } },
+          orderBy: [{ date: "asc" }, { url: "asc" }],
           select: { url: true, date: true, clicks: true, impressions: true, position: true },
         }) as Promise<PageRow[]>,
       windowStart,
@@ -965,6 +967,18 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   const inWindow = (value: Date) => value.getTime() >= windowStart.getTime() && value.getTime() <= cutoff.getTime();
   keywordRows = keywordRows.filter((row) => inWindow(row.date));
   pageRows = pageRows.filter((row) => inWindow(row.date));
+  // Live Search Console responses and database reads do not promise an order.
+  // Canonicalise it here so two runs over the same data hand the analyst byte-
+  // identical rows (same dates, pages, queries) before any aggregation.
+  keywordRows.sort(
+    (a, b) =>
+      a.date.getTime() - b.date.getTime() ||
+      (a.page ?? "").localeCompare(b.page ?? "") ||
+      a.query.localeCompare(b.query)
+  );
+  pageRows.sort(
+    (a, b) => a.date.getTime() - b.date.getTime() || a.url.localeCompare(b.url)
+  );
 
   // What the window actually holds. The trend is drawn for all 16 months; a
   // month with no rows is a gap the analyst must see, not a zero it can average.
@@ -1196,14 +1210,14 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     recentPageTotals.set(row.url, bucket);
   }
   const rankedPages = [...recentPageTotals.entries()].sort(
-    (a, b) => b[1].clicks - a[1].clicks || b[1].impressions - a[1].impressions
+    (a, b) => b[1].clicks - a[1].clicks || b[1].impressions - a[1].impressions || a[0].localeCompare(b[0])
   );
   const totalClicks = rankedPages.reduce((sum, [, entry]) => sum + entry.clicks, 0);
   const top10Clicks = rankedPages.slice(0, 10).reduce((sum, [, entry]) => sum + entry.clicks, 0);
   const pagesWithImpressions = rankedPages.filter(([, entry]) => entry.impressions > 0);
   const zeroClick = pagesWithImpressions
     .filter(([, entry]) => entry.clicks === 0)
-    .sort((a, b) => b[1].impressions - a[1].impressions);
+    .sort((a, b) => b[1].impressions - a[1].impressions || a[0].localeCompare(b[0]));
   if (zeroClick.length > ZERO_CLICK_PAGES) {
     truncations.push({
       what: "concentration.zero_click_pages",
@@ -1268,9 +1282,16 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     const keyEventPages = input.ga4?.keyEventPages
       ? await input.ga4.keyEventPages(ga4Range)
       : await liveKeyEventPages(input.projectId, input.siteId, ga4Range);
-    const channelSources = input.ga4?.channelSources
-      ? await input.ga4.channelSources(ga4Range)
-      : await liveChannelSources(input.projectId, input.siteId, ga4Range);
+    const channelSources = (
+      input.ga4?.channelSources
+        ? await input.ga4.channelSources(ga4Range)
+        : await liveChannelSources(input.projectId, input.siteId, ga4Range)
+    ).slice().sort(
+      (a, b) =>
+        b.sessions - a.sessions ||
+        a.channel.localeCompare(b.channel) ||
+        a.source.localeCompare(b.source)
+    );
     const byPage = new Map<string, { keyEvents: number; events: Record<string, number> }>();
     for (const row of keyEventPages) {
       const bucket = byPage.get(row.pagePath) ?? { keyEvents: 0, events: {} };
@@ -1285,7 +1306,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
         key_events: bucket.keyEvents,
         events: bucket.events,
       }))
-      .sort((a, b) => b.key_events - a.key_events);
+      .sort((a, b) => b.key_events - a.key_events || a.page.localeCompare(b.page));
     if (channelSources.length > GA4_CHANNELS_KEPT) {
       truncations.push({ what: "ga4.channels", kept: GA4_CHANNELS_KEPT, dropped: channelSources.length - GA4_CHANNELS_KEPT });
     }
@@ -1325,7 +1346,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
       observedAt: { gte: monthStartDate, lte: cutoff },
       supersededById: null,
     },
-    orderBy: { observedAt: "desc" },
+    orderBy: [{ observedAt: "desc" }, { id: "asc" }],
     take: AEO_OBSERVATION_LIMIT + 1,
     select: {
       id: true,
@@ -1527,6 +1548,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
             cutoff: Date;
             review: unknown;
             initiatives: Array<{
+              id: string;
               key: string;
               title: string;
               outcome: string;
@@ -1585,6 +1607,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
                 ? monthSeries(monthlyPageTotals(rowsFor, beforeMonths), monthlyTop10(queriesFor, beforeMonths), beforeMonths)
                 : [];
             return {
+              id: initiative.id,
               key: initiative.key,
               title: initiative.title,
               outcome: initiative.outcome,
@@ -1640,7 +1663,9 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   const siteSeries = monthSeries(siteMonths, siteTop10, months);
   const pack = {
     schema_version: MONTHLY_SITE_REVIEW_PACK_SCHEMA_VERSION,
-    generated_at: new Date().toISOString(),
+    // Deterministic as of the cutoff: the same stored data gives the same pack
+    // byte for byte, so two analyst runs read identical input.
+    generated_at: cutoff.toISOString(),
     site: { id: site.id, project_id: site.projectId ?? input.projectId, domain: site.domain, gsc_property: site.gscProperty },
     brandscript: {
       status: brandscriptStory.status,

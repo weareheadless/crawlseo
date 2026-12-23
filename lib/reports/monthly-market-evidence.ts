@@ -229,7 +229,7 @@ export async function buildMonthlyMarketEvidence(input: MarketEvidenceInput) {
   const [keywordRaw, serpRaw, competitorRaw, findingRaw] = await Promise.all([
     db.evidenceRecord.findMany({
       where: { ...whereBase, kind: "keyword_metrics" },
-      orderBy: { observedAt: "desc" },
+      orderBy: [{ observedAt: "desc" }, { id: "asc" }],
       take: MARKET_KEYWORD_READ_LIMIT + 1,
       select: {
         id: true,
@@ -245,7 +245,7 @@ export async function buildMonthlyMarketEvidence(input: MarketEvidenceInput) {
     }),
     db.evidenceRecord.findMany({
       where: { ...whereBase, kind: "serp_snapshot" },
-      orderBy: { observedAt: "desc" },
+      orderBy: [{ observedAt: "desc" }, { id: "asc" }],
       take: MARKET_SERP_READ_LIMIT + 1,
       select: {
         id: true,
@@ -261,7 +261,7 @@ export async function buildMonthlyMarketEvidence(input: MarketEvidenceInput) {
     }),
     db.evidenceRecord.findMany({
       where: { ...whereBase, kind: "competitor_rank" },
-      orderBy: { observedAt: "desc" },
+      orderBy: [{ observedAt: "desc" }, { id: "asc" }],
       take: MARKET_COMPETITOR_READ_LIMIT + 1,
       select: {
         id: true,
@@ -277,7 +277,7 @@ export async function buildMonthlyMarketEvidence(input: MarketEvidenceInput) {
     }),
     db.evidenceRecord.findMany({
       where: { ...whereBase, kind: "research_finding" },
-      orderBy: { observedAt: "desc" },
+      orderBy: [{ observedAt: "desc" }, { id: "asc" }],
       take: MARKET_FINDING_READ_LIMIT + 1,
       select: {
         id: true,

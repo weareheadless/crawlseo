@@ -28,6 +28,7 @@ import {
   readStoryQueriesByPage,
   type StoryLabel,
 } from "@/lib/brandscript/story";
+import { readPendingWorkAdvice, type WorkAdviceView } from "@/lib/reports/monthly-work-advice";
 
 /**
  * Funnel read models (docs/seo-funnel-spine-plan.md §5).
@@ -54,7 +55,7 @@ export type FunnelDb = Pick<
   // Postgres is the difference between 1.4 s of JSON parsing and 50 ms.
   | "$queryRaw"
 > &
-  Partial<Pick<PrismaClient, "businessKnowledgeDocument" | "siteProfile" | "keyword">>;
+  Partial<Pick<PrismaClient, "businessKnowledgeDocument" | "siteProfile" | "keyword" | "monthlyWorkAdvice">>;
 
 export type EvidenceLeg = "why" | "how";
 
@@ -140,6 +141,11 @@ export type OpportunityRow = {
    * queries/page match one. Information only, never a gate; null is valid.
    */
   story?: StoryLabel | null;
+  /**
+   * Pending monthly-analyst proposals about owner-accepted / in-progress work.
+   * Shown for the owner to accept or dismiss; never applied automatically.
+   */
+  advice?: WorkAdviceView[];
 };
 
 export type OpportunityDetail = OpportunityRow & {
@@ -722,10 +728,26 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
     return first;
   };
   const pageUrls = opportunities.map(provisionalPageUrl);
-  const [storyContext, queriesByPage] = await Promise.all([
+  const adviceSiteId = filter.siteId ?? storySiteId;
+  const [storyContext, queriesByPage, pendingAdvice] = await Promise.all([
     loadStoryContext(db, { projectId: filter.projectId, siteId: storySiteId }),
     readStoryQueriesByPage(db, storySiteId, pageUrls),
+    adviceSiteId && opportunities.length > 0
+      ? readPendingWorkAdvice(db as never, {
+          siteId: adviceSiteId,
+          projectId: filter.projectId,
+          targetType: "card",
+          targetIds: opportunities.map((row) => row.id),
+        })
+      : Promise.resolve([]),
   ]);
+  const adviceByCard = new Map<string, WorkAdviceView[]>();
+  for (const entry of pendingAdvice) {
+    if (entry.targetType !== "card") continue;
+    const list = adviceByCard.get(entry.targetId) ?? [];
+    list.push(entry);
+    adviceByCard.set(entry.targetId, list);
+  }
 
   const rows = opportunities.map((row) => {
     const rowEdges = edges.filter((edge) => edge.toId === row.id);
@@ -771,6 +793,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
       groupedAction: state.groupedAction,
       initiativeId: row.initiativeId,
       story,
+      ...(adviceByCard.get(row.id)?.length ? { advice: adviceByCard.get(row.id) } : {}),
     };
   }).filter((row) => !filter.lane || row.lane === filter.lane);
   const orderedRows = filter.cardOrder ? sortCardsInReviewOrder(rows, filter.cardOrder) : rows;

@@ -393,6 +393,7 @@ model MonthlySiteReview {
   project       Project             @relation(fields: [projectId], references: [id], onDelete: Cascade)
   site          Site                @relation(fields: [siteId], references: [id], onDelete: Cascade)
   initiatives   MonthlyInitiative[]
+  workAdvice    MonthlyWorkAdvice[]
 
   @@index([projectId, cutoff])
   @@index([siteId, cutoff])
@@ -445,6 +446,39 @@ model MonthlyInitiative {
 
   @@unique([reviewId, key])
   @@index([reviewId])
+}
+
+/// A monthly analyst proposal about owner-accepted or in-progress work.
+///
+/// Reconciliation never rewinds accepted work on its own, so a recommendation
+/// to stop, close or change such a card or initiative is stored here instead of
+/// being dropped. The board shows it as a proposal for the owner; accepting or
+/// dismissing records the owner's decision, and nothing changes automatically
+/// when a review is saved.
+model MonthlyWorkAdvice {
+  id                String    @id @default(cuid())
+  projectId         String
+  siteId            String
+  reviewId          String
+  /// `card` (Opportunity id) or `initiative` (an accepted MonthlyInitiative id).
+  targetType        String
+  targetId          String
+  /// `stop`, `close` or `change`.
+  action            String
+  reason            String
+  recommendedChange String?
+  /// `pending`, `accepted` or `dismissed`.
+  status            String    @default("pending")
+  decidedBy         String?
+  decidedAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  review MonthlySiteReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+
+  @@unique([reviewId, targetType, targetId, action])
+  @@index([siteId, status])
+  @@index([projectId, targetType, targetId])
 }
 
 /// The typed lineage table (plan §4). Generic endpoints; relation carries the

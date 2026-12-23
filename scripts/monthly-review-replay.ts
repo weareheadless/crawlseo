@@ -199,6 +199,20 @@ function reviewMarkdown(input: {
     }
   }
   lines.push("");
+  lines.push("## Owner work advice");
+  lines.push("");
+  const workAdvice = review.work_advice ?? [];
+  if (workAdvice.length === 0) {
+    lines.push("The analyst gave no stop, close or change advice on owner-accepted or in-progress work.");
+  } else {
+    for (const item of workAdvice) {
+      lines.push(
+        `- **${item.action}** ${item.target_type} \`${item.target_id}\` — analyst suggests ${item.action === "change" ? "changing" : "stopping"}: ${item.reason}` +
+          `${item.recommended_change ? ` Suggested change: ${item.recommended_change}` : ""}`,
+      );
+    }
+  }
+  lines.push("");
   lines.push("## Not now");
   lines.push("");
   for (const item of review.not_now) {
@@ -348,7 +362,12 @@ async function main() {
   }
 
   if (run.status !== "valid" || !run.review) {
-    console.log("no markdown written: the review did not validate");
+    const failedPath = resolve(
+      (args.out ?? `docs/reviews/${site.domain}-monthly-review-${args.cutoff}.md`).replace(/\.md$/i, ".failed.json"),
+    );
+    mkdirSync(dirname(failedPath), { recursive: true });
+    writeFileSync(failedPath, JSON.stringify({ issues: run.issues, raw: run.raw }, null, 2));
+    console.log(`no markdown written: the review did not validate; failed answer saved to ${failedPath}`);
     process.exitCode = 1;
     return;
   }

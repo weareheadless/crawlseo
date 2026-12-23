@@ -35,6 +35,13 @@ import {
   validateMonthlyInterventions,
   type MonthlyIntervention,
 } from "@/lib/reports/monthly-interventions";
+import {
+  WORK_ADVICE_ACTIONS,
+  WORK_ADVICE_TARGET_TYPES,
+  type WorkAdvice,
+  type WorkAdviceAction,
+  type WorkAdviceTargetType,
+} from "@/lib/reports/monthly-work-advice";
 
 export const ANALYST_MAX_TOOL_CALLS = 40;
 export const ANALYST_MAX_PAID_CALLS = 6;
@@ -133,6 +140,8 @@ export type MonthlyReview = {
   /** Copy problems, each quoting the page; empty when the sampled copy was clean. */
   quality_findings: QualityFinding[];
   card_placements: CardPlacement[];
+  /** Advice on owner-accepted / in-progress work; a proposal only, never applied automatically. */
+  work_advice: WorkAdvice[];
 };
 
 /** A quote shorter than this proves nothing: it could match by accident. */
@@ -294,6 +303,125 @@ function validateClaims(
 }
 
 /**
+ * Put a validated review in the deterministic order the prompt describes.
+ *
+ * This is arithmetic over pack facts, not a second judge: the model chooses the
+ * initiatives, their pages and their wording; code only orders them by the
+ * measured current-window loss already stored in the pack, with the initiative
+ * key as the final tie-break. Two runs over the same pack therefore present the
+ * same top priorities in the same order even when the model emits its array
+ * differently. Interventions and advice use the same ordering so the whole
+ * stored review has one canonical shape.
+ */
+export function orderMonthlyReviewDeterministically(
+  review: MonthlyReview,
+  pack: unknown
+): MonthlyReview {
+  type PackMover = {
+    url?: unknown;
+    path?: unknown;
+    segment?: unknown;
+    delta_clicks?: unknown;
+    baseline_impressions?: unknown;
+    current_impressions?: unknown;
+  };
+  type PackShape = {
+    movers?: { losers?: PackMover[]; winners?: PackMover[] };
+    ga4?: { lead_pages?: Array<{ page?: unknown }> };
+    pages?: { inventory?: Array<{ url?: unknown; path?: unknown; segment?: unknown }> };
+  };
+  const source = (pack && typeof pack === "object" ? pack : {}) as PackShape;
+  const moneyTypes = new Set(["home", "service", "category", "product"]);
+  const leadKeys = new Set(
+    (Array.isArray(source.ga4?.lead_pages) ? source.ga4.lead_pages : [])
+      .map((entry) => (typeof entry?.page === "string" ? interventionPageKey(entry.page) : ""))
+      .filter(Boolean)
+  );
+  const moverByKey = new Map<string, PackMover>();
+  const segmentByKey = new Map<string, string>();
+  for (const mover of [
+    ...(Array.isArray(source.movers?.losers) ? source.movers.losers : []),
+    ...(Array.isArray(source.movers?.winners) ? source.movers.winners : []),
+  ]) {
+    for (const raw of [mover.url, mover.path]) {
+      if (typeof raw !== "string" || !raw) continue;
+      const key = interventionPageKey(raw);
+      if (key && !moverByKey.has(key)) moverByKey.set(key, mover);
+    }
+    for (const raw of [mover.url, mover.path]) {
+      if (typeof raw !== "string" || !raw) continue;
+      const key = interventionPageKey(raw);
+      const segment = typeof mover.segment === "string" ? mover.segment : "";
+      if (key && segment && !segmentByKey.has(key)) segmentByKey.set(key, segment);
+    }
+  }
+  for (const row of Array.isArray(source.pages?.inventory) ? source.pages.inventory : []) {
+    const segment = typeof row?.segment === "string" ? row.segment : "";
+    if (!segment) continue;
+    for (const raw of [row.url, row.path]) {
+      if (typeof raw !== "string" || !raw) continue;
+      const key = interventionPageKey(raw);
+      if (key && !segmentByKey.has(key)) segmentByKey.set(key, segment);
+    }
+  }
+
+  const scoreOf = (initiative: ReviewInitiative) => {
+    const keys = initiative.pages.map((page) => interventionPageKey(page)).filter(Boolean);
+    const movers = keys.map((key) => moverByKey.get(key)).filter((row): row is PackMover => Boolean(row));
+    const hasLeadOrMoneyLoss = keys.some((key) => {
+      const mover = moverByKey.get(key);
+      if (!mover || typeof mover.delta_clicks !== "number" || mover.delta_clicks >= 0) return false;
+      const segment = segmentByKey.get(key) ?? (typeof mover.segment === "string" ? mover.segment : "");
+      return leadKeys.has(key) || moneyTypes.has(segment);
+    });
+    const clickLoss = movers.reduce((max, mover) => {
+      const delta = typeof mover.delta_clicks === "number" ? mover.delta_clicks : 0;
+      return Math.max(max, Math.max(0, -delta));
+    }, 0);
+    const impressionLoss = movers.reduce((max, mover) => {
+      const baseline = typeof mover.baseline_impressions === "number" ? mover.baseline_impressions : 0;
+      const current = typeof mover.current_impressions === "number" ? mover.current_impressions : 0;
+      return Math.max(max, Math.max(0, baseline - current));
+    }, 0);
+    return { hasLeadOrMoneyLoss, clickLoss, impressionLoss };
+  };
+
+  const ordered = review.initiatives
+    .map((initiative, index) => ({ initiative, index, score: scoreOf(initiative) }))
+    .sort((a, b) => {
+      if (a.score.hasLeadOrMoneyLoss !== b.score.hasLeadOrMoneyLoss) {
+        return a.score.hasLeadOrMoneyLoss ? -1 : 1;
+      }
+      if (a.score.clickLoss !== b.score.clickLoss) return b.score.clickLoss - a.score.clickLoss;
+      if (a.score.impressionLoss !== b.score.impressionLoss) {
+        return b.score.impressionLoss - a.score.impressionLoss;
+      }
+      const byKey = a.initiative.key.localeCompare(b.initiative.key);
+      if (byKey !== 0) return byKey;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.initiative);
+  const initiativeRank = new Map(ordered.map((initiative, index) => [initiative.key, index]));
+  const interventions = [...review.interventions].sort((a, b) => {
+    const rankA = initiativeRank.get(a.initiative_key) ?? Number.MAX_SAFE_INTEGER;
+    const rankB = initiativeRank.get(b.initiative_key) ?? Number.MAX_SAFE_INTEGER;
+    if (rankA !== rankB) return rankA - rankB;
+    return (
+      interventionPageKey(a.target_page).localeCompare(interventionPageKey(b.target_page)) ||
+      a.disposition.localeCompare(b.disposition)
+    );
+  });
+  const workAdvice = [...(review.work_advice ?? [])].sort(
+    (a, b) =>
+      a.target_type.localeCompare(b.target_type) ||
+      a.target_id.localeCompare(b.target_id) ||
+      a.action.localeCompare(b.action) ||
+      a.reason.localeCompare(b.reason)
+  );
+  return { ...review, initiatives: ordered, interventions, work_advice: workAdvice };
+}
+
+/**
  * Shape and citation check. Pure: the same function validates a stored review in
  * a test and a live run, and it returns every issue rather than the first one so
  * the repair turn can fix them together.
@@ -328,6 +456,8 @@ export function validateMonthlyReview(input: {
   cardCritiques?: Record<string, string | { verdict?: string }>;
   /** Current status of each open card; accepted/in-progress work must not be reissued. */
   cardStatuses?: Record<string, string>;
+  /** Accepted initiatives from the previous review that advice may target (id or key). */
+  acceptedInitiativeIds?: string[];
   /** True when an intervention's rationale citation is stale and must be verified first. */
   staleEvidence?: (
     cite: string,
@@ -725,6 +855,101 @@ export function validateMonthlyReview(input: {
     }
   }
 
+  // --- Advice on owner-accepted / in-progress work ------------------------
+  const workAdvice: WorkAdvice[] = [];
+  const rawWorkAdvice = (review as Record<string, unknown>).work_advice;
+  if (rawWorkAdvice !== undefined) {
+    if (!Array.isArray(rawWorkAdvice)) {
+      issues.push({ path: "work_advice", message: "work_advice must be an array" });
+    } else {
+      const acceptedInitiatives = new Set(input.acceptedInitiativeIds ?? []);
+      const seenAdvice = new Set<string>();
+      rawWorkAdvice.forEach((entry, index) => {
+        const path = `work_advice.${index}`;
+        if (!isRecord(entry)) {
+          issues.push({ path, message: "advice entry must be an object" });
+          return;
+        }
+        const targetTypeRaw = typeof entry.target_type === "string" ? entry.target_type.trim() : "";
+        const targetTypeValid = (WORK_ADVICE_TARGET_TYPES as readonly string[]).includes(targetTypeRaw);
+        if (!targetTypeValid) {
+          issues.push({
+            path: `${path}.target_type`,
+            message: `target_type must be one of: ${WORK_ADVICE_TARGET_TYPES.join(", ")}`,
+          });
+        }
+        const targetId = typeof entry.target_id === "string" ? entry.target_id.trim() : "";
+        if (!targetId) {
+          issues.push({ path: `${path}.target_id`, message: "target_id is required" });
+        }
+        const actionRaw = typeof entry.action === "string" ? entry.action.trim() : "";
+        const actionValid = (WORK_ADVICE_ACTIONS as readonly string[]).includes(actionRaw);
+        if (!actionValid) {
+          issues.push({
+            path: `${path}.action`,
+            message: `action must be one of: ${WORK_ADVICE_ACTIONS.join(", ")}`,
+          });
+        }
+        const reason = typeof entry.reason === "string" ? entry.reason.trim() : "";
+        if (reason.length < 3) {
+          issues.push({ path: `${path}.reason`, message: "a reason is required" });
+        }
+        const recommendedChange =
+          typeof entry.recommended_change === "string" ? entry.recommended_change.trim() : "";
+        if (actionValid && actionRaw === "change" && recommendedChange.length < 3) {
+          issues.push({
+            path: `${path}.recommended_change`,
+            message: "recommended_change is required when action is change",
+          });
+        }
+        let targetValid = true;
+        if (targetTypeValid && targetId) {
+          if (targetTypeRaw === "card") {
+            if (!input.openCardIds.includes(targetId)) {
+              issues.push({ path: `${path}.target_id`, message: `"${targetId}" is not an open card` });
+              targetValid = false;
+            } else {
+              const status = input.cardStatuses?.[targetId];
+              if (status !== "accepted" && status !== "in_progress") {
+                issues.push({
+                  path: `${path}.target_id`,
+                  message: `work advice may target only an owner-accepted or in-progress card; "${targetId}" is ${status ?? "unknown"}`,
+                });
+                targetValid = false;
+              }
+            }
+          } else if (!acceptedInitiatives.has(targetId)) {
+            issues.push({
+              path: `${path}.target_id`,
+              message: `"${targetId}" is not an accepted initiative from the previous review`,
+            });
+            targetValid = false;
+          }
+        }
+        if (targetTypeValid && actionValid && targetId) {
+          const key = `${targetTypeRaw}:${targetId}:${actionRaw}`;
+          if (seenAdvice.has(key)) {
+            issues.push({
+              path,
+              message: `duplicate work advice for ${targetTypeRaw} "${targetId}" action "${actionRaw}"`,
+            });
+            return;
+          }
+          seenAdvice.add(key);
+        }
+        if (targetTypeValid && targetValid && actionValid && reason.length >= 3) {
+          workAdvice.push({
+            target_type: targetTypeRaw as WorkAdviceTargetType,
+            target_id: targetId,
+            action: actionRaw as WorkAdviceAction,
+            reason,
+            ...(recommendedChange ? { recommended_change: recommendedChange } : {}),
+          });
+        }
+      });
+    }
+  }
+
   // --- Every biggest loser is addressed or explicitly deferred ------------
   if (input.interventionsRequired === true) {
     interventionResult.interventions.forEach((item, index) => {
@@ -780,6 +1005,7 @@ export function validateMonthlyReview(input: {
           last_month_verdict: review.last_month_verdict as string,
           quality_findings: findings,
           card_placements: placements,
+          work_advice: workAdvice,
         }
       : null,
   };
@@ -945,6 +1171,7 @@ async function readPageTool(deps: AnalystToolDeps, url: string) {
       statusCode: { gte: 200, lt: 300 },
       url: { in: matchingUrls },
     },
+    orderBy: { url: "asc" },
     select: { url: true, title: true, h1s: true, wordCount: true, contentText: true },
   })) as Array<{ url: string; title: string | null; h1s: unknown; wordCount: number; contentText: string | null }>;
   const exact = pages.filter((page) =>
@@ -1030,6 +1257,7 @@ async function loadQueryWindow(
   } catch (error) {
     const stored = (await deps.db.keyword.findMany({
       where: { siteId: deps.siteId, date: { gte: new Date(`${range.startDate}T00:00:00.000Z`), lte: new Date(`${range.endDate}T23:59:59.999Z`) } },
+      orderBy: [{ date: "asc" }, { page: "asc" }, { query: "asc" }],
       select: { query: true, page: true, date: true, clicks: true, impressions: true, position: true },
     })) as QueryWindowRow[];
     return {
@@ -1262,6 +1490,13 @@ Method. Do this before you write a single sentence of the review:
 8. Read \`brandscript\`. When its status is \`trusted\` it is the owner-accepted story and may be used as business context. When its status is \`unconfirmed\` it is a DRAFT STORY, UNCONFIRMED — a proposal only, never stated as an owner fact. When \`none\`, do not invent an owner story. Score every money page you discuss (at least every intervention \`target_page\`) on the 7-row SB7 checklist in \`money_page_checklist\`: one entry per page with exactly these seven elements, each with \`passed\` (true/false) and a short \`note\` grounded in the stored copy: ${SB7_ELEMENT_KEYS.map((key) => `\`${key}\` (${sb7ElementLabel(key)})`).join(", ")}. The score is the number of passed rows; code computes it, and a supplied score must match.
 
 Open cards carry enriched evidence, not only title and summary: \`target\`, \`newPage\`, \`action\`, \`successMeasure\`, \`rationale\`, \`queries\`, \`critique\` (verdict \`keep\`|\`revise\`|\`drop\` with reason), \`evidenceClass\`, \`evidence\` (\`demand\` with volume, impressions, positions, demand resolution and business value \`bv\`/\`bvSrc\`; \`impact\` with basis, clicks and compact \`limits\` caveats; \`clickValue\`; \`provenance\`; \`dates\`), \`priorExecution\` (decision, latest task, newest executions and \`executionsTotal\`) and \`truncations\` (each named kept/dropped bound). Read them before placing a card or attaching it to an intervention. A card with critique \`revise\` or \`drop\` is not executable as \`implement\` until resolved. A card already \`accepted\` or \`in_progress\` is in flight and must not be reissued as \`implement\`; use \`monitor\` or \`investigate\` instead. A truncated list is not complete: do not assume omitted items are absent; name anything needed but missing in \`missing_facts\`.
+Owner-accepted or in-progress work is never rewound by this review. If the evidence shows an owner-accepted or in-progress card, or an accepted initiative in \`last_month.initiatives\`, should stop, close or change — for example it is expired/seasonal, obsolete, superseded, contradicted by the current copy or data, or its target/angle should change — do not change it and do not close it through card_placements; return it in \`work_advice\` with \`target_type\` (\`card\`|\`initiative\`), \`target_id\` (the card id, or the \`id\` of an accepted initiative from \`last_month.initiatives\`), \`action\` (\`stop\`|\`close\`|\`change\`), \`reason\` and, for \`change\`, \`recommended_change\`. The owner sees it as a proposal and accepts or dismisses it; nothing changes automatically. Do not use \`work_advice\` merely because in-flight work cannot be reissued; if the right action is only to wait and measure, place it \`kept\` or \`monitor\` with no advice. Leave \`work_advice\` an empty array when no such advice is needed.
+
+Decision thresholds (apply consistently on every run so the same evidence gives the same dispositions):
+- \`implement\` only when ALL hold: the target is an existing page owned by its intention, its stored copy at or before the cutoff was read and contains the specific defect quoted in \`target_check.quote\`, the rationale cites fresh measured evidence from the pack, \`missing_facts\` is empty, no accepted/in-progress card or accepted initiative already covers the same work, and no card has a \`revise\` or \`drop\` critique. If any condition is missing, use \`investigate\` (a fact, current copy, intent owner or cause still needs checking) or \`monitor\` (work is already in flight/delivered, or only a later measurement window remains). Never use \`implement\` for an unverified improvement.
+- Use \`investigate\` only for an unresolved fact about the target itself — its intent owner, whether its stored copy is current/rendered, or whether a cause is real. External facts an edit should verify (prices, dates, named claims) belong in the change and its \`done_when\`, not in \`missing_facts\`; list only a genuinely blocking unknown there. Use \`monitor\` when accepted, in-progress or delivered work already covers the target and only a later measurement window remains.
+- Rank initiatives in this deterministic order: (1) a lead page or money page with measured current-window loss, (2) largest absolute current-window click loss among its pages, (3) largest current-window impression loss, (4) initiative key alphabetically. Order the initiatives array by this ranking and explain the position in one sentence in \`priority\`; every initiative must include \`priority\` and every other required field.
+- Place a card deterministically: closed when its proposal is already satisfied or contradicted; attached to the initiative that owns its target page/section when that initiative exists; kept otherwise (and for in-flight work not covered by an initiative).
 
 Rules:
 - The site brief splits business knowledge into \`facts\` (trusted: accepted or owner-confirmed) and \`unconfirmedFacts\` (AI observations or research proposals). Treat \`facts\` as recorded business facts; treat \`unconfirmedFacts\` as unconfirmed leads only — never state one as a fact, and label it as unverified if you mention it.
@@ -1273,7 +1508,7 @@ Rules:
 - Distinguish what happened this month from what happened over the year, and say whether the cause is us (our work, our copy), Google (an algorithm update or a SERP change) or demand, naming the evidence that decides it. A cause you cannot evidence is a hypothesis: label it as one and say what would confirm it.
 - Google's guidance on helpful content asks for first-hand experience and specifics a generic writer could not produce: a named place, a measured figure, a date, a person's own account, the thing that actually happened. When you propose rewriting a page that already earns clicks, say what first-hand material the rewrite must add, where the business has it, and what the current copy is missing. Smoothing the language will not recover such a page.
 - Content-quality assertions belong in \`quality_findings\`, one entry per problem, each with page, quote, kind and note. An assertion in the prose with no quoted finding is not evidence and the check does not see it. Return an empty array only when the copy you read is genuinely clean, and name in the diagnosis the pages you read before saying so.
-- Propose 3 to 5 initiatives. Fewer than 3 hides a real problem; more than 5 is a to-do list, not a plan. Each says the outcome (a measurable end state), the pages, the cited evidence, why it comes first, what "done" looks like, a success measure, a review date and a size.
+- Propose 3 to 5 initiatives. Fewer than 3 hides a real problem; more than 5 is a to-do list, not a plan. Each initiative must include every field in the shape: \`key\`, \`title\`, \`outcome\`, \`pages\`, \`evidence\`, \`priority\`, \`done_when\`, \`success_measure\`, \`review_date\` and \`size\`. Fewer or more fields fails validation.
 - Add a "not now" list: the ideas you considered and rejected, with the reason. A demand with no business fit belongs there. When a "not now" idea is about an existing open card, name that card id in its \`card_ids\`. A card cannot be both attached to an initiative and the subject of a "not now" idea: if you attach it, do not list it under "not now"; if you reject it, close it in \`card_placements\` and list the card in \`card_ids\`.
 - Write the last-month verdict first if an earlier review exists; if the pack says there is none, say that plainly.
 - Place every open card exactly once: attached to an initiative, kept as maintenance, or closed with a reason. Use the card id verbatim. A card that names a page or a section belongs to the initiative that owns that page or section when one exists.
@@ -1317,7 +1552,8 @@ Review shape:
   "not_now": [{"idea":"…","reason":"…","cite":{"statement":"…","cite":"…","value":0},"card_ids":["card id from the open cards when this idea is one of them"]}],
   "last_month_verdict": "…",
   "quality_findings": [{"page":"/path","quote":"exact phrase from that page's stored text","kind":"your label for the problem","note":"what the phrase shows"}],
-  "card_placements": [{"card_id":"…","placement":"attached|kept|closed","initiative_key":"…","reason":"…"}]
+  "card_placements": [{"card_id":"…","placement":"attached|kept|closed","initiative_key":"…","reason":"…"}],
+  "work_advice": [{"target_type":"card|initiative","target_id":"open accepted/in-progress card id or accepted initiative id","action":"stop|close|change","reason":"why","recommended_change":"what to change, required for change"}]
 }
 ${TOOL_DESCRIPTIONS}`;
 
@@ -1392,6 +1628,16 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
         .filter(Boolean)
     : [];
   const storyRequired = true;
+  const lastMonthInitiatives = (input.pack as {
+    last_month?: { initiatives?: Array<{ id?: unknown; key?: unknown; decision?: unknown }> };
+  }).last_month?.initiatives;
+  const acceptedInitiativeIds = Array.isArray(lastMonthInitiatives)
+    ? lastMonthInitiatives
+        .filter((entry) => entry?.decision === "accepted")
+        .flatMap((entry) =>
+          [entry.id, entry.key].filter((value): value is string => typeof value === "string" && value.trim().length > 0),
+        )
+    : [];
 
   /**
    * The stored copy this run carries, keyed by path: the pack's `page_text`
@@ -1474,7 +1720,11 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
       messages,
       system: SYSTEM_PROMPT,
       user: "",
-      temperature: 0.2,
+      // Zero temperature for reproducible decisions: the same pack must give
+      // the same priorities and dispositions on every run. If a gateway
+      // provider refuses zero, the shared chain falls back to a provider that
+      // accepts it rather than silently running hot.
+      temperature: 0,
       // Idle limit, not a cap on the answer; the run's deadline bounds the total.
       timeoutMs: ANALYST_CALL_TIMEOUT_MS,
       deadlineAt: input.deadlineAt,
@@ -1525,12 +1775,13 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
           })
         ),
         cardStatuses: Object.fromEntries(input.openCards.map((card) => [card.id, card.status])),
+        ...(acceptedInitiativeIds.length > 0 ? { acceptedInitiativeIds } : {}),
         staleEvidence: staleEvidenceFromPack(input.pack, { cards: input.openCards }),
       });
-      if (result.ok) {
+      if (result.ok && result.review) {
         return {
           status: "valid",
-          review: result.review,
+          review: orderMonthlyReviewDeterministically(result.review, input.pack),
           raw: answer,
           issues: [],
           spend,
@@ -1549,7 +1800,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
       messages.push({
         role: "user",
         content:
-          "Your review failed validation. Fix exactly these issues and return the corrected {\"review\":…}; do not change what you concluded, only what the check rejects.\n" +
+          "Your review failed validation. Fix exactly these issues and return the corrected {\"review\":…}; do not change what you concluded, only what the check rejects. Keep every required field in the Review shape (including every initiative's priority, and exact quotes copied from the stored text); do not drop fields.\n" +
           JSON.stringify(lastIssues, null, 2).slice(0, 30_000),
       });
       continue;

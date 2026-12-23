@@ -305,4 +305,58 @@ describe("monthly review board with validated interventions", () => {
     expect(html).toContain("SB7: Stakes");
     expect(html).toContain("checklist 5/7");
   });
+
+  it("shows analyst stop advice on accepted work as a proposal with accept and dismiss", () => {
+    const advice = [
+      {
+        id: "advice-1",
+        targetType: "card" as const,
+        targetId: "opp-flight",
+        action: "stop" as const,
+        reason: "The Christmas season has ended and the page is not indexed.",
+        recommendedChange: null,
+        status: "pending" as const,
+        decidedBy: null,
+        decidedAt: null,
+        reviewId: "review-1",
+      },
+    ];
+    const reviewBoard = board({
+      initiatives: [
+        initiative({
+          decision: "accepted",
+          advice: [
+            {
+              ...advice[0]!,
+              id: "advice-init",
+              targetType: "initiative",
+              targetId: "init-1",
+              reason: "The accepted outcome is no longer wanted.",
+            },
+          ],
+        }),
+      ],
+    });
+    const cards = new Map<string, OpportunityRow[]>([
+      [
+        "init-1",
+        [
+          cardRow({
+            id: "opp-flight",
+            title: "Noël artisanal en Normandie 2026",
+            status: "accepted",
+            advice,
+          }),
+        ],
+      ],
+    ]);
+    const html = renderToStaticMarkup(
+      <MonthlyReviewBoardSection siteId="site-1" board={reviewBoard} cardsByInitiative={cards} />,
+    );
+    expect(html).toContain("Analyst suggests stopping: The Christmas season has ended and the page is not indexed.");
+    expect(html).toContain("Analyst suggests stopping: The accepted outcome is no longer wanted.");
+    expect(html).toContain("Accept advice");
+    expect(html).toContain("Dismiss");
+    expect(html).toContain("Proposal only");
+  });
 });

@@ -1169,8 +1169,12 @@ describe("first-pass mocked monthly analyst run", () => {
     expect(mocks.chatJson).toHaveBeenCalledTimes(1);
 
     const request = mocks.chatJson.mock.calls[0]?.[0] as {
+      temperature?: number;
       messages: Array<{ role: string; content: string }>;
     };
+    expect(request.temperature).toBe(0);
+    expect(request.messages[0]?.content).toContain("work_advice");
+    expect(request.messages[0]?.content).toContain("Decision thresholds");
     expect(request.messages[0]?.content).toContain("Open cards carry enriched evidence");
     expect(request.messages[0]?.content).toContain("latest known page change");
     expect(request.messages[0]?.content).toContain("must not be reissued as `implement`");
