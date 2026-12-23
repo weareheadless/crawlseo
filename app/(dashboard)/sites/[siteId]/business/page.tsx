@@ -93,7 +93,7 @@ export default async function BusinessPage({ params }: { params: Promise<{ siteI
                 {Object.entries(document.fields).map(([field, fact]) => (
                   <article key={field} className="py-3">
                     <h3 className="font-medium">{field}</h3>
-                    <p className="break-words text-sm">{profileValue(fact.value)}</p>
+                    <p className="whitespace-pre-line break-words text-sm">{profileValue(fact.value)}</p>
                     <p className="mt-1 text-xs text-muted-foreground">
                       {fact.provenance.kind} · {fact.provenance.originSystem}/{fact.provenance.originRecordId} ·{" "}
                       {fact.provenance.status} ({confirmationStatus(fact.provenance.status)})

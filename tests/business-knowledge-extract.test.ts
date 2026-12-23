@@ -13,7 +13,8 @@ vi.mock("@/lib/ai-seo/writer", () => ({
   contentWriterConfig: () => ({ apiKey: "test", baseUrl: "http://model.test", model: "fixture" }),
 }));
 
-import { extractBusinessKnowledgeFromSite } from "@/lib/projects/business-knowledge-extract";
+import { extractBusinessKnowledgeFromSite, extractBusinessKnowledgeFromPages } from "@/lib/projects/business-knowledge-extract";
+import { chatJson } from "@/lib/ai/chat";
 
 /**
  * The extractor reads the site it was asked for, from the crawl it already has.
@@ -116,6 +117,17 @@ describe("business knowledge extraction site selection", () => {
     // rcl's extractor reports provenance rather than a skipped count.
     expect(result.pagesFromCrawl).toBe(2);
     expect(result.pagesFetched).toBe(0);
+  });
+
+  it("gives the extraction prompt the shared field meanings", async () => {
+    await extractBusinessKnowledgeFromPages([
+      { url: "https://canonical.test/", title: "Home", text: "We make fitted wardrobes in Bristol." },
+    ]);
+
+    const args = vi.mocked(chatJson).mock.calls.at(-1)?.[0] as { system?: string };
+    expect(args.system).toContain("Why a customer buys, in their own words");
+    expect(args.system).toContain("not search queries or keywords");
+    expect(args.system).toContain("not analyst notes or research observations");
   });
 
   it("refuses when the site has no crawl with stored text", async () => {

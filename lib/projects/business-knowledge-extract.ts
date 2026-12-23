@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { PrismaClient } from "@prisma/client";
 
-import { writeBusinessKnowledge } from "@/lib/projects/business-knowledge";
+import { businessKnowledgeFieldDefinitions, writeBusinessKnowledge } from "@/lib/projects/business-knowledge";
 import { hasUsableKnowledgeFields } from "@/lib/projects/business-knowledge-facts";
 import { buildPageInventory } from "@/lib/research/page-inventory";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
@@ -84,6 +84,11 @@ Answer with JSON only, keys: contentLanguage (ISO 639-1 code of the pages' langu
 businessName (text), services (list), location (text),
 serviceArea (list), differentiators (list), audienceMotivations (list), concerns (list),
 conversionGoals (list), voice (text).
+Field meanings:
+${businessKnowledgeFieldDefinitions([
+  "businessName", "services", "location", "serviceArea", "differentiators",
+  "audienceMotivations", "concerns", "conversionGoals", "voice",
+])}
 Rules: invent nothing. If a fact does not appear explicitly on the pages, omit the key.
 Values must be short, factual, in the language of the site content, and quoted verbatim when they are a name.
 Always return a JSON object. Return {} when the pages contain no extractable business fact.`;

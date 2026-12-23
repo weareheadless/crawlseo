@@ -22,6 +22,31 @@ const provenance = z.object({
 }).strict();
 const textFact = z.object({ value: z.string().max(2000), provenance, publicationUse: z.enum(["approved", "internal_only", "prohibited", "unknown"]), locale: z.string().min(2).max(35).optional(), validFrom: rfc3339DateTime.nullable().optional(), validUntil: rfc3339DateTime.nullable().optional() }).strict();
 const listFact = z.object({ value: z.array(z.string().min(1).max(500)).min(1).max(30), provenance, publicationUse: z.enum(["approved", "internal_only", "prohibited", "unknown"]), locale: z.string().min(2).max(35).optional(), validFrom: rfc3339DateTime.nullable().optional(), validUntil: rfc3339DateTime.nullable().optional() }).strict();
+const brandscriptProblem = z.object({
+  external: z.string().min(1).max(500),
+  internal: z.string().min(1).max(500),
+  philosophical: z.string().min(1).max(500),
+}).strict();
+const brandscriptSegment = z.object({
+  key: z.string().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/),
+  name: z.string().min(1).max(300),
+  desire: z.string().min(1).max(500),
+  problem: brandscriptProblem,
+  villain: z.string().min(1).max(500).optional(),
+  empathy: z.string().min(1).max(1000),
+  proof: z.array(z.string().min(1).max(500)).max(30),
+  plan: z.tuple([z.string().min(1).max(300), z.string().min(1).max(300), z.string().min(1).max(300)]),
+  directCta: z.string().min(1).max(500),
+  transitionalCta: z.string().min(1).max(500).optional(),
+  stakes: z.string().min(1).max(1000),
+  success: z.string().min(1).max(1000),
+  searchStages: z.array(z.string().min(1).max(500)).max(30).optional(),
+}).strict();
+const brandscriptValue = z.object({
+  oneLiner: z.string().min(1).max(500),
+  segments: z.array(brandscriptSegment).min(1).max(3),
+}).strict();
+const brandscriptFact = z.object({ value: brandscriptValue, provenance, publicationUse: z.enum(["approved", "internal_only", "prohibited", "unknown"]), locale: z.string().min(2).max(35).optional(), validFrom: rfc3339DateTime.nullable().optional(), validUntil: rfc3339DateTime.nullable().optional() }).strict();
 export const businessKnowledgeFieldsSchema = z.object({
   businessName: textFact.optional(), services: listFact.optional(), location: textFact.optional(), serviceArea: listFact.optional(),
   differentiators: listFact.optional(), verifiedTrustEvidence: listFact.optional(), audienceMotivations: listFact.optional(),
@@ -33,9 +58,50 @@ export const businessKnowledgeFieldsSchema = z.object({
   // the business operates; `audienceMarket` is where its buyers are.
   market: textFact.optional(), audienceMarket: textFact.optional(),
   audienceMarkets: listFact.optional(), audienceLanguages: listFact.optional(),
+  // The owner's own statements, verbatim, and the StoryBrand story the owner
+  // accepts. Nobody writes them from research yet; the platform and the later
+  // brandscript drafter publish them through the usual revision path.
+  ownerStatements: listFact.optional(),
+  brandscript: brandscriptFact.optional(),
 }).strict().refine((fields) => Object.keys(fields).length > 0, "At least one business field is required");
 
 export type BusinessKnowledgeFields = z.infer<typeof businessKnowledgeFieldsSchema>;
+
+/**
+ * The one-line meaning of every business-knowledge field, shared by every
+ * prompt that asks a model to write one. A field name alone was ambiguous:
+ * `audienceMotivations` collected search queries and `concerns` collected
+ * analyst notes.
+ */
+export const BUSINESS_KNOWLEDGE_FIELD_MEANINGS: Record<keyof BusinessKnowledgeFields, string> = {
+  businessName: "The business's name as the owner writes it.",
+  services: "The services or products the business offers.",
+  location: "Where the business is based.",
+  serviceArea: "The places the business serves.",
+  differentiators: "What makes the business different from its competitors.",
+  verifiedTrustEvidence: "Verified proof points the business can support with evidence.",
+  audienceMotivations: "Why a customer buys, in their own words — not search queries or keywords.",
+  concerns: "The customer's worries or objections before buying — not analyst notes or research observations.",
+  conversionGoals: "The actions a visitor can take that count as a conversion for the business.",
+  voice: "How the business sounds in its own writing: tone, person and style.",
+  prohibitedClaims: "Claims the business must never make.",
+  market: "The market where the business operates.",
+  audienceMarket: "The market where its customers search and buy.",
+  audienceMarkets: "Every market the business sells into, primary first.",
+  audienceLanguages: "The languages the audience searches in.",
+  ownerStatements: "The owner's own statements about the business, kept in their words.",
+  brandscript: "The owner's StoryBrand story: one-liner and 1-3 customer segments with problem, plan, proof, CTAs, stakes and success.",
+};
+
+/** The field meanings formatted for a prompt, optionally limited to a subset. */
+export function businessKnowledgeFieldDefinitions(fields?: readonly string[]): string {
+  const keys = (fields ?? Object.keys(BUSINESS_KNOWLEDGE_FIELD_MEANINGS)) as Array<keyof typeof BUSINESS_KNOWLEDGE_FIELD_MEANINGS>;
+  return keys
+    .filter((key) => key in BUSINESS_KNOWLEDGE_FIELD_MEANINGS)
+    .map((key) => `- ${key}: ${BUSINESS_KNOWLEDGE_FIELD_MEANINGS[key]}`)
+    .join("\n");
+}
+
 export type BusinessKnowledgeDocument = {
   schemaVersion: "business-knowledge/1"; kind: "business_document"; workspaceId: string; projectId: string;
   documentId: string; revision: number; state: "working" | "accepted"; updatedAt: string;

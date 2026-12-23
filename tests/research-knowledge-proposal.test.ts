@@ -116,6 +116,43 @@ describe("research knowledge proposal", () => {
     expect(writeBusinessKnowledge).not.toHaveBeenCalled();
   });
 
+  it("sends the shared field meanings to the proposal model", async () => {
+    configured();
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => {
+      bodies.push(String(init?.body ?? ""));
+      return completion([]);
+    }));
+
+    await proposeKnowledgeFromResearch(db() as never, { projectId: "p1", siteId: "s1", runId: "run-1" });
+
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain("Why a customer buys, in their own words");
+    expect(bodies[0]).toContain("not search queries or keywords");
+    expect(bodies[0]).toContain("not analyst notes or research observations");
+  });
+
+  it("drops proposal values that are obviously search queries or analyst notes", async () => {
+    configured();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(completion([
+      {
+        field: "audienceMotivations",
+        value: ["entretien lampe gres", "They want a lamp that lasts for years"],
+        finding_indexes: [0],
+      },
+      { field: "concerns", value: ["Finding: clients ask how to clean stoneware"], finding_indexes: [0] },
+    ])));
+
+    const result = await proposeKnowledgeFromResearch(db() as never, { projectId: "p1", siteId: "s1", runId: "run-1" });
+
+    expect(result.proposed).toEqual(["audienceMotivations"]);
+    expect(result.rejected).toEqual([
+      expect.objectContaining({ field: "concerns", reason: expect.stringMatching(/search query or an analyst note/) }),
+    ]);
+    const written = writeBusinessKnowledge.mock.calls[0][0] as { changes: Record<string, { value: unknown }> };
+    expect(written.changes.audienceMotivations.value).toEqual(["They want a lamp that lasts for years"]);
+  });
+
   it("refuses a proposal it cannot attribute to a source", async () => {
     configured();
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(completion([

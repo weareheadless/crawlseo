@@ -2,7 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 
 import { chatJson } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
-import { writeBusinessKnowledge, type BusinessKnowledgeFields } from "@/lib/projects/business-knowledge";
+import { businessKnowledgeFieldDefinitions, writeBusinessKnowledge, type BusinessKnowledgeFields } from "@/lib/projects/business-knowledge";
 import { knowledgeFactMeta, knowledgeFactValue } from "@/lib/projects/business-knowledge-facts";
 
 /**
@@ -28,6 +28,18 @@ const MAX_FINDINGS = 8;
 const MAX_SUMMARY_CHARS = 600;
 const MAX_FIELD_ITEMS = 30;
 const MAX_ITEM_CHARS = 500;
+/** Fields where a search-query form or an analyst note is obviously misplaced. */
+const CUSTOMER_VOICE_FIELDS = new Set(["audienceMotivations", "concerns"]);
+const ANALYST_NOTE_PREFIX = /^(?:finding|evidence|source|observation|insight|analysis)\s*[:\-]/i;
+
+function normalisedItem(value: string): string {
+  return value.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function isSearchQueryOrAnalystNote(value: string, queryForms: ReadonlySet<string>): boolean {
+  const trimmed = value.trim();
+  return queryForms.has(normalisedItem(trimmed)) || ANALYST_NOTE_PREFIX.test(trimmed);
+}
 
 export type KnowledgeProposalResult = {
   /** Fields written to a new working revision. */
@@ -106,12 +118,19 @@ export async function proposeKnowledgeFromResearch(
       .map((id) => urlBySource.get(id))
       .filter((url): url is string => Boolean(url)),
   }));
+  const queryForms = new Set(
+    payload.flatMap((entry) => (Array.isArray(entry.demandQueries) ? entry.demandQueries : []))
+      .filter((entry): entry is string => typeof entry === "string" && Boolean(entry.trim()))
+      .map(normalisedItem)
+  );
 
   const system = [
     "You maintain a company's business-knowledge document from market research findings.",
     "Return only facts the findings actually support, in the language of the findings.",
     "Never restate a finding's opinion as a confirmed business fact, and never invent a number, price, or legal rule.",
     `Allowed fields: ${PROPOSABLE_FIELDS.join(", ")}.`,
+    "Field meanings:",
+    businessKnowledgeFieldDefinitions(PROPOSABLE_FIELDS),
     "businessName, location and voice are single strings; the others are short lists.",
     "Return exactly one JSON object: { updates: [{ field, value, finding_indexes: [n] }] }.",
     "Omit a field when the findings add nothing to it. Return { updates: [] } when nothing is supported.",
@@ -151,9 +170,20 @@ export async function proposeKnowledgeFromResearch(
       continue;
     }
 
+    const rawItems = Array.isArray(row.value)
+      ? row.value.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
+      : typeof row.value === "string" && row.value.trim() ? [row.value.trim()] : [];
+    const guardCustomerVoice = CUSTOMER_VOICE_FIELDS.has(field);
+    const keptItems = guardCustomerVoice
+      ? rawItems.filter((item) => !isSearchQueryOrAnalystNote(item, queryForms))
+      : rawItems;
+    if (guardCustomerVoice && rawItems.length > 0 && keptItems.length === 0) {
+      rejected.push({ field, reason: "value reads as a search query or an analyst note, not the customer's own voice" });
+      continue;
+    }
     const value = Array.isArray(row.value)
-      ? row.value.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim().slice(0, MAX_ITEM_CHARS)).slice(0, MAX_FIELD_ITEMS)
-      : typeof row.value === "string" && row.value.trim() ? row.value.trim().slice(0, MAX_ITEM_CHARS) : null;
+      ? keptItems.map((item) => item.trim().slice(0, MAX_ITEM_CHARS)).slice(0, MAX_FIELD_ITEMS)
+      : keptItems.length > 0 ? keptItems[0]!.slice(0, MAX_ITEM_CHARS) : null;
     if (!value || (Array.isArray(value) && value.length === 0)) {
       rejected.push({ field, reason: "no usable value" });
       continue;
