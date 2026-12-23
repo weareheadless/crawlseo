@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   crawl: { findFirst: vi.fn() },
   auditPage: { findMany: vi.fn() },
   businessKnowledgeDocument: { findUnique: vi.fn() },
+  siteProfile: { findUnique: vi.fn() },
 }));
 
 vi.mock("@/lib/db", () => ({ db: mocks }));
@@ -23,7 +24,32 @@ const observedFact = (value: unknown) => ({
   publicationUse: "internal_only",
 });
 
+function storyMapFor(url: string, role = "guide", segments = ["heritage-owners"]) {
+  return {
+    version: 1,
+    proposedBy: "ai",
+    model: "fixture",
+    generatedAt: "2026-12-22T10:00:00.000Z",
+    jobs: [],
+    verdicts: [],
+    summary: null,
+    pageTypeRules: [],
+    pages: [{
+      url,
+      segments,
+      role,
+      next: role === "action" ? null : "https://atelier.example/contact",
+      reason: "fixture page",
+    }],
+    excludePaths: [],
+    storyMapIssues: [],
+    newsQueries: [],
+    counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
+  };
+}
+
 function fillAction() {
+  mocks.siteProfile.findUnique.mockResolvedValue(null);
   mocks.researchAction.findUnique.mockResolvedValue({
     id: "action-1",
     revision: 1,
@@ -119,8 +145,11 @@ describe("editorial brief business knowledge", () => {
     };
   }
 
-  it("carries the matched segment slice, direct CTA, trusted proof pool, prohibited claims and checklist", async () => {
+  it("carries the matched segment slice from the story map, direct CTA, trusted proof pool, prohibited claims and checklist", async () => {
     fillAction();
+    mocks.siteProfile.findUnique.mockResolvedValue({
+      constraints: { jobMap: storyMapFor("https://atelier.example/post/retapisser-un-fauteuil") },
+    });
     mocks.businessKnowledgeDocument.findUnique.mockResolvedValue(knowledge({
       brandscript: ownerFact(brandscriptValue()),
       ownerStatements: ownerFact(["Chaque siège est retapissé à la main dans l'atelier."]),
@@ -136,7 +165,7 @@ describe("editorial brief business knowledge", () => {
       status: "trusted",
       label: "owner-accepted brandscript (trusted)",
       segmentKey: "heritage-owners",
-      matchedBy: "single-segment",
+      matchedBy: "page-map",
       cta: { kind: "direct", text: "Demander un devis" },
       prohibitedClaims: ["Ne jamais promettre un délai garanti"],
     });
@@ -151,6 +180,9 @@ describe("editorial brief business knowledge", () => {
 
   it("gives an answer-first AEO article only guide proof and the transitional CTA", async () => {
     fillAction();
+    mocks.siteProfile.findUnique.mockResolvedValue({
+      constraints: { jobMap: storyMapFor("https://atelier.example/post/retapisser-un-fauteuil") },
+    });
     mocks.researchAction.findUnique.mockResolvedValue({
       id: "action-1",
       revision: 1,
@@ -190,7 +222,7 @@ describe("editorial brief business knowledge", () => {
     expect(brandscript.proofPool).toContain("Chaque siège est retapissé à la main dans l'atelier.");
   });
 
-  it("keeps the single segment when no target query is stored and no story map exists", async () => {
+  it("gives no segment when no story map places the page", async () => {
     fillAction();
     mocks.researchAction.findUnique.mockResolvedValue({
       id: "action-1",
@@ -214,8 +246,10 @@ describe("editorial brief business knowledge", () => {
 
     const { brief } = await buildEditorialBrief({ actionId: "action-1" });
     expect(brief.brandscript).toMatchObject({
-      segmentKey: "heritage-owners",
-      matchedBy: "single-segment",
+      segmentKey: null,
+      segment: null,
+      cta: null,
+      matchedBy: "none",
     });
   });
 
@@ -232,9 +266,10 @@ describe("editorial brief business knowledge", () => {
     expect(brandscript).toMatchObject({
       status: "unconfirmed",
       label: "draft story, unconfirmed",
-      segmentKey: "heritage-owners",
+      segmentKey: null,
+      segment: null,
+      matchedBy: "none",
     });
-    expect((brandscript.segment as Record<string, unknown>).proof).toEqual([]);
     expect(brandscript.proofPool).toEqual([
       "Atelier ouvert depuis 1988",
       "Chaque siège est retapissé à la main dans l'atelier.",

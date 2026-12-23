@@ -5,6 +5,7 @@ import {
   jobStageRole,
   jobVerdictIndex,
   loadJobMap,
+  pageTypeFromRules,
   parseJobMap,
   parseVerdicts,
   resolveStoryMapPage,
@@ -63,6 +64,7 @@ function job(overrides: Record<string, unknown> = {}) {
     },
     queries: ["tulum condos for sale"],
     page: "/properties",
+    segments: [],
     reason: "The query names the place and the property need.",
     ...overrides,
   };
@@ -202,7 +204,7 @@ describe("job verdicts", () => {
       },
       queries: [],
       page: "/properties",
-      segment: null,
+      segments: [],
       reason: "",
     },
     {
@@ -226,7 +228,7 @@ describe("job verdicts", () => {
       },
       queries: [],
       page: null,
-      segment: null,
+      segments: [],
       reason: "",
     },
   ];
@@ -360,7 +362,7 @@ describe("story map contract", () => {
   it("maps and excludes every indexable page, sorts segments by story priority and checks next", () => {
     const { jobMap } = parseJobMap(
       {
-        jobs: [job({ segment: "buyers", page: "/products/a" })],
+        jobs: [job({ segments: ["buyers"], page: "/products/a" })],
         verdicts: [verdict()],
         pages: [
           {
@@ -385,7 +387,7 @@ describe("story map contract", () => {
       { proposedBy: "ai", model: "test-model" }
     );
     expect(jobMap.storyMapIssues).toEqual([]);
-    expect(jobMap.jobs[0]?.segment).toBe("buyers");
+    expect(jobMap.jobs[0]?.segments).toEqual(["buyers"]);
     expect(jobMap.pages[0]).toMatchObject({
       pattern: "/products/*",
       segments: ["buyers", "investors"],
@@ -407,6 +409,7 @@ describe("story map contract", () => {
           { url: "https://example.test/contact", segments: ["buyers"], role: "action", next: null, reason: "action" },
         ],
         excludePaths: [{ path: "/", reason: "home context" }],
+        pageTypeRules: [{ type: "product", pattern: "/products" }],
       },
       storyInput,
       { proposedBy: "ai", model: "test-model" }
@@ -428,10 +431,11 @@ describe("story map contract", () => {
         verdicts: [verdict()],
         pages: [
           { pattern: "/products/*", segments: ["buyers"], role: "offer", next: "https://example.test/contact", reason: "family" },
-          { pattern: "/*", segments: ["investors"], role: "guide", next: "https://example.test/contact", reason: "broad" },
+          { pattern: "/prod*", segments: ["investors"], role: "guide", next: "https://example.test/contact", reason: "broad" },
           { url: "https://example.test/contact", segments: ["buyers"], role: "action", next: null, reason: "action" },
         ],
         excludePaths: [{ path: "/", reason: "home exact pattern collision is an issue" }],
+        pageTypeRules: [{ type: "product", pattern: "/products" }, { type: "product", pattern: "/prod" }],
       },
       storyInput,
       { proposedBy: "ai", model: "test-model" }
@@ -442,7 +446,7 @@ describe("story map contract", () => {
   it("stores remaining contract failures as issues instead of guessing them", () => {
     const { jobMap } = parseJobMap(
       {
-        jobs: [job({ segment: "invented-segment", page: "/products/a" })],
+        jobs: [job({ segments: ["invented-segment"], page: "/products/a" })],
         verdicts: [verdict()],
         pages: [
           { pattern: "/products/*", segments: ["not-a-key"], role: "offer", next: "https://example.test/contact", reason: "bad segment" },
@@ -453,7 +457,7 @@ describe("story map contract", () => {
       storyInput,
       { proposedBy: "ai", model: "test-model" }
     );
-    expect(jobMap.jobs[0]?.segment).toBeNull();
+    expect(jobMap.jobs[0]?.segments).toEqual([]);
     expect(jobMap.pages).toEqual([]);
     expect(jobMap.excludePaths).toEqual([]);
     const reasons = jobMap.storyMapIssues.map((issue) => issue.reason).join("\n");
@@ -461,6 +465,65 @@ describe("story map contract", () => {
     expect(reasons).toMatch(/exclusion must be an object/);
     expect(reasons).toMatch(/role must be/);
     expect(reasons).toMatch(/not covered/);
+  });
+
+  it("rejects a pattern matching a non-catalog page type and names the pattern and matched types", () => {
+    const { jobMap } = parseJobMap(
+      {
+        jobs: [job({ segments: ["buyers"], page: "/products/a" })],
+        verdicts: [verdict()],
+        pages: [
+          { pattern: "/products/*", segments: ["buyers"], role: "offer", next: "https://example.test/contact", reason: "product family" },
+          { pattern: "/post/*", segments: ["buyers"], role: "guide", next: "https://example.test/contact", reason: "articles" },
+          { url: "https://example.test/contact", segments: ["buyers"], role: "action", next: null, reason: "action" },
+          { url: "https://example.test/post/hospitals", segments: ["buyers"], role: "guide", next: "https://example.test/contact", reason: "article" },
+        ],
+        excludePaths: [{ path: "/", reason: "home context" }],
+        pageTypeRules: [
+          { type: "product", pattern: "/products" },
+          { type: "blog", pattern: "/post/" },
+        ],
+      },
+      input({
+        story,
+        pages: [
+          ...pages,
+          { url: "https://example.test/post/hospitals", path: "/post/hospitals", title: "Hospitals", h1: "Hospitals", wordCount: 600 },
+        ],
+      }),
+      { proposedBy: "ai", model: "test-model" }
+    );
+    const patternIssue = jobMap.storyMapIssues.find((issue) => issue.title === "/post/*");
+    expect(patternIssue?.reason).toContain("/post/*");
+    expect(patternIssue?.reason).toContain("blog");
+    expect(jobMap.pages.some((entry) => entry.pattern === "/post/*")).toBe(false);
+    expect(jobMap.pages.some((entry) => entry.pattern === "/products/*")).toBe(true);
+  });
+
+  it("sorts job segments by story priority, rejects unknown keys and requires a reason when empty", () => {
+    const { jobMap } = parseJobMap(
+      {
+        jobs: [
+          job({ slug: "both", segments: ["investors", "buyers"], page: "/products/a", reason: "Serves both." }),
+          job({ slug: "none", segments: [], page: "/products/a", reason: "" }),
+          job({ slug: "bad", segments: ["invented"], page: "/products/a", reason: "Serves none." }),
+        ],
+        verdicts: [verdict()],
+        pages: [
+          { url: "https://example.test/products/a", segments: ["investors", "buyers"], role: "offer", next: "https://example.test/contact", reason: "offer" },
+          { url: "https://example.test/contact", segments: ["buyers"], role: "action", next: null, reason: "action" },
+        ],
+        excludePaths: [{ path: "/", reason: "home context" }],
+        pageTypeRules: [{ type: "product", pattern: "/products" }],
+      },
+      storyInput,
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(jobMap.jobs.find((entry) => entry.slug === "both")?.segments).toEqual(["buyers", "investors"]);
+    expect(jobMap.jobs.find((entry) => entry.slug === "none")?.segments).toEqual([]);
+    expect(jobMap.jobs.find((entry) => entry.slug === "bad")?.segments).toEqual([]);
+    expect(jobMap.storyMapIssues.some((issue) => issue.title === "job none" && /reason/.test(issue.reason))).toBe(true);
+    expect(jobMap.storyMapIssues.some((issue) => issue.title === "job bad" && /not a key/.test(issue.reason))).toBe(true);
   });
 
   it("checks that next names a mapped page and an action has no next", () => {
@@ -473,6 +536,7 @@ describe("story map contract", () => {
           { url: "https://example.test/contact", segments: ["buyers"], role: "action", next: "https://example.test/", reason: "action has a next" },
         ],
         excludePaths: [{ path: "/", reason: "home context" }],
+        pageTypeRules: [{ type: "product", pattern: "/products" }],
       },
       storyInput,
       { proposedBy: "ai", model: "test-model" }
@@ -484,7 +548,7 @@ describe("story map contract", () => {
   it("returns no pages and null job segments when there is no trusted story", () => {
     const { jobMap } = parseJobMap(
       {
-        jobs: [job({ segment: "buyers", page: "/products/a" })],
+        jobs: [job({ segments: ["buyers"], page: "/products/a" })],
         verdicts: [verdict()],
         pages: [{ url: "https://example.test/products/a", segments: ["buyers"], role: "offer", next: null, reason: "invented" }],
       },
@@ -492,7 +556,7 @@ describe("story map contract", () => {
       { proposedBy: "ai", model: "test-model" }
     );
     expect(jobMap.pages).toEqual([]);
-    expect(jobMap.jobs[0]?.segment).toBeNull();
+    expect(jobMap.jobs[0]?.segments).toEqual([]);
     expect(jobMap.storyMapIssues).toEqual([]);
   });
 
@@ -501,6 +565,23 @@ describe("story map contract", () => {
     expect(jobStageRole("after_sale")).toBe("entry");
     expect(jobStageRole("compare")).toBe("guide");
     expect(jobStageRole("buy")).toBe("offer");
+  });
+});
+
+describe("page type rules", () => {
+  it("uses the most specific prefix or glob, so /es does not swallow Spanish catalog pages", () => {
+    const rules = [
+      { type: "home" as const, pattern: "/" },
+      { type: "home" as const, pattern: "/es" },
+      { type: "product" as const, pattern: "/es/real-estate-listings/*" },
+      { type: "category" as const, pattern: "/es/real-estate-listings" },
+      { type: "blog" as const, pattern: "/es/post/*" },
+    ];
+    expect(pageTypeFromRules("/", rules)).toBe("home");
+    expect(pageTypeFromRules("/es", rules)).toBe("home");
+    expect(pageTypeFromRules("/es/real-estate-listings/akua", rules)).toBe("product");
+    expect(pageTypeFromRules("/es/post/care", rules)).toBe("blog");
+    expect(pageTypeFromRules("/es/otra", rules)).toBe("home");
   });
 });
 
@@ -546,6 +627,7 @@ describe("indexable pages and legacy job maps", () => {
           },
           queries: [],
           page: null,
+          segment: "buyers",
           reason: "",
         },
       ],
@@ -562,7 +644,7 @@ describe("indexable pages and legacy job maps", () => {
       },
     };
     const loaded = await loadJobMap(db as never, "site-1");
-    expect(loaded?.jobs[0]?.segment).toBeNull();
+    expect(loaded?.jobs[0]?.segments).toEqual(["buyers"]);
     expect(loaded?.pages).toEqual([]);
     expect(loaded?.excludePaths).toEqual([
       { path: "/terms", reason: "excluded in a stored map that did not record a reason" },

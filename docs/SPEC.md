@@ -61,10 +61,11 @@ plan".
 The job map (`lib/research/job-map.ts`, stored in `SiteProfile.constraints.jobMap`)
 gains two things:
 
-- `jobs[].segment`: the key of the segment the job serves, or null;
+- `jobs[].segments`: the keys of the segments the job serves, highest priority first; empty when it serves none.
 - `pages[]`: `{ url | pattern, segments, role, next, reason }`. Every indexable
   page of the latest crawl matches one entry or an `excludePaths` entry. A pattern
-  covers templated pages such as listings.
+  covers catalog records and archives only (page type `product` or `category`,
+  such as listings); every other page, articles included, has its own entry.
 
 `role` is how close the page sits to the sale. It is the one vocabulary for
 closeness; job stages and the old story stages map onto it.
@@ -77,19 +78,21 @@ closeness; job stages and the old story stages map onto it.
 | action | completes the CTA: contact, booking, checkout | – | – |
 
 `segments` lists every segment the page serves (a home or contact page serves
-several; empty means none, and `reason` says why). `next` is the page this one
-sends its reader to; an action page has none.
+several; empty means none, and `reason` says why). A job takes its highest-priority
+segment. `next` is the page this one sends its reader to; an action page has none.
 
 The model proposes the map in the job-map call. Code checks the contract: segment
-keys exist in the trusted story, the role is one of the four, `next` is a mapped
-page, every indexable page is covered once. A failed check re-proposes once with
-the reasons; what still fails is reported, never guessed.
+keys exist in the trusted story, the role is one of the four, a pattern matches
+only `product` or `category` pages under the call's `pageTypeRules`, `next` is a
+mapped page, every indexable page is covered once. A failed check re-proposes once
+with the reasons; what still fails is reported, never guessed.
 
 ### 3. The plan
 
 The plan is the story map put in order. Its **slots** are the mapped pages, plus
 the new pages a hole calls for. A slot takes the highest-priority segment its page
-serves, and its role. Slot order is computed, never hand-sorted:
+serves (a card with no target page takes its job's highest-priority segment), and
+its role. Slot order is computed, never hand-sorted:
 
 1. segment priority (the brandscript's order);
 2. role: action, offer, guide, entry;
@@ -227,7 +230,7 @@ or lane change is proven on a disposable tenant, never on a customer.
 | Phase | Builds | Done when |
 | --- | --- | --- |
 | 0 Align | This spec; contradicting docs removed; Wix delivery HEAD-only: no code creates a `BODY_END` entry, and `publishDeliveredPages` and `finalizeDeliveredPage` write `seo-tags` before they publish | No other doc sets direction; no writer of a `BODY_END` entry is left in `lib/`; a test asserts writes → `seo-tags` → publish → live check |
-| 1 Story map | `jobs[].segment`, `pages[]`, the contract check and re-proposal; the drafter stops writing `searchStages` | On both sites every indexable page is mapped or excluded with a reason |
+| 1 Story map | `jobs[].segments`, `pages[]`, the contract check and re-proposal; the drafter stops writing `searchStages` | On both sites every indexable page is mapped or excluded with a reason |
 | 2 Plan | `PlanItem`, holes, measure and baseline, slot order, accept and dismiss on the board; segment reordering in WAH Settings | Every item has a source, a measure and a dated baseline; reordering segments in WAH reorders the plan; Susi's hospitals guide (a traffic loss on an entry page) no longer leads, her top segment's offer work does |
 | 3 Review | The plan in the pack, item status, plan proposals, initiatives named by item, work order in code | A replay on each site reports on every accepted item; every initiative names an item or `outside_plan`; three runs give the same top three |
 | 4 Board | Slots, "Outside the plan", the no-story prompt; WAH shows the same order | The board and WAH list work in the plan's order; a site without a trusted story shows the prompt |

@@ -86,8 +86,8 @@ export type Job = {
   queries: string[];
   /** The page that does the job, or null when none exists. */
   page: string | null;
-  /** The trusted story segment this job serves, or null. */
-  segment: string | null;
+  /** The trusted story segment keys this job serves, highest-priority first. Empty when none. */
+  segments: string[];
   reason: string;
 };
 
@@ -285,6 +285,34 @@ export function storyMapPathKey(value: string): string {
   } catch {
     return path.toLowerCase();
   }
+}
+
+export type StoryMapPageType = "home" | "service" | "category" | "product" | "blog" | "other";
+
+/**
+ * The site's page type for a URL path, from the pageTypeRules decided in the
+ * same job-map call that returns the story map. "/" is always home; a rule
+ * pattern is a URL prefix; an unclassified path is other.
+ */
+export function pageTypeFromRules(
+  path: string,
+  rules: readonly { type: StoryMapPageType; pattern: string }[] = []
+): StoryMapPageType {
+  if (path === "/") return "home";
+  const pathKey = normalizeRuleMatch(path);
+  let best: { type: StoryMapPageType; specificity: number } | null = null;
+  for (const rule of rules) {
+    if (!rule.pattern || rule.pattern === "/") continue;
+    const pattern = normalizeRuleMatch(rule.pattern);
+    if (!pattern) continue;
+    const glob = pattern.includes("*");
+    const matched = glob ? storyMapRuleMatches(pattern, pathKey) : pathKey.startsWith(pattern);
+    if (!matched) continue;
+    // A more specific prefix or glob wins over a broad prefix such as "/es".
+    const specificity = glob ? pattern.replace(/\*/g, "").length : pattern.length;
+    if (!best || specificity > best.specificity) best = { type: rule.type, specificity };
+  }
+  return best?.type ?? "other";
 }
 
 function urlIdentity(value: string): string {
@@ -523,19 +551,19 @@ const SYSTEM = [
   "A job is what the searcher is trying to accomplish, in their words: 'I want to buy a condo in Tulum', 'I want to check whether this project is legitimate', 'I want to learn to freedive'. A keyword is not a job.",
   "Read the crawled business facts, the services and offers it sells, and the page inventory. Those facts are authoritative: a job is served only when the supplied services or offers include it, or a supplied page sells it. A blog guide is not an offer. If the facts do not say, use unknown; do not invent an offer or a page.",
   "A topic is a roll-up of one job. Decide the topic in the same response: topicName (the short label), kind (brand or market), intent (informational, commercial, transactional, local or mixed), relevance (high, medium or low), coverageKind (service, product, content, local, brand, business or mixed), offerKey (the supplied offer, or the topic name when no offer fits), needTerms (the forms buyers search, in their language, including singular/plural and word order), localIntent (phrases that signal local intent without naming a place, in the buyer language), and actionHint (one sentence).",
-  "For every job set statement (buyer language), who, stage (research, compare, buy, after_sale), language (two-letter ISO 639-1), marketScope (local, national, international), marketPlaces, businessFit (serves, does_not_serve, unknown), segment, topic, the tranche queries that express it, and the page that does the job or null.",
+  "For every job set statement (buyer language), who, stage (research, compare, buy, after_sale), language (two-letter ISO 639-1), marketScope (local, national, international), marketPlaces, businessFit (serves, does_not_serve, unknown), segments, topic, the tranche queries that express it, and the page that does the job or null.",
   "A job may have no page: set page to null. Do not classify a query as context or noise only because no page exists.",
   "language is the ISO 639-1 code the buyers search in for this job. market.scope is local, national or international; a local or national job must name its places.",
   "businessFit is serves, does_not_serve or unknown. Use unknown when the facts do not say; do not invent an offer or a page.",
   "queries is this cycle's tranche, not the whole query set: list the tranche queries that express this job. A later call assigns every tranche query to a verdict.",
   "Do not create a job for a query the business does not serve.",
-  "story.segments is the owner-accepted trusted story with its segments in priority order. For every job set segment to the key of the supplied story segment that the job serves, or null. Use only supplied segment keys; never invent one. If no story is supplied, set every job's segment to null and return pages as [].",
-  "pages is the story map of the site's indexable pages to the supplied trusted story. When a story is supplied, every supplied indexable page must be covered exactly once, either by one pages entry or by one excludePaths entry. Do not list hundreds of templated pages one by one: cover a templated family (listings, products, posts, categories) with one pattern entry. An exact url entry wins over a pattern entry. Two patterns must not both match the same page unless an exact url entry covers it. A pages entry has either url (an exact supplied page URL) or pattern (a URL path glob containing *, for example /listings/*; it matches whole paths), segments (the story segment keys the page serves, highest-priority segment first; empty only with a reason), role (entry, guide, offer or action), next (the URL of a mapped page, or null only for an action page) and reason (why the page is mapped this way). Do not put both url and pattern on one entry.",
+  "story.segments is the owner-accepted trusted story with its segments in priority order. For every job set segments to the keys of every supplied story segment the job serves, highest-priority first; use [] when the job serves none and say why in the job's reason. Use only supplied segment keys; never invent one. If no story is supplied, set every job's segments to [] and return pages as [].",
+  "pages is the story map of the site's indexable pages to the supplied trusted story. Every supplied inventory page carries url, path, title, h1 and wordCount: read each page's title and H1 to judge what the page is about and which audience it serves, including every individual article. When a story is supplied, every supplied indexable page must be covered exactly once, either by one pages entry or by one excludePaths entry. A pages entry is either an exact url entry for one supplied page or a pattern entry. A pattern covers catalog records and archives only: a pattern may match only pages whose pageTypeRules type is product or category (for example listings or products). Every other page, articles included, gets its own url entry. Before using a pattern, check every supplied page whose path matches it against your pageTypeRules. An exact url entry wins over a pattern entry. Two patterns must not both match the same page unless an exact url entry covers it. Each pages entry has exactly one of url (an exact supplied page URL) or pattern (a URL path glob containing *, for example /listings/*; it matches whole paths), segments (the story segment keys the page serves, highest-priority segment first; empty only with a reason), role (entry, guide, offer or action), next (the URL of a mapped page, or null only for an action page) and reason (why the page is mapped this way). Do not put both url and pattern on one entry.",
   "Role meanings: entry meets a reader who already has the problem (research and after_sale jobs); guide shows the business as the guide with proof, plan or comparison (compare jobs); offer sells one offer (buy jobs); action completes the call to action such as contact, booking or checkout, and has next null.",
   "excludePaths entries are { path, reason }: a URL path, a prefix ending with /, or a glob containing *, for pages excluded from the story map (legal, account, checkout, utility). Every exclusion must carry a reason. A page is either mapped or excluded, never both.",
-  "Also return the site config: pageTypeRules (map the inventory's URL prefixes to home, service, category, product, blog or other; exclude legal, checkout, account, tag, pagination and search paths), excludePaths, and newsQueries (4 to 6 searches in the site language that find current news or regulation for this business).",
+  "Also return the site config: pageTypeRules (map the inventory's URL prefixes or path globs to home, service, category, product, blog or other; a more specific pattern wins; catalog record and archive patterns such as listings, product detail pages and categories must be typed product or category so a pattern may cover them; article and post patterns are blog; exclude legal, checkout, account, tag, pagination and search paths), excludePaths, and newsQueries (4 to 6 searches in the site language that find current news or regulation for this business).",
   "previous lists the job map in use, including the measured queries each job already owns. Revise it; do not replace it with a fresh guess. Keep a job whose carried queries still express it: verdicts from earlier cycles are carried forward and are not sent again, so a job may cite a query outside this cycle's tranche when previous lists it.",
-  "Return exactly one JSON object: { summary, jobs: [{ slug, statement, who, stage, language, marketScope, marketPlaces, businessFit, segment, topic: { name, kind, intent, relevance, coverageKind, offerKey, needTerms, localIntent, actionHint }, queries, page, reason }], pages: [{ url, pattern, segments, role, next, reason }], pageTypeRules: [{ type, pattern }], excludePaths: [{ path, reason }], newsQueries: [] }. On each pages entry include either url or pattern, not both. Keep summary under 400 characters, each reason and actionHint under 200, at most 24 jobs.",
+  "Return exactly one JSON object: { summary, jobs: [{ slug, statement, who, stage, language, marketScope, marketPlaces, businessFit, segments, topic: { name, kind, intent, relevance, coverageKind, offerKey, needTerms, localIntent, actionHint }, queries, page, reason }], pages: [{ url, pattern, segments, role, next, reason }], pageTypeRules: [{ type, pattern }], excludePaths: [{ path, reason }], newsQueries: [] }. On each pages entry include either url or pattern, not both. Keep summary under 400 characters, each reason and actionHint under 200, at most 24 jobs.",
 ].join("\n");
 
 const SYSTEM_VERDICTS = [
@@ -594,7 +622,8 @@ export function parseVerdicts(
 
 function parseStoryMapProposal(
   record: Record<string, unknown>,
-  input: Pick<JobMapInput, "pages" | "story">
+  input: Pick<JobMapInput, "pages" | "story">,
+  pageTypeRules: JobMap["pageTypeRules"]
 ): {
   pages: StoryMapPageEntry[];
   excludePaths: StoryMapExclusion[];
@@ -715,6 +744,30 @@ function parseStoryMapProposal(
     });
   }
 
+  // A pattern covers catalog records and archives only: every supplied page
+  // whose path it matches must be type product or category under this call's
+  // pageTypeRules. Drop an invalid pattern and name the pattern and the page
+  // types it matched.
+  const typedPages: StoryMapPageEntry[] = [];
+  for (const entry of pages) {
+    if (!entry.pattern) {
+      typedPages.push(entry);
+      continue;
+    }
+    const matched = inventory.filter((page) => storyMapRuleMatches(entry.pattern as string, page.pathKey));
+    const pageTypes = [...new Set(matched.map((page) => pageTypeFromRules(page.path, pageTypeRules)))].sort();
+    if (pageTypes.some((type) => type !== "product" && type !== "category")) {
+      issues.push({
+        title: entry.pattern,
+        reason: `pattern ${entry.pattern} matched page types ${pageTypes.join(", ")}; a pattern may cover only product and category pages`,
+      });
+      continue;
+    }
+    typedPages.push(entry);
+  }
+  pages.length = 0;
+  pages.push(...typedPages);
+
   // Coverage: every indexable page belongs to exactly one page entry or exclusion.
   const mapForCoverage = { pages, excludePaths };
   for (const page of inventory) {
@@ -765,7 +818,8 @@ export function parseJobMap(
   const rejected: Array<{ title: string; reason: string }> = [];
   const storyMapIssues: StoryMapIssue[] = [];
   const storySegments = Array.isArray(input.story?.segments) ? input.story.segments : [];
-  const storySegmentKeys = new Set(storySegments.map((segment) => segment.key));
+  const storySegmentOrder = new Map(storySegments.map((segment, index) => [segment.key, index]));
+  const storySegmentKeys = new Set(storySegmentOrder.keys());
   // This cycle's tranche: only these queries can be judged. A job may also cite
   // a query it already owned in a previous cycle, so carried jobs survive a
   // cycle whose tranche is full of newer demand.
@@ -849,11 +903,29 @@ export function parseJobMap(
       rejected.push({ title: statement, reason: "cites no measured query" });
       continue;
     }
-    const rawSegment = text(row.segment);
-    let segment: string | null = null;
-    if (storySegmentKeys.size > 0 && rawSegment) {
-      if (storySegmentKeys.has(rawSegment)) segment = rawSegment;
-      else storyMapIssues.push({ title: `job ${slug}`, reason: `segment "${rawSegment}" is not a key of the trusted story` });
+    const jobReason = text(row.reason)?.slice(0, 400) ?? "";
+    const segments: string[] = [];
+    if (storySegmentKeys.size > 0) {
+      if (!Array.isArray(row.segments)) {
+        storyMapIssues.push({ title: `job ${slug}`, reason: "segments must be an array of story segment keys" });
+      } else {
+        for (const rawKey of row.segments) {
+          if (typeof rawKey !== "string" || !rawKey.trim()) {
+            storyMapIssues.push({ title: `job ${slug}`, reason: "segment key is empty" });
+            continue;
+          }
+          const key = rawKey.trim();
+          if (!storySegmentKeys.has(key)) {
+            storyMapIssues.push({ title: `job ${slug}`, reason: `segment "${key}" is not a key of the trusted story` });
+            continue;
+          }
+          if (!segments.includes(key)) segments.push(key);
+        }
+        segments.sort((left, right) => (storySegmentOrder.get(left) ?? 0) - (storySegmentOrder.get(right) ?? 0));
+      }
+      if (segments.length === 0 && !jobReason) {
+        storyMapIssues.push({ title: `job ${slug}`, reason: "job serves no segment and its reason does not say why" });
+      }
     }
     seen.add(slug);
     jobs.push({
@@ -877,8 +949,8 @@ export function parseJobMap(
       },
       queries,
       page: page ? pageKey(page, input.pages) : null,
-      segment,
-      reason: text(row.reason)?.slice(0, 400) ?? "",
+      segments,
+      reason: jobReason,
     });
   }
 
@@ -894,7 +966,7 @@ export function parseJobMap(
     if (!type || !(PAGE_TYPES as readonly string[]).includes(type) || !pattern || !pattern.startsWith("/")) continue;
     pageTypeRules.push({ type, pattern: pattern.slice(0, 200) });
   }
-  const parsedStoryMap = parseStoryMapProposal(record, input);
+  const parsedStoryMap = parseStoryMapProposal(record, input, pageTypeRules);
   storyMapIssues.push(...parsedStoryMap.issues);
   const newsQueries = stringList(record.newsQueries, 8);
 
@@ -936,6 +1008,18 @@ function pageKey(path: string, pages: Array<{ url?: string; path: string }>): st
   return found?.path ?? path;
 }
 
+export type JobMapCallInfo = {
+  /** Duration of the first job-map call (one transport attempt or failure). */
+  firstDurationMs: number;
+  /** Total time spent in job-map calls, including any re-proposal. */
+  totalDurationMs: number;
+  /** How many job-map calls were made: 1, or 2 when re-proposed. */
+  calls: number;
+  /** Transport attempts observed across the job-map calls. */
+  attempts: number;
+  reproposed: boolean;
+};
+
 export async function proposeJobMap(
   input: JobMapInput
 ): Promise<{
@@ -948,6 +1032,8 @@ export async function proposeJobMap(
   storyMapIssuesBefore: StoryMapIssue[];
   /** Story-map contract failures stored with the final map. */
   storyMapIssues: StoryMapIssue[];
+  /** Timing of the job-map proposal call(s). */
+  jobMapCall?: JobMapCallInfo;
 }> {
   const config = contentWriterConfig();
   if (!config) return { jobMap: null, rejected: [], unassigned: [], error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null, storyMapIssuesBefore: [], storyMapIssues: [] };
@@ -994,7 +1080,7 @@ export async function proposeJobMap(
             marketScope: job.market.scope,
             marketPlaces: job.market.places,
             businessFit: job.businessFit,
-            segment: job.segment,
+            segments: job.segments,
             topic: job.topic,
             queries: job.queries,
             page: job.page,
@@ -1005,18 +1091,36 @@ export async function proposeJobMap(
     queriesAlreadyJudged: selection.carried.length + selection.revalidated,
   };
 
-  // Phase 1: the jobs, site config and story map. One call; the response is small.
+  // Phase 1: the jobs, site config and story map. One streamed call.
+  const jobMapCall: JobMapCallInfo = {
+    firstDurationMs: 0,
+    totalDurationMs: 0,
+    calls: 0,
+    attempts: 0,
+    reproposed: false,
+  };
   const jobsRun = async (extra?: Record<string, unknown>) => {
-    const parsed = await chatJson({
-      config,
-      system: `${SYSTEM}\nThis call decides the jobs, site config and story map only. Do not return verdicts; a later call assigns the tranche in batches.`,
-      user: JSON.stringify(extra ? { ...payload, correction: extra } : payload),
-      temperature: 0.2,
-      attempts: 3,
-      timeoutMs: 600_000,
-      jsonMode: false,
-    });
-    return parseJobMap({ ...asRecord(parsed), verdicts: [] }, input, { proposedBy: "ai", model: config.model }, sample, citeable);
+    const startedAt = Date.now();
+    jobMapCall.calls += 1;
+    try {
+      const parsed = await chatJson({
+        config,
+        system: `${SYSTEM}\nThis call decides the jobs, site config and story map only. Do not return verdicts; a later call assigns the tranche in batches.`,
+        user: JSON.stringify(extra ? { ...payload, correction: extra } : payload),
+        temperature: 0.2,
+        attempts: 3,
+        timeoutMs: 600_000,
+        jsonMode: false,
+        onAttempt: () => {
+          jobMapCall.attempts += 1;
+        },
+      });
+      return parseJobMap({ ...asRecord(parsed), verdicts: [] }, input, { proposedBy: "ai", model: config.model }, sample, citeable);
+    } finally {
+      const elapsed = Date.now() - startedAt;
+      if (jobMapCall.calls === 1) jobMapCall.firstDurationMs = elapsed;
+      jobMapCall.totalDurationMs += elapsed;
+    }
   };
 
   let jobsResult: ReturnType<typeof parseJobMap> | null = null;
@@ -1037,6 +1141,7 @@ export async function proposeJobMap(
       missingCarried.length > 0 ||
       jobsResult.jobMap.storyMapIssues.length > 0
     ) {
+      jobMapCall.reproposed = true;
       const corrected = await jobsRun({
         reason: "The first job proposal was incomplete or failed the story-map contract.",
         rejected: [
@@ -1063,6 +1168,7 @@ export async function proposeJobMap(
       model: config.model,
       storyMapIssuesBefore,
       storyMapIssues: jobsResult?.jobMap.storyMapIssues ?? [],
+      jobMapCall,
     };
   }
 
@@ -1079,6 +1185,7 @@ export async function proposeJobMap(
       model: config.model,
       storyMapIssuesBefore,
       storyMapIssues: jobsResult.jobMap.storyMapIssues,
+      jobMapCall,
     };
   }
   const verdictPayload = {
@@ -1169,6 +1276,7 @@ export async function proposeJobMap(
     model: config.model,
     storyMapIssuesBefore,
     storyMapIssues: jobMap.storyMapIssues,
+    jobMapCall,
   };
 }
 
@@ -1198,12 +1306,17 @@ export async function loadJobMap(db: JobMapDb, siteId: string): Promise<JobMap |
   }));
   return {
     ...(record as unknown as JobMap),
-    jobs: (record.jobs as Job[]).map((job) => ({
-      ...job,
-      segment: typeof (job as { segment?: unknown }).segment === "string" && (job as { segment: string }).segment.trim()
-        ? (job as { segment: string }).segment.trim()
-        : null,
-    })),
+    jobs: (record.jobs as unknown[]).map((rawJob) => {
+      const job = asRecord(rawJob);
+      const legacy = text(job.segment);
+      const stored = Array.isArray(job.segments)
+        ? [...new Set(job.segments.filter((key): key is string => typeof key === "string" && Boolean(key.trim())).map((key) => key.trim()))]
+        : legacy
+          ? [legacy]
+          : [];
+      const { segment: _legacySegment, ...rest } = job;
+      return { ...(rest as unknown as Job), segments: stored };
+    }),
     verdicts,
     pageTypeRules: Array.isArray(record.pageTypeRules) ? (record.pageTypeRules as JobMap["pageTypeRules"]) : [],
     pages: Array.isArray(record.pages)

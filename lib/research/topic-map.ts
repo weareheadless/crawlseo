@@ -8,7 +8,7 @@ import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { storeEvidenceRecord, type MetricValue } from "@/lib/funnel/evidence";
 import { businessKnowledgeFields, providerCountry, resolveSiteContext } from "@/lib/site/context";
 import { distinctVolume } from "@/lib/research/keyword-identity";
-import { isIndexableAuditPage, jobVerdictIndex, type JobMap } from "@/lib/research/job-map";
+import { isIndexableAuditPage, jobVerdictIndex, pageTypeFromRules, type JobMap } from "@/lib/research/job-map";
 import {
   parseMarketScope,
   marketScopeForTopic,
@@ -445,17 +445,8 @@ export function assignQuery(
 }
 
 export function pageType(path: string, rules: TopicPageTypeRule[] = []): TopicPageType {
-  if (path === "/") return "home";
-  for (const rule of rules) {
-    // "/" is the home rule, not a prefix for every path. Without this skip a
-    // taxonomy that lists home first classifies the whole site as home, and
-    // every product, service and category topic reports no coverage.
-    if (rule.pattern === "/") continue;
-    if (path.startsWith(rule.pattern)) return rule.type;
-  }
-  // The model classifies the inventory. A page it did not classify is
-  // "other": the map treats an unknown type as unknown, not as a guess.
-  return "other";
+  // The story map's contract and the topic map read one classification rule.
+  return pageTypeFromRules(path, rules);
 }
 
 function pageAllowed(page: TopicCoveragePage, kind: TopicDefinition["coverageKind"]): boolean {

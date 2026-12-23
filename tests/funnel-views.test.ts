@@ -560,7 +560,7 @@ describe("opportunity cards carry a deterministic story label", () => {
           },
           queries: [],
           page: null,
-          segment: "investors",
+          segments: ["investors"],
           reason: "",
         },
       ],

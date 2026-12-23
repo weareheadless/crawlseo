@@ -91,6 +91,9 @@ beforeEach(() => {
     context: { language: "fr", market: "France", audienceMarket: null, audienceCountry: "FR", audienceCountries: [], audienceLanguages: [], audience: null },
     fields: {},
     marketScope: { offers: [] },
+    indexablePages: [
+      { url: "https://example.test/guide", path: "/guide", title: "Buyer guide", h1: "Buyer guide H1", wordCount: 900 },
+    ],
     pages: [],
     queries: [],
   });
@@ -114,10 +117,16 @@ describe("automatic topic map", () => {
     expect(mocks.saveJobMap).toHaveBeenCalled();
     // Research already named the demand: the job map models those phrases as
     // unmeasured hypotheses instead of waiting for a bundle that has not run.
-    const jobMapInput = (mocks.proposeJobMap.mock.calls[0][0]) as { queries: Array<{ query: string; impressions: number; volume: number | null }> };
+    const jobMapInput = (mocks.proposeJobMap.mock.calls[0][0]) as {
+      queries: Array<{ query: string; impressions: number; volume: number | null }>;
+      pages: Array<{ url?: string; path: string; title: string; h1: string; wordCount: number }>;
+    };
     expect(jobMapInput.queries).toEqual([
       { query: "abat jour sur mesure", impressions: 0, volume: null },
       { query: "lampe artisanale", impressions: 0, volume: null },
+    ]);
+    expect(jobMapInput.pages).toEqual([
+      { url: "https://example.test/guide", path: "/guide", title: "Buyer guide", h1: "Buyer guide H1", wordCount: 900 },
     ]);
     expect(mocks.saveTopicTaxonomy).toHaveBeenCalled();
     expect(mocks.storeTopicMap).toHaveBeenCalled();

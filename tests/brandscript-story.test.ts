@@ -133,7 +133,7 @@ describe("story slice and trusted proof", () => {
     prohibitedClaims: { value: ["Never promise a guaranteed return"], provenance: ownerProvenance, publicationUse: "prohibited" },
   };
 
-  it("matches a segment by normalized query and carries direct CTA, trusted proof pool and prohibited claims", () => {
+  it("gives a page no segment when the map does not place it, and keeps trusted proof and prohibited claims", () => {
     const story = brandscriptStoryFromSplit({
       trustedFields: { brandscript: ownerFact(brandscriptValue()), ...trustedFields },
       unconfirmedFields: {},
@@ -143,14 +143,13 @@ describe("story slice and trusted proof", () => {
       trustedFields,
     });
     expect(slice.status).toBe("trusted");
-    expect(slice.matchedBy).toBe("single-segment");
-    expect(slice.segmentKey).toBe("design-led-homeowners");
-    expect(slice.segment?.directCta).toBe("Book a studio call");
-    expect(slice.cta).toEqual({ kind: "direct", text: "Book a studio call" });
+    expect(slice.matchedBy).toBe("none");
+    expect(slice.segmentKey).toBeNull();
+    expect(slice.segment).toBeNull();
+    expect(slice.cta).toBeNull();
     expect(slice.proofPool).toEqual([
       "Studio visits by appointment",
       "Every shade is hand-sewn in the studio.",
-      "Every shade is hand-sewn in the studio [ownerStatements:0]",
     ]);
     expect(slice.prohibitedClaims).toEqual(["Never promise a guaranteed return"]);
     expect(slice.checklist.map((row) => row.element)).toEqual([
@@ -164,6 +163,22 @@ describe("story slice and trusted proof", () => {
     ]);
   });
 
+  it("carries a provided segment slice with its direct CTA", () => {
+    const story = brandscriptStoryFromSplit({
+      trustedFields: { brandscript: ownerFact(brandscriptValue()), ...trustedFields },
+      unconfirmedFields: {},
+    });
+    const slice = buildStorySlice({
+      story,
+      trustedFields,
+      segmentKey: "design-led-homeowners",
+    });
+    expect(slice.matchedBy).toBe("provided");
+    expect(slice.segmentKey).toBe("design-led-homeowners");
+    expect(slice.segment?.directCta).toBe("Book a studio call");
+    expect(slice.cta).toEqual({ kind: "direct", text: "Book a studio call" });
+  });
+
   it("keeps an answer-first page light: guide proof + transitional CTA, no direct CTA or stakes", () => {
     const story = brandscriptStoryFromSplit({
       trustedFields: { brandscript: ownerFact(brandscriptValue()), ...trustedFields },
@@ -172,6 +187,7 @@ describe("story slice and trusted proof", () => {
     const slice = buildStorySlice({
       story,
       trustedFields,
+      segmentKey: "design-led-homeowners",
       answerFirst: true,
     });
     expect(slice.answerFirst).toBe(true);
@@ -194,7 +210,7 @@ describe("story slice and trusted proof", () => {
       trustedFields,
       unconfirmedFields: { brandscript: aiFact(brandscriptValue()) },
     });
-    const slice = buildStorySlice({ story, trustedFields });
+    const slice = buildStorySlice({ story, trustedFields, segmentKey: "design-led-homeowners" });
     expect(slice.status).toBe("unconfirmed");
     expect(slice.label).toBe("draft story, unconfirmed");
     expect(slice.segment?.proof).toEqual([]);
@@ -238,7 +254,7 @@ describe("story map labels and old stored stories", () => {
         },
         queries: [],
         page: null,
-        segment: "design-led-homeowners",
+        segments: ["design-led-homeowners"],
         reason: "",
       },
       {
@@ -262,7 +278,7 @@ describe("story map labels and old stored stories", () => {
         },
         queries: [],
         page: "https://example.test/contact",
-        segment: "design-led-homeowners",
+        segments: ["design-led-homeowners"],
         reason: "",
       },
     ],
@@ -342,6 +358,50 @@ describe("story map labels and old stored stories", () => {
         jobSlug: "compare-lamps",
       })
     ).toMatchObject({ segmentKey: "design-led-homeowners", role: "guide", source: "job-map" });
+  });
+
+  it("takes a job's highest-priority segment from the trusted story order, not from stored order", () => {
+    const base = brandscriptValue();
+    const twoSegmentStory = brandscriptStoryFromSplit({
+      trustedFields: {
+        brandscript: ownerFact({
+          ...base,
+          segments: [
+            { ...base.segments[0], key: "first-segment", name: "First segment" },
+            { ...base.segments[0], key: "second-segment", name: "Second segment" },
+          ],
+        }),
+      },
+      unconfirmedFields: {},
+    });
+    const reorderedMap = {
+      ...jobMap,
+      jobs: [
+        {
+          ...jobMap.jobs[0]!,
+          segments: ["second-segment", "first-segment"],
+        },
+      ],
+    };
+    expect(
+      matchCardStory({
+        story: twoSegmentStory,
+        jobMap: reorderedMap as never,
+        jobSlug: "compare-lamps",
+      })
+    ).toMatchObject({
+      segmentKey: "first-segment",
+      segmentName: "First segment",
+      role: "guide",
+      source: "job-map",
+    });
+    const slice = buildStorySlice({
+      story: twoSegmentStory,
+      jobMap: reorderedMap as never,
+      jobSlug: "compare-lamps",
+    });
+    expect(slice.segmentKey).toBe("first-segment");
+    expect(slice.matchedBy).toBe("job-map");
   });
 
   it("leaves a card with no mapped page or job valid with a null label", () => {

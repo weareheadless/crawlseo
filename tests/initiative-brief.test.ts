@@ -179,8 +179,9 @@ describe("the initiative brief", () => {
 
     expect(text).toContain("STORY SLICE");
     expect(text).toContain("Owner-accepted brandscript (trusted).");
-    expect(text).toContain("Segment: heritage-owners — Propriétaires attachés à leur mobilier (matched by single-segment)");
-    expect(text).toContain("Direct CTA: Demander un devis");
+    expect(text).toContain("No page or job mapped this work to a segment; segments available as context (do not invent a different story): heritage-owners — Propriétaires attachés à leur mobilier");
+    expect(text).not.toContain("Segment: heritage-owners");
+    expect(text).not.toContain("Direct CTA:");
     expect(text).toContain("TRUSTED PROOF POOL\n- Atelier ouvert depuis 1988\n- Chaque siège est retapissé à la main dans l'atelier.");
     expect(text).toContain("Prohibited claims: Ne jamais promettre un délai garanti");
   });
@@ -207,7 +208,8 @@ describe("the initiative brief", () => {
     };
     const text = await initiativeOperatorInstructions(db as never, "proj-1", INITIATIVE);
     expect(text).toContain("Draft story, unconfirmed");
-    expect(text).toContain("Segment: heritage-owners");
+    expect(text).toContain("No page or job mapped this work to a segment");
+    expect(text).not.toContain("Segment: heritage-owners");
     expect(text).not.toContain("[ownerStatements:0]");
     expect(text).toContain("TRUSTED PROOF POOL\n- Chaque siège est retapissé à la main dans l'atelier.");
   });

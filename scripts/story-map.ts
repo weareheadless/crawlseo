@@ -98,6 +98,7 @@ async function main(): Promise<void> {
           unassigned: proposed.unassigned,
           storyMapIssuesBefore: proposed.storyMapIssuesBefore,
           storyMapIssues: proposed.storyMapIssues,
+          jobMapCall: proposed.jobMapCall ?? null,
           jobMap: proposed.jobMap,
         },
       };

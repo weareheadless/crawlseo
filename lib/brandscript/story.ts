@@ -316,7 +316,9 @@ export function storyMapTargetForCard(input: {
   if (!input.newPage && input.pageUrl && input.jobMap) {
     const resolution = resolveStoryMapPage(input.jobMap, input.pageUrl);
     if (resolution.kind === "mapped") {
-      const key = resolution.entry.segments.find((entry) => byKey.has(entry)) ?? null;
+      // Priority is read from the trusted story's current segment order, so a
+      // reorder in WAH needs no map refresh.
+      const key = segments.find((segment) => resolution.entry.segments.includes(segment.key))?.key ?? null;
       return {
         segmentKey: key,
         segmentName: key ? byKey.get(key)?.name ?? null : null,
@@ -329,7 +331,9 @@ export function storyMapTargetForCard(input: {
   if (slug && input.jobMap) {
     const job = input.jobMap.jobs.find((entry) => entry.slug === slug);
     if (job) {
-      const key = job.segment && byKey.has(job.segment) ? job.segment : null;
+      // A job's slot is its highest-priority segment in the current story order.
+      const keys = Array.isArray(job.segments) ? job.segments : [];
+      const key = segments.find((segment) => keys.includes(segment.key))?.key ?? null;
       return {
         segmentKey: key,
         segmentName: key ? byKey.get(key)?.name ?? null : null,
@@ -367,7 +371,7 @@ export type StorySlice = {
   answerFirst: boolean;
   segmentKey: string | null;
   segmentName: string | null;
-  matchedBy: "provided" | "page-map" | "job-map" | "single-segment" | "none";
+  matchedBy: "provided" | "page-map" | "job-map" | "none";
   /** The segment slice to write from, or null when nothing matched. */
   segment: {
     key: string;
@@ -463,10 +467,6 @@ export function buildStorySlice(input: {
       segment = segments.find((entry) => entry.key === target.segmentKey) ?? null;
       if (segment) matchedBy = target.source;
     }
-  }
-  if (!segment && segments.length === 1) {
-    segment = segments[0] ?? null;
-    matchedBy = segment ? "single-segment" : "none";
   }
   const proofPool = trustedProofPool(input.trustedFields, story, segment);
   const cta =
