@@ -190,6 +190,37 @@ describe("editorial brief business knowledge", () => {
     expect(brandscript.proofPool).toContain("Chaque siège est retapissé à la main dans l'atelier.");
   });
 
+  it("derives the segment query from the action's own target URL when no query is stored", async () => {
+    fillAction();
+    mocks.researchAction.findUnique.mockResolvedValue({
+      id: "action-1",
+      revision: 1,
+      primaryQuery: null,
+      title: "Strengthen the luxury page",
+      recommendation: "Ajouter des preuves locales.",
+      targetUrl: "https://atelier.example/maison-de-luxe",
+      evidence: {},
+      site: {
+        id: "site-1",
+        domain: "atelier.example",
+        projectId: "proj-1",
+        siteProfile: { language: "fr", country: "France", audience: "Particuliers", topics: ["tissage"], services: [] },
+        siteDeliveryConfig: { bridgeAlias: "atelier-fr", adapters: ["wix_blog"], enabled: true },
+      },
+    });
+    const value = brandscriptValue();
+    value.segments[0]!.searchStages = ["maison de luxe"];
+    mocks.businessKnowledgeDocument.findUnique.mockResolvedValue(knowledge({
+      brandscript: ownerFact(value),
+    }));
+
+    const { brief } = await buildEditorialBrief({ actionId: "action-1" });
+    expect(brief.brandscript).toMatchObject({
+      segmentKey: "heritage-owners",
+      matchedBy: "query",
+    });
+  });
+
   it("labels an AI brandscript draft unconfirmed and keeps its proof lines out of the trusted pool", async () => {
     fillAction();
     mocks.businessKnowledgeDocument.findUnique.mockResolvedValue(knowledge({

@@ -329,6 +329,19 @@ export function storyLabelText(segmentKey: string | null, stage: StoryStage | nu
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
+/**
+ * Deterministic phrase matching: normalized case/accents/punctuation/whitespace
+ * plus whole-phrase containment. Like the topic taxonomy's own term matcher it
+ * is not a morphology engine and adds no plural, word-order or synonym rules.
+ */
+export function storyQueryMatchesStage(query: string, stage: string): boolean {
+  const q = normalizeStoryText(query);
+  const s = normalizeStoryText(stage);
+  if (!q || !s) return false;
+  if (q === s) return true;
+  return ` ${q} `.includes(` ${s} `) || ` ${s} `.includes(` ${q} `);
+}
+
 export function matchCardStory(input: {
   story: BrandscriptStory | null | undefined;
   queries?: readonly (string | null | undefined)[];
@@ -352,8 +365,11 @@ export function matchCardStory(input: {
   }
   if (!segment) {
     for (const candidate of segments) {
-      const stages = new Set((candidate.searchStages ?? []).map((stage) => normalizeStoryText(stage)).filter(Boolean));
-      if ([...normalizedQueries].some((query) => stages.has(query))) {
+      if (
+        (candidate.searchStages ?? []).some((stage) =>
+          [...normalizedQueries].some((query) => storyQueryMatchesStage(query, stage)),
+        )
+      ) {
         segment = candidate;
         source = "search-stage-query";
         break;
@@ -525,8 +541,11 @@ export function buildStorySlice(input: {
   }
   if (!segment) {
     for (const candidate of segments) {
-      const stages = new Set((candidate.searchStages ?? []).map((stage) => normalizeStoryText(stage)).filter(Boolean));
-      if ([...normalizedQueries].some((query) => stages.has(query))) {
+      if (
+        (candidate.searchStages ?? []).some((stage) =>
+          [...normalizedQueries].some((query) => storyQueryMatchesStage(query, stage)),
+        )
+      ) {
         segment = candidate;
         matchedBy = "query";
         break;

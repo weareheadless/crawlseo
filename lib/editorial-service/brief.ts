@@ -175,12 +175,15 @@ export async function buildEditorialBrief(input: {
   // from a topic map, not in primaryQuery. "comment-retapisser-un-fauteuil" is
   // the question; the title carries internal wording ("Test : …").
   const slugQuery = (() => {
-    const url = typeof record(decision.target).url === "string" ? record(decision.target).url as string : "";
+    const decisionTarget = record(decision.target).url;
+    const url = typeof decisionTarget === "string" && decisionTarget.trim()
+      ? decisionTarget
+      : action.targetUrl ?? "";
     try {
       const last = new URL(url).pathname.split("/").filter(Boolean).pop() ?? "";
       return last.replace(/[-_]+/g, " ").trim();
     } catch {
-      return "";
+      return url.replace(/^\/+/, "").replace(/[-_]+/g, " ").trim();
     }
   })();
   const query = action.primaryQuery?.trim() || slugQuery;
@@ -243,10 +246,14 @@ export async function buildEditorialBrief(input: {
     actionRecord.kind === "create_article" ||
     actionRecord.format === "article" ||
     actionRecord.format === "blog_post";
+  const extraQueries = [
+    ...(Array.isArray((decision as { queries?: unknown }).queries) ? ((decision as { queries: unknown[] }).queries) : []),
+    ...(Array.isArray((evidence as { queries?: unknown }).queries) ? ((evidence as { queries: unknown[] }).queries) : []),
+  ].filter((value): value is string => typeof value === "string" && Boolean(value.trim()));
   const brandscript = buildStorySlice({
     story,
     trustedFields: knowledge,
-    queries: [query, action.primaryQuery ?? ""],
+    queries: [query, action.primaryQuery ?? "", ...extraQueries],
     answerFirst,
   });
 

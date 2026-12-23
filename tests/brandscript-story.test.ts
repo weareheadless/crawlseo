@@ -258,6 +258,31 @@ describe("opportunity cards get an informational story label", () => {
     });
   });
 
+  it("matches a whole phrase inside a longer query stage without adding morphology rules", () => {
+    const question = brandscriptStoryFromSplit({
+      trustedFields: {
+        brandscript: ownerFact({
+          ...brandscriptValue(),
+          segments: [
+            {
+              ...brandscriptValue().segments[0]!,
+              key: "kit-buyers",
+              searchStages: ["kit lampe à poser"],
+            },
+          ],
+        }),
+      },
+      unconfirmedFields: {},
+    });
+    expect(
+      matchCardStory({
+        story: question,
+        queries: ["kit lampe"],
+        pageUrl: "https://example.test/kit",
+      }),
+    ).toMatchObject({ segmentKey: "kit-buyers", stage: "guide-plan" });
+  });
+
   it("leaves a card with no match valid with a null label", () => {
     expect(
       matchCardStory({
