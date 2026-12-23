@@ -151,18 +151,24 @@ describe("monthly site review stage", () => {
     expect(monthlyReviewEnqueues()).toHaveLength(0);
   });
 
-  it("skips when a valid review for the reviewed month exists", async () => {
-    // A live review cut off on 2026-12-21 is December's review even though its
-    // cutoff is not the 31st; January's stage must not queue a second one.
-    const results = await runSiteCycle(
-      makeDb({ review: { id: "review-dec", cutoff: new Date("2026-12-21T23:59:59.999Z") } }) as never,
-      { now: new Date("2027-01-02T12:00:00.000Z") }
-    );
+  it("skips when a valid review covering the whole reviewed month exists", async () => {
+    const db = makeDb({ review: { id: "review-dec", cutoff: new Date("2026-12-31T00:00:00.000Z") } });
+    const results = await runSiteCycle(db as never, { now: new Date("2027-01-02T12:00:00.000Z") });
     const stage = monthlyReviewStage(results);
     expect(stage?.status).toBe("skipped");
     expect(stage?.detail).toContain("already valid for 2026-12");
-    expect(stage?.detail).toContain("cutoff 2026-12-21");
+    expect(stage?.detail).toContain("cutoff 2026-12-31");
     expect(monthlyReviewEnqueues()).toHaveLength(0);
+  });
+
+  it("only lets a review reaching the month's last day stand for that month", async () => {
+    // A mid-month re-run (cutoff 2026-12-22) does not cover December, so the
+    // lookup must ask for a cutoff on or after the 31st, not the 1st.
+    const db = makeDb();
+    await runSiteCycle(db as never, { now: new Date("2027-01-02T12:00:00.000Z") });
+    const where = (db.monthlySiteReview.findFirst as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]?.where;
+    expect(where?.cutoff).toEqual({ gte: new Date("2026-12-31T00:00:00.000Z") });
+    expect(monthlyReviewEnqueues()).toHaveLength(1);
   });
 
   it("retries a failed review once on the next cycle", async () => {

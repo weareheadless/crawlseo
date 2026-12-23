@@ -507,9 +507,11 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
     // 8. Monthly site review. It reads the previous calendar month, so it waits
     //    for the month to close and runs from the 2nd in the site's timezone. It
     //    is a queued job like the bundle: the analyst is a long model run and
-    //    must not block the cycle or other stages. A valid review whose cutoff
-    //    falls inside the reviewed month is that month's review; a failure is
-    //    stored with the review and retried once on the next cycle.
+    //    must not block the cycle or other stages. Only a valid review whose
+    //    cutoff reaches the reviewed month's last day is that month's review: a
+    //    mid-month run (a replay, a manual re-run) does not cover the month and
+    //    must not stop the full one. A failure is stored with the review and
+    //    retried once on the next cycle.
     const reviewWindow = monthlyReviewWindow(now, timeZone);
     const reviewJobKey = monthlyReviewJobKey(reviewWindow.cycleMonth);
     const reviewRetryKey = `${reviewJobKey}:retry`;
@@ -519,9 +521,10 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
         where: {
           siteId: site.id,
           status: "valid",
-          // A review that already covers this month or a later one (a manual
-          // run mid-month) stands: the schedule never reviews backwards past it.
-          cutoff: { gte: reviewWindow.reviewedMonthStart },
+          // A review that reaches the month's last day (or a later month) stands:
+          // the schedule never reviews backwards past it. Compared from the start
+          // of that day so a date-only cutoff and an end-of-day cutoff both count.
+          cutoff: { gte: new Date(`${cutoffDay}T00:00:00.000Z`) },
         },
         orderBy: { cutoff: "desc" },
         select: { id: true, cutoff: true },
