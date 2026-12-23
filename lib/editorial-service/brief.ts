@@ -1,5 +1,7 @@
 import { db } from "@/lib/db";
+import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
 import { ResearchServiceError } from "@/lib/research/service";
+import { businessKnowledgeFields } from "@/lib/site/context";
 
 /**
  * Translate a CrawlSEO article proposal into an editorial brief.
@@ -115,6 +117,7 @@ export async function buildEditorialBrief(input: {
         select: {
           id: true,
           domain: true,
+          projectId: true,
           siteProfile: {
             select: { language: true, country: true, audience: true, topics: true, services: true },
           },
@@ -199,16 +202,23 @@ export async function buildEditorialBrief(input: {
   }
 
   const profile = action.site.siteProfile;
+  const knowledge = await businessKnowledgeFields(db, action.site.projectId);
   const locale = profile?.language || "en";
-  const voice = (process.env.EDITORIAL_VOICE ?? "").trim() || tenant.split("-")[0] || "default";
+  // The knowledge document is the business's own record; the site profile and
+  // the tenant env var are only fallbacks for a site with no recorded fact.
+  const voice = knowledgeFieldText(knowledge, "voice")
+    || (process.env.EDITORIAL_VOICE ?? "").trim()
+    || tenant.split("-")[0]
+    || "default";
   const recommendation = action.recommendation ?? "";
+  const knowledgeServices = knowledgeFieldList(knowledge, "services");
   const business = {
-    name: "",
+    name: knowledgeFieldText(knowledge, "businessName") || "",
     domain: action.site.domain,
-    audience: textList(profile?.audience).join(", "),
+    audience: knowledgeFieldText(knowledge, "audienceMotivations") || textList(profile?.audience).join(", "),
     topics: textList(profile?.topics),
-    services: textList(profile?.services),
-    location: textList(profile?.country).join(", "),
+    services: knowledgeServices.length > 0 ? knowledgeServices : textList(profile?.services),
+    location: knowledgeFieldText(knowledge, "location") || textList(profile?.country).join(", "),
     locale,
   };
   const requirements = {

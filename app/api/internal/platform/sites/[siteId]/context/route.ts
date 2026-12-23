@@ -1,6 +1,8 @@
 import { db } from "@/lib/db";
+import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
 import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
 import { savePlatformContext, InvalidConfigurationSection } from "@/lib/research/configuration-sections";
+import { businessKnowledgeFields } from "@/lib/site/context";
 
 /**
  * A site's business context.
@@ -25,11 +27,21 @@ export async function GET(
   const { siteId } = await params;
   const site = await db.site.findUnique({
     where: { id: siteId },
-    select: { id: true, domain: true, retiredAt: true, siteProfile: true },
+    select: { id: true, domain: true, projectId: true, retiredAt: true, siteProfile: true },
   });
   if (!site) return noStore({ error: "Site not found" }, 404);
 
   const profile = site.siteProfile;
+  let knowledge: Record<string, unknown> = {};
+  if (site.projectId) {
+    try {
+      knowledge = await businessKnowledgeFields(db, site.projectId);
+    } catch {
+      // A context read must still answer from the site profile when the
+      // knowledge document cannot be read.
+    }
+  }
+  const knowledgeServices = knowledgeFieldList(knowledge, "services");
   return noStore({
     siteId: site.id,
     domain: site.domain,
@@ -38,9 +50,9 @@ export async function GET(
     country: profile?.country ?? null,
     audience: profile?.audience ?? null,
     topics: profile?.topics ?? null,
-    services: profile?.services ?? null,
+    services: knowledgeServices.length > 0 ? knowledgeServices : profile?.services ?? null,
     competitors: profile?.competitors ?? null,
-    brandVoice: profile?.brandVoice ?? null,
+    brandVoice: knowledgeFieldText(knowledge, "voice") ?? profile?.brandVoice ?? null,
     updatedAt: profile?.updatedAt?.toISOString() ?? null,
   });
 }
