@@ -889,3 +889,89 @@ describe("buildMonthlyReviewPack", () => {
     expect(blogSegment.totals.clicks).toBe(blog.totals.clicks);
   });
 });
+
+describe("buildMonthlyReviewPack brandscript trust state", () => {
+  const provenance = (kind: string, status: string) => ({
+    kind,
+    sourceId: "fixture",
+    originSystem: kind === "owner_input" ? "weareheadless" : "crawlseo",
+    originRecordId: "record-1",
+    originRevision: null,
+    actor: { type: kind === "owner_input" ? "owner" : "model", id: "actor-1" },
+    status,
+    recordedAt: "2026-12-22T10:00:00.000Z",
+    observedAt: "2026-12-22T10:00:00.000Z",
+    evidenceUri: null,
+  });
+  const value = {
+    oneLiner: "Handmade lamps for calm rooms.",
+    segments: [
+      {
+        key: "design-led-homeowners",
+        name: "Design-led homeowners",
+        desire: "A lamp made for the room",
+        problem: { external: "Rooms look flat", internal: "I worry it will look generic", philosophical: "A home should feel personal" },
+        empathy: "We understand a room should feel like yours.",
+        proof: ["Every shade is hand-sewn in the studio [ownerStatements:0]"],
+        plan: ["Tell us the room", "Choose the clay and shade", "Receive the lamp"],
+        directCta: "Book a studio call",
+        stakes: "A forgettable room",
+        success: "A room that feels finished",
+        searchStages: ["handmade ceramic lamps"],
+      },
+    ],
+  };
+  const withBrandscript = (fact: Record<string, unknown>, acceptedRevision: number | null) => ({
+    ...makeDb(),
+    businessKnowledgeDocument: {
+      findUnique: async () => ({
+        id: "doc-1",
+        logicalId: "business-project-1",
+        revision: 1,
+        acceptedRevision,
+        revisions: [{ revision: 1, fields: { brandscript: fact } }],
+      }),
+    },
+  });
+
+  it("carries an owner-accepted brandscript as trusted", async () => {
+    const pack = await buildPack({
+      db: withBrandscript(
+        { value, provenance: provenance("owner_input", "owner_confirmed"), publicationUse: "approved" },
+        1,
+      ),
+    });
+    expect(pack.brandscript).toMatchObject({
+      status: "trusted",
+      source: "owner_accepted",
+      label: "owner-accepted brandscript (trusted)",
+      trusted: true,
+      value,
+    });
+  });
+
+  it("carries an AI draft only as draft story, unconfirmed", async () => {
+    const pack = await buildPack({
+      db: withBrandscript(
+        { value, provenance: provenance("ai_observation", "assumed"), publicationUse: "internal_only" },
+        null,
+      ),
+    });
+    expect(pack.brandscript).toMatchObject({
+      status: "unconfirmed",
+      source: "ai_draft",
+      label: "draft story, unconfirmed",
+      trusted: false,
+    });
+    expect(pack.brandscript.note).toContain("never state it as confirmed");
+  });
+
+  it("says no brandscript exists rather than inventing one", async () => {
+    const pack = await buildPack();
+    expect(pack.brandscript).toMatchObject({
+      status: "none",
+      trusted: false,
+      value: null,
+    });
+  });
+});

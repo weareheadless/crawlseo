@@ -1042,6 +1042,8 @@ describe("first-pass mocked monthly analyst run", () => {
         {
           initiative_key: "recover-a",
           target_page: "/blog/a",
+          segment_key: "safety-minded-families",
+          sb7_element: "hero_clear",
           card_ids: ["card-1"],
           disposition: "implement",
           target_check: { operation: "update", owner: "/blog/a", quote: "Arriving in Puerto Aventuras the water is calm", gap: "The opening omits safety information." },
@@ -1059,6 +1061,8 @@ describe("first-pass mocked monthly analyst run", () => {
         {
           initiative_key: "recover-a",
           target_page: "/blog/b",
+          segment_key: "safety-minded-families",
+          sb7_element: "empathy_and_proof",
           card_ids: [],
           disposition: "investigate",
           question: "Does /blog/b still contain the old year in its opening paragraph?",
@@ -1071,6 +1075,8 @@ describe("first-pass mocked monthly analyst run", () => {
         {
           initiative_key: "prune-archive",
           target_page: "/old",
+          segment_key: "safety-minded-families",
+          sb7_element: "stakes",
           card_ids: ["card-2"],
           disposition: "monitor",
           question: "Does the accepted archive decision ship next month?",
@@ -1083,6 +1089,8 @@ describe("first-pass mocked monthly analyst run", () => {
         {
           initiative_key: "keep-healthy",
           target_page: "/keep",
+          segment_key: "safety-minded-families",
+          sb7_element: "success",
           card_ids: [],
           disposition: "monitor",
           question: "Do clicks to /keep remain stable next month?",
@@ -1093,6 +1101,19 @@ describe("first-pass mocked monthly analyst run", () => {
           missing_facts: [],
         },
       ],
+      money_page_checklist: ["/blog/a", "/blog/b", "/old", "/keep"].map((page) => ({
+        page,
+        rows: [
+          { element: "hero_clear", passed: true, note: "The first screen names the reader." },
+          { element: "internal_problem_named", passed: false, note: "Only the external problem is named." },
+          { element: "empathy_and_proof", passed: true, note: "A dated source supports the claim." },
+          { element: "three_step_plan", passed: false, note: "No plan is present." },
+          { element: "one_direct_cta", passed: true, note: "One booking link." },
+          { element: "stakes", passed: false, note: "No stakes named." },
+          { element: "success", passed: false, note: "No success shown." },
+        ],
+        score: 3,
+      })),
       not_now: [{ idea: "Rebuild the whole site", reason: "The fall is concentrated in earned posts, not the shell." }],
       last_month_verdict: "There is no earlier review, so there is nothing to measure.",
       quality_findings: [

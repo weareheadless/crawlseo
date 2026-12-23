@@ -29,6 +29,7 @@ import {
   MONTHLY_INTERVENTION_SCHEMA_VERSION,
   monthlyInterventionPageKey,
 } from "@/lib/reports/monthly-intervention-store";
+import { isSb7Element, type Sb7Element } from "@/lib/brandscript/story";
 
 export type MonthlyReviewBoardDb = Pick<PrismaClient, "monthlySiteReview" | "monthlyInitiative" | "opportunity">;
 
@@ -51,6 +52,12 @@ export type BoardIntervention = {
   /** Explicit own-site path from the initiative's pages. */
   targetPage: string;
   disposition: BoardInterventionDisposition;
+  /** Brandscript segment key this page serves, when the review named one. */
+  segmentKey?: string | null;
+  /** The SB7 checklist element this intervention fixes, when the review named one. */
+  sb7Element?: Sb7Element | null;
+  /** Passed rows (0..7) from the review's money-page checklist for this target. */
+  checklistScore?: number | null;
   /** True only for a validated `implement` intervention. */
   executable: boolean;
   /** Cards named as supporting evidence (never separate actionable rows). */
@@ -128,7 +135,7 @@ export type MonthlyReviewBoard = {
 
 type RawBoardIntervention = Omit<
   BoardIntervention,
-  "opportunityId" | "opportunityStatus" | "supportingSignals"
+  "opportunityId" | "opportunityStatus" | "supportingSignals" | "checklistScore"
 >;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -189,10 +196,13 @@ function readInterventions(value: unknown): RawBoardIntervention[] {
     const missingFacts = strings(entry.missing_facts)
       .map((fact) => fact.trim())
       .filter(Boolean);
+    const sb7Raw = textOrNull(entry.sb7_element);
     out.push({
       initiativeKey,
       targetPage,
       disposition: disposition as BoardInterventionDisposition,
+      segmentKey: textOrNull(entry.segment_key),
+      sb7Element: isSb7Element(sb7Raw) ? sb7Raw : null,
       executable: disposition === "implement",
       cardIds,
       change: textOrNull(entry.change),
@@ -216,15 +226,31 @@ function readInterventions(value: unknown): RawBoardIntervention[] {
  * the board needs and falls back to "nothing to show" rather than throwing: a
  * malformed document must not take the whole opportunities board down with it.
  */
+function readChecklistScores(value: unknown): Map<string, number> {
+  const scores = new Map<string, number>();
+  if (!Array.isArray(value)) return scores;
+  for (const entry of value) {
+    if (!isRecord(entry)) continue;
+    const page = textOrNull(entry.page);
+    if (!page || !page.startsWith("/")) continue;
+    const rows = Array.isArray(entry.rows) ? entry.rows : [];
+    const passed = rows.filter((row) => isRecord(row) && row.passed === true).length;
+    const score = typeof entry.score === "number" && Number.isFinite(entry.score) ? entry.score : passed;
+    scores.set(monthlyInterventionPageKey(page), score);
+  }
+  return scores;
+}
+
 function readReviewDocument(value: unknown): {
   diagnosis: MonthlyReview["diagnosis"] | null;
   notNow: MonthlyReview["not_now"];
   lastMonthVerdict: string | null;
   placements: CardPlacement[];
   interventions: RawBoardIntervention[];
+  checklistScores: Map<string, number>;
 } {
   if (!isRecord(value)) {
-    return { diagnosis: null, notNow: [], lastMonthVerdict: null, placements: [], interventions: [] };
+    return { diagnosis: null, notNow: [], lastMonthVerdict: null, placements: [], interventions: [], checklistScores: new Map() };
   }
   const diagnosis = isRecord(value.diagnosis) ? (value.diagnosis as unknown as MonthlyReview["diagnosis"]) : null;
   const notNow = Array.isArray(value.not_now)
@@ -246,6 +272,7 @@ function readReviewDocument(value: unknown): {
     lastMonthVerdict,
     placements,
     interventions: readInterventions(value.interventions),
+    checklistScores: readChecklistScores(value.money_page_checklist),
   };
 }
 
@@ -423,6 +450,7 @@ export async function loadMonthlyReviewBoard(
         if (card) usedActionableCardIds.add(card.id);
         return {
           ...raw,
+          checklistScore: document.checklistScores.get(monthlyInterventionPageKey(raw.targetPage)) ?? null,
           opportunityId: card?.id ?? null,
           opportunityStatus: card?.status ?? null,
           supportingSignals: raw.cardIds.map((cardId) => {

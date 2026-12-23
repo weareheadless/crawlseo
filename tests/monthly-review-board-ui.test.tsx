@@ -259,4 +259,50 @@ describe("monthly review board with validated interventions", () => {
     expect(html).not.toContain("Accept the initiative");
     expect(html).not.toContain("awaiting your decision");
   });
+
+  it("renders the intervention's segment, SB7 element and checklist score compactly", () => {
+    const implement = intervention({
+      disposition: "implement",
+      executable: true,
+      change: "Rewrite the opening to name the internal problem.",
+      question: null,
+      title: "Rewrite the opening",
+      type: "O1_winnable_rank",
+      segmentKey: "families",
+      sb7Element: "internal_problem_named",
+      checklistScore: 3,
+      missingFacts: [],
+      opportunityId: "opp-impl",
+      opportunityStatus: "detected",
+    });
+    const investigate = intervention({
+      targetPage: "/guides/monitor-only",
+      disposition: "investigate",
+      segmentKey: "investors",
+      sb7Element: "stakes",
+      checklistScore: 5,
+      missingFacts: [],
+    });
+    const reviewBoard = board({
+      initiatives: [
+        initiative({
+          interventions: [implement, investigate],
+          pages: [implement.targetPage, investigate.targetPage],
+        }),
+      ],
+    });
+    const cards = new Map<string, OpportunityRow[]>([
+      ["init-1", [cardRow({ id: "opp-impl", title: implement.title! })]],
+    ]);
+    const html = renderToStaticMarkup(
+      <MonthlyReviewBoardSection siteId="site-1" board={reviewBoard} cardsByInitiative={cards} />
+    );
+    expect(html).toContain("segment");
+    expect(html).toContain("families");
+    expect(html).toContain("SB7: Internal problem named");
+    expect(html).toContain("checklist 3/7");
+    expect(html).toContain("investors");
+    expect(html).toContain("SB7: Stakes");
+    expect(html).toContain("checklist 5/7");
+  });
 });

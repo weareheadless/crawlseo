@@ -345,6 +345,60 @@ describe("reading the monthly review as a board", () => {
     });
   });
 
+  it("projects each intervention's segment, SB7 element and money-page checklist score", async () => {
+    const implement = intervention({
+      segment_key: "families",
+      sb7_element: "hero_clear",
+      card_ids: [],
+    });
+    const investigate = intervention({
+      target_page: "/guides/puerto-aventuras#safety",
+      disposition: "investigate",
+      change: undefined,
+      title: undefined,
+      type: undefined,
+      dimension: undefined,
+      evidence_class: undefined,
+      segment_key: "families",
+      sb7_element: "stakes",
+      card_ids: [],
+      question: "Does the copy still name what is at stake?",
+    });
+    const { db, review } = makeDb();
+    review.review.interventions = [implement, investigate];
+    review.review.money_page_checklist = [
+      {
+        page: "/guides/puerto-aventuras",
+        score: 4,
+        rows: [
+          { element: "hero_clear", passed: true, note: "Clear hero." },
+          { element: "internal_problem_named", passed: true, note: "Named." },
+          { element: "empathy_and_proof", passed: true, note: "Proof present." },
+          { element: "three_step_plan", passed: false, note: "No plan." },
+          { element: "one_direct_cta", passed: true, note: "One CTA." },
+          { element: "stakes", passed: false, note: "No stakes." },
+          { element: "success", passed: false, note: "No success." },
+        ],
+      },
+    ];
+
+    const board = await loadMonthlyReviewBoard(db as never, { siteId: SITE, projectId: PROJECT });
+    const projected = board.initiatives[0]!.interventions;
+    expect(projected).toHaveLength(2);
+    expect(projected[0]).toMatchObject({
+      segmentKey: "families",
+      sb7Element: "hero_clear",
+      checklistScore: 4,
+    });
+    // The fragment is folded by the shared page identity, so the same page's
+    // checklist score lands on the nested-target intervention.
+    expect(projected[1]).toMatchObject({
+      segmentKey: "families",
+      sb7Element: "stakes",
+      checklistScore: 4,
+    });
+  });
+
   it("keeps a legacy review's initiatives as history without inventing interventions", async () => {
     const { db } = makeDb();
 

@@ -102,7 +102,11 @@ function reviewMarkdown(input: {
   cutoff: string;
   model: string;
   review: MonthlyReview;
-  pack: { period?: { start?: string; months?: string[] }; coverage?: { months_with_data?: number; gsc_first_day?: string | null } };
+  pack: {
+    period?: { start?: string; months?: string[] };
+    coverage?: { months_with_data?: number; gsc_first_day?: string | null };
+    brandscript?: { status?: string; label?: string };
+  };
   spend: { toolCalls: number; paidCalls: number; costMicros: number };
   usage: { promptTokens: number; completionTokens: number; costMicros: number };
   turns: number;
@@ -119,6 +123,9 @@ function reviewMarkdown(input: {
   );
   lines.push(`- Pack period: ${input.pack.period?.start ?? "?"} … ${input.cutoff}; months with GSC data: ${input.pack.coverage?.months_with_data ?? "?"}; first GSC day: ${input.pack.coverage?.gsc_first_day ?? "?"}`);
   lines.push(`- Open cards carried into the run: ${input.openCards.length}`);
+  if (input.pack.brandscript) {
+    lines.push(`- Brandscript: ${input.pack.brandscript.label ?? "unknown"} (status ${input.pack.brandscript.status ?? "unknown"})`);
+  }
   lines.push("");
   lines.push("## Diagnosis");
   lines.push("");
@@ -156,6 +163,42 @@ function reviewMarkdown(input: {
       lines.push("");
     }
   });
+  const checklistByPage = new Map(
+    (review.money_page_checklist ?? []).map((entry) => [entry.page.replace(/\/+$/, "") || "/", entry]),
+  );
+  lines.push("## Money-page SB7 checklist");
+  lines.push("");
+  if (!review.money_page_checklist || review.money_page_checklist.length === 0) {
+    lines.push("No money-page checklist was recorded.");
+  } else {
+    for (const entry of review.money_page_checklist) {
+      lines.push(`- \`${entry.page}\` — ${entry.score}/7 passed`);
+      for (const row of entry.rows) {
+        lines.push(`  - ${row.passed ? "PASS" : "MISS"} \`${row.element}\`: ${row.note}`);
+      }
+    }
+  }
+  lines.push("");
+  lines.push("## Interventions");
+  lines.push("");
+  if (review.interventions.length === 0) {
+    lines.push("No structured intervention was recorded.");
+  } else {
+    for (const item of review.interventions) {
+      const checklist = checklistByPage.get(item.target_page.replace(/\/+$/, "") || "/");
+      lines.push(
+        `- **${item.disposition}** \`${item.target_page}\` — segment \`${item.segment_key ?? "—"}\`, SB7 \`${item.sb7_element ?? "—"}\`` +
+          `${checklist ? `, checklist ${checklist.score}/7` : ", checklist —"}`,
+      );
+      if (item.title) lines.push(`  - Title: ${item.title}`);
+      if (item.change) lines.push(`  - Change: ${item.change}`);
+      if (item.question) lines.push(`  - Question: ${item.question}`);
+      lines.push(`  - Rationale: ${item.rationale.statement} _(\`${item.rationale.cite}\` = ${JSON.stringify(item.rationale.value)})_`);
+      lines.push(`  - Done when: ${item.done_when}`);
+      lines.push(`  - Measure: ${item.measure}`);
+    }
+  }
+  lines.push("");
   lines.push("## Not now");
   lines.push("");
   for (const item of review.not_now) {
@@ -184,7 +227,8 @@ function reviewMarkdown(input: {
     const placement = placed.get(card.id);
     const label = placement ? placement.placement : "NOT PLACED";
     const extra = placement?.initiative_key ? ` → \`${placement.initiative_key}\`` : "";
-    lines.push(`- \`${card.id}\` **${placement ? label : label}**${extra} — ${placement?.reason ?? "the review did not place this card"}`);
+    const story = card.story?.label ? ` [story: ${card.story.label}]` : "";
+    lines.push(`- \`${card.id}\`${story} **${placement ? label : label}**${extra} — ${placement?.reason ?? "the review did not place this card"}`);
   }
   const unknown = review.card_placements.filter((placement) => !titles.has(placement.card_id));
   if (unknown.length > 0) {
@@ -219,6 +263,10 @@ async function main() {
   const logInputs = (inputs: Awaited<ReturnType<typeof loadMonthlyReviewInputs>>) => {
     const { brief, pack, openCards } = inputs;
     console.log(`brief: language=${brief.language} country=${brief.country} facts=${brief.facts.length} withheld=${brief.withheldFields.length}`);
+    const brandscript = (pack as unknown as { brandscript?: { status?: string; label?: string } }).brandscript;
+    console.log(
+      `brandscript: ${brandscript?.status ?? "none"} (${brandscript?.label ?? "none"}); labeled cards=${openCards.filter((card) => card.story?.label).length}/${openCards.length}`
+    );
     const packBytes = JSON.stringify(pack).length;
     console.log(
       `pack: ${packBytes} bytes, months=${pack.period.months.length}, months_with_data=${pack.coverage.months_with_data}, ` +

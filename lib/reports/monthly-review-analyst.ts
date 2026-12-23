@@ -21,6 +21,12 @@ import { pageHostScope, pageIdentity } from "@/lib/opportunities/page-identity";
 import { readCitation } from "@/lib/reports/monthly-site-review-pack";
 import type { MonthlyReviewPack } from "@/lib/reports/monthly-site-review-pack";
 import {
+  SB7_ELEMENT_KEYS,
+  isSb7Element,
+  sb7ElementLabel,
+  type Sb7Element,
+} from "@/lib/brandscript/story";
+import {
   EVIDENCE_CLASSES,
   OPPORTUNITY_DIMENSIONS,
   OPPORTUNITY_TYPES,
@@ -91,6 +97,20 @@ export type QualityFinding = {
   note: string;
 };
 
+/** One row of the 7-row StoryBrand (SB7) checklist for a discussed money page. */
+export type MoneyPageChecklistRow = {
+  element: Sb7Element;
+  passed: boolean;
+  note: string;
+};
+
+export type MoneyPageChecklist = {
+  page: string;
+  /** Count of passed rows; computed from the rows, not judged in prose. */
+  score: number;
+  rows: MoneyPageChecklistRow[];
+};
+
 export type MonthlyReview = {
   diagnosis: {
     happened: string;
@@ -106,6 +126,8 @@ export type MonthlyReview = {
    * are still accepted by validation when `interventionsRequired` is false.
    */
   interventions: MonthlyIntervention[];
+  /** The 7-row SB7 checklist for every money page the review discusses. */
+  money_page_checklist: MoneyPageChecklist[];
   not_now: Array<{ idea: string; reason: string; cite?: ReviewClaim; card_ids?: string[] }>;
   last_month_verdict: string;
   /** Copy problems, each quoting the page; empty when the sampled copy was clean. */
@@ -133,6 +155,8 @@ export type OpenCard = {
    * carrying either cannot back an executable (`implement`) intervention.
    */
   critique?: { verdict: "keep" | "revise" | "drop"; reason?: string } | null;
+  /** Deterministic brandscript segment/stage label; information only, never a gate. */
+  story?: { label?: string | null } | null;
 };
 
 export type ValidationIssue = { path: string; message: string };
@@ -295,6 +319,10 @@ export function validateMonthlyReview(input: {
   citationLabels?: Record<string, string>;
   /** New analyst runs must return structured interventions; old stored reviews may omit them. */
   interventionsRequired?: boolean;
+  /** New analyst runs must name a segment key and SB7 element and score discussed money pages. */
+  storyRequired?: boolean;
+  /** Brandscript segment keys the pack carries, when one exists. */
+  segmentKeys?: string[];
   createCardIds?: ReadonlySet<string>;
   /** Critique verdict by open card id; drop/revise blocks an executable intervention. */
   cardCritiques?: Record<string, string | { verdict?: string }>;
@@ -560,9 +588,142 @@ export function validateMonthlyReview(input: {
     ...(input.cardCritiques ? { cardCritiques: input.cardCritiques } : {}),
     ...(input.cardStatuses ? { cardStatuses: input.cardStatuses } : {}),
     ...(input.staleEvidence ? { staleEvidence: input.staleEvidence } : {}),
+    ...(input.segmentKeys ? { segmentKeys: input.segmentKeys } : {}),
     required: input.interventionsRequired === true,
+    storyRequired: input.storyRequired === true,
   });
   issues.push(...interventionResult.issues);
+
+  // --- 7-row SB7 checklist for every discussed money page ------------------
+  const checklist: MoneyPageChecklist[] = [];
+  const rawChecklist = (review as Record<string, unknown>).money_page_checklist;
+  const checklistRequired = input.storyRequired === true;
+  if (rawChecklist === undefined) {
+    if (checklistRequired) {
+      issues.push({
+        path: "money_page_checklist",
+        message:
+          "money_page_checklist is required: score every discussed money page on the 7-row SB7 checklist (at least every intervention target_page)",
+      });
+    }
+  } else if (!Array.isArray(rawChecklist)) {
+    issues.push({ path: "money_page_checklist", message: "money_page_checklist must be an array" });
+  } else {
+    const seenChecklistPages = new Map<string, number>();
+    rawChecklist.forEach((entry, index) => {
+      const path = `money_page_checklist.${index}`;
+      if (!isRecord(entry)) {
+        issues.push({ path, message: "checklist entry must be an object" });
+        return;
+      }
+      const page = typeof entry.page === "string" ? entry.page.trim() : "";
+      let clean = true;
+      if (!page.startsWith("/")) {
+        issues.push({ path: `${path}.page`, message: "page must be a path on our own site, starting with /" });
+        clean = false;
+      }
+      const pageKey = page ? interventionPageKey(page) : "";
+      if (pageKey) {
+        if (seenChecklistPages.has(pageKey)) {
+          issues.push({
+            path: `${path}.page`,
+            message: `page "${page}" appears more than once in money_page_checklist`,
+          });
+          clean = false;
+        } else {
+          seenChecklistPages.set(pageKey, index);
+        }
+      }
+      const normalizedRows: MoneyPageChecklistRow[] = [];
+      const byElement = new Map<Sb7Element, MoneyPageChecklistRow>();
+      if (!Array.isArray(entry.rows)) {
+        issues.push({ path: `${path}.rows`, message: "rows must be an array with exactly the 7 SB7 elements" });
+        clean = false;
+      } else {
+        entry.rows.forEach((rawRow, rowIndex) => {
+          const rowPath = `${path}.rows.${rowIndex}`;
+          if (!isRecord(rawRow)) {
+            issues.push({ path: rowPath, message: "checklist row must be an object" });
+            clean = false;
+            return;
+          }
+          const elementRaw = typeof rawRow.element === "string" ? rawRow.element.trim() : "";
+          if (!isSb7Element(elementRaw)) {
+            issues.push({
+              path: `${rowPath}.element`,
+              message: `element must be one of: ${SB7_ELEMENT_KEYS.join(", ")}`,
+            });
+            clean = false;
+            return;
+          }
+          if (byElement.has(elementRaw)) {
+            issues.push({
+              path: `${rowPath}.element`,
+              message: `element "${elementRaw}" appears more than once for ${page || "this page"}`,
+            });
+            clean = false;
+            return;
+          }
+          if (typeof rawRow.passed !== "boolean") {
+            issues.push({
+              path: `${rowPath}.passed`,
+              message: `passed must be true or false (${sb7ElementLabel(elementRaw)})`,
+            });
+            clean = false;
+          }
+          const note = typeof rawRow.note === "string" ? rawRow.note.trim() : "";
+          if (note.length < 3) {
+            issues.push({ path: `${rowPath}.note`, message: "note explains what the page shows for this SB7 element" });
+            clean = false;
+          }
+          const row: MoneyPageChecklistRow = {
+            element: elementRaw,
+            passed: rawRow.passed === true,
+            note,
+          };
+          byElement.set(elementRaw, row);
+          normalizedRows.push(row);
+        });
+        for (const element of SB7_ELEMENT_KEYS) {
+          if (!byElement.has(element)) {
+            issues.push({
+              path: `${path}.rows`,
+              message: `missing SB7 element "${element}" (${sb7ElementLabel(element)}) for ${page || "this page"}`,
+            });
+            clean = false;
+          }
+        }
+      }
+      const score = normalizedRows.filter((row) => row.passed).length;
+      if (entry.score !== undefined) {
+        if (typeof entry.score !== "number" || entry.score !== score) {
+          issues.push({
+            path: `${path}.score`,
+            message: `score must equal the number of passed rows (${score})`,
+          });
+          clean = false;
+        }
+      }
+      if (clean) {
+        checklist.push({
+          page,
+          score,
+          rows: SB7_ELEMENT_KEYS.map((element) => byElement.get(element)!),
+        });
+      }
+    });
+    if (checklistRequired) {
+      interventionResult.interventions.forEach((item, index) => {
+        const key = interventionPageKey(item.target_page);
+        if (!seenChecklistPages.has(key)) {
+          issues.push({
+            path: `money_page_checklist`,
+            message: `discussed money page "${item.target_page}" (intervention ${index}) is missing from money_page_checklist`,
+          });
+        }
+      });
+    }
+  }
 
   // --- Every biggest loser is addressed or explicitly deferred ------------
   if (input.interventionsRequired === true) {
@@ -614,6 +775,7 @@ export function validateMonthlyReview(input: {
           diagnosis: diagnosis as MonthlyReview["diagnosis"],
           initiatives,
           interventions: interventionResult.interventions,
+          money_page_checklist: checklist,
           not_now: notNow,
           last_month_verdict: review.last_month_verdict as string,
           quality_findings: findings,
@@ -1096,7 +1258,8 @@ Method. Do this before you write a single sentence of the review:
 4. Read the copy before judging it. The pack's \`page_text\` holds the stored text of the crawl at or before the cutoff, already the biggest losers and lead pages; when the prompt budget is tight its excerpts are shortened evenly to \`page_text.text_limit_chars\` and each shortened page records its kept/dropped characters in \`truncations\`, so call \`read_page\` for a page it does not carry or for full stored text beyond the excerpt before quoting it. Quote the specific sentence (or the absence of one) that supports your finding. Look for generic machine-written prose, stale facts and years, claims the business cannot support, leaked internal or pipeline wording, and pages that ask questions instead of answering them. Do not use a word list; read. Every copy problem you find is recorded in \`quality_findings\` with the page path and the exact phrase, copied character for character out of the stored text; the check looks that phrase up in the page's stored copy, so a paraphrase, a tidied spelling or a phrase you did not read fails. \`kind\` is your own short label for the problem; there is no list of allowed kinds.
 5. Deal with \`concentration.zero_click_pages\`: the archive has to be pruned, merged or deliberately kept, and the review must say which, with the reason. Either an initiative does it or "not now" explains why not.
 6. Judge every page in \`ga4.lead_pages\` on its own: those pages produce the enquiries the business is paid for, so a lead page that dropped is more urgent than a bigger drop on a page that never converted. Say what each does well or badly in its copy and its queries.
-7. Reconcile every initiative into page-level interventions. Each initiative page needs at least one intervention with its exact \`target_page\` path (keep locale and query parameters as stored). Read the stored copy or call \`read_page\` before prescribing a change; if the stored crawl is stale or the cause is unconfirmed, use \`investigate\` with the verification question instead of prescribing an edit. Name only cards actually attached to that initiative; leave \`card_ids\` empty when no card covers the work.
+7. Reconcile every initiative into page-level interventions. Each initiative page needs at least one intervention with its exact \`target_page\` path (keep locale and query parameters as stored). Read the stored copy or call \`read_page\` before prescribing a change; if the stored crawl is stale or the cause is unconfirmed, use \`investigate\` with the verification question instead of prescribing an edit. Name only cards actually attached to that initiative; leave \`card_ids\` empty when no card covers the work. Every intervention also names \`segment_key\` (a brandscript segment key when the pack carries a brandscript; otherwise a stable customer segment id you name) and \`sb7_element\` (the SB7 checklist row the intervention fixes).
+8. Read \`brandscript\`. When its status is \`trusted\` it is the owner-accepted story and may be used as business context. When its status is \`unconfirmed\` it is a DRAFT STORY, UNCONFIRMED — a proposal only, never stated as an owner fact. When \`none\`, do not invent an owner story. Score every money page you discuss (at least every intervention \`target_page\`) on the 7-row SB7 checklist in \`money_page_checklist\`: one entry per page with exactly these seven elements, each with \`passed\` (true/false) and a short \`note\` grounded in the stored copy: ${SB7_ELEMENT_KEYS.map((key) => `\`${key}\` (${sb7ElementLabel(key)})`).join(", ")}. The score is the number of passed rows; code computes it, and a supplied score must match.
 
 Open cards carry enriched evidence, not only title and summary: \`target\`, \`newPage\`, \`action\`, \`successMeasure\`, \`rationale\`, \`queries\`, \`critique\` (verdict \`keep\`|\`revise\`|\`drop\` with reason), \`evidenceClass\`, \`evidence\` (\`demand\` with volume, impressions, positions, demand resolution and business value \`bv\`/\`bvSrc\`; \`impact\` with basis, clicks and compact \`limits\` caveats; \`clickValue\`; \`provenance\`; \`dates\`), \`priorExecution\` (decision, latest task, newest executions and \`executionsTotal\`) and \`truncations\` (each named kept/dropped bound). Read them before placing a card or attaching it to an intervention. A card with critique \`revise\` or \`drop\` is not executable as \`implement\` until resolved. A card already \`accepted\` or \`in_progress\` is in flight and must not be reissued as \`implement\`; use \`monitor\` or \`investigate\` instead. A truncated list is not complete: do not assume omitted items are absent; name anything needed but missing in \`missing_facts\`.
 
@@ -1114,7 +1277,7 @@ Rules:
 - Add a "not now" list: the ideas you considered and rejected, with the reason. A demand with no business fit belongs there. When a "not now" idea is about an existing open card, name that card id in its \`card_ids\`. A card cannot be both attached to an initiative and the subject of a "not now" idea: if you attach it, do not list it under "not now"; if you reject it, close it in \`card_placements\` and list the card in \`card_ids\`.
 - Write the last-month verdict first if an earlier review exists; if the pack says there is none, say that plainly.
 - Place every open card exactly once: attached to an initiative, kept as maintenance, or closed with a reason. Use the card id verbatim. A card that names a page or a section belongs to the initiative that owns that page or section when one exists.
-- Return \`interventions\`, at least one per page of every initiative. Each has \`initiative_key\`, \`target_page\` (an explicit path from that initiative's \`pages\`), \`card_ids\` (only open cards attached to that same initiative; empty when no card covers the work; a card may support only one intervention), \`disposition\` (\`implement\`, \`investigate\` or \`monitor\`), \`change\` for \`implement\` or \`question\` for \`investigate\`/\`monitor\`, \`rationale\` (a verified claim \`{statement,cite,value}\` from the pack), \`done_when\`, \`measure\`, \`baseline\` (\`{cite,value,window}\` with a cited pack value and the dated window it came from), and \`missing_facts\` (array, empty when nothing is missing). For \`implement\`, also give \`title\`, \`type\` (one of: ${OPPORTUNITY_TYPES.join(", ")}), \`dimension\` (one of: ${OPPORTUNITY_DIMENSIONS.join(", ")}) and \`evidence_class\` (one of: ${EVIDENCE_CLASSES.join(", ")}) explicitly; do not leave them to be guessed. An \`implement\` intervention cannot carry any \`missing_facts\`; if a fact is missing, use \`investigate\` and list it. A card whose critique verdict is \`revise\` or \`drop\`, or a card already \`accepted\`/\`in_progress\`, cannot be \`implement\`. Evidence must be fresh relative to the latest known page change for \`target_page\` and any known delivery or acceptance of its cards/initiative: if the rationale evidence predates either (or the stored crawl predates the review period), use \`investigate\` with the verification question rather than \`implement\`. One target page cannot have conflicting dispositions, and one initiative/target cannot carry duplicate \`implement\` decisions.
+- Return \`interventions\`, at least one per page of every initiative. Each has \`initiative_key\`, \`target_page\` (an explicit path from that initiative's \`pages\`), \`segment_key\`, \`sb7_element\`, \`card_ids\` (only open cards attached to that same initiative; empty when no card covers the work; a card may support only one intervention), \`disposition\` (\`implement\`, \`investigate\` or \`monitor\`), \`change\` for \`implement\` or \`question\` for \`investigate\`/\`monitor\`, \`rationale\` (a verified claim \`{statement,cite,value}\` from the pack), \`done_when\`, \`measure\`, \`baseline\` (\`{cite,value,window}\` with a cited pack value and the dated window it came from), and \`missing_facts\` (array, empty when nothing is missing). For \`implement\`, also give \`title\`, \`type\` (one of: ${OPPORTUNITY_TYPES.join(", ")}), \`dimension\` (one of: ${OPPORTUNITY_DIMENSIONS.join(", ")}) and \`evidence_class\` (one of: ${EVIDENCE_CLASSES.join(", ")}) explicitly; do not leave them to be guessed. An \`implement\` intervention cannot carry any \`missing_facts\`; if a fact is missing, use \`investigate\` and list it. A card whose critique verdict is \`revise\` or \`drop\`, or a card already \`accepted\`/\`in_progress\`, cannot be \`implement\`. Evidence must be fresh relative to the latest known page change for \`target_page\` and any known delivery or acceptance of its cards/initiative: if the rationale evidence predates either (or the stored crawl predates the review period), use \`investigate\` with the verification question rather than \`implement\`. One target page cannot have conflicting dispositions, and one initiative/target cannot carry duplicate \`implement\` decisions.
 - Every path in \`movers.losers\` must be addressed in a new run: either an intervention with that exact \`target_page\`, or a \`not_now\` entry whose \`reason\` explains why it is deferred and whose \`cite\` is a validated claim pointing to that exact loser row, using either its numeric address (\`movers.losers.0.…\`) or its named address (\`movers.losers[path=…].…\`). A loser you choose not to act on goes in \`not_now\`; do not create an artificial initiative just to mention it. Omitting a biggest loser fails validation.
 - Before implementing, compare competing pages in the inventory, stored copy and query evidence (use gsc_query_pages for disputed intent). Identify the existing page that owns the intent, describe what still needs fixing there and quote its current copy verbatim (at least 20 characters). Close already satisfied proposals. Never reuse a newPage card as an edit. Monthly implementation updates existing pages only: investigate new assets, uncertain ownership, missing copy or ambiguous gaps. Do not repurpose a conversion page to compete with its service page.
 - The site's own language for the prose in the review is the language the business writes in; paths, queries and numbers stay as stored.
@@ -1139,12 +1302,17 @@ Review shape:
     "priority":"…","done_when":"…","success_measure":"…","review_date":"2027-01-17","size":"small|medium|large"
   }],
   "interventions": [{
-    "initiative_key":"short-slug","target_page":"/path","card_ids":["open card id attached to this initiative, or omit/empty when none"],
+    "initiative_key":"short-slug","target_page":"/path","segment_key":"brandscript segment key","sb7_element":"${SB7_ELEMENT_KEYS.join("|")}","card_ids":["open card id attached to this initiative, or omit/empty when none"],
     "disposition":"implement|investigate|monitor","change":"precise change when implement","question":"precise question when investigate or monitor",
     "target_check":{"operation":"update","owner":"existing intent owner path equal to target_page when implement","quote":"exact current target copy","gap":"specific unresolved defect after comparing other pages"},
     "title":"ordinary opportunity title when implement","type":"${OPPORTUNITY_TYPES.join("|")}","dimension":"${OPPORTUNITY_DIMENSIONS.join("|")}","evidence_class":"${EVIDENCE_CLASSES.join("|")}",
     "rationale":{"statement":"…","cite":"…","value":0},
     "done_when":"…","measure":"…","baseline":{"cite":"…","value":0,"window":"dated window"},"missing_facts":["…"]
+  }],
+  "money_page_checklist": [{
+    "page":"/path",
+    "rows":[{"element":"${SB7_ELEMENT_KEYS[0]}","passed":true,"note":"what the stored copy shows for this element"}],
+    "score":1
   }],
   "not_now": [{"idea":"…","reason":"…","cite":{"statement":"…","cite":"…","value":0},"card_ids":["card id from the open cards when this idea is one of them"]}],
   "last_month_verdict": "…",
@@ -1215,6 +1383,15 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
   const citations = (input.pack.citations ?? {}) as Record<string, number | string>;
   const citationLabels = (input.pack as { citation_labels?: Record<string, string> }).citation_labels;
   const openCardIds = input.openCards.map((card) => card.id);
+  const packBrandscript = (input.pack as {
+    brandscript?: { value?: { segments?: Array<{ key?: unknown }> } | null };
+  }).brandscript;
+  const segmentKeys = Array.isArray(packBrandscript?.value?.segments)
+    ? packBrandscript.value.segments
+        .map((segment) => (typeof segment?.key === "string" ? segment.key : ""))
+        .filter(Boolean)
+    : [];
+  const storyRequired = true;
 
   /**
    * The stored copy this run carries, keyed by path: the pack's `page_text`
@@ -1338,6 +1515,8 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
         qualityFindingsRequired,
         ...(citationLabels ? { citationLabels } : {}),
         interventionsRequired: true,
+        storyRequired,
+        ...(segmentKeys.length > 0 ? { segmentKeys } : {}),
         createCardIds: new Set(input.openCards.filter(card => card.newPage).map(card => card.id)),
         cardCritiques: Object.fromEntries(
           input.openCards.flatMap((card) => {

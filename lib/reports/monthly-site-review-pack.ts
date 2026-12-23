@@ -27,6 +27,7 @@ import { IntegrationProvider } from "@prisma/client";
 import { getProjectGoogleProvider } from "@/lib/integrations/google/connections";
 import { fetchChannelSources, fetchKeyEventPages } from "@/lib/integrations/google/ga4";
 import { fetchPageAnalytics, fetchSearchAnalytics } from "@/lib/google/gsc-client";
+import { readBrandscriptStory } from "@/lib/brandscript/story";
 
 export const MONTHLY_SITE_REVIEW_PACK_SCHEMA_VERSION = 1;
 
@@ -106,6 +107,7 @@ export type PackDb = {
   evidenceRecord: { findMany: (args: unknown) => Promise<unknown> };
   siteProfile: { findUnique: (args: unknown) => Promise<unknown> };
   monthlySiteReview?: { findFirst: (args: unknown) => Promise<unknown> };
+  businessKnowledgeDocument?: { findUnique: (args: unknown) => Promise<unknown> };
 };
 
 export type KeywordRow = {
@@ -896,6 +898,9 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
 
   const taxonomy = await loadTopicTaxonomy(client as never, input.siteId);
   const rules: TopicPageTypeRule[] = taxonomy?.pageTypeRules ?? [];
+  // The owner's accepted brandscript is trusted business context. An AI draft
+  // is carried only as a draft story, unconfirmed; never as an owner fact.
+  const brandscriptStory = await readBrandscriptStory(client as never, site.projectId);
 
   // --- Search Console history ----------------------------------------------
   // Live by default. The sync worker stores only its own `daysBack` window, so
@@ -1637,6 +1642,20 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     schema_version: MONTHLY_SITE_REVIEW_PACK_SCHEMA_VERSION,
     generated_at: new Date().toISOString(),
     site: { id: site.id, project_id: site.projectId ?? input.projectId, domain: site.domain, gsc_property: site.gscProperty },
+    brandscript: {
+      status: brandscriptStory.status,
+      source: brandscriptStory.source,
+      label: brandscriptStory.label,
+      trusted: brandscriptStory.status === "trusted",
+      value: brandscriptStory.value,
+      ...(brandscriptStory.provenanceNote ? { provenance_note: brandscriptStory.provenanceNote } : {}),
+      note:
+        brandscriptStory.status === "trusted"
+          ? "Owner-accepted brandscript: trusted business context for the story, proof and CTAs."
+          : brandscriptStory.status === "unconfirmed"
+            ? "Draft story, unconfirmed: an AI proposal in the working revision, not an owner-accepted business fact. Use it as a proposal only and never state it as confirmed."
+            : "No brandscript exists for this site; the analyst must not invent an owner story.",
+    },
     cutoff: dayKey(cutoff),
     period: {
       start: dayKey(windowStart),

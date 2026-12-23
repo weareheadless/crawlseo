@@ -8,6 +8,7 @@ import type {
 import type { ReviewClaim } from "@/lib/reports/monthly-review-analyst";
 import { OpportunityCard } from "@/components/funnel/opportunity-card";
 import { MonthlyInitiativeDecisionBar } from "@/components/funnel/monthly-initiative-decision-bar";
+import { sb7ElementLabel, SB7_ELEMENTS } from "@/lib/brandscript/story";
 import { cn } from "@/lib/utils";
 
 /**
@@ -64,6 +65,39 @@ function Claims({ claims }: { claims: ReviewClaim[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+/** Compact story metadata: which segment and SB7 element an intervention fixes. */
+function StoryMeta({ intervention }: { intervention: BoardIntervention }) {
+  const segmentKey = intervention.segmentKey ?? null;
+  const sb7Element = intervention.sb7Element ?? null;
+  const checklistScore = intervention.checklistScore ?? null;
+  if (!segmentKey && !sb7Element && checklistScore == null) return null;
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+      {segmentKey ? (
+        <span className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-foreground/85">
+          segment <span className="font-mono">{segmentKey}</span>
+        </span>
+      ) : null}
+      {sb7Element ? (
+        <span
+          className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-primary"
+          title={SB7_ELEMENTS.find((row) => row.key === sb7Element)?.question}
+        >
+          SB7: {sb7ElementLabel(sb7Element)}
+        </span>
+      ) : null}
+      {checklistScore != null ? (
+        <span
+          className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-muted-foreground"
+          title="Score on the 7-row SB7 checklist for this page"
+        >
+          checklist {checklistScore}/{SB7_ELEMENTS.length}
+        </span>
+      ) : null}
+    </div>
   );
 }
 
@@ -158,6 +192,7 @@ function NonExecutableIntervention({
         <span className="font-mono text-xs text-foreground/85">{intervention.targetPage}</span>
         <span className="text-[11px] text-muted-foreground">not executable · review-only</span>
       </div>
+      <StoryMeta intervention={intervention} />
 
       <dl className="mt-2 grid gap-1.5 text-xs sm:grid-cols-2">
         <div className="sm:col-span-2">
@@ -216,7 +251,8 @@ function ImplementableDetails({
 }) {
   return (
     <div className="mt-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-2">
-      <dl className="grid gap-1.5 text-xs sm:grid-cols-2">
+      <StoryMeta intervention={intervention} />
+      <dl className="mt-1.5 grid gap-1.5 text-xs sm:grid-cols-2">
         {showTarget ? (
           <div>
             <dt className="uppercase tracking-[0.12em] text-muted-foreground">Target</dt>

@@ -251,6 +251,12 @@ export function buildMonthlyInterventionDecision(input: {
     ...(cutoff ? { reviewCutoff: cutoff } : {}),
     initiativeKey: input.initiativeKey,
     disposition: "implement",
+    ...(intervention.segment_key
+      ? { segmentKey: intervention.segment_key, segment_key: intervention.segment_key }
+      : {}),
+    ...(intervention.sb7_element
+      ? { sb7Element: intervention.sb7_element, sb7_element: intervention.sb7_element }
+      : {}),
     ...(intervention.target_check ? { targetCheck: intervention.target_check } : {}),
     readiness: "actionable",
     lane: fallbackLane(dimension),

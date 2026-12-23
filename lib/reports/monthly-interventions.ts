@@ -16,6 +16,7 @@ import { EvidenceClass, OpportunityDimension, OpportunityType } from "@prisma/cl
 
 import { pageIdentity } from "@/lib/opportunities/page-identity";
 import { readCitation } from "@/lib/reports/monthly-site-review-pack";
+import { SB7_ELEMENT_KEYS, isSb7Element, type Sb7Element } from "@/lib/brandscript/story";
 
 export const INTERVENTION_DISPOSITIONS = ["implement", "investigate", "monitor"] as const;
 export type InterventionDisposition = (typeof INTERVENTION_DISPOSITIONS)[number];
@@ -43,6 +44,10 @@ export type MonthlyIntervention = {
   initiative_key: string;
   /** Explicit page path on our own site, as written in the initiative's pages. */
   target_page: string;
+  /** Which brandscript customer segment this page serves. */
+  segment_key?: string;
+  /** Which row of the 7-row SB7 checklist this intervention fixes. */
+  sb7_element?: Sb7Element;
   /** Open cards attached to the same initiative that support this work; empty when no card exists. */
   card_ids: string[];
   disposition: InterventionDisposition;
@@ -96,6 +101,10 @@ export type InterventionValidationInput = {
   staleEvidence?: StaleEvidenceCheck;
   /** New analyst runs require the field; old stored reviews omit it. */
   required?: boolean;
+  /** New analyst runs must name a segment key and SB7 element on every intervention. */
+  storyRequired?: boolean;
+  /** Segment keys declared by the pack's brandscript; when present a key must exist there. */
+  segmentKeys?: string[];
 };
 
 export type InterventionValidationResult = {
@@ -245,6 +254,32 @@ export function validateMonthlyInterventions(input: InterventionValidationInput)
           message: `"${targetRaw}" is not one of the pages of initiative "${initiativeKey}"`,
         });
       }
+    }
+
+    const segmentKey = typeof entry.segment_key === "string" ? entry.segment_key.trim() : "";
+    const sb7Raw = typeof entry.sb7_element === "string" ? entry.sb7_element.trim() : "";
+    const sb7Element = isSb7Element(sb7Raw) ? sb7Raw : null;
+    const storyRequired = input.storyRequired === true;
+    if (storyRequired && !segmentKey) {
+      issues.push({ path: `${path}.segment_key`, message: "segment_key is required: name the brandscript segment this page serves" });
+    } else if (segmentKey && !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(segmentKey)) {
+      issues.push({ path: `${path}.segment_key`, message: "segment_key must be a stable id matching the brandscript segment key" });
+    } else if (segmentKey && input.segmentKeys && input.segmentKeys.length > 0 && !input.segmentKeys.includes(segmentKey)) {
+      issues.push({
+        path: `${path}.segment_key`,
+        message: `segment_key "${segmentKey}" is not one of the brandscript segment keys (${input.segmentKeys.join(", ")})`,
+      });
+    }
+    if (storyRequired && !sb7Element) {
+      issues.push({
+        path: `${path}.sb7_element`,
+        message: `sb7_element is required and must be one of: ${SB7_ELEMENT_KEYS.join(", ")}`,
+      });
+    } else if (sb7Raw && !sb7Element) {
+      issues.push({
+        path: `${path}.sb7_element`,
+        message: `sb7_element must be one of: ${SB7_ELEMENT_KEYS.join(", ")}`,
+      });
     }
 
     const dispositionRaw = typeof entry.disposition === "string" ? entry.disposition : "";
@@ -495,6 +530,8 @@ export function validateMonthlyInterventions(input: InterventionValidationInput)
       initiative_key: initiativeKey,
       ...(verifiedShape && dispositionRaw === "implement" ? { target_check: verifiedShape } : {}),
       target_page: targetPage,
+      ...(segmentKey ? { segment_key: segmentKey } : {}),
+      ...(sb7Element ? { sb7_element: sb7Element } : {}),
       card_ids: cardIds,
       disposition: (dispositionValid ? dispositionRaw : "monitor") as InterventionDisposition,
       ...(change ? { change } : {}),
