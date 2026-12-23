@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { resolveProjectId } from "@/lib/platform/platform-ref";
 import { authorizePlatformCaller, noStore } from "@/lib/platform/internal-auth";
 import { decisionView } from "@/lib/opportunities/decision-view";
 import { decisionReady, readReviewDecisionContext, selectReviewCard } from "@/lib/platform/decision-ready";
@@ -29,7 +30,8 @@ export async function GET(
   const caller = await authorizePlatformCaller(req);
   if (caller instanceof Response) return caller;
 
-  const { projectId } = await params;
+  const projectId = await resolveProjectId((await params).projectId);
+  if (!projectId) return noStore({ error: "Project not found" }, 404);
   if (
     caller.actor === "workspace-gateway" &&
     !caller.claims.crawlseo_projects.includes(projectId)

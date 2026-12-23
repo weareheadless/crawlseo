@@ -15,6 +15,8 @@ type JobRow = {
   id: string;
   projectId: string | null;
   siteId: string | null;
+  externalProjectId?: string | null;
+  siteRef?: string | null;
   kind: string;
   status: string;
   lastErrorCode: string | null;
@@ -47,12 +49,15 @@ export async function GET(req: Request): Promise<Response> {
 
   const rows = cursor
     ? await db.$queryRawUnsafe<JobRow[]>(
-        `SELECT id, "projectId", "siteId", kind::text AS kind, status::text AS status,
-                "lastErrorCode", attempts, "createdAt", "updatedAt"
-           FROM "Job"
-          WHERE "updatedAt" >= $1::timestamptz
-            AND ("updatedAt", id) > ($2::timestamptz, $3::text)
-          ORDER BY "updatedAt", id
+        `SELECT j.id, j."projectId", j."siteId", j.kind::text AS kind, j.status::text AS status,
+                j."lastErrorCode", j.attempts, j."createdAt", j."updatedAt",
+                p."externalProjectId" AS "externalProjectId", s."siteRef" AS "siteRef"
+           FROM "Job" j
+           LEFT JOIN "Project" p ON p.id = j."projectId"
+           LEFT JOIN "Site" s ON s.id = j."siteId"
+          WHERE j."updatedAt" >= $1::timestamptz
+            AND (j."updatedAt", j.id) > ($2::timestamptz, $3::text)
+          ORDER BY j."updatedAt", j.id
           LIMIT $4`,
         since.toISOString(),
         cursor.updatedAt,
@@ -60,11 +65,14 @@ export async function GET(req: Request): Promise<Response> {
         limit + 1,
       )
     : await db.$queryRawUnsafe<JobRow[]>(
-        `SELECT id, "projectId", "siteId", kind::text AS kind, status::text AS status,
-                "lastErrorCode", attempts, "createdAt", "updatedAt"
-           FROM "Job"
-          WHERE "updatedAt" >= $1::timestamptz
-          ORDER BY "updatedAt", id
+        `SELECT j.id, j."projectId", j."siteId", j.kind::text AS kind, j.status::text AS status,
+                j."lastErrorCode", j.attempts, j."createdAt", j."updatedAt",
+                p."externalProjectId" AS "externalProjectId", s."siteRef" AS "siteRef"
+           FROM "Job" j
+           LEFT JOIN "Project" p ON p.id = j."projectId"
+           LEFT JOIN "Site" s ON s.id = j."siteId"
+          WHERE j."updatedAt" >= $1::timestamptz
+          ORDER BY j."updatedAt", j.id
           LIMIT $2`,
         since.toISOString(),
         limit + 1,
@@ -78,6 +86,9 @@ export async function GET(req: Request): Promise<Response> {
       id: row.id,
       projectId: row.projectId,
       siteId: row.siteId,
+      // The platform's own names for the job's tenant: `platform:<customerId>` and its site id.
+      externalProjectId: row.externalProjectId ?? null,
+      siteRef: row.siteRef ?? null,
       kind: row.kind,
       status: row.status,
       lastErrorCode: row.lastErrorCode,

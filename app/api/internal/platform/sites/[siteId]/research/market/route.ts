@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { resolveSiteId } from "@/lib/platform/platform-ref";
 import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
 import {
   MARKET_FINDING_LIMIT_DEFAULT,
@@ -32,7 +33,8 @@ export async function GET(
 ): Promise<Response> {
   if (!authorizedPlatformRequest(req)) return unauthorized();
 
-  const { siteId } = await params;
+  const siteId = await resolveSiteId((await params).siteId);
+  if (!siteId) return noStore({ error: "Site not found" }, 404);
   const url = new URL(req.url);
   const findingLimit = clamp(url.searchParams.get("findingLimit"), MARKET_FINDING_LIMIT_DEFAULT, 1, MARKET_FINDING_LIMIT_MAX);
   const newsLimit = clamp(url.searchParams.get("newsLimit"), MARKET_NEWS_LIMIT_DEFAULT, 1, MARKET_NEWS_LIMIT_MAX);

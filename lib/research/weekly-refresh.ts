@@ -159,6 +159,8 @@ export type WeeklyRefreshResult = {
 
 export type WeeklyMarketResearchFetcher = (input: {
   siteId: string;
+  /** The platform's name for the site, `platform:<customerId>[:<siteRef>]`, when it registered it. */
+  platformRef?: string | null;
   now: Date;
 }) => Promise<WeeklyMarketFeedResult>;
 
@@ -273,6 +275,7 @@ function safeSourceUrl(value: unknown): string | null {
  */
 export async function fetchPlatformWeeklyMarketResearch(input: {
   siteId: string;
+  platformRef?: string | null;
   now: Date;
   baseUrl?: string;
   token?: string;
@@ -288,7 +291,10 @@ export async function fetchPlatformWeeklyMarketResearch(input: {
     };
   }
   const fetchImpl = input.fetchImpl ?? fetch;
-  const url = `${baseUrl}/api/internal/platform/sites/${encodeURIComponent(input.siteId)}/market-research`;
+  // The platform answers for the site by its own ref; CrawlSEO's id is the fallback for a site it
+  // did not register, which the platform does not hold.
+  const requestedSite = input.platformRef?.trim() || input.siteId;
+  const url = `${baseUrl}/api/internal/platform/sites/${encodeURIComponent(requestedSite)}/market-research`;
   let response: Response;
   try {
     response = await fetchImpl(url, {
@@ -327,8 +333,8 @@ export async function fetchPlatformWeeklyMarketResearch(input: {
   const body = recordOrNull(raw);
   if (!body) return { ok: false, gap: "weekly market research feed returned an invalid response" };
 
-  if (typeof body.siteId !== "string" || !body.siteId.trim() || body.siteId !== input.siteId) {
-    return { ok: false, gap: `weekly market research feed is for site ${String(body.siteId ?? "none")}, not ${input.siteId}` };
+  if (typeof body.siteId !== "string" || !body.siteId.trim() || body.siteId !== requestedSite) {
+    return { ok: false, gap: `weekly market research feed is for site ${String(body.siteId ?? "none")}, not ${requestedSite}` };
   }
   if (body.status !== "completed" && body.status !== "completed_with_gaps") {
     return { ok: false, gap: `weekly market research feed is not completed (status ${String(body.status ?? "missing")})` };
@@ -490,9 +496,22 @@ export async function runWeeklyRefresh(
   if (!/^\d{4}-W\d{2}$/.test(week)) throw new Error("--week must be YYYY-Www");
   const site = await db.site.findUnique({
     where: { id: input.siteId },
-    select: { id: true, domain: true, projectId: true, retiredAt: true },
+    select: {
+      id: true,
+      domain: true,
+      projectId: true,
+      retiredAt: true,
+      siteRef: true,
+      project: { select: { externalProjectId: true } },
+    },
   });
   if (!site) throw new Error(`site ${input.siteId} not found`);
+  // The platform names its tenants by its own ids: the project's `platform:<customerId>` and, for
+  // a site it registered, that site's siteRef. A site of an unregistered project keeps its own id.
+  const external = site.project?.externalProjectId?.trim() ?? "";
+  const platformRef = external.startsWith("platform:")
+    ? site.siteRef?.trim() ? `${external}:${site.siteRef.trim()}` : external
+    : null;
   if (site.retiredAt) throw new Error(`site ${site.domain} is retired`);
   if (!site.projectId) throw new Error(`site ${site.domain} is not attached to a project`);
 
@@ -559,7 +578,7 @@ export async function runWeeklyRefresh(
       ?? fetchPlatformWeeklyMarketResearch;
     let checked: WeeklyMarketFeedResult;
     try {
-      checked = await readMarket({ siteId: site.id, now });
+      checked = await readMarket({ siteId: site.id, platformRef, now });
     } catch {
       return existingResult();
     }
@@ -641,7 +660,7 @@ export async function runWeeklyRefresh(
       const readMarket = deps.fetchMarketResearch
         ?? defaultWeeklyDeps.fetchMarketResearch
         ?? fetchPlatformWeeklyMarketResearch;
-      const result = prefetchedMarket ?? await readMarket({ siteId: site.id, now });
+      const result = prefetchedMarket ?? await readMarket({ siteId: site.id, platformRef, now });
       if (!result.ok) {
         market = emptyMarketEvidence("unavailable", result.gap);
         gaps.push(result.gap);

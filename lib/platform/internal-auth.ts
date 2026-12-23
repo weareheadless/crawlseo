@@ -317,5 +317,14 @@ export async function authorizePlatformCaller(req: Request): Promise<PlatformCal
   }
   if (!scopeCovers(result.claims.scope, "read")) return forbidden();
   console.info("[platform-auth] caller=workspace-gateway");
-  return { actor: "workspace-gateway", caller: "workspace-gateway", claims: result.claims };
+  // The subject is the platform customer: its own project and sites are members whether or not
+  // the platform copied CrawlSEO's ids into the assertion.
+  const { idsOwnedBy } = await import("@/lib/platform/platform-ref");
+  const owned = await idsOwnedBy(result.claims.sub);
+  const claims: TenantAssertionClaims = {
+    ...result.claims,
+    crawlseo_projects: [...new Set([...result.claims.crawlseo_projects, ...owned.projects])],
+    crawlseo_sites: [...new Set([...result.claims.crawlseo_sites, ...owned.sites])],
+  };
+  return { actor: "workspace-gateway", caller: "workspace-gateway", claims };
 }

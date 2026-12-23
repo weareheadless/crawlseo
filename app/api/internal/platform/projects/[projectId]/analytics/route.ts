@@ -2,6 +2,7 @@ import { authorizePlatformCaller, noStore } from "@/lib/platform/internal-auth";
 import { ConnectorError } from "@/lib/connectors/service";
 import { getPlatformAnalytics } from "@/lib/connectors/analytics";
 import { db } from "@/lib/db";
+import { resolveProjectId } from "@/lib/platform/platform-ref";
 
 /**
  * Search and on-site measurements for the platform, from the observations CrawlSEO already
@@ -24,7 +25,8 @@ export async function GET(
   const startDate = url.searchParams.get("startDate") ?? undefined;
   const endDate = url.searchParams.get("endDate") ?? undefined;
   try {
-    const { projectId } = await params;
+    const projectId = await resolveProjectId((await params).projectId);
+    if (!projectId) return noStore({ error: "Project not found" }, 404);
     if (caller.actor === "workspace-gateway") {
       if (!caller.claims.crawlseo_projects.includes(projectId)) {
         return noStore({ error: "Forbidden" }, 403);

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { db } from "@/lib/db";
+import { resolveSiteId } from "@/lib/platform/platform-ref";
 import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
 
 /**
@@ -71,7 +72,8 @@ export async function GET(
 ): Promise<Response> {
   if (!authorizedPlatformRequest(req)) return unauthorized();
 
-  const { siteId } = await params;
+  const siteId = await resolveSiteId((await params).siteId);
+  if (!siteId) return noStore({ error: "Site not found" }, 404);
   const url = new URL(req.url);
   const limit = clampLimit(url.searchParams.get("limit"));
   const cursor = url.searchParams.get("cursor");

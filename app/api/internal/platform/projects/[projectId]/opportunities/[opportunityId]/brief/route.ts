@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { resolveProjectId } from "@/lib/platform/platform-ref";
 import { readWorkBrief } from "@/lib/opportunities/board";
 import { readInitiativeWorkBrief } from "@/lib/opportunities/monthly-initiative-platform";
 import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
@@ -15,7 +16,9 @@ export async function GET(
 ): Promise<Response> {
   if (!authorizedPlatformRequest(req)) return unauthorized();
 
-  const { projectId, opportunityId } = await params;
+  const { projectId: rawProjectId, opportunityId } = await params;
+  const projectId = await resolveProjectId(rawProjectId);
+  if (!projectId) return noStore({ error: "Project not found" }, 404);
   try {
     const brief = await readWorkBrief(db, projectId, opportunityId);
     return noStore(brief);

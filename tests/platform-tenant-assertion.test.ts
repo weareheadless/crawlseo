@@ -2,7 +2,7 @@ import { generateKeyPairSync, sign as nodeSign, type KeyObject } from "node:cryp
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  project: { findUnique: vi.fn() },
+  project: { findUnique: vi.fn(), findMany: vi.fn() },
   site: { findFirst: vi.fn() },
   opportunity: { findMany: vi.fn() },
   board: vi.fn(),
@@ -121,6 +121,8 @@ beforeEach(() => {
     }),
   );
   mocks.project.findUnique.mockResolvedValue({ id: PROJECT });
+  // By default the subject owns nothing under platform:<sub>, so membership is the claims' alone.
+  mocks.project.findMany.mockResolvedValue([]);
   mocks.site.findFirst.mockResolvedValue({ id: SITE });
   mocks.opportunity.findMany.mockResolvedValue([]);
   mocks.board.mockResolvedValue({ opportunities: [], matched: 0, counts: {}, nextCursor: null });
@@ -196,6 +198,22 @@ describe("tenant gateway caller", () => {
     expect(mocks.board).not.toHaveBeenCalled();
     expect((await analytics(request("analytics", headers), params)).status).toBe(403);
     expect(mocks.analytics).not.toHaveBeenCalled();
+  });
+
+  it("accepts the subject's own project and site without CrawlSEO ids in the assertion", async () => {
+    mocks.project.findMany.mockResolvedValue([{ id: PROJECT, sites: [{ id: SITE, siteRef: "site-ref-1" }] }]);
+    const headers = gatewayHeaders(signAssertion(key, claims({ crawlseo_projects: [], crawlseo_sites: [] })));
+    expect((await opportunities(request("opportunities", headers), params)).status).toBe(200);
+    expect((await analytics(request("analytics", headers), params)).status).toBe(200);
+    expect(mocks.project.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { externalProjectId: "platform:cust-1" } }),
+    );
+  });
+
+  it("does not let a subject reach another customer's project", async () => {
+    mocks.project.findMany.mockResolvedValue([{ id: "someone-elses", sites: [] }]);
+    const headers = gatewayHeaders(signAssertion(key, claims({ crawlseo_projects: [], crawlseo_sites: [] })));
+    expect((await opportunities(request("opportunities", headers), params)).status).toBe(403);
   });
 
   it("allows sixty seconds of expiry skew", async () => {

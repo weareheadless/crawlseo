@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { resolveProjectId, resolveSiteId as resolveSite } from "@/lib/platform/platform-ref";
 import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
 import {
   ExecutionError,
@@ -50,7 +51,9 @@ export async function POST(
 ): Promise<Response> {
   if (!authorizedPlatformRequest(req)) return unauthorized();
 
-  const { projectId, opportunityId } = await params;
+  const { projectId: rawProjectId, opportunityId } = await params;
+  const projectId = await resolveProjectId(rawProjectId);
+  if (!projectId) return noStore({ error: "Project not found" }, 404);
 
   let body: unknown;
   try {
@@ -69,7 +72,8 @@ export async function POST(
     const project = await db.project.findUnique({ where: { id: projectId }, select: { id: true } });
     if (!project) return noStore({ error: "Project not found" }, 404);
 
-    const requestedSiteId = optionalString(input.siteId, "siteId");
+    const requestedRef = optionalString(input.siteId, "siteId");
+    const requestedSiteId = requestedRef ? ((await resolveSite(requestedRef)) ?? requestedRef) : null;
     const site = requestedSiteId
       ? await db.site.findFirst({ where: { id: requestedSiteId, projectId }, select: { id: true } })
       : await db.site.findFirst({ where: { projectId }, orderBy: { createdAt: "asc" }, select: { id: true } });
