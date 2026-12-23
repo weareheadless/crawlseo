@@ -33,6 +33,7 @@ import {
 } from "@/lib/reports/monthly-card-evidence";
 import { saveMonthlyReview, type PlacementResult } from "@/lib/reports/monthly-review-store";
 import { buildSiteBrief, type SiteBrief } from "@/lib/site/brief";
+import { draftBrandscriptForSite, type BrandscriptDraftResult } from "@/lib/brandscript/draft";
 
 export type MonthlyReviewSiteRef = {
   id: string;
@@ -319,6 +320,8 @@ export function fitMonthlyReviewPrompt(input: {
 }
 
 export type MonthlySiteReviewOutcome = MonthlyReviewInputs & {
+  /** Draft brandscript created before the analyst when none existed; null when skipped or saving is off. */
+  brandscriptDraft?: BrandscriptDraftResult | null;
   chain: ChatConfig[];
   run: MonthlyReviewRunResult;
   stored: (Awaited<ReturnType<typeof saveMonthlyReview>> & { placements?: PlacementResult }) | null;
@@ -499,6 +502,40 @@ export async function runMonthlySiteReview(input: RunMonthlySiteReviewInput): Pr
     ? analystChain.map((config) => ({ ...config, model }))
     : analystChain;
 
+  // A site with no brandscript yet gets an unconfirmed AI draft before the
+  // analyst runs. Never blocks the review: a draft failure is reported on the
+  // outcome and the analyst continues. Saving off (replay tooling) writes
+  // nothing, so it does not draft.
+  let brandscriptDraft: BrandscriptDraftResult | null = null;
+  if (input.save !== false) {
+    try {
+      brandscriptDraft = await draftBrandscriptForSite({
+        db: client as never,
+        siteId: input.siteId,
+        dryRun: false,
+        force: false,
+      });
+    } catch (error) {
+      brandscriptDraft = {
+        status: "failed",
+        reason: error instanceof Error ? error.message.slice(0, 400) : "brandscript draft failed",
+        documentId: null,
+        revision: null,
+        written: false,
+        brandscript: null,
+        provenanceNote: null,
+        directCtaOwnerDeclared: false,
+        droppedProofLines: [],
+        issues: [],
+        model: null,
+        provider: null,
+        usage: { promptTokens: 0, completionTokens: 0, costMicros: null },
+        truncations: [],
+        inputsSummary: null,
+      };
+    }
+  }
+
   const inputs = await loadMonthlyReviewInputs({ db: client, siteId: input.siteId, cutoff: input.cutoff });
   input.onInputs?.(inputs);
   input.onChain?.(chain);
@@ -548,6 +585,7 @@ export async function runMonthlySiteReview(input: RunMonthlySiteReviewInput): Pr
 
   return {
     ...inputs,
+    brandscriptDraft,
     chain,
     run,
     stored,
