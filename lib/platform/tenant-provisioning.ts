@@ -528,3 +528,101 @@ export async function retirePlatformSite(input: {
   });
   return { siteId: site.id, retired: result.count === 1 };
 }
+
+export type WorkspaceMove = {
+  customerId: string;
+  projectId: string;
+  /** The workspace the project was in, by CrawlSEO id and external organization id. */
+  fromWorkspaceId: string;
+  fromWorkspace: string;
+  /** The customer's own workspace; null on a dry run that would create it. */
+  workspaceId: string | null;
+  /** False when the project already lives in its own workspace. */
+  moved: boolean;
+  applied: boolean;
+};
+
+/**
+ * Move a live `platform:<customerId>` project into the customer's own workspace
+ * (`externalOrganizationId` = `platform:<customerId>`), creating it when missing.
+ *
+ * The project row moves; its sites, jobs, documents, grants and service
+ * credentials follow it, because every one of them is keyed by the project. A
+ * service credential's workspace is read from its project on each call, so the
+ * token keeps working; a caller that stored the old workspace id must refresh it
+ * (the response names the new one). Google grants keep pointing at their
+ * connection, which stays where it is. Dry run unless `apply`; a repeat is a no-op.
+ */
+export async function moveTenantToOwnWorkspace(
+  customerIdInput: string,
+  options: { apply: boolean },
+): Promise<WorkspaceMove> {
+  const customerId = normalizedCustomerId(customerIdInput);
+  const externalId = platformExternalId(customerId);
+  return serializable(async (tx) => {
+    const project = await tx.project.findFirst({
+      where: { externalProjectId: externalId, retiredAt: null },
+      select: { id: true, name: true, workspaceId: true, workspace: { select: { externalOrganizationId: true } } },
+    });
+    if (!project) throw new PlatformHttpError(404, "Tenant not found");
+    const base = {
+      customerId,
+      projectId: project.id,
+      fromWorkspaceId: project.workspaceId,
+      fromWorkspace: project.workspace.externalOrganizationId,
+    };
+    if (project.workspace.externalOrganizationId === externalId) {
+      return { ...base, workspaceId: project.workspaceId, moved: false, applied: false };
+    }
+    const target = await tx.workspace.findUnique({
+      where: { externalOrganizationId: externalId },
+      select: { id: true },
+    });
+    if (target) {
+      const clash = await tx.project.findFirst({
+        where: { workspaceId: target.id, externalProjectId: externalId },
+        select: { id: true },
+      });
+      if (clash) throw new PlatformHttpError(409, "The customer's workspace already holds a project for this customer");
+    }
+    if (!options.apply) return { ...base, workspaceId: target?.id ?? null, moved: true, applied: false };
+    const workspaceId = target
+      ? target.id
+      : (await tx.workspace.create({
+          data: { externalOrganizationId: externalId, name: project.name },
+          select: { id: true },
+        })).id;
+    await tx.project.update({ where: { id: project.id }, data: { workspaceId } });
+    return { ...base, workspaceId, moved: true, applied: true };
+  });
+}
+
+/**
+ * Every live platform project into its own workspace: the fleet run of
+ * `moveTenantToOwnWorkspace`. Retired projects stay where they are. Dry run
+ * unless `apply`. One project's failure is reported and does not stop the rest.
+ */
+export async function separatePlatformWorkspaces(options: { apply: boolean }): Promise<{
+  items: WorkspaceMove[];
+  errors: { externalProjectId: string; error: string }[];
+}> {
+  const projects = await db.project.findMany({
+    where: { retiredAt: null },
+    select: { externalProjectId: true },
+    orderBy: { createdAt: "asc" },
+  });
+  const items: WorkspaceMove[] = [];
+  const errors: { externalProjectId: string; error: string }[] = [];
+  for (const { externalProjectId } of projects) {
+    if (!externalProjectId.startsWith(`${PLATFORM_ORIGIN}:`)) continue;
+    try {
+      items.push(await moveTenantToOwnWorkspace(externalProjectId.slice(PLATFORM_ORIGIN.length + 1), options));
+    } catch (error) {
+      errors.push({
+        externalProjectId,
+        error: error instanceof PlatformHttpError ? error.message : "move failed",
+      });
+    }
+  }
+  return { items, errors };
+}

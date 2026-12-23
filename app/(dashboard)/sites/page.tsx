@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { getUserIdFromCookies } from "@/lib/session-helper";
 import { db } from "@/lib/db";
+import { visibleSiteWhere } from "@/lib/sites/visible";
 import { redirect } from "next/navigation";
 import { PageHeader } from "@/components/ui/page-header";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -24,7 +25,7 @@ export default async function SitesPage({
       // A retired site is kept as an audit anchor (an immutable legacy-budget
       // receipt can point at it), but it is not a live tenant: showing it made
       // a replaced duplicate look like a second OceanicVibes.
-      where: { retiredAt: null },
+      where: visibleSiteWhere,
       select: {
         id: true,
         domain: true,

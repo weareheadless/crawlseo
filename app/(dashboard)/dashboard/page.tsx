@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { getUserIdFromCookies } from "@/lib/session-helper";
 import { db } from "@/lib/db";
+import { visibleSiteWhere } from "@/lib/sites/visible";
 import { redirect } from "next/navigation";
 import { getSitePeriodMetrics, formatCompact } from "@/lib/seo-metrics";
 import { PageHeader } from "@/components/ui/page-header";
@@ -31,6 +32,7 @@ export default async function DashboardPage({
   // Single-operator CrawlSEO: show all sites regardless of provisioning path.
   const [queriedSites, superseded] = await Promise.all([
     db.site.findMany({
+      where: visibleSiteWhere,
       select: {
         id: true,
         domain: true,

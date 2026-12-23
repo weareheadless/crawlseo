@@ -329,6 +329,8 @@ import { encryptCredential } from "@/lib/encryption";
 import { hashServiceToken } from "@/lib/auth/service-credentials";
 import { JobKind } from "@prisma/client";
 import { PUT as putTenant, DELETE as deleteTenant } from "@/app/api/internal/platform/tenants/[customerId]/route";
+import { POST as moveWorkspace } from "@/app/api/internal/platform/tenants/[customerId]/workspace/route";
+import { POST as separateWorkspaces } from "@/app/api/internal/platform/workspaces/route";
 import { PUT as putSite, DELETE as deleteSite } from "@/app/api/internal/platform/tenants/[customerId]/sites/[siteRef]/route";
 import { POST as connectGoogle } from "@/app/api/internal/platform/tenants/[customerId]/sites/[siteRef]/google/route";
 import { gscPropertyMatchesSite, ga4DefaultUriMatchesHost } from "@/lib/platform/google-connect";
@@ -1106,5 +1108,86 @@ describe("POST platform site google", () => {
     );
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ gsc: { status: "granted" } });
+  });
+});
+
+
+describe("platform tenant workspace move", () => {
+  function seedShared(customerIds: string[]) {
+    const shared = {
+      id: "workspace_shared",
+      externalOrganizationId: "helloada",
+      name: "Shared",
+      status: "ACTIVE",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    state.rows.workspaces.push(shared);
+    for (const customerId of customerIds) {
+      state.rows.projects.push({
+        id: `project_${customerId}`,
+        workspaceId: shared.id,
+        externalProjectId: `platform:${customerId}`,
+        name: `Name ${customerId}`,
+        status: "ACTIVE",
+        retiredAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+    }
+    return shared;
+  }
+
+  it("dry-runs, then moves one project into the customer's own workspace, and a repeat is a no-op", async () => {
+    const shared = seedShared(["cust_move", "cust_stay"]);
+    const dry = await moveWorkspace(req("POST", "tenants/cust_move/workspace"), tenantParams("cust_move"));
+    expect(dry.status).toBe(200);
+    expect(await dry.json()).toMatchObject({ projectId: "project_cust_move", fromWorkspace: "helloada", workspaceId: null, moved: true, applied: false });
+    expect(state.rows.projects.find((p) => p.id === "project_cust_move")!.workspaceId).toBe(shared.id);
+
+    const applied = await moveWorkspace(req("POST", "tenants/cust_move/workspace?apply=1"), tenantParams("cust_move"));
+    const body = await applied.json();
+    expect(body).toMatchObject({ moved: true, applied: true, fromWorkspaceId: shared.id });
+    const own = state.rows.workspaces.find((w) => w.externalOrganizationId === "platform:cust_move")!;
+    expect(own).toMatchObject({ id: body.workspaceId, name: "Name cust_move" });
+    expect(state.rows.projects.find((p) => p.id === "project_cust_move")!.workspaceId).toBe(own.id);
+    expect(state.rows.projects.find((p) => p.id === "project_cust_stay")!.workspaceId).toBe(shared.id);
+
+    const again = await moveWorkspace(req("POST", "tenants/cust_move/workspace?apply=1"), tenantParams("cust_move"));
+    expect(await again.json()).toMatchObject({ moved: false, applied: false, workspaceId: own.id });
+    expect(state.rows.workspaces.filter((w) => w.externalOrganizationId === "platform:cust_move")).toHaveLength(1);
+  });
+
+  it("refuses non-dashboard callers, unknown customers and a clashing project in the target workspace", async () => {
+    seedShared(["cust_clash"]);
+    expect((await moveWorkspace(req("POST", "tenants/cust_clash/workspace?apply=1", undefined, COLLECTOR_TOKEN), tenantParams("cust_clash"))).status).toBe(403);
+    expect((await moveWorkspace(req("POST", "tenants/nobody/workspace?apply=1"), tenantParams("nobody"))).status).toBe(404);
+    state.rows.workspaces.push({ id: "workspace_own", externalOrganizationId: "platform:cust_clash", name: "x", status: "ACTIVE", createdAt: new Date(), updatedAt: new Date() });
+    state.rows.projects.push({ id: "project_old", workspaceId: "workspace_own", externalProjectId: "platform:cust_clash", name: "old", status: "ACTIVE", retiredAt: new Date(), createdAt: new Date(), updatedAt: new Date() });
+    expect((await moveWorkspace(req("POST", "tenants/cust_clash/workspace?apply=1"), tenantParams("cust_clash"))).status).toBe(409);
+    expect(state.rows.projects.find((p) => p.id === "project_cust_clash")!.workspaceId).toBe("workspace_shared");
+  });
+
+  it("separates every live platform project in one fleet run and leaves retired and legacy projects alone", async () => {
+    const shared = seedShared(["cust_a", "cust_b"]);
+    state.rows.projects.push(
+      { id: "project_retired", workspaceId: shared.id, externalProjectId: "platform:cust_gone", name: "gone", status: "ACTIVE", retiredAt: new Date(), createdAt: new Date(), updatedAt: new Date() },
+      { id: "project_legacy", workspaceId: shared.id, externalProjectId: "helloada:legacy", name: "legacy", status: "ACTIVE", retiredAt: null, createdAt: new Date(), updatedAt: new Date() },
+    );
+    const dry = await (await separateWorkspaces(req("POST", "workspaces"))).json();
+    expect(dry.items.map((item: { customerId: string; applied: boolean }) => [item.customerId, item.applied])).toEqual([["cust_a", false], ["cust_b", false]]);
+    expect(state.rows.workspaces).toHaveLength(1);
+
+    const applied = await (await separateWorkspaces(req("POST", "workspaces?apply=1"))).json();
+    expect(applied.errors).toEqual([]);
+    expect(applied.items.every((item: { moved: boolean; applied: boolean }) => item.moved && item.applied)).toBe(true);
+    const workspaceOf = (id: string) => state.rows.workspaces.find((w) => w.id === state.rows.projects.find((p) => p.id === id)!.workspaceId)!.externalOrganizationId;
+    expect(workspaceOf("project_cust_a")).toBe("platform:cust_a");
+    expect(workspaceOf("project_cust_b")).toBe("platform:cust_b");
+    expect(workspaceOf("project_retired")).toBe("helloada");
+    expect(workspaceOf("project_legacy")).toBe("helloada");
+    const repeat = await (await separateWorkspaces(req("POST", "workspaces?apply=1"))).json();
+    expect(repeat.items.every((item: { moved: boolean }) => !item.moved)).toBe(true);
+    expect((await separateWorkspaces(req("POST", "workspaces", undefined, GATEWAY_TOKEN))).status).toBe(403);
   });
 });

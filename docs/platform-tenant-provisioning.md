@@ -17,6 +17,8 @@ Base path: `/crawlseo/api/internal/platform` (Next.js `basePath`).
 | `PUT /tenants/{customerId}/sites/{siteRef}` | `{ url: string, name?: string }` | `{ siteId, created, crawlQueued, vitalsQueued }` |
 | `DELETE /tenants/{customerId}/sites/{siteRef}` | — | `{ siteId, retired }` |
 | `POST /tenants/{customerId}/sites/{siteRef}/google` | `{ gscProperty?: string, ga4Property?: string }` | `{ gsc?: { status: "granted" \| "refused", reason? }, ga4?: { ... } }` |
+| `POST /tenants/{customerId}/workspace[?apply=1]` | — | `{ customerId, projectId, fromWorkspaceId, fromWorkspace, workspaceId, moved, applied }` |
+| `POST /workspaces[?apply=1]` | — | `{ items: [<the same, per live platform project>], errors: [{ externalProjectId, error }] }` |
 
 ### Tenant provisioning
 
@@ -61,6 +63,18 @@ tenants reach the same state as newly provisioned ones:
 `Site.retiredAt`, revokes every non-revoked project credential and
 `IntegrationGrant`, and cancels `PENDING`/`RUNNING` jobs. The returned counts
 are rows changed by that call, so a second delete returns zeros.
+
+### Own workspace
+
+Every live `platform:<customerId>` project belongs in its own workspace (`externalOrganizationId` =
+`platform:<customerId>`); a project created by `PUT /tenants/{customerId}` already is. Projects the
+platform took over from the shared `helloada` workspaces are moved by `POST /workspaces?apply=1`
+(fleet) or `POST /tenants/{customerId}/workspace?apply=1` (one). Without `apply=1` both are dry runs.
+The project row moves; everything keyed by the project (sites, jobs, documents, grants, service
+credentials) follows. A service token's workspace is read from its project on each call, so the
+token keeps working; the response names the new workspace id for callers that stored the old one.
+Google grants keep their connection. Retired projects are not moved. A repeat returns
+`moved: false`.
 
 ### Site provisioning
 

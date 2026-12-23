@@ -1,5 +1,6 @@
 import { getUserIdFromCookies } from "@/lib/session-helper";
 import { db } from "@/lib/db";
+import { visibleSiteWhere } from "@/lib/sites/visible";
 import { redirect } from "next/navigation";
 import { AppShell } from "@/components/layout/app-shell";
 import { getSupersededSiteIds } from "@/lib/research/execution-authority";
@@ -25,6 +26,7 @@ export default async function DashboardLayout({
   // including project-provisioned sites with no userId.
   const [allSites, superseded] = await Promise.all([
     db.site.findMany({
+      where: visibleSiteWhere,
       select: { id: true, domain: true },
       orderBy: { domain: "asc" },
     }),
