@@ -37,8 +37,19 @@ export type MonthlyReviewStoreDb = Pick<
   "monthlySiteReview" | "monthlyInitiative" | "opportunity"
 > &
   Partial<Pick<PrismaClient, "site">> & {
-    $transaction?: <T>(run: (tx: MonthlyReviewStoreDb) => Promise<T>) => Promise<T>;
+    $transaction?: <T>(
+      run: (tx: MonthlyReviewStoreDb) => Promise<T>,
+      options?: { maxWait?: number; timeout?: number },
+    ) => Promise<T>;
   };
+
+/**
+ * A review with its initiatives, placements, story labels and work advice is
+ * dozens of sequential writes against a remote database; Prisma's 5s default
+ * expired on a real save (6.4s) and threw away an hour of analysis. The review
+ * is written once a month per site, so a generous ceiling costs nothing.
+ */
+export const MONTHLY_REVIEW_SAVE_TRANSACTION = { maxWait: 10_000, timeout: 120_000 } as const;
 
 export type SaveMonthlyReviewInput = {
   db?: MonthlyReviewStoreDb;
@@ -81,7 +92,10 @@ export async function saveMonthlyReview(input: SaveMonthlyReviewInput) {
   // A review's initiatives, placements and intervention cards are one write:
   // either the stored review and the cards it produced both land, or neither.
   if (typeof outer.$transaction === "function") {
-    return outer.$transaction((tx) => saveMonthlyReviewWithClient(tx, input));
+    return outer.$transaction(
+      (tx) => saveMonthlyReviewWithClient(tx, input),
+      MONTHLY_REVIEW_SAVE_TRANSACTION,
+    );
   }
   return saveMonthlyReviewWithClient(outer, input);
 }

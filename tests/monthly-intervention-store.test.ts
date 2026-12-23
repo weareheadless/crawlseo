@@ -217,7 +217,8 @@ function makeFakeDb(options: { transaction?: boolean; failCreate?: boolean } = {
     },
   };
   if (options.transaction !== false) {
-    db.$transaction = async (fn: (tx: Row) => Promise<unknown>) => {
+    db.$transaction = async (fn: (tx: Row) => Promise<unknown>, txOptions?: unknown) => {
+      transactionOptions.push(txOptions);
       const snapshot = clone(state);
       try {
         return await fn(db);
@@ -384,7 +385,18 @@ function saveInput(review: Row) {
   };
 }
 
+const transactionOptions: unknown[] = [];
+
 describe("monthly intervention persistence", () => {
+  it("gives the save transaction a ceiling a real remote write fits in", async () => {
+    transactionOptions.length = 0;
+    const fake = makeFakeDb({ transaction: true });
+    seedSourceCard(fake.state);
+    await saveMonthlyReview({ db: fake.db, ...saveInput(makeReview()) } as never);
+    // Prisma's 5s default expired on a real save; the monthly write needs far more room.
+    expect(transactionOptions).toEqual([{ maxWait: 10_000, timeout: 120_000 }]);
+  });
+
   it("creates an ordinary detected opportunity only for implement and keeps investigate/monitor review-only", async () => {
     const fake = makeFakeDb();
     seedSourceCard(fake.state);
