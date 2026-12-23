@@ -26,7 +26,7 @@ async function main() {
   const delivery = record(record(task.result).delivery);
   const variants = Array.isArray(delivery.variants) ? delivery.variants.map(record) : [];
   if (delivery.mode !== "component" || variants.length === 0) {
-    throw new Error("This task was not delivered as a packet plus mount");
+    throw new Error("This task was not delivered as a packet component");
   }
 
   if (!apply) {
@@ -36,7 +36,6 @@ async function main() {
       variants: variants.map((variant) => ({
         route: variant.route,
         tag: variant.tag,
-        mount: variant.mount,
         packets: variant.packets,
       })),
     }, null, 2));
@@ -70,14 +69,12 @@ async function main() {
       ...variant,
       tag: delivered.tag,
       packets: delivered.packets,
-      mount: delivered.mount,
       placement: delivered.placement,
     });
     console.log(JSON.stringify({
       route: delivered.route,
       tag: delivered.tag,
       packets: delivered.packets,
-      mount: delivered.mount,
       disabled: delivered.disabled,
       placement: delivered.placement,
     }, null, 2));

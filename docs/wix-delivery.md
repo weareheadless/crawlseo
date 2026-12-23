@@ -7,18 +7,12 @@ HEAD packet; there is no `BODY_END` mount; the page title and meta description
 are written with `seo-tags`; and `publish-site --apply` runs after every write,
 never in parallel with writes, then the live document is checked.
 
-## Current code differences
+## Delivery order
 
-The code still differs from that rule in two places; both are removed in
-`docs/SPEC.md` phase 0:
-
-- `lib/delivery/wix-early-packet.ts` still builds and deploys a site-wide
-  `BODY_END` mount (`CrawlSEO page mount — <tag>`), and `createBridgeSnippet` in
-  `lib/bridge/client.ts` still defaults `position` to `BODY_END`.
-- `publishDeliveredPages` (`lib/delivery/wix-early-packet.ts`) and
-  `finalizeDeliveredPage` (`lib/agent-tasks/wix-page.ts`) publish before writing
-  `seo-tags`: `publishBridgeSite` runs first, then `setBridgePageSeo` /
-  `ensurePageSeo`.
+Wix delivery writes only HEAD packet entries; no code creates or updates a
+`BODY_END` entry. `publishDeliveredPages` and `finalizeDeliveredPage` write
+`seo-tags` before they publish, then publish with `publish-site --apply`, then
+check the live document. Nothing writes after the publish.
 
 ## Delivery lanes
 
@@ -26,7 +20,7 @@ The lane is chosen from the recommendation target in
 `lib/agent-tasks/opportunity-task.ts`, never from the tenant:
 
 - a Wix Blog target URL (`/post/...` or `/blog/...`) → **article** (a Wix Blog
-  post; no page, packet or mount);
+  post; no page or packet);
 - a new asset (`target.newAsset === true`) or no target URL → **page** (a new
   landing page delivered as a component and early packet);
 - an existing target URL → **component** (an update to that page's own component
@@ -68,7 +62,6 @@ READY → RUNNING → AWAITING_REVIEW → APPROVED → PUBLISHING → PUBLISHED
 | `page.html` / `page.<locale>.html` | the agent | task artifact, one per locale |
 | component source | the app | `<repoPath>/src/public/custom-elements/<tag>.js`, committed and pushed |
 | early packet | the bridge, via the app | Custom Code, HEAD, ESSENTIAL, all pages, load-once off, route-guarded |
-| page mount (current code only) | the bridge, via the app | Custom Code, BODY_END, ESSENTIAL, all pages, load-once off; the rule has no mount |
 | `design-notes.md` | the agent | task artifact |
 | `navigation.md` + `navigation.json` | the agent | task artifacts; `navigation.json` is applied by `applyNavigationEdit` |
 
@@ -104,9 +97,9 @@ client exposes `inspect`, `snippets`, `create-snippet`, `read-embed`,
 - `create-snippet` creates a Custom Embed (name, HTML file, position, category,
   all-pages flag, load-once, apply); delivery creates packet entries with
   `--position HEAD` and `--load-once false`.
-- `write-packet` rewrites one existing `CrawlSEO early packet` or
-  `CrawlSEO page mount` entry in place by id, optionally changing load-once; it
-  refuses any other name, so a human's embed is never overwritten.
+- `write-packet` rewrites one existing `CrawlSEO early packet` entry in place by
+  id, optionally changing load-once; it refuses any other name, so a human's
+  embed is never overwritten.
 - `write-embed` writes a fragment into a `CrawlSEO`-prefixed embed and
   re-applies the route guard.
 - `disable-embed` disables an embed whose name starts with `CrawlSEO`.
@@ -136,13 +129,12 @@ own title and meta description instead of inheriting a page-type pattern:
 - a failure is reported on the delivery result (task error code `SEO_NOT_SET`)
   and never hides a page that already rendered.
 
-`publishDeliveredPages` calls `publish-site --apply`, reads the live documents
-for each page's packet key, republishes up to three rounds if an older revision
-is still served, and reports `pending` rather than success when it cannot
-confirm. The rule requires the publish after the writes and before verification;
-the code currently publishes and then writes `seo-tags` (see "Current code
-differences"). `wix publish` is never this operation: it pushes the local UI
-snapshot.
+`publishDeliveredPages` calls `publish-site --apply` after the page's `seo-tags`
+are written, reads the live documents for each page's packet key, republishes
+up to three rounds if an older revision is still served, and reports `pending`
+rather than success when it cannot confirm. The publish runs last among writes
+and the live check runs after it. `wix publish` is never this operation: it
+pushes the local UI snapshot.
 
 ## Repair and locales
 

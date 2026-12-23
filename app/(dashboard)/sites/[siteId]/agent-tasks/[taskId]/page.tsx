@@ -221,7 +221,7 @@ export default async function AgentTaskPage({ params }: Props) {
           <div className="rounded-lg border border-warning/40 bg-warning/5 p-4 text-sm">
             <p className="font-medium text-warning">Deployed; Wix has not rendered the element yet</p>
             <p className="mt-1 text-muted-foreground">
-              The early packet in general custom code registers the element and the page&apos;s mount embed adds it, so there is nothing to place in the editor.
+              The early packet in general custom code registers the element; place it in the Wix page.
               If a page is still blank, Wix is serving a cached document; the worker checks again and publishes when it appears.
             </p>
             {Array.isArray(awaitingPlacement.variants) && (
