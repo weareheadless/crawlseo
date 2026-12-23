@@ -1,7 +1,9 @@
 # CrawlSEO deployment
 
-The web app, authenticated MCP endpoint, and durable job worker run as separate
-PM2 processes. The web process uses immutable release slots. Build from an
+The web app and the authenticated MCP endpoint run as PM2 processes (`crawlseo`,
+`crawlseo-mcp`); the durable job worker runs under systemd (`crawlseo-worker.service`
+with its `.timer`, `-wake.timer` and `-drain.timer` units). The `crawlseo-worker`
+app in `ecosystem.config.cjs` is not started in production. The web process uses immutable release slots. Build from an
 isolated checkout, stage a new release, atomically move the `current` symlink,
 then reload only the web process:
 
@@ -16,7 +18,7 @@ node scripts/stage-production-web.mjs \
   --source "$PWD" \
   --build-dir "$PWD/.next" \
   --release-dir "$RELEASE_DIR" \
-  --env-file "/SEO/.env.local"
+  --env-file "$(readlink -f /SEO/.releases/web/current)/.env"
 
 ln -s "$RELEASE_DIR" /SEO/.releases/web/current.next
 mv -Tf /SEO/.releases/web/current.next /SEO/.releases/web/current
@@ -79,7 +81,7 @@ service-account JSON.
 Do not put service credentials, Google JSON, or generated tokens in this
 file or in the repository.
 
-The worker claims PostgreSQL jobs with leases. Run exactly one PM2 worker unless
+The worker claims PostgreSQL jobs with leases. Run exactly one worker unless
 you intentionally want multiple workers; row locking supports multiple workers
 when capacity requires it.
 
@@ -96,7 +98,9 @@ SHA="$(git rev-parse HEAD)"
 node scripts/stage-production-worker.mjs "$PWD" "/SEO/.releases/worker/$SHA" "$SHA"
 ln -s "/SEO/.releases/worker/$SHA" /SEO/.releases/worker/current.next
 mv -Tf /SEO/.releases/worker/current.next /SEO/.releases/worker/current
-CRAWLSEO_WORKER_EXPECTED_SHA="$SHA" pm2 reload deploy/ecosystem.config.cjs --only crawlseo-worker,crawlseo-mcp
+CRAWLSEO_WORKER_EXPECTED_SHA="$SHA" pm2 reload deploy/ecosystem.config.cjs --only crawlseo-mcp
+# The systemd worker derives CRAWLSEO_WORKER_EXPECTED_SHA from the current link and
+# picks up the new slot on its next timer run.
 CRAWLSEO_WORKER_RELEASE_DIR=/SEO/.releases/worker/current CRAWLSEO_WORKER_EXPECTED_SHA="$SHA" /SEO/scripts/start-worker-production.sh --smoke
 ```
 

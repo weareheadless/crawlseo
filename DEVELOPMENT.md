@@ -1,212 +1,81 @@
-# CrawlSEO Development Guide
+# CrawlSEO development
 
-## Quick Start
+For what the system does and how production runs, read
+[`docs/STATE.md`](docs/STATE.md) first. Rules for changes are in
+[`AGENTS.md`](AGENTS.md).
 
-### Prerequisites
-- Node.js 20+
-- Docker & Docker Compose (for PostgreSQL)
-- Google OAuth credentials (from Google Cloud Console)
+## Setup
 
-### Setup
+Prerequisites: Node.js 20+, PostgreSQL 16 (the `db` service in
+`docker-compose.yml` is enough for local work).
 
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/weareheadless/crawlseo.git
-   cd crawlseo
-   ```
-
-2. **Install dependencies**
-   ```bash
-   npm install
-   ```
-
-3. **Set up environment variables**
-   ```bash
-   cp .env.example .env.local
-   # Edit .env.local with your Google OAuth credentials
-   ```
-
-4. **Start the database**
-   ```bash
-   docker compose up -d db
-   ```
-
-5. **Initialize the database**
-   ```bash
-   npx prisma migrate dev --name init
-   # This creates the database schema and Prisma Client
-   ```
-
-6. **Start the development server**
-   ```bash
-   npm run dev
-   ```
-
-   The app will be available at `http://localhost:3000`
-
-7. **Log in**
-   - Click "Sign in with Google"
-   - Use your Google account with access to Google Search Console
-
-## Project Structure
-
-```
-src/
-├── app/                    # Next.js App Router pages
-│   ├── (auth)/             # Login pages
-│   ├── (dashboard)/        # Main app pages
-│   ├── api/                # API routes
-│   ├── layout.tsx          # Root layout
-│   └── page.tsx            # Home page
-├── components/
-│   ├── ui/                 # shadcn/ui components
-│   └── layout/             # Header, sidebar, footer
-├── lib/
-│   ├── db.ts               # Prisma Client
-│   ├── utils.ts            # Shared utilities
-│   ├── google/             # Google API clients
-│   ├── crawler/            # Site crawler
-│   └── alerts/             # Alert logic
-├── workers/                # Background jobs
-└── types/                  # TypeScript types
-```
-
-## Available Scripts
-
-- `npm run dev` - Start development server
-- `npm run build` - Build for production
-- `npm run start` - Start production server
-- `npm run lint` - Run ESLint
-
-## Database
-
-### PostgreSQL Setup
-
-The project uses PostgreSQL with Prisma ORM.
-
-**Start PostgreSQL with Docker:**
 ```bash
-docker compose up -d db
-```
-
-**View database:**
-```bash
-docker compose exec db psql -U crawlseo -d crawlseo
-```
-
-### Prisma Commands
-
-- `npx prisma generate` - Generate Prisma Client
-- `npx prisma migrate dev` - Create and apply migrations
-- `npx prisma studio` - Open Prisma Studio (web UI for database)
-
-## Environment Variables
-
-Copy `.env.example` to `.env.local` and update:
-
-| Variable | Required | Purpose |
-|----------|----------|---------|
-| DATABASE_URL | Yes | PostgreSQL connection string |
-| APP_SECRET | Yes | NextAuth secret (use `openssl rand -hex 32`) |
-| GOOGLE_CLIENT_ID | Yes | Google OAuth client ID |
-| GOOGLE_CLIENT_SECRET | Yes | Google OAuth client secret |
-| NEXTAUTH_URL | No | NextAuth URL (auto-detected in dev) |
-
-## Google OAuth Setup
-
-1. Go to [Google Cloud Console](https://console.cloud.google.com/)
-2. Create a new project
-3. Enable these APIs:
-   - Google Search Console API
-   - URL Inspection API
-   - PageSpeed Insights API
-4. Create OAuth 2.0 credentials (Web application):
-   - Authorized JavaScript origins: `http://localhost:3000`
-   - Authorized redirect URIs: `http://localhost:3000/api/auth/callback/google`
-5. Copy Client ID and Client Secret to `.env.local`
-
-## Testing
-
-### Manual Testing Checklist
-- [ ] Login works with Google OAuth
-- [ ] Can add a site from GSC properties
-- [ ] Dashboard displays metrics
-- [ ] Keywords table loads and sorts
-- [ ] Site switcher works
-
-### Run Tests (future)
-```bash
-npm run test
-```
-
-## Docker for Production
-
-Build and run the full stack:
-```bash
-docker compose up --build
-```
-
-This starts:
-- Next.js app on port 3000
-- PostgreSQL on port 5432
-
-## Troubleshooting
-
-### Database connection failed
-- Ensure PostgreSQL is running: `docker compose ps`
-- Check DATABASE_URL in .env.local
-- Verify credentials match docker-compose.yml
-
-### Prisma Client not found
-```bash
+npm ci
+cp .env.example .env.local     # set DATABASE_URL, AUTH_SECRET, CREDENTIAL_ENCRYPTION_KEY
+docker compose up -d db        # or point DATABASE_URL at your own Postgres
+npx prisma migrate deploy      # apply the checked-in migrations
 npx prisma generate
+npm run dev                    # http://localhost:3000/crawlseo
 ```
 
-### Port 3000 already in use
+The app is served under the base path `/crawlseo` (`next.config.ts`); `/` returns
+404 by design.
+
+Never point a local checkout at the production database, and never build in `/SEO`
+(see `deploy/README.md`).
+
+### Signing in
+
+Authentication is local (`lib/local-auth.ts`, `lib/session-helper.ts`). Create or
+reset a password user with:
+
 ```bash
-lsof -i :3000
-kill -9 <PID>
+LOCAL_AUTH_EMAIL=you@example.com LOCAL_AUTH_PASSWORD=... npx tsx scripts/set-local-password.ts
 ```
 
-### OAuth not working
-- Verify GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env.local
-- Check redirect URIs in Google Console match NEXTAUTH_URL
+Google sign-in and the Search Console / GA4 connection use the handler in
+`app/api/auth/[...nextauth]/route.ts` (the path is historical; next-auth is not a
+dependency). It needs `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, and
+`GOOGLE_OAUTH_REDIRECT_URI` when the default
+(`<NEXTAUTH_URL origin>/api/auth/callback/google`) is not reachable.
 
-## Architecture
+Demo data: `npm run seed:demo` and `npm run seed:demo:clean`.
 
-### Authentication
-- NextAuth.js with Google OAuth
-- Stores access/refresh tokens in User model
-- Middleware protects dashboard routes
+## Layout
 
-### GSC Data
-- Synced daily via background job
-- Stored in Keyword and Page models
-- Indexed by (siteId, date) for fast queries
+| Path | What |
+| --- | --- |
+| `app/(dashboard)/` | Owner UI: sites, opportunities, business knowledge, research, delivery |
+| `app/api/` | Session API, `connector/v1` (site-agent), `internal/platform` (platform service), `projects/knowledge` (business knowledge) |
+| `lib/` | Domain code; `docs/STATE.md` maps each directory |
+| `mcp/` | `server.ts` (stdio, site tools), `project-tools.ts` + `http-server.ts` (project MCP on 3006) |
+| `scripts/` | Worker (`job-worker.ts`), production launchers and stagers, operator CLIs |
+| `prisma/` | Schema and migrations |
+| `contracts/`, `examples/` | Published business-knowledge v1 contract and fixtures |
+| `deploy/` | PM2 ecosystem and release instructions |
 
-### Crawler (Phase 2)
-- Fetches and parses HTML with cheerio
-- Follows internal links up to depth 10
-- Respects robots.txt directives
-- Stores issues in CrawlIssue model
+## Common commands
 
-### Core Web Vitals (Phase 3)
-- Fetches via PageSpeed Insights API
-- Checks top 10 pages by traffic
-- Mobile and Desktop variants
+| Command | Does |
+| --- | --- |
+| `npm run dev` | Next dev server |
+| `npm run build` | Production build (standalone) |
+| `npx tsc --noEmit` | Typecheck |
+| `npm run lint` | ESLint |
+| `npm test` | Vitest, see `TESTING.md` |
+| `npm run worker` | Job worker against `DATABASE_URL` |
+| `npm run cycle` | Site cycle for one site (`scripts/site-cycle.ts`) |
+| `npm run provision:project` | Provision a project from env (`scripts/provision-project.ts`) |
+| `npm run tenant` | Tenant CLI (`scripts/tenant.ts`) |
 
-### Alerts (Phase 4)
-- Evaluated after each sync/crawl
-- Channels: Email, Telegram, Webhook, Slack
-- Cooldown: 24 hours between same alert type
+The full list is in `package.json`. Most scripts are operator tools that read
+`DATABASE_URL` and write to it; read the header of a script before running it.
 
-## Contributing
+## Environment
 
-1. Create a feature branch
-2. Follow the existing code style (ESLint)
-3. Test your changes
-4. Submit a PR
-
-## License
-
-MIT
+`.env.example` lists the minimum. Everything the code reads is in `process.env.*`
+references; the AI provider chain (`LLM_*`, `ANALYST_LLM_*`, `CONTENT_LLM_*`), the
+DataForSEO account (`CRAWLSEO_DATAFORSEO_*`), the editorial service
+(`EDITORIAL_URL`, `EDITORIAL_TOKEN`) and the platform tokens
+(`INTERNAL_SERVICE_TOKEN`, `SITE_INTEL_INTERNAL_TOKEN`, `CRAWLSEO_SERVICE_TOKEN`) are
+the groups that matter. `POSTGRES_*` are used only by `docker-compose.yml`.

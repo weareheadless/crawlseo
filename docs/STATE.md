@@ -220,8 +220,6 @@ Other overlaps a brandscript has to settle:
    --release-dir /SEO/.releases/web/<shortsha>-<utc> --env-file <the installed slot's .env>`,
    then the atomic swap `ln -s … current.next && mv -Tf current.next current`, then
    `pm2 reload deploy/ecosystem.config.cjs --only crawlseo`.
-   (`deploy/README.md` still says `--env-file /SEO/.env.local`. The release is staged from
-   the currently installed slot's `.env`.)
 3. **Worker/MCP**: `node scripts/stage-production-worker.mjs <src> /SEO/.releases/worker/<sha> <sha>`,
    then the atomic swap of `/SEO/.releases/worker/current`, then reload `crawlseo-mcp`.
    systemd picks up the worker on its next timer; the unit derives
@@ -243,16 +241,21 @@ generated Prisma client does not match that slot's `prisma/schema.prisma`.
   `sync-seo-actions.ts` entry fails daily because the script was deleted in 4c721b6. The
   launchers PM2 and systemd execute (`/SEO/scripts/start-*.sh`, `cluster-server.cjs`)
   also come from that checkout, not from a slot.
-- `deploy/ecosystem.config.cjs` declares a `crawlseo-worker` PM2 app that systemd
-  replaced; `deploy/README.md` still reloads it with PM2.
+- `deploy/ecosystem.config.cjs` still declares a `crawlseo-worker` PM2 app that
+  systemd replaced (left in place; removing it is a decision). The systemd units live
+  outside this repository.
 - The weekly AEO evaluation fails about half its questions (see
   `~/.local/share/crawlseo-aeo-evaluation.log`). The delivery-outcomes cron logs only `[]`.
 - Research jobs pile up as `JOB_FAILED` in worker recovery. A bundle is refused for a
   site without an audience market (`BUNDLE_REFUSED_2`).
 - Two topic-map implementations: `research/topic-map-run.ts` (site cycle, CLI) and
   `research/topic-map-stage.ts` (only via `research/pipeline.ts`, whose job form nothing
-  queues). The stage file's header claims both entry points share it; they no longer do.
+  queues).
 - Business knowledge misuse (above).
 - `lib/social` is dormant.
 - The Prisma models `ConnectorBindingTransfer`, `LegacyBudgetImportReceipt` and
   `LegacyBudgetSourceFreezeReceipt` have no reader or writer in code.
+- Wix delivery (`lib/delivery/wix-early-packet.ts`) still creates a site-wide
+  `BODY_END` mount next to the HEAD packet, as `AGENTS.md` describes. The bridge's
+  current page-delivery rule is HEAD-only (a mount re-renders after first paint and
+  costs CLS). Changing the lane is a product decision.

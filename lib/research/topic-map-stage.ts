@@ -23,10 +23,11 @@ import { mapStaleness, readTopicMapStaleness } from "@/lib/research/map-stalenes
 /**
  * The topic-map stage, as a function rather than a script.
  *
- * It was lifted out of `scripts/research-topic-map.ts` unchanged so the pipeline
- * and the CLI cannot drift: there is one implementation of "build and store the
- * map for this site and month", and both entry points call it. A second copy of
- * this logic is how a map ends up built from different inputs in two places.
+ * It was lifted out of `scripts/research-topic-map.ts` so the pipeline and the
+ * CLI would share one implementation. They no longer do: the site cycle and the
+ * CLI use `lib/research/topic-map-run.ts`, and this stage is reached only through
+ * `lib/research/pipeline.ts` (a `RESEARCH_RUN` with `pipeline: "monthly"`, which
+ * nothing queues). Removing this path is an open decision; see docs/STATE.md.
  *
  * The stage writes the map report as a file only when `reports` is given. A
  * queued pipeline has no working directory to write `docs/` into, so it passes
