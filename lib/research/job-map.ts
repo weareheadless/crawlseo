@@ -41,6 +41,25 @@ export type StoryMapExclusion = {
 
 export type JobMapIssue = { title: string; reason: string };
 
+/** A retirement named by the model, moving one job's demand into its successor. */
+export type JobRetirementRequest = { slug: string; successor: string; reason: string | null };
+
+/** A settled retirement with the demand code moved from the retired job to its successor. */
+export type JobRetirement = {
+  slug: string;
+  successor: string;
+  queries: string[];
+  verdicts: string[];
+  reason: string | null;
+};
+
+/** A non-fatal record of a page claim settled by code after the one correction. */
+export type JobPageSettlement = {
+  path: string;
+  kept: string;
+  dropped: string[];
+};
+
 /** Provider usage for one story-map call, beside the documented output ceiling sent. */
 export type StoryMapCallUsage = ChatUsage & { maxOutputTokens: number | null };
 
@@ -354,6 +373,29 @@ export function hasDecidedSegments(job: Job): boolean {
   return job.segments.length > 0 || job.reason.trim().length > 0;
 }
 
+/** Whether a job voices every segment of the trusted story. */
+function voicesEveryStorySegment(
+  job: Pick<Job, "segments" | "topic">,
+  storySegments: ReadonlyArray<{ key: string }>
+): boolean {
+  if (storySegments.length === 0 || job.topic?.kind !== "brand") return false;
+  const segments = Array.isArray(job.segments) ? job.segments : [];
+  const keys = new Set(storySegments.map((segment) => segment.key));
+  if (keys.size === 0) return false;
+  return [...keys].every((key) => segments.includes(key));
+}
+
+function copyAttachedJobIssues(from: Job, to: Job): Job {
+  const attached = (from as unknown as Record<symbol, JobMapIssue[] | undefined>)[JOB_CONTRACT_ISSUES];
+  if (Array.isArray(attached)) {
+    Object.defineProperty(to, JOB_CONTRACT_ISSUES, {
+      value: attached,
+      enumerable: false,
+    });
+  }
+  return to;
+}
+
 /**
  * The site's page type for a URL path, from the job map's pageTypeRules.
  * "/" is always home; a rule pattern is a URL prefix or glob; an unclassified
@@ -406,17 +448,271 @@ export function sweepListingJobPages(
     const path = storyMapPathKey(job.page);
     if (!path || pageTypeFromRules(path, map.pageTypeRules) !== "listing") return job;
     warnings.push(listingPageClaimWarning(job.slug, job.page));
-    const updated = { ...job, page: null };
-    const attached = (job as unknown as Record<symbol, JobMapIssue[] | undefined>)[JOB_CONTRACT_ISSUES];
-    if (Array.isArray(attached)) {
-      Object.defineProperty(updated, JOB_CONTRACT_ISSUES, {
-        value: attached,
-        enumerable: false,
-      });
-    }
+    const updated = copyAttachedJobIssues(job, { ...job, page: null });
     return updated;
   });
   return { jobs: warnings.length > 0 ? jobs : map.jobs, warnings };
+}
+
+/** Two jobs may share a page only when one is the brand job and the page is the home page. */
+function pageClaimGroupIsAllowed(group: readonly Job[], path: string): boolean {
+  if (group.length <= 1) return true;
+  return group.length === 2 && path === "/" && group.filter((job) => job.topic.kind === "brand").length === 1;
+}
+
+function jobPageClaimGroups(
+  jobs: readonly Job[],
+  pageTypeRules: readonly StoryMapPageTypeRule[]
+): Array<{ path: string; jobs: Job[] }> {
+  const groups = new Map<string, Job[]>();
+  for (const job of jobs) {
+    if (!job.page) continue;
+    const path = storyMapPathKey(job.page);
+    if (!path) continue;
+    if (pageTypeFromRules(path, pageTypeRules) === "listing") continue;
+    const group = groups.get(path) ?? [];
+    group.push(job);
+    groups.set(path, group);
+  }
+  return [...groups.entries()]
+    .filter(([path, group]) => !pageClaimGroupIsAllowed(group, path))
+    .map(([path, jobs]) => ({ path, jobs }));
+}
+
+function pageConflictIssue(path: string, jobs: readonly Job[]): JobMapIssue {
+  return {
+    title: `page ${path}`,
+    reason: `page ${path} is named by more than one job (${jobs.map((job) => job.slug).join(", ")}); one page answers one job`,
+  };
+}
+
+/**
+ * Finds every page still named by two jobs after the one correction. Brand
+ * sharing is allowed only with the home page; two non-brand jobs never share
+ * a page. This is a whole-map check and triggers the correction contract.
+ */
+export function jobPageConflictIssues(
+  jobs: readonly Job[],
+  pageTypeRules: readonly StoryMapPageTypeRule[] = []
+): JobMapIssue[] {
+  return jobPageClaimGroups(jobs, pageTypeRules).map(({ path, jobs: group }) => pageConflictIssue(path, group));
+}
+
+/**
+ * Settles a remaining page conflict without another model call. The page stays
+ * with the job that already answered it: first the stored page-job verdict for
+ * that path, then the single stored job page claim, then the first job in the
+ * merged list. Every other job keeps its demand and gets page null.
+ */
+export function settleJobPageClaims(input: {
+  jobs: readonly Job[];
+  pageTypeRules: readonly StoryMapPageTypeRule[];
+  previous?: JobMap | null;
+  previousPageJobs?: JobMap["pageJobs"];
+}): { jobs: Job[]; warnings: JobMapIssue[]; settlements: JobPageSettlement[] } {
+  const conflicts = jobPageClaimGroups(input.jobs, input.pageTypeRules);
+  if (conflicts.length === 0) return { jobs: [...input.jobs], warnings: [], settlements: [] };
+  const losersByPath = new Map<string, { kept: string; dropped: string[] }>();
+  const warnings: JobMapIssue[] = [];
+  const settlements: JobPageSettlement[] = [];
+  for (const { path, jobs: group } of conflicts) {
+    const candidateSlugs = new Set(group.map((job) => job.slug));
+    const priorVerdict = (input.previousPageJobs ?? []).find((verdict) => {
+      if (!verdict.job || storyMapPathKey(verdict.path) !== path) return false;
+      return candidateSlugs.has(verdict.job);
+    });
+    const priorJobPage = input.previous?.jobs.filter(
+      (job) => job.page && storyMapPathKey(job.page) === path && candidateSlugs.has(job.slug)
+    ) ?? [];
+    const kept =
+      (priorVerdict?.job && group.find((job) => job.slug === priorVerdict.job)) ||
+      (priorJobPage.length === 1 ? group.find((job) => job.slug === priorJobPage[0]?.slug) : undefined) ||
+      group[0];
+    if (!kept) continue;
+    const dropped = group.filter((job) => job.slug !== kept.slug).map((job) => job.slug);
+    losersByPath.set(path, { kept: kept.slug, dropped });
+    settlements.push({ path, kept: kept.slug, dropped });
+    warnings.push({
+      title: `page ${path}`,
+      reason: `page ${path} was named by jobs ${group.map((job) => job.slug).join(", ")}; kept the page on job ${kept.slug} and dropped the page claim from ${dropped.map((slug) => `job ${slug}`).join(", ")}`,
+    });
+  }
+  const jobs = input.jobs.map((job) => {
+    if (!job.page) return job;
+    const path = storyMapPathKey(job.page);
+    const settled = losersByPath.get(path);
+    if (!settled || settled.kept === job.slug) return job;
+    return copyAttachedJobIssues(job, { ...job, page: null });
+  });
+  return { jobs, warnings, settlements };
+}
+
+/**
+ * Parses the model's named retirements. A retirement names the stored or
+ * current job being merged into its successor; code moves the demand.
+ */
+function parseJobRetirements(record: Record<string, unknown>): {
+  retirements: JobRetirementRequest[];
+  issues: JobMapIssue[];
+} {
+  const retirements: JobRetirementRequest[] = [];
+  const issues: JobMapIssue[] = [];
+  for (const raw of Array.isArray(record.retirements) ? record.retirements : []) {
+    const row = asRecord(raw);
+    const slug = text(row.slug);
+    const successor = text(row.successor);
+    const reason = text(row.reason);
+    if (!slug || !successor) {
+      issues.push({
+        title: "job retirement",
+        reason: "a retirement needs the retired job slug and its successor job slug",
+      });
+      continue;
+    }
+    if (slug === successor) {
+      issues.push({ title: `job retirement ${slug}`, reason: "a job cannot retire into itself" });
+      continue;
+    }
+    retirements.push({ slug, successor, reason: reason ? reason.slice(0, 300) : null });
+  }
+  return { retirements, issues };
+}
+
+/**
+ * Applies named retirements to a merged job list: removes the retired jobs,
+ * moves their queries into their terminal successor, and returns the successor
+ * map so carried verdicts can be re-pointed to a job that exists.
+ */
+export function applyJobRetirements(input: {
+  jobs: readonly Job[];
+  requests: readonly JobRetirementRequest[];
+  previous?: Pick<JobMap, "jobs"> | null;
+}): {
+  jobs: Job[];
+  retirements: Array<Pick<JobRetirement, "slug" | "successor" | "queries" | "reason">>;
+  successorBySlug: Map<string, string>;
+  issues: JobMapIssue[];
+} {
+  const issues: JobMapIssue[] = [];
+  const bySlug = new Map(input.jobs.map((job) => [job.slug, job]));
+  const previousBySlug = new Map((input.previous?.jobs ?? []).map((job) => [job.slug, job]));
+  const requested = new Map<string, JobRetirementRequest>();
+  for (const request of input.requests) {
+    const existing = requested.get(request.slug);
+    if (existing && existing.successor !== request.successor) {
+      issues.push({
+        title: `job retirement ${request.slug}`,
+        reason: `retirement names conflicting successors "${existing.successor}" and "${request.successor}"`,
+      });
+      continue;
+    }
+    if (!existing) requested.set(request.slug, request);
+  }
+  for (const slug of [...requested.keys()]) {
+    if (!bySlug.has(slug) && !previousBySlug.has(slug)) {
+      issues.push({
+        title: `job retirement ${slug}`,
+        reason: `retired job "${slug}" is not in the map or the stored map`,
+      });
+      requested.delete(slug);
+    }
+  }
+  // Resolve successor chains and drop entries whose terminal successor is missing or cyclic.
+  const invalid = new Set<string>();
+  const resolved = new Map<string, string>();
+  const visit = (slug: string): string | null => {
+    if (invalid.has(slug)) return null;
+    const seen: string[] = [];
+    let current = slug;
+    while (requested.has(current)) {
+      if (seen.includes(current)) return null;
+      seen.push(current);
+      current = requested.get(current)!.successor;
+    }
+    return bySlug.has(current) ? current : null;
+  };
+  for (const slug of requested.keys()) {
+    const terminal = visit(slug);
+    if (!terminal) {
+      invalid.add(slug);
+      issues.push({
+        title: `job retirement ${slug}`,
+        reason: `successor chain from "${slug}" does not end at a job in the map`,
+      });
+      continue;
+    }
+    resolved.set(slug, terminal);
+  }
+  // An invalid intermediate slug invalidates any chain that passed through it.
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const slug of [...requested.keys()]) {
+      if (invalid.has(slug)) continue;
+      const terminal = visit(slug);
+      if (!terminal) {
+        invalid.add(slug);
+        issues.push({
+          title: `job retirement ${slug}`,
+          reason: `successor chain from "${slug}" does not end at a job in the map`,
+        });
+        changed = true;
+      }
+    }
+  }
+  for (const slug of invalid) {
+    requested.delete(slug);
+    resolved.delete(slug);
+  }
+  const validRequests = [...requested.values()];
+  const successorBySlug = new Map<string, string>();
+  const queriesBySuccessor = new Map<string, string[]>();
+  const retirements: Array<Pick<JobRetirement, "slug" | "successor" | "queries" | "reason">> = [];
+  for (const request of validRequests) {
+    const terminal = resolved.get(request.slug);
+    if (!terminal) continue;
+    successorBySlug.set(request.slug, terminal);
+    const current = bySlug.get(request.slug);
+    const stored = previousBySlug.get(request.slug);
+    const queries = [
+      ...new Set([
+        ...(current?.queries ?? []),
+        ...(stored?.queries ?? []),
+      ]),
+    ];
+    const existing = queriesBySuccessor.get(terminal) ?? [];
+    for (const query of queries) if (!existing.includes(query)) existing.push(query);
+    queriesBySuccessor.set(terminal, existing);
+    retirements.push({
+      slug: request.slug,
+      successor: terminal,
+      queries,
+      reason: request.reason,
+    });
+  }
+  const retiredSlugs = new Set(successorBySlug.keys());
+  const jobs = input.jobs
+    .filter((job) => !retiredSlugs.has(job.slug))
+    .map((job) => {
+      const moved = queriesBySuccessor.get(job.slug);
+      if (!moved || moved.length === 0) return job;
+      const merged = [...job.queries];
+      for (const query of moved) if (!merged.includes(query)) merged.push(query);
+      return copyAttachedJobIssues(job, { ...job, queries: merged });
+    });
+  return { jobs, retirements, successorBySlug, issues };
+}
+
+/** Re-point every verdict that named a retired job to its terminal successor. */
+export function remapJobVerdicts<T extends { job: string | null }>(
+  verdicts: readonly T[],
+  successorBySlug: ReadonlyMap<string, string>
+): T[] {
+  if (successorBySlug.size === 0) return [...verdicts];
+  return verdicts.map((verdict) => {
+    if (!verdict.job) return verdict;
+    const successor = successorBySlug.get(verdict.job);
+    return successor ? { ...verdict, job: successor } : verdict;
+  });
 }
 
 function urlIdentity(value: string): string {
@@ -558,12 +854,13 @@ const SYSTEM = [
   "You map search demand to the jobs people are trying to do for this business.",
   "A job is what the searcher is trying to accomplish, in their words: 'I want to buy the product this business sells', 'I want to check whether this provider is legitimate', 'I want to learn a skill this business teaches'. A keyword is not a job.",
   "A job is a need a searcher has, never a site section or content format such as a blog, news or resources; a content page goes to the need its text answers.",
-  "Read the crawled business facts, the services and offers it sells, and the page inventory. Those facts are authoritative: a job is served only when the supplied services or offers include it, or a supplied page sells or answers it. A page that only teaches is not an offer, but it still serves the research job its text answers. If the facts do not say, use unknown; do not invent an offer or a page. Every distinct offer and every catalog group the supplied pages sell is a job the business serves: include a job for it, grouped rather than one per record, even when no measured query in this cycle expresses it.",
+  "Read the crawled business facts, the services and offers it sells, and the page inventory. Those facts are authoritative: a job is served only when the supplied services or offers include it, or a supplied page sells or answers it. A page that only teaches is not an offer, but it still serves the research job its text answers. If the facts do not say, use unknown; do not invent an offer or a page. Every distinct offer and every catalog group the supplied pages sell is a job the business serves: include a job for it, grouped rather than one per record, even when no measured query in this cycle expresses it. Under a trusted story, a brand job (topic.kind brand) that voices every segment is grounded by the story itself: it needs no measured query, supplied offer or page; when no indexable page answers it, set its page to null. Every other job keeps the grounding rule.",
   "When a job names a supplied offer or page but no measured query expresses it, set queries to [] and say in its reason that it comes from the supplied offer or page. When a job does have measured queries, list the tranche queries that express it.",
   "A topic is a roll-up of one job. Decide the topic in the same response: topicName (the short label), kind (brand or market), intent (informational, commercial, transactional, local or mixed), relevance (high, medium or low), coverageKind (service, product, content, local, brand, business or mixed), offerKey (the supplied offer, or the topic name when no offer fits), needTerms (the forms buyers search, in their language, including singular/plural and word order), localIntent (phrases that signal local intent without naming a place, in the buyer language), and actionHint (one sentence).",
   "For every job set statement (buyer language), who, stage (research, compare, buy, after_sale), language (two-letter ISO 639-1), marketScope (local, national, international), marketPlaces, businessFit (serves, does_not_serve, unknown), segments, topic, the tranche queries that express it (or [] when none does and the job is grounded in a supplied offer or page), and the page that does the job or null (a listing page is never a job's page).",
   "Stage meanings: research is learning about the problem; compare is weighing options or providers; buy is ready to act on an offer (for sale, price, book); after_sale is owning or using it.",
   "The supplied page inventory lists the site's indexable pages with their path, title and H1: use it to set each job's page to the page that does the job, or null. A job may have no page: set page to null. Do not classify a query as context or noise only because no page exists.",
+  "One page answers one job. No two non-brand jobs name the same page, and the brand job may share only the home page. When two jobs are one need, keep one successor job and retire the other in top-level retirements: [{ slug: retired job slug, successor: successor job slug, reason }], whether the retired job is stored or proposed in this call; never return the retired slug as a job. Code removes the retired job and moves its queries and every verdict that pointed at it to the successor. When two jobs are different needs on one page, only the job whose searches the page answers names that page; the other keeps its demand and has page null. A refresh of an unchanged site keeps about the same number of jobs: add a job only for demand no existing job covers.",
   "language is the ISO 639-1 code the buyers search in for this job. market.scope is local, national or international; a local or national job must name its places.",
   "businessFit is serves, does_not_serve or unknown. Use unknown when the facts do not say; do not invent an offer or a page.",
   "queries is this cycle's tranche, not the whole query set: list the tranche queries that express this job, or [] for a job grounded only in its supplied offer or page. A later call assigns every tranche query to a verdict.",
@@ -572,7 +869,7 @@ const SYSTEM = [
   "excludePaths entries are { path, reason }: a URL path, a prefix ending with /, or a glob containing *, for pages excluded from story attribution (legal, account, checkout, utility). Every exclusion must carry a reason.",
   "Also return the site config: pageTypeRules (map the inventory's URL paths to home, service, category, product, blog, listing, other or action; listing is a page that only lists articles or posts, such as a blog or news index or an article category, tag, archive or author page; a product or service category stays category; action is a page where the call to action completes, such as contact, quote, booking or checkout; a more specific pattern wins; a pattern is a URL prefix or a glob containing *; a listing rule without * matches only its exact path, never the articles under it; article and post paths are blog), excludePaths, and newsQueries (4 to 6 searches in the site language that find current news or regulation for this business).",
   "previous lists the job map in use, including the measured queries each job already owns. Revise it; do not replace it with a fresh guess. Keep a job whose carried queries still express it: verdicts from earlier cycles are carried forward and are not sent again, so a job may cite a query outside this cycle's tranche when previous lists it. Its segments may be stale or empty: decide them fresh from the job's current queries as above.",
-  "Return exactly one JSON object: { summary, jobs: [{ slug, statement, who, stage, language, marketScope, marketPlaces, businessFit, segments, topic: { name, kind, intent, relevance, coverageKind, offerKey, needTerms, localIntent, actionHint }, queries, page, reason }], pageTypeRules: [{ type, pattern }], excludePaths: [{ path, reason }], newsQueries: [] }. Keep summary under 400 characters, each reason and actionHint under 200, at most 24 jobs.",
+  "Return exactly one JSON object: { summary, jobs: [{ slug, statement, who, stage, language, marketScope, marketPlaces, businessFit, segments, topic: { name, kind, intent, relevance, coverageKind, offerKey, needTerms, localIntent, actionHint }, queries, page, reason }], retirements: [{ slug, successor, reason }], pageTypeRules: [{ type, pattern }], excludePaths: [{ path, reason }], newsQueries: [] }. Keep summary under 400 characters, each reason and actionHint under 200, at most 24 jobs.",
 ].join("\n");
 
 const SYSTEM_VERDICTS = [
@@ -798,6 +1095,7 @@ export function wholeMapJobIssues(
     verdicts?: readonly JobVerdict[];
     requiredJobSlugs?: readonly string[];
     offers?: readonly { offer: string }[];
+    pageTypeRules?: readonly StoryMapPageTypeRule[];
   } = {}
 ): JobMapIssue[] {
   const issues: JobMapIssue[] = [];
@@ -809,6 +1107,7 @@ export function wholeMapJobIssues(
       });
     }
   }
+  issues.push(...jobPageConflictIssues(jobs, options.pageTypeRules ?? []));
   if (storySegments.length > 0) {
     for (const segment of storySegments) {
       const hasLead = jobs.some((job) => job.topic.kind !== "brand" && job.segments[0] === segment.key);
@@ -877,6 +1176,7 @@ export function finalJobContractIssues(
       issues.push({ title, reason: "language must be a two-letter code" });
     }
     const topic = job.topic;
+    const storyGroundedBrand = voicesEveryStorySegment(job, storySegments);
     if (
       !topic ||
       !topic.name ||
@@ -891,7 +1191,7 @@ export function finalJobContractIssues(
       if (!Array.isArray(topic.needTerms) || topic.needTerms.length === 0) {
         issues.push({ title, reason: "topic has no need terms" });
       }
-      if (input.offers.length > 0 && !offerKeys.has(topic.offerKey)) {
+      if (!storyGroundedBrand && input.offers.length > 0 && !offerKeys.has(topic.offerKey)) {
         issues.push({ title, reason: "offerKey is not a supplied offer" });
       }
     }
@@ -899,7 +1199,7 @@ export function finalJobContractIssues(
       issues.push({ title, reason: "page is not in the supplied inventory" });
     }
     const groundedInOffer = input.offers.some((offer) => offer.offer === topic?.offerKey);
-    if ((job.queries?.length ?? 0) === 0 && !groundedInOffer && !job.page) {
+    if ((job.queries?.length ?? 0) === 0 && !groundedInOffer && !job.page && !storyGroundedBrand) {
       issues.push({ title, reason: "cites no measured query and names no supplied offer or page" });
     }
     if (storyKeys.size > 0) {
@@ -968,6 +1268,8 @@ export function evaluateJobMapRefreshGate(input: {
   jobMap: JobMap | null;
   proposal: Pick<JobMapInput, "offers" | "pages" | "queries" | "story" | "previous">;
   callErrors?: readonly JobMapIssue[];
+  /** Settled retirements: carried demand moved to their successors. */
+  retirements?: readonly JobRetirement[];
 }): JobMapRefreshGate {
   const issues: JobMapIssue[] = [...(input.callErrors ?? [])];
   if (!input.jobMap) {
@@ -984,11 +1286,21 @@ export function evaluateJobMapRefreshGate(input: {
   const storySegments = Array.isArray(input.proposal.story?.segments) ? input.proposal.story.segments : [];
   const activePrevious = retireStoredFormatJobs(input.proposal.previous, input.proposal.offers).previous;
   const selection = selectTranche(input.proposal.queries, activePrevious?.verdicts);
+  const successorBySlug = new Map((input.retirements ?? []).map((retirement) => [retirement.slug, retirement.successor]));
+  const resolveSuccessor = (slug: string): string => {
+    const seen = new Set<string>();
+    let current = slug;
+    while (successorBySlug.has(current) && !seen.has(current)) {
+      seen.add(current);
+      current = successorBySlug.get(current) as string;
+    }
+    return current;
+  };
   const requiredJobSlugs = [
     ...new Set(
       selection.carried
         .filter((verdict) => verdict.verdict === "demand" && verdict.job)
-        .map((verdict) => verdict.job as string)
+        .map((verdict) => resolveSuccessor(verdict.job as string))
     ),
   ];
   issues.push(
@@ -996,6 +1308,7 @@ export function evaluateJobMapRefreshGate(input: {
       verdicts: input.jobMap.verdicts,
       requiredJobSlugs,
       offers: input.proposal.offers,
+      pageTypeRules: input.jobMap.pageTypeRules,
     })
   );
   const unique = dedupeIssues(issues);
@@ -1021,9 +1334,16 @@ export function parseJobMap(
   tranche?: Array<{ query: string; impressions: number; volume: number | null }>,
   citeable?: Array<{ query: string; impressions: number; volume: number | null }>,
   options: { wholeMap?: boolean } = {}
-): { jobMap: JobMap; rejected: Array<{ title: string; reason: string }>; issues: JobMapIssue[] } {
+): {
+  jobMap: JobMap;
+  rejected: Array<{ title: string; reason: string }>;
+  issues: JobMapIssue[];
+  retirements: JobRetirementRequest[];
+} {
   const rejected: Array<{ title: string; reason: string }> = [];
   const issues: JobMapIssue[] = [];
+  const parsedRetirements = parseJobRetirements(record);
+  issues.push(...parsedRetirements.issues);
   const storySegments = Array.isArray(input.story?.segments) ? input.story.segments : [];
   const storySegmentOrder = new Map(storySegments.map((segment, index) => [segment.key, index]));
   const storySegmentKeys = new Set(storySegmentOrder.keys());
@@ -1100,10 +1420,6 @@ export function parseJobMap(
       rejected.push({ title: statement, reason: "topic has no need terms" });
       continue;
     }
-    if (input.offers.length > 0 && !offerKeys.has(offerKey)) {
-      rejected.push({ title: statement, reason: "offerKey is not a supplied offer" });
-      continue;
-    }
     const suppliedPage = text(row.page);
     if (suppliedPage && !pageReferenceKeys.has(pageReferenceKey(suppliedPage))) {
       rejected.push({ title: statement, reason: "page is not in the supplied inventory" });
@@ -1118,12 +1434,6 @@ export function parseJobMap(
     const queries = stringList(row.queries, 60)
       .map((query) => citeableByKey.get(query.toLowerCase()))
       .filter((query): query is string => Boolean(query));
-    const groundedInOffer = input.offers.some((offer) => offer.offer === offerKey);
-    const groundedInPage = page !== null;
-    if (queries.length === 0 && !groundedInOffer && !groundedInPage) {
-      rejected.push({ title: statement, reason: "cites no measured query and names no supplied offer or page" });
-      continue;
-    }
     const jobReason = text(row.reason)?.slice(0, 400) ?? "";
     const segments: string[] = [];
     const contractIssues: JobMapIssue[] = [];
@@ -1154,6 +1464,20 @@ export function parseJobMap(
       if (segments.length === 0 && !jobReason) {
         contractIssues.push({ title: `job ${slug}`, reason: "job voices no story segment and its reason does not say why" });
       }
+    }
+    const storyGroundedBrand =
+      storySegmentKeys.size > 0 &&
+      kind === "brand" &&
+      [...storySegmentKeys].every((key) => segments.includes(key));
+    if (input.offers.length > 0 && !offerKeys.has(offerKey) && !storyGroundedBrand) {
+      rejected.push({ title: statement, reason: "offerKey is not a supplied offer" });
+      continue;
+    }
+    const groundedInOffer = input.offers.some((offer) => offer.offer === offerKey);
+    const groundedInPage = page !== null;
+    if (queries.length === 0 && !groundedInOffer && !groundedInPage && !storyGroundedBrand) {
+      rejected.push({ title: statement, reason: "cites no measured query and names no supplied offer or page" });
+      continue;
     }
     issues.push(...contractIssues);
     seen.add(slug);
@@ -1194,7 +1518,7 @@ export function parseJobMap(
   rejected.push(...parsedVerdicts.rejected);
   const verdicts = parsedVerdicts.verdicts;
   if (options.wholeMap !== false) {
-    issues.push(...wholeMapJobIssues(jobs, storySegments, { verdicts, offers: input.offers }));
+    issues.push(...wholeMapJobIssues(jobs, storySegments, { verdicts, offers: input.offers, pageTypeRules }));
   }
 
   const newsQueries = stringList(record.newsQueries, 8);
@@ -1228,6 +1552,7 @@ export function parseJobMap(
     },
     rejected,
     issues,
+    retirements: parsedRetirements.retirements,
   };
 }
 
@@ -1402,6 +1727,14 @@ async function runVerdictCalls(input: {
   return { verdicts, rejected, error };
 }
 
+function filterIssuesForRetiredJobs(issues: readonly JobMapIssue[], slugs: ReadonlySet<string>): JobMapIssue[] {
+  if (slugs.size === 0) return [...issues];
+  return issues.filter((issue) => {
+    if (!issue.title.startsWith("job ")) return true;
+    return !slugs.has(issue.title.slice(4));
+  });
+}
+
 export async function proposeJobMap(
   input: JobMapInput
 ): Promise<{
@@ -1416,14 +1749,16 @@ export async function proposeJobMap(
   jobIssues: JobMapIssue[];
   /** Stored format jobs retired before this refresh and their released queries. */
   retiredJobs: RetiredJob[];
+  /** Jobs merged into their successor, with the demand code moved. */
+  retirements?: JobRetirement[];
   /** Timing of the job-map proposal call(s). */
   jobMapCall?: JobMapCallInfo;
   /** Timing and usage of the verdict batches against the settled jobs. */
   verdictCall?: VerdictCallInfo;
 }> {
   const config = contentWriterConfig();
-  if (!config) return { jobMap: null, rejected: [], unassigned: [], error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null, jobIssuesBefore: [], jobIssues: [], retiredJobs: [] };
-  if (input.queries.length === 0) return { jobMap: null, rejected: [], unassigned: [], error: "no measured query to model", model: null, jobIssuesBefore: [], jobIssues: [], retiredJobs: [] };
+  if (!config) return { jobMap: null, rejected: [], unassigned: [], error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null, jobIssuesBefore: [], jobIssues: [], retiredJobs: [], retirements: [] };
+  if (input.queries.length === 0) return { jobMap: null, rejected: [], unassigned: [], error: "no measured query to model", model: null, jobIssuesBefore: [], jobIssues: [], retiredJobs: [], retirements: [] };
 
   const now = new Date().toISOString();
   const preparedPrevious = retireStoredFormatJobs(input.previous, input.offers);
@@ -1511,7 +1846,6 @@ export async function proposeJobMap(
   const jobsRun = async (
     extra?: Record<string, unknown>,
     parseOptions: {
-      wholeMap?: boolean;
       /** First-pass site config: the correction returns only jobs, not config. */
       siteConfig?: Pick<JobMap, "pageTypeRules" | "excludePaths" | "newsQueries">;
     } = {}
@@ -1551,7 +1885,7 @@ export async function proposeJobMap(
         { proposedBy: "ai", model: config.model },
         sample,
         citeable,
-        { wholeMap: parseOptions.wholeMap }
+        { wholeMap: false }
       );
     } finally {
       const elapsed = Date.now() - startedAt;
@@ -1563,35 +1897,65 @@ export async function proposeJobMap(
   let jobsResult: ReturnType<typeof parseJobMap> | null = null;
   let jobIssuesBefore: JobMapIssue[] = [];
   let error: string | null = null;
+  let retirementApply: ReturnType<typeof applyJobRetirements> = {
+    jobs: [],
+    retirements: [],
+    successorBySlug: new Map(),
+    issues: [],
+  };
   const carriedDemandJobs = new Set(
     selection.carried.filter((verdict) => verdict.verdict === "demand" && verdict.job).map((verdict) => verdict.job as string)
   );
+  const knownJobs = new Map((activePrevious?.jobs ?? []).map((job) => [job.slug, job]));
   try {
-    jobsResult = await jobsRun();
-    jobIssuesBefore = jobsResult.issues;
+    const firstPass = await jobsRun();
+    for (const job of firstPass.jobMap.jobs) knownJobs.set(job.slug, job);
+    const firstRetirementRequests = firstPass.retirements;
+    const firstRetire = applyJobRetirements({
+      jobs: firstPass.jobMap.jobs,
+      requests: firstRetirementRequests,
+      previous: { jobs: [...knownJobs.values()] },
+    });
+    const firstRetiredSlugs = new Set(firstRetire.successorBySlug.keys());
+    const firstJobs = firstRetire.jobs;
+    const firstIssues = [
+      ...filterIssuesForRetiredJobs(firstPass.issues, firstRetiredSlugs),
+      ...firstRetire.issues,
+      ...wholeMapJobIssues(firstJobs, input.story?.segments ?? [], {
+        offers: input.offers,
+        pageTypeRules: firstPass.jobMap.pageTypeRules,
+      }),
+    ];
+    jobsResult = {
+      ...firstPass,
+      jobMap: { ...firstPass.jobMap, jobs: firstJobs },
+      issues: firstIssues,
+    };
+    retirementApply = firstRetire;
+    jobIssuesBefore = firstIssues;
     const missingCarried = [...carriedDemandJobs].filter(
-      (slug) => !jobsResult?.jobMap.jobs.some((job) => job.slug === slug)
+      (slug) => !firstJobs.some((job) => job.slug === slug) && !firstRetiredSlugs.has(slug)
     );
     const firstPassConfig = {
-      pageTypeRules: jobsResult.jobMap.pageTypeRules,
-      excludePaths: jobsResult.jobMap.excludePaths,
-      newsQueries: jobsResult.jobMap.newsQueries,
+      pageTypeRules: firstPass.jobMap.pageTypeRules,
+      excludePaths: firstPass.jobMap.excludePaths,
+      newsQueries: firstPass.jobMap.newsQueries,
     };
-    const firstConfigRejected = jobsResult.rejected.filter(isConfigRejection);
-    const firstJobRejected = jobsResult.rejected.filter((row) => !isConfigRejection(row));
+    const firstConfigRejected = firstPass.rejected.filter(isConfigRejection);
+    const firstJobRejected = firstPass.rejected.filter((row) => !isConfigRejection(row));
     if (
-      jobsResult.jobMap.jobs.length === 0 ||
+      firstJobs.length === 0 ||
       firstJobRejected.length > 0 ||
       missingCarried.length > 0 ||
-      jobsResult.issues.length > 0
+      firstIssues.length > 0
     ) {
       jobMapCall.reproposed = true;
       jobMapCall.reproposalReason = {
         rejectedJobs: firstJobRejected.length,
         missingCarriedJobs: missingCarried,
-        jobIssues: jobsResult.issues.length,
+        jobIssues: firstIssues.length,
       };
-      const currentJobs = jobsResult.jobMap.jobs;
+      const currentJobs = firstJobs;
       const beforeCount = currentJobs.length;
       const previousBySlug = new Map((activePrevious?.jobs ?? []).map((job) => [job.slug, job]));
       const corrected = await jobsRun({
@@ -1608,32 +1972,58 @@ export async function proposeJobMap(
             reason: "this job still owns judged demand carried from a previous cycle; return this job with its segments decided",
           })),
         ],
-        jobIssues: jobsResult.issues,
+        jobIssues: firstIssues,
         instruction:
-          "Return only the jobs you add or change (including every missing carried job in missingCarriedJobs); an omitted job stays as it is. Every returned job needs the topic contract, a supplied offer key, valid story segments and either a measured query it expresses or a supplied offer/page it is grounded in; decide segments fresh from each job's current searches under the story segment rule (a job grounded in something the business sells gets [] only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the nearest segment with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search) and fix every listed job issue.",
-      }, { wholeMap: false, siteConfig: firstPassConfig });
+          "Return only the jobs you add or change (including every missing carried job in missingCarriedJobs); an omitted job stays as it is. Every returned job needs the topic contract, a supplied offer key, valid story segments and either a measured query it expresses or a supplied offer/page it is grounded in (a brand job under a trusted story that voices every segment is grounded by the story and needs no query, offer or page); decide segments fresh from each job's current searches under the story segment rule (a job grounded in something the business sells gets [] only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the nearest segment with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search). When jobs in currentJobs are one need, retire one into the other in top-level retirements: [{ slug, successor, reason }] and never return the retired slug as a job; when two jobs on one page are different needs, only the job whose searches the page answers names that page and the other has page null. Fix every listed job issue.",
+      }, { siteConfig: firstPassConfig });
+      const allRetirementRequests = [...firstRetirementRequests, ...corrected.retirements];
+      const requestedRetireSlugs = new Set(allRetirementRequests.map((request) => request.slug));
       const updatedBySlug = new Map(corrected.jobMap.jobs.map((job) => [job.slug, job]));
       const carriedJobsReturned = missingCarried.filter((slug) => updatedBySlug.has(slug));
       const carriedJobsRestored = missingCarried.filter((slug) => {
         if (updatedBySlug.has(slug)) return false;
+        if (requestedRetireSlugs.has(slug)) return false;
         const stored = previousBySlug.get(slug);
         return stored ? hasDecidedSegments(stored) : false;
       });
       const restoredCarried = carriedJobsRestored
         .map((slug) => previousBySlug.get(slug))
         .filter((job): job is Job => Boolean(job));
-      const mergedJobs = mergeJobs(mergeJobs(currentJobs, corrected.jobMap.jobs), restoredCarried);
+      for (const job of corrected.jobMap.jobs) knownJobs.set(job.slug, job);
+      const mergedBase = mergeJobs(mergeJobs(currentJobs, corrected.jobMap.jobs), restoredCarried);
+      const finalRetire = applyJobRetirements({
+        jobs: mergedBase,
+        requests: allRetirementRequests,
+        previous: { jobs: [...knownJobs.values()] },
+      });
+      const settled = settleJobPageClaims({
+        jobs: finalRetire.jobs,
+        pageTypeRules: firstPass.jobMap.pageTypeRules,
+        previous: activePrevious,
+        previousPageJobs: activePrevious?.pageJobs,
+      });
+      const mergedJobs = settled.jobs;
       const updatedSlugs = new Set(corrected.jobMap.jobs.map((job) => job.slug));
-      const carriedJobIssues = jobsResult.issues.filter(
+      const retiredSlugs = new Set(finalRetire.successorBySlug.keys());
+      const carriedJobIssues = firstIssues.filter(
         (issue) =>
-          issue.title.startsWith("job ") && !updatedSlugs.has(issue.title.slice(4))
+          issue.title.startsWith("job ") &&
+          !issue.title.startsWith("job retirement") &&
+          !updatedSlugs.has(issue.title.slice(4)) &&
+          !retiredSlugs.has(issue.title.slice(4))
+      );
+      const requiredJobSlugs = [...carriedDemandJobs].map(
+        (slug) => finalRetire.successorBySlug.get(slug) ?? slug
       );
       const mergedIssues = [
         ...carriedJobIssues,
-        ...corrected.issues,
+        ...filterIssuesForRetiredJobs(corrected.issues, retiredSlugs),
+        ...finalRetire.issues,
+        ...settled.warnings,
         ...wholeMapJobIssues(mergedJobs, input.story?.segments ?? [], {
-          requiredJobSlugs: [...carriedDemandJobs],
+          requiredJobSlugs,
           offers: input.offers,
+          pageTypeRules: firstPass.jobMap.pageTypeRules,
         }),
       ];
       jobMapCall.followUps.push({
@@ -1645,13 +2035,15 @@ export async function proposeJobMap(
       });
       jobsResult = {
         jobMap: {
-          ...jobsResult.jobMap,
+          ...firstPass.jobMap,
           jobs: mergedJobs,
-          summary: corrected.jobMap.summary ?? jobsResult.jobMap.summary,
+          summary: corrected.jobMap.summary ?? firstPass.jobMap.summary,
         },
         rejected: [...firstConfigRejected, ...corrected.rejected],
         issues: mergedIssues,
+        retirements: allRetirementRequests,
       };
+      retirementApply = finalRetire;
     }
   } catch (cause) {
     error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
@@ -1666,13 +2058,15 @@ export async function proposeJobMap(
       jobIssuesBefore,
       jobIssues: jobsResult?.issues ?? [],
       retiredJobs,
+      retirements: [],
       jobMapCall,
     };
   }
 
-  const stillMissing = [...carriedDemandJobs].filter(
-    (slug) => !jobsResult?.jobMap.jobs.some((job) => job.slug === slug)
-  );
+  const stillMissing = [...carriedDemandJobs].filter((slug) => {
+    const resolved = retirementApply.successorBySlug.get(slug) ?? slug;
+    return !jobsResult?.jobMap.jobs.some((job) => job.slug === resolved);
+  });
   if (stillMissing.length > 0) {
     // Dropping the job would turn judged demand into unowned demand. Failing the
     // run keeps the stored map and the next cycle honest instead of losing it.
@@ -1685,6 +2079,7 @@ export async function proposeJobMap(
       jobIssuesBefore,
       jobIssues: jobsResult.issues,
       retiredJobs,
+      retirements: [],
       jobMapCall,
     };
   }
@@ -1733,8 +2128,18 @@ export async function proposeJobMap(
   // Coverage accumulates: verdicts from earlier cycles stay, and the ones
   // judged now replace them. Only queries in the current window are carried.
   const stamped = verdicts.map((verdict) => ({ ...verdict, judgedAt: now }));
+  const movedVerdictQueries = new Map<string, string[]>();
+  const carriedVerdicts = selection.carried.map((verdict) => {
+    if (!verdict.job) return verdict;
+    const successor = retirementApply.successorBySlug.get(verdict.job);
+    if (!successor) return verdict;
+    const moved = movedVerdictQueries.get(verdict.job) ?? [];
+    if (!moved.includes(verdict.query)) moved.push(verdict.query);
+    movedVerdictQueries.set(verdict.job, moved);
+    return { ...verdict, job: successor };
+  });
   const merged = new Map<string, JobVerdict>();
-  for (const verdict of selection.carried) merged.set(verdict.query, verdict);
+  for (const verdict of carriedVerdicts) merged.set(verdict.query, verdict);
   for (const verdict of stamped) merged.set(verdict.query, verdict);
   const window = new Set(input.queries.map((query) => query.query));
   const allVerdicts = [...merged.values()].filter((verdict) => window.has(verdict.query));
@@ -1755,8 +2160,16 @@ export async function proposeJobMap(
   const finalJobIssues = [
     ...jobsResult.issues,
     ...sweptJobs.warnings,
-    ...wholeMapJobIssues(jobs, [], { verdicts: allVerdicts, offers: input.offers }),
+    ...wholeMapJobIssues(jobs, [], {
+      verdicts: allVerdicts,
+      offers: input.offers,
+      pageTypeRules: jobsResult.jobMap.pageTypeRules,
+    }),
   ];
+  const retirements: JobRetirement[] = retirementApply.retirements.map((retirement) => ({
+    ...retirement,
+    verdicts: movedVerdictQueries.get(retirement.slug) ?? [],
+  }));
   return {
     jobMap,
     rejected,
@@ -1766,6 +2179,7 @@ export async function proposeJobMap(
     jobIssuesBefore,
     jobIssues: finalJobIssues,
     retiredJobs,
+    retirements,
     jobMapCall,
     verdictCall,
   };
@@ -1890,6 +2304,8 @@ export async function reviseJobMapForNoJobPages(input: {
   issuesBefore: JobMapIssue[];
   issues: JobMapIssue[];
   revisionCall: JobMapRevisionInfo;
+  /** Jobs merged into their successor during this revision. */
+  retirements: JobRetirement[];
 }> {
   const revisionCall: JobMapRevisionInfo = {
     firstDurationMs: 0,
@@ -1904,7 +2320,7 @@ export async function reviseJobMapForNoJobPages(input: {
   };
   const config = contentWriterConfig();
   if (!config) {
-    return { jobMap: null, error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null, issuesBefore: [], issues: [], revisionCall };
+    return { jobMap: null, error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null, issuesBefore: [], issues: [], revisionCall, retirements: [] };
   }
   const now = (input.now ?? new Date()).toISOString();
   const selection = selectTranche(input.proposal.queries, input.jobMap.verdicts);
@@ -1945,13 +2361,18 @@ export async function reviseJobMapForNoJobPages(input: {
     queriesAlreadyJudged: selection.carried.length + selection.revalidated,
   };
   let currentJobs = input.jobMap.jobs;
+  let currentVerdicts = input.jobMap.verdicts;
+  let currentRetirements: JobRetirement[] = [];
+  const accumulatedRetirementRequests: JobRetirementRequest[] = [];
+  const knownJobs = new Map(input.jobMap.jobs.map((job) => [job.slug, job]));
   type RevisionAttempt = {
     parsed: ReturnType<typeof parseJobMap>;
     jobs: Job[];
     issues: JobMapIssue[];
     returned: number;
+    retirements: JobRetirement[];
   };
-  const run = async (extra: Record<string, unknown>): Promise<RevisionAttempt> => {
+  const run = async (extra: Record<string, unknown>, settleConflicts: boolean): Promise<RevisionAttempt> => {
     const startedAt = Date.now();
     revisionCall.calls += 1;
     try {
@@ -1986,23 +2407,60 @@ export async function reviseJobMapForNoJobPages(input: {
         citeable,
         { wholeMap: false }
       );
+      accumulatedRetirementRequests.push(...parsedResponse.retirements);
       const before = currentJobs.length;
-      const mergedJobs = mergeJobs(currentJobs, parsedResponse.jobMap.jobs);
-      currentJobs = mergedJobs;
+      const mergedBase = mergeJobs(currentJobs, parsedResponse.jobMap.jobs);
+      for (const job of mergedBase) knownJobs.set(job.slug, job);
+      const applied = applyJobRetirements({
+        jobs: mergedBase,
+        requests: accumulatedRetirementRequests,
+        previous: { jobs: [...knownJobs.values()] },
+      });
+      let nextJobs = applied.jobs;
+      let settlementWarnings: JobMapIssue[] = [];
+      if (settleConflicts) {
+        const settled = settleJobPageClaims({
+          jobs: nextJobs,
+          pageTypeRules: input.jobMap.pageTypeRules,
+          previous: input.jobMap,
+          previousPageJobs: input.jobMap.pageJobs,
+        });
+        nextJobs = settled.jobs;
+        settlementWarnings = settled.warnings;
+      }
+      const movedVerdictQueries = new Map<string, string[]>();
+      for (const verdict of input.jobMap.verdicts) {
+        if (!verdict.job) continue;
+        const successor = applied.successorBySlug.get(verdict.job);
+        if (!successor) continue;
+        const moved = movedVerdictQueries.get(verdict.job) ?? [];
+        if (!moved.includes(verdict.query)) moved.push(verdict.query);
+        movedVerdictQueries.set(verdict.job, moved);
+      }
+      currentJobs = nextJobs;
+      currentVerdicts = remapJobVerdicts(input.jobMap.verdicts, applied.successorBySlug);
+      currentRetirements = applied.retirements.map((retirement) => ({
+        ...retirement,
+        verdicts: movedVerdictQueries.get(retirement.slug) ?? [],
+      }));
+      const retiredSlugs = new Set(applied.successorBySlug.keys());
       const issues = [
-        ...parsedResponse.issues,
-        ...wholeMapJobIssues(mergedJobs, input.proposal.story?.segments ?? [], {
-          verdicts: input.jobMap.verdicts,
+        ...filterIssuesForRetiredJobs(parsedResponse.issues, retiredSlugs),
+        ...applied.issues,
+        ...settlementWarnings,
+        ...wholeMapJobIssues(currentJobs, input.proposal.story?.segments ?? [], {
+          verdicts: currentVerdicts,
           offers: input.proposal.offers,
+          pageTypeRules: input.jobMap.pageTypeRules,
         }),
       ];
       revisionCall.followUps.push({
         kind: revisionCall.calls === 1 ? "revision" : "revision-reproposal",
         jobsBefore: before,
         jobsReturned: parsedResponse.jobMap.jobs.length,
-        jobsAfter: mergedJobs.length,
+        jobsAfter: currentJobs.length,
       });
-      return { parsed: parsedResponse, jobs: mergedJobs, issues, returned: parsedResponse.jobMap.jobs.length };
+      return { parsed: parsedResponse, jobs: currentJobs, issues, returned: parsedResponse.jobMap.jobs.length, retirements: currentRetirements };
     } finally {
       const elapsed = Date.now() - startedAt;
       if (revisionCall.calls === 1) revisionCall.firstDurationMs = elapsed;
@@ -2015,13 +2473,13 @@ export async function reviseJobMapForNoJobPages(input: {
     pagesWithoutJob: input.pages,
     currentJobs: currentJobs.map(rawJob),
     instruction:
-      "Return only the jobs you add or change; an omitted job stays as it is. A job grounded in one of these pages may have queries []. Decide every job's segments by the story segment rule: a job grounded in something the business sells (a supplied offer or a catalog page that sells it) gets [] only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the segment whose desire is nearest with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search. Use [] only with a reason naming who the searchers are.",
+      "Return only the jobs you add or change; an omitted job stays as it is. A job grounded in one of these pages may have queries []. Under a trusted story, a brand job that voices every segment is grounded by the story and needs no query, offer or page. When jobs in currentJobs are one need, retire one into the other in top-level retirements: [{ slug, successor, reason }] and never return the retired slug as a job; when two jobs on one page are different needs, only the job whose searches the page answers names that page and the other has page null. Decide every job's segments by the story segment rule: a job grounded in something the business sells (a supplied offer or a catalog page that sells it) gets [] only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the segment whose desire is nearest with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search. Use [] only with a reason naming who the searchers are.",
   };
   let result: RevisionAttempt | null = null;
   let issuesBefore: JobMapIssue[] = [];
   let error: string | null = null;
   try {
-    result = await run(baseCorrection);
+    result = await run(baseCorrection, false);
     issuesBefore = result.issues;
     if (result.returned === 0 || result.parsed.rejected.length > 0 || result.issues.length > 0) {
       revisionCall.reproposed = true;
@@ -2037,7 +2495,7 @@ export async function reviseJobMapForNoJobPages(input: {
         jobIssues: result.issues,
         instruction:
           `${String(baseCorrection.instruction)} Fix every listed rejected job and job issue.`,
-      });
+      }, true);
       result = corrected;
     }
   } catch (cause) {
@@ -2051,6 +2509,7 @@ export async function reviseJobMapForNoJobPages(input: {
       issuesBefore,
       issues: result?.issues ?? [],
       revisionCall,
+      retirements: [],
     };
   }
   const sweptJobs = sweepListingJobPages({
@@ -2062,7 +2521,7 @@ export async function reviseJobMapForNoJobPages(input: {
     jobMap: {
       ...input.jobMap,
       jobs: sweptJobs.jobs,
-      verdicts: input.jobMap.verdicts,
+      verdicts: currentVerdicts,
       counts: input.jobMap.counts,
       summary: result.parsed.jobMap.summary ?? input.jobMap.summary,
       pageTypeRules: input.jobMap.pageTypeRules,
@@ -2076,6 +2535,7 @@ export async function reviseJobMapForNoJobPages(input: {
     issuesBefore,
     issues: finalIssues,
     revisionCall,
+    retirements: result.retirements,
   };
 }
 

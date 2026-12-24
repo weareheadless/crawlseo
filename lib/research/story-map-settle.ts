@@ -10,6 +10,7 @@ import {
   type JobMapIssue,
   type JobMapNoJobPage,
   type JobMapRevisionInfo,
+  type JobRetirement,
   type PageJobVerdict,
   type VerdictCallInfo,
 } from "@/lib/research/job-map";
@@ -46,6 +47,8 @@ export type NoJobRevisionResult = {
   stillNoJob: number;
   /** Searches landing on the re-judged pages, judged against the revised jobs. */
   verdictRefresh: NoJobVerdictRefresh;
+  /** Jobs merged into their successor during this revision. */
+  retirements: JobRetirement[];
 };
 
 const EMPTY_VERDICT_REFRESH: NoJobVerdictRefresh = {
@@ -146,6 +149,7 @@ export async function settleStoryMapJobs(input: {
         rejudgeError: null,
         stillNoJob: noJobPages.length,
         verdictRefresh: { ...EMPTY_VERDICT_REFRESH, queries: [] },
+        retirements: revision.retirements,
       }
     );
   }
@@ -240,11 +244,17 @@ export async function settleStoryMapJobs(input: {
     }
   }
   const revisedSlugs = new Set(revised.jobs.map((job) => job.slug));
+  const revisionSuccessors = new Map(
+    (revision.retirements ?? []).map((retirement) => [retirement.slug, retirement.successor])
+  );
   const merged = new Map<string, PageJobVerdict>();
   for (const verdict of first.pageJobs) {
     const key = storyMapPathKey(verdict.path);
     if (!key || noJobKeys.has(key)) continue;
-    if (verdict.job === null || revisedSlugs.has(verdict.job)) merged.set(key, verdict);
+    const remapped = verdict.job && revisionSuccessors.has(verdict.job)
+      ? { ...verdict, job: revisionSuccessors.get(verdict.job) as string }
+      : verdict;
+    if (remapped.job === null || revisedSlugs.has(remapped.job)) merged.set(key, remapped);
   }
   for (const verdict of rejudge.pageJobs) {
     const key = storyMapPathKey(verdict.path);
@@ -271,6 +281,7 @@ export async function settleStoryMapJobs(input: {
       rejudgeError: rejudge.error,
       stillNoJob,
       verdictRefresh,
+      retirements: revision.retirements,
     }
   );
 }

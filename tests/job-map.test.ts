@@ -397,9 +397,9 @@ describe("job segments and site config", () => {
     const complete = parseJobMap(
       {
         jobs: [
-          job({ slug: "brand-all", segments: ["buyers", "investors"], topic: brandTopic, page: "/properties" }),
+          job({ slug: "brand-all", segments: ["buyers", "investors"], topic: brandTopic, page: null }),
           job({ slug: "buyers-lead", segments: ["buyers"], page: "/properties" }),
-          job({ slug: "investors-lead", segments: ["investors"], page: "/properties" }),
+          job({ slug: "investors-lead", segments: ["investors"], page: null }),
         ],
         verdicts: [verdict({ job: "brand-all" })],
       },
@@ -627,6 +627,99 @@ describe("job segments and site config", () => {
     expect(rejected).toEqual([]);
     expect(jobMap.jobs[0]?.segments).toEqual([]);
     expect(issues).toEqual([]);
+  });
+
+  it("keeps a brand job grounded by a trusted story with no query, offer or page, and rejects it without the story", () => {
+    const pages = [
+      { path: "/buyers", title: "Buyers", h1: "Buyers", wordCount: 300 },
+      { path: "/investors", title: "Investors", h1: "Investors", wordCount: 300 },
+    ];
+    const brandJob = job({
+      slug: "brand",
+      segments: ["buyers", "investors"],
+      queries: [],
+      page: null,
+      reason: "Brand grounded in the trusted story.",
+      topic: {
+        ...job().topic,
+        name: "Example brand",
+        kind: "brand",
+        coverageKind: "brand",
+        offerKey: "Example brand",
+        needTerms: ["example"],
+      },
+    });
+    const buyers = job({
+      slug: "buyers-lead",
+      segments: ["buyers"],
+      queries: [],
+      page: "/buyers",
+      topic: { ...job().topic, name: "Buyers", offerKey: "Catalog" },
+    });
+    const investors = job({
+      slug: "investors-lead",
+      segments: ["investors"],
+      queries: [],
+      page: "/investors",
+      topic: { ...job().topic, name: "Investors", offerKey: "Catalog" },
+    });
+    const storyInput = input({
+      story: {
+        segments: [
+          { key: "buyers", name: "Buyers", desire: "A first home", externalProblem: "Prices rose" },
+          { key: "investors", name: "Investors", desire: "A yield", externalProblem: "Low returns" },
+        ],
+      },
+      offers: [{ offer: "Catalog", scope: "international" }],
+      pages,
+      queries: [],
+    });
+    const kept = parseJobMap(
+      { jobs: [brandJob, buyers, investors], verdicts: [] },
+      storyInput,
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(kept.rejected).toEqual([]);
+    expect(kept.issues).toEqual([]);
+    expect(kept.jobMap.jobs.find((entry) => entry.slug === "brand")).toMatchObject({
+      slug: "brand",
+      queries: [],
+      page: null,
+      segments: ["buyers", "investors"],
+    });
+
+    const noStory = parseJobMap(
+      { jobs: [brandJob, buyers, investors], verdicts: [] },
+      { ...storyInput, story: null, offers: [] },
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(noStory.rejected).toContainEqual({
+      title: "I want to buy a condo in Tulum",
+      reason: "cites no measured query and names no supplied offer or page",
+    });
+    expect(noStory.jobMap.jobs.some((entry) => entry.slug === "brand")).toBe(false);
+
+    const madeUp = parseJobMap(
+      {
+        jobs: [
+          job({
+            slug: "wheel-building",
+            segments: ["buyers"],
+            queries: [],
+            page: null,
+            topic: { ...job().topic, name: "Wheel building", offerKey: "Wheel building" },
+          }),
+        ],
+        verdicts: [],
+      },
+      { ...storyInput, offers: [] },
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(madeUp.rejected).toContainEqual({
+      title: "I want to buy a condo in Tulum",
+      reason: "cites no measured query and names no supplied offer or page",
+    });
+    expect(madeUp.jobMap.jobs).toEqual([]);
   });
 
   it("maps job stages onto the four story roles", () => {

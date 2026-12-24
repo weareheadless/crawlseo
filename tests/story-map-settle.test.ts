@@ -763,6 +763,193 @@ describe("job-map story checks and no_job revision", () => {
     expect(merged[0]?.reason).toBe("Revised reason.");
   });
 
+  it("retires a carried job into its successor, moves its demand and never restores it", async () => {
+    const oldJob = parsedJob({ slug: "old-job", segments: ["families"], page: "/p1" });
+    oldJob.queries = ["carried query"];
+    oldJob.reason = "Grounded in the carried demand.";
+    const previous = jobMapWith([oldJob]);
+    previous.verdicts = [{
+      query: "carried query",
+      verdict: "demand",
+      job: "old-job",
+      reason: "Still owns carried demand.",
+      judgedAt: "2026-12-20T10:00:00.000Z",
+    }];
+    mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
+      if (call.system.startsWith("You receive the jobs")) {
+        const user = JSON.parse(call.user) as { queries: Array<{ query: string }> };
+        return {
+          verdicts: user.queries.map((query) => ({
+            query: query.query,
+            verdict: "context",
+            job: null,
+            reason: "The query names the market.",
+          })),
+        };
+      }
+      if (call.system.startsWith("You map search demand")) {
+        if (mocks.chatJson.mock.calls.length === 1) {
+          return {
+            jobs: [rawJob({ slug: "successor", segments: ["families"], page: "/p2" })],
+            pageTypeRules: [
+              { type: "product", pattern: "/p1" },
+              { type: "product", pattern: "/p2" },
+            ],
+          };
+        }
+        return {
+          jobs: [rawJob({ slug: "brand", kind: "brand", segments: ["families"], page: null })],
+          retirements: [{ slug: "old-job", successor: "successor", reason: "Same need, regrouped." }],
+        };
+      }
+      throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
+    });
+    const input = proposalInput();
+    input.previous = previous;
+    input.queries = [
+      { query: "carried query", impressions: 0, volume: null },
+      ...Array.from({ length: 250 }, (_, index) => ({
+        query: `other query ${index}`,
+        impressions: 0,
+        volume: 1000 + index,
+      })),
+    ];
+    const result = await proposeJobMap(input);
+    expect(result.jobMap?.jobs.map((job) => job.slug)).toEqual(["successor", "brand"]);
+    expect(result.jobMap?.jobs.find((job) => job.slug === "old-job")).toBeUndefined();
+    expect(result.jobMap?.jobs.find((job) => job.slug === "successor")?.queries).toContain("carried query");
+    expect(result.jobMap?.verdicts.find((verdict) => verdict.query === "carried query")).toMatchObject({
+      query: "carried query",
+      verdict: "demand",
+      job: "successor",
+    });
+    expect(result.jobMap?.verdicts.some((verdict) => verdict.job === "old-job")).toBe(false);
+    expect(result.jobMapCall).toMatchObject({
+      calls: 2,
+      reproposed: true,
+      reproposalReason: {
+        missingCarriedJobs: ["old-job"],
+      },
+    });
+    expect(result.jobMapCall?.followUps[0]).toMatchObject({
+      carriedJobsReturned: [],
+      carriedJobsRestored: [],
+    });
+    expect(result.retirements).toEqual([{
+      slug: "old-job",
+      successor: "successor",
+      queries: ["carried query"],
+      verdicts: ["carried query"],
+      reason: "Same need, regrouped.",
+    }]);
+    expect(evaluateJobMapRefreshGate({
+      jobMap: result.jobMap,
+      proposal: input,
+      retirements: result.retirements,
+    })).toEqual({ status: "saved", issues: [] });
+  });
+
+  it("re-proposes when two non-brand jobs name one page and accepts the correction", async () => {
+    mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
+      if (call.system.startsWith("You receive the jobs")) {
+        const user = JSON.parse(call.user) as { queries: Array<{ query: string }> };
+        return {
+          verdicts: user.queries.map((query) => ({
+            query: query.query,
+            verdict: "demand",
+            job: "buy-a",
+            reason: "The catalog page sells it.",
+          })),
+        };
+      }
+      if (call.system.startsWith("You map search demand")) {
+        if (mocks.chatJson.mock.calls.length === 1) {
+          return {
+            jobs: [
+              rawJob({ slug: "buy-a", segments: ["families"], page: "/p1", queries: ["buy a"] }),
+              rawJob({ slug: "buy-b", segments: ["families"], page: "/p1" }),
+              rawJob({ slug: "brand", kind: "brand", segments: ["families"], page: null }),
+            ],
+            pageTypeRules: [
+              { type: "product", pattern: "/p1" },
+              { type: "product", pattern: "/p2" },
+            ],
+          };
+        }
+        return {
+          jobs: [rawJob({ slug: "buy-b", segments: ["families"], page: null })],
+        };
+      }
+      throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
+    });
+    const input = proposalInput();
+    input.queries = [{ query: "buy a", impressions: 10, volume: null }];
+    const result = await proposeJobMap(input);
+    expect(result.jobMapCall).toMatchObject({
+      calls: 2,
+      reproposed: true,
+      reproposalReason: { rejectedJobs: 0, missingCarriedJobs: [], jobIssues: 1 },
+    });
+    expect(result.jobMap?.jobs.find((job) => job.slug === "buy-a")?.page).toBe("/p1");
+    expect(result.jobMap?.jobs.find((job) => job.slug === "buy-b")?.page).toBeNull();
+    expect(result.jobIssues).toEqual([]);
+    expect(evaluateJobMapRefreshGate({ jobMap: result.jobMap, proposal: input })).toEqual({
+      status: "saved",
+      issues: [],
+    });
+  });
+
+  it("settles a page still named by two non-brand jobs after the correction without another call", async () => {
+    mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
+      if (call.system.startsWith("You receive the jobs")) {
+        const user = JSON.parse(call.user) as { queries: Array<{ query: string }> };
+        return {
+          verdicts: user.queries.map((query) => ({
+            query: query.query,
+            verdict: "demand",
+            job: "buy-a",
+            reason: "The catalog page sells it.",
+          })),
+        };
+      }
+      if (call.system.startsWith("You map search demand")) {
+        if (mocks.chatJson.mock.calls.length === 1) {
+          return {
+            jobs: [
+              rawJob({ slug: "buy-a", segments: ["families"], page: "/p1", queries: ["buy a"] }),
+              rawJob({ slug: "buy-b", segments: ["families"], page: "/p1" }),
+              rawJob({ slug: "brand", kind: "brand", segments: ["families"], page: null }),
+            ],
+            pageTypeRules: [
+              { type: "product", pattern: "/p1" },
+              { type: "product", pattern: "/p2" },
+            ],
+          };
+        }
+        return {
+          jobs: [],
+        };
+      }
+      throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
+    });
+    const input = proposalInput();
+    input.queries = [{ query: "buy a", impressions: 10, volume: null }];
+    const result = await proposeJobMap(input);
+    expect(result.jobMapCall).toMatchObject({ calls: 2, reproposed: true });
+    expect(result.jobMap?.jobs.find((job) => job.slug === "buy-a")?.page).toBe("/p1");
+    expect(result.jobMap?.jobs.find((job) => job.slug === "buy-b")?.page).toBeNull();
+    expect(result.jobMap?.jobs.find((job) => job.slug === "buy-b")?.queries).toEqual([]);
+    expect(result.jobIssues).toContainEqual({
+      title: "page /p1",
+      reason: "page /p1 was named by jobs buy-a, buy-b; kept the page on job buy-a and dropped the page claim from job buy-b",
+    });
+    expect(result.jobIssues.some((issue) => /more than one job/.test(issue.reason))).toBe(false);
+    expect(evaluateJobMapRefreshGate({ jobMap: result.jobMap, proposal: input })).toEqual({
+      status: "saved",
+      issues: [],
+    });
+  });
+
   it("reports a verdict that points at a job missing from the final map", () => {
     const jobs = [parsedJob({ slug: "buy-a", segments: ["families"] })];
     const issues = wholeMapJobIssues(jobs, [{ key: "families" }], {

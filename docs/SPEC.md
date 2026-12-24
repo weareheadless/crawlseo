@@ -84,7 +84,11 @@ searches (`topic.kind === "brand"`) voice every segment. A job is a need a searc
 such as a blog, news or resources; a content page goes to the need its text answers.
 A job is grounded in a supplied offer or a catalog page the site sells: when no
 measured query in the cycle expresses it, its `queries` is empty, so a new site
-without Search Console still has jobs for what it sells. The job-map call also
+without Search Console still has jobs for what it sells. Under a trusted story, the
+brand job (`topic.kind === "brand"`) that voices every segment is grounded by the
+story itself and needs no measured query, supplied offer or page; when no indexable
+page answers it, its `page` is null. Every other job keeps the grounding rule, and
+without a trusted story nothing changes. The job-map call also
 decides `pageTypeRules` (home, service, category, product, blog, `listing` for a page
 that only lists articles or posts such as a blog/news index or an article category,
 tag, archive or author page while a product/service category stays category, other,
@@ -96,10 +100,24 @@ config rejection alone does not re-propose, and first-pass config rejections sta
 `rejected`). It still receives the page inventory so each job can name its own
 `page`; it no longer proposes `pages[]`, and a job's page claim on a listing page is
 dropped with a warning while the job stays, with one final sweep over the settled
-map also dropping any remaining listing claim from restored or stored jobs. Code
+map also dropping any remaining listing claim from restored or stored jobs. One page
+answers one job: no two non-brand jobs name the same page, and only the brand job
+may share the home page `/`. A page still named by two jobs is a whole-map issue and
+joins the one-correction contract. If it remains after the correction, code settles
+it without another model call: the page stays with the job that already answered it
+(the stored `pageJobs` verdict for that path, else the single stored job page claim,
+else the first job in the merged list); the other job keeps its demand and gets
+`page: null`. The model may retire a job into a successor in top-level
+`retirements: [{ slug, successor, reason }]` on the first pass or in the correction
+when two jobs are one need: code removes the retired job, moves its queries and every
+verdict that pointed at it to the successor in the same settled map, never restores
+it, and reports each retirement (slug, successor, queries and verdicts moved, reason)
+as `retirements` next to `retiredJobs`. The map grows only for new demand; a refresh
+of an unchanged site keeps about the same number of jobs. Code
 checks that every trusted segment is
 the first segment of at least one non-brand job, that a trusted story has a brand job
-(topic.kind brand) voicing every segment, and that no job is a blog, news or
+(topic.kind brand) voicing every segment, that no two non-brand jobs name the same
+page (the brand job may share only `/`), and that no job is a blog, news or
 resources section. The format check reads only the job's slug and topic name, never
 the statement or who; a format word passes only when it comes from the name of the
 supplied offer the job sells and that offer names something beyond the section
@@ -112,11 +130,13 @@ one-re-proposal contract and is reported if it remains. Every follow-up call (th
 no_job revision) returns only the jobs it adds or changes; code merges them into the
 current list by slug (a returned slug replaces that job, a new slug is added, an
 omitted job stays; a carried job the correction still omits is restored only when
-its stored definition has decided segments, a non-empty list or `[]` with its
-reason, otherwise the run fails and the stored map stays) and runs the whole-map
-checks on the merged list: carried demand owned, every segment led by a non-brand
-job, a brand job, no format job, and no verdict pointing at a job missing from the
-map.
+it is not retired, its stored definition has decided segments, a non-empty list or
+`[]` with its reason, otherwise the run fails and the stored map stays), applies
+named retirements before carrying verdicts, settles any remaining duplicate page
+claim after the correction, and runs the whole-map checks on the merged list:
+carried demand owned or moved to its retirement successor, every segment led by a
+non-brand job, a brand job, no format job, one page per job, and no verdict pointing
+at a job missing from the map.
 
 After the job map is settled, a separate page-job call (`pageJobsCall`) assigns every
 indexable page in the cycle's tranche to the one job whose searches the page is
@@ -153,8 +173,10 @@ decide the verdict.
 
 **Save gate.** A refresh saves the job map only when the final map — after the
 correction and the no_job revision — passes the job contract checks over all jobs,
-the whole-map story checks (segment leads, brand job, carried jobs, orphaned
-verdicts, the format check over slug/topic name whose format word must come from a
+the whole-map story checks (segment leads, brand job, carried jobs owned directly or
+through a reported retirement, orphaned verdicts, one page per job with only the
+brand job allowed to share `/`, the format check over slug/topic name whose format
+word must come from a
 supplied offer naming more than the section) and a final map whose `pageTypeRules`
 and `excludePaths` arrays exist, with at least one valid `pageTypeRules` rule when
 the inventory has pages other than `/`, and when every

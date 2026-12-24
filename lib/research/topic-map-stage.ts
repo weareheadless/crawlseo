@@ -205,6 +205,14 @@ export async function runTopicMapStage(
           loadTraffic: () => loadStoryPageTraffic(db, site.id),
         })
       : null;
+    for (const retirement of [
+      ...(proposed.retirements ?? []),
+      ...(settlement?.noJobRevision?.retirements ?? []),
+    ]) {
+      note(
+        `job ${retirement.slug} retired into ${retirement.successor}; queries moved: ${retirement.queries.join(", ") || "(none)"}; verdicts moved: ${retirement.verdicts.join(", ") || "(none)"}`
+      );
+    }
     if (settlement) {
       for (const row of settlement.jobIssues ?? []) note(`job contract issue: ${row.title} — ${row.reason}`);
       const pageJobsProposal = settlement.pageJobsProposal;

@@ -223,6 +223,10 @@ export function jobMapRefreshGate(input: {
     jobMap,
     proposal: input.proposal,
     callErrors,
+    retirements: [
+      ...(input.proposed.retirements ?? []),
+      ...(input.settlement?.noJobRevision?.retirements ?? []),
+    ],
   });
 }
 
@@ -270,6 +274,14 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
       : null;
     for (const retired of proposed.retiredJobs ?? []) {
       warnings.push(`stored format job ${retired.slug} retired; queries released for re-judging: ${retired.queries.join(", ") || "(none)"}`);
+    }
+    for (const retirement of [
+      ...(proposed.retirements ?? []),
+      ...(settlement?.noJobRevision?.retirements ?? []),
+    ]) {
+      warnings.push(
+        `job ${retirement.slug} retired into ${retirement.successor}; queries moved: ${retirement.queries.join(", ") || "(none)"}; verdicts moved: ${retirement.verdicts.join(", ") || "(none)"}`
+      );
     }
     for (const row of proposed.rejected) warnings.push(`job map row skipped: ${row.title} — ${row.reason}`);
     for (const row of proposed.jobIssues ?? []) warnings.push(`job contract issue: ${row.title} — ${row.reason}`);

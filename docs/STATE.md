@@ -115,7 +115,11 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   voices it; brand searches voice every segment. A job is a need, never a site
   section or content format. A job grounded in a supplied offer or
   catalog page may have `queries: []` when no measured query expresses it, so a new
-  site without Search Console still has jobs for its offers. It also proposes
+  site without Search Console still has jobs for its offers. Under a trusted story,
+  the brand job that voices every segment is grounded by the story itself and needs
+  no measured query, supplied offer or page; when no indexable page answers it, its
+  `page` is null. Every other job keeps the grounding rule, and without a trusted
+  story nothing changes. It also proposes
   `pageTypeRules` (including `action` for CTA pages such as contact, quote, booking
   and checkout, and `listing` for article/post-only pages whose rule without `*`
   matches the exact path only) and reasoned `excludePaths`; parsing normalizes full
@@ -123,9 +127,19 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   warnings (first-pass config rejections stay in `rejected` and alone do not
   re-propose), and a listing page claim on a job is dropped with a warning while the
   job stays, with a final sweep over the settled map catching restored or stored
-  jobs; it no longer proposes `pages[]`.
-  Code checks that every trusted segment is the first segment of at least one
-  non-brand job, that a trusted story has a brand job voicing every segment, and that
+  jobs; it no longer proposes `pages[]`. One page answers one job: no two non-brand
+  jobs name the same page and the brand job may share only `/`; a duplicate page
+  joins the one-correction contract, and after the correction code settles any
+  remaining conflict by keeping the page on the job that already answered it (stored
+  page-job verdict, then single stored page claim, then first job in the merged list)
+  while the other job keeps its demand with `page: null`. The model may retire a job
+  into its successor in `retirements: [{ slug, successor, reason }]` on the first
+  pass or correction when two jobs are one need: code removes the retired job, moves
+  its queries and every verdict pointing at it to the successor, never restores it,
+  and reports each retirement as `retirements` next to `retiredJobs`. Code checks
+  that every trusted segment is the first segment of at least one
+  non-brand job, that a trusted story has a brand job voicing every segment, that no
+  two non-brand jobs name the same page (the brand job may share only `/`), and that
   no job's slug or topic name turns a blog, news or resources section into a job: a
   format word passes only when it comes from the name of the supplied offer the job
   sells and that offer names something beyond the section word (the statement and
@@ -137,11 +151,14 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   page-job verdicts pointing at it are re-judged. Follow-up calls (correction re-proposal and no_job revision) return
   only the jobs they add or change; code merges them into the current list by slug
   (returned slug replaces, new slug adds, omitted stays; a carried job the correction
-  still omits is restored only when its stored definition has decided segments, a
-  non-empty list or [] with its reason, otherwise the run fails and the stored map
-  stays) and runs the whole-map checks on the merged list: carried demand owned,
-  every segment led by a non-brand job, a brand job, no format job, and no verdict
-  pointing at a missing job. The save gate refuses unless the final map (after every
+  still omits is restored only when it is not retired and its stored definition has
+  decided segments, a non-empty list or [] with its reason, otherwise the run fails
+  and the stored map stays), applies named retirements before carrying verdicts,
+  settles any remaining duplicate page claim after the correction, and runs the
+  whole-map checks on the merged list: carried demand owned or moved to its
+  retirement successor, every segment led by a non-brand job, a brand job, no format
+  job, one page per job, and no verdict pointing at a missing job. The save gate
+  refuses unless the final map (after every
   correction and the no_job revision) passes all job contract and whole-map checks,
   has both config arrays and at least one valid pageTypeRule on a multi-page
   inventory, and every story-map call succeeded;
