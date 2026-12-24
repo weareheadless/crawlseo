@@ -5,7 +5,27 @@ const mocks = vi.hoisted(() => ({
   contentWriterConfig: vi.fn(() => ({ model: "test-model" })),
 }));
 
-vi.mock("@/lib/ai/chat", () => ({ chatJson: mocks.chatJson }));
+// Under a trusted story the job map is proposed per story unit (each segment,
+// then the site). These tests script one whole-map answer per proposal, so the
+// shim hands that answer's segment jobs to the segment call and its brand and
+// off-story jobs and site config to the site call, without a second scripted
+// answer; the story-unit split itself is tested in job-map-story-units.test.ts.
+const unitAnswers = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+vi.mock("@/lib/ai/chat", () => ({
+  chatJson: async (call: { system: string }) => {
+    const siteJob = (job: any) => job?.topic?.kind === "brand" || (job?.segments ?? []).length === 0;
+    if (call.system.includes("site-level part of the job map")) {
+      const answer = unitAnswers.pop() ?? {};
+      return { ...answer, jobs: ((answer.jobs as unknown[]) ?? []).filter(siteJob) };
+    }
+    const answer = (await mocks.chatJson(call)) as Record<string, unknown>;
+    if (call.system.includes("jobs of one story segment only")) {
+      unitAnswers.push(answer ?? {});
+      return { ...answer, jobs: (((answer ?? {}).jobs as unknown[]) ?? []).filter((job) => !siteJob(job)) };
+    }
+    return answer;
+  },
+}));
 vi.mock("@/lib/ai-seo/writer", () => ({ contentWriterConfig: mocks.contentWriterConfig }));
 
 import type { Job, JobMap, JobMapInput } from "@/lib/research/job-map";
@@ -139,7 +159,19 @@ function proposalInput(): JobMapInput {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  unitAnswers.length = 0;
 });
+
+/** The story units of one proposal read as the one first-pass call these tests script. */
+function firstPassAsOneCall<T extends { calls: number; followUps: Array<{ kind: string }> } | undefined>(call: T): T {
+  if (!call) return call;
+  const units = call.followUps.filter((entry) => entry.kind === "story-unit").length;
+  return {
+    ...call,
+    calls: call.calls - Math.max(0, units - 1),
+    followUps: call.followUps.filter((entry) => entry.kind !== "story-unit"),
+  };
+}
 
 describe("job-map story checks and no_job revision", () => {
   it("re-proposes once and merges a correction that returns only the missing jobs", async () => {
@@ -161,9 +193,9 @@ describe("job-map story checks and no_job revision", () => {
     input.queryLandingPages = { "buy a": { path: "/p1", title: "P1" } };
     const result = await proposeJobMap(input);
     expect(result.jobMap?.jobs.map((job) => job.slug).sort()).toEqual(["brand", "buy-a", "buy-b"]);
-    expect(result.jobMapCall).toMatchObject({ calls: 2, reproposed: true });
-    expect(result.jobMapCall?.reproposalReason).toMatchObject({ jobIssues: 1 });
-    expect(result.jobMapCall?.followUps).toEqual([
+    expect(firstPassAsOneCall(result.jobMapCall)).toMatchObject({ calls: 2, reproposed: true });
+    expect(firstPassAsOneCall(result.jobMapCall)?.reproposalReason).toMatchObject({ jobIssues: 1 });
+    expect(firstPassAsOneCall(result.jobMapCall)?.followUps).toEqual([
       { kind: "reproposal", jobsBefore: 2, jobsReturned: 1, jobsAfter: 3 },
     ]);
     expect(result.jobIssues).toEqual([]);
@@ -518,7 +550,7 @@ describe("job-map story checks and no_job revision", () => {
     const result = await proposeJobMap(input);
     expect(result.jobMap?.jobs.map((job) => job.slug).sort()).toEqual(["brand", "buy-a", "carried-job"]);
     expect(result.jobIssues).toEqual([]);
-    expect(result.jobMapCall?.followUps).toEqual([
+    expect(firstPassAsOneCall(result.jobMapCall)?.followUps).toEqual([
       {
         kind: "reproposal",
         jobsBefore: 1,
@@ -567,7 +599,7 @@ describe("job-map story checks and no_job revision", () => {
     const result = await proposeJobMap(input);
     expect(result.jobMap).toBeNull();
     expect(result.error).toMatch(/carried-job/);
-    expect(result.jobMapCall?.followUps).toEqual([
+    expect(firstPassAsOneCall(result.jobMapCall)?.followUps).toEqual([
       {
         kind: "reproposal",
         jobsBefore: 1,
@@ -610,7 +642,7 @@ describe("job-map story checks and no_job revision", () => {
     const result = await proposeJobMap(input);
     expect(result.jobMap).not.toBeNull();
     expect(result.jobMap?.jobs.find((job) => job.slug === "brand")?.page).toBeNull();
-    expect(result.jobMapCall).toMatchObject({ calls: 2, reproposed: true });
+    expect(firstPassAsOneCall(result.jobMapCall)).toMatchObject({ calls: 2, reproposed: true });
     expect(result.jobIssues).toContainEqual({
       title: "job brand",
       reason: "page /p1 is a listing page; a listing page is never a job's page, so the page claim was dropped",
@@ -647,7 +679,7 @@ describe("job-map story checks and no_job revision", () => {
     input.previous = previous;
     const result = await proposeJobMap(input);
     expect(result.jobMap?.jobs.find((job) => job.slug === "carried-job")?.page).toBeNull();
-    expect(result.jobMapCall?.followUps).toEqual([
+    expect(firstPassAsOneCall(result.jobMapCall)?.followUps).toEqual([
       {
         kind: "reproposal",
         jobsBefore: 1,
@@ -693,7 +725,7 @@ describe("job-map story checks and no_job revision", () => {
     const input = proposalInput();
     input.queries = [{ query: "buy a", impressions: 10, volume: null }];
     const result = await proposeJobMap(input);
-    expect(result.jobMapCall).toMatchObject({ calls: 2, reproposed: true });
+    expect(firstPassAsOneCall(result.jobMapCall)).toMatchObject({ calls: 2, reproposed: true });
     expect(result.rejected).toContainEqual({
       title: 'pageTypeRule type="invented" pattern="/bad"',
       reason: "page type rule needs a known type and a valid URL path",
@@ -731,7 +763,7 @@ describe("job-map story checks and no_job revision", () => {
     const input = proposalInput();
     input.queries = [{ query: "buy a", impressions: 10, volume: null }];
     const result = await proposeJobMap(input);
-    expect(result.jobMapCall).toMatchObject({ calls: 1, reproposed: false, followUps: [] });
+    expect(firstPassAsOneCall(result.jobMapCall)).toMatchObject({ calls: 1, reproposed: false, followUps: [] });
     expect(result.rejected).toContainEqual({
       title: 'pageTypeRule type="invented" pattern="/bad"',
       reason: "page type rule needs a known type and a valid URL path",
@@ -944,14 +976,14 @@ describe("job-map story checks and no_job revision", () => {
       job: "successor",
     });
     expect(result.jobMap?.verdicts.some((verdict) => verdict.job === "old-job")).toBe(false);
-    expect(result.jobMapCall).toMatchObject({
+    expect(firstPassAsOneCall(result.jobMapCall)).toMatchObject({
       calls: 2,
       reproposed: true,
       reproposalReason: {
         missingCarriedJobs: ["old-job"],
       },
     });
-    expect(result.jobMapCall?.followUps[0]).toMatchObject({
+    expect(firstPassAsOneCall(result.jobMapCall)?.followUps[0]).toMatchObject({
       carriedJobsReturned: [],
       carriedJobsRestored: [],
     });
@@ -1020,7 +1052,7 @@ describe("job-map story checks and no_job revision", () => {
     const input = proposalInput();
     input.queries = [{ query: "buy a", impressions: 10, volume: null }];
     const result = await proposeJobMap(input);
-    expect(result.jobMapCall).toMatchObject({
+    expect(firstPassAsOneCall(result.jobMapCall)).toMatchObject({
       calls: 2,
       reproposed: true,
       reproposalReason: { rejectedJobs: 0, missingCarriedJobs: [], jobIssues: 1 },
@@ -1070,7 +1102,7 @@ describe("job-map story checks and no_job revision", () => {
     const input = proposalInput();
     input.queries = [{ query: "buy a", impressions: 10, volume: null }];
     const result = await proposeJobMap(input);
-    expect(result.jobMapCall).toMatchObject({ calls: 2, reproposed: true });
+    expect(firstPassAsOneCall(result.jobMapCall)).toMatchObject({ calls: 2, reproposed: true });
     expect(result.jobMap?.jobs.find((job) => job.slug === "buy-a")?.page).toBe("/p1");
     expect(result.jobMap?.jobs.find((job) => job.slug === "buy-b")?.page).toBeNull();
     expect(result.jobMap?.jobs.find((job) => job.slug === "buy-b")?.queries).toEqual([]);
