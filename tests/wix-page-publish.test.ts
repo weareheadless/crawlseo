@@ -4,6 +4,7 @@ const h = vi.hoisted(() => ({
   publish: vi.fn(async () => ({ status: "ok", published: true })),
   seo: vi.fn(async () => ({ status: "ok", route: "/agenda", pageId: "page-1", published: true })),
   negotiate: vi.fn(async () => undefined),
+  events: [] as string[],
 }));
 
 vi.mock("@/lib/bridge/client", () => ({
@@ -35,6 +36,7 @@ afterEach(() => {
   h.publish.mockClear();
   h.seo.mockClear();
   h.negotiate.mockClear();
+  h.events.length = 0;
 });
 
 describe("page publish verification", () => {
@@ -93,12 +95,26 @@ describe("page publish verification", () => {
     expect(result.publishes).toBe(2);
   });
 
-  it("sets the SEO tags only after the packet is live, then verifies both", async () => {
-    liveResponses([
-      packet("old"),
-      page("abc123", "Old title", "Old description"),
-      page("abc123", "New title", "New description"),
-    ]);
+  it("writes seo-tags before publishing, then checks the live document", async () => {
+    // The packet writes happened before publishDeliveredPages is called.
+    h.events.push("writes");
+    h.seo.mockImplementationOnce(async () => {
+      h.events.push("seo-tags:start");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      h.events.push("seo-tags:end");
+      return { status: "ok", route: "/agenda", pageId: "page-1", published: true };
+    });
+    h.publish.mockImplementationOnce(async () => {
+      h.events.push("publish:start");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      h.events.push("publish:end");
+      return { status: "ok", published: true };
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      h.events.push("live-check");
+      return new Response(page("abc123", "New title", "New description"), { status: 200 });
+    }));
+
     const result = await publishDeliveredPage({
       alias: "example",
       url: "https://example.com/agenda",
@@ -108,9 +124,21 @@ describe("page publish verification", () => {
       waitAttempts: 3,
       waitDelayMs: 0,
     });
+
     expect(result.status).toBe("verified");
     expect(h.seo).toHaveBeenCalledTimes(1);
     expect(h.seo).toHaveBeenCalledWith("example", "/agenda", { title: "New title", description: "New description" }, true);
+    expect(h.events.slice(0, 5)).toEqual([
+      "writes",
+      "seo-tags:start",
+      "seo-tags:end",
+      "publish:start",
+      "publish:end",
+    ]);
+    expect(h.events.slice(5).length).toBeGreaterThan(0);
+    expect(h.events.slice(5).every((event) => event === "live-check")).toBe(true);
+    // Nothing writes after the publish.
+    expect(h.events.slice(h.events.indexOf("publish:end") + 1)).not.toContain("seo-tags:start");
   });
 
   it("reports a page whose title or description is still the old one", async () => {

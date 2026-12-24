@@ -54,7 +54,6 @@ export type WixPageComponentResult = {
   /** The key the deployed early packet publishes under, so a publish can be verified. */
   packetKey: string;
   packets: Array<{ id: string; name: string; index: number; characters: number; created: boolean; readback: "match" | "mismatch" }>;
-  mount: { id: string; name: string; characters: number; created: boolean; readback: "match" | "mismatch" };
   placement: "found" | "missing" | "unavailable";
   disabled: Array<{ id: string; name: string }>;
   /** Set once the page has been published and its packet verified live. */
@@ -192,7 +191,7 @@ type RouteScope = {
   alternateRoute?: string | null;
 };
 
-/** The route and language check both the packet and the mount share. */
+/** The route and language check the packet carries. */
 function routeGuard(input: RouteScope): string {
   const route = routePath(input.route);
   const queryGuard = input.query
@@ -208,7 +207,7 @@ function routeGuard(input: RouteScope): string {
 /**
  * The early packet: the component source, compressed and registered from Wix
  * general custom code before Wix's own loader runs. It registers the element
- * and does nothing else; mounting belongs to the page's embed.
+ * only; the element lives in the page's own HTML.
  *
  * Chunks are order- and repeat-safe. Each script writes its own indexed slot,
  * and any script that completes the set decompresses it. Re-running a chunk
@@ -246,24 +245,6 @@ export function buildEarlyPackets(input: RouteScope & {
   });
 }
 
-/**
- * The page's mount embed. The packet defines the element; this puts it on the
- * page. They are two Custom Embeds, as the site's own pages use: the packet in
- * general custom code, the mount scoped to the page.
- *
- * Wix hydration replaces the page container after first paint, so the observer
- * re-mounts for the startup window instead of disconnecting on first success.
- */
-export function buildMountEmbed(input: RouteScope & { tag: string }): { name: string; html: string } {
-  const guard = routeGuard(input);
-  const mount = `const mount=()=>{const c=document.getElementById("PAGES_CONTAINER")||document.getElementById("main_MF")||document.querySelector("main");if(!c)return false;if(c.querySelector(${JSON.stringify(input.tag)}))return true;const el=document.createElement(${JSON.stringify(input.tag)});c.replaceChildren(el);return true};mount();const o=new MutationObserver(()=>{mount()});o.observe(document.documentElement,{childList:true,subtree:true});setTimeout(()=>o.disconnect(),60000)`;
-  const html = `<script>(()=>{${guard}${mount}})();</script>`;
-  if (html.length >= PACKET_MAX_CHARACTERS) {
-    throw new WixEarlyPacketError(`The mount embed is ${html.length} characters; Wix rejects entries at ${PACKET_MAX_CHARACTERS}`, 500);
-  }
-  return { name: `CrawlSEO page mount — ${input.tag}`, html };
-}
-
 async function existingComponentTags(repoPath: string | null): Promise<string[]> {
   if (!repoPath) return [];
   const directory = path.join(repoPath, "src", "public", "custom-elements");
@@ -288,9 +269,9 @@ async function writeComponentSource(repoPath: string | null, tag: string, source
 type ManagedEmbed = { id: string; name: string; htmlSha256?: string };
 
 /**
- * Every Custom Embed CrawlSEO owns on the site. Both parts of a deployment are
- * looked up here — the early packets and the page mount — so a retry rewrites
- * the entries it created instead of creating a second one with the same name.
+ * Every Custom Embed CrawlSEO owns on the site. The early packets are looked
+ * up here so a retry rewrites the entries it created instead of creating a
+ * second one with the same name.
  */
 async function managedEmbeds(alias: string): Promise<ManagedEmbed[]> {
   const listed = await listBridgeSnippets(alias) as { snippets?: Array<{ id?: string; name?: string; htmlSha256?: string }> };
@@ -368,7 +349,6 @@ export async function deliverWixPageComponent(input: {
     alternateRoute: input.alternateRoute ?? null,
   };
   const packets = buildEarlyPackets({ ...scope, tag, source });
-  const mount = buildMountEmbed({ ...scope, tag });
 
   const existing = await managedEmbeds(alias);
   const results: WixPageComponentResult["packets"] = [];
@@ -416,35 +396,10 @@ export async function deliverWixPageComponent(input: {
     disabled.push({ id: embed.id, name: embed.name });
   }
 
-  // The mount embed is the page's own Custom Embed. The packet above only
-  // registers the element, so the two never fight over the container.
-  const mountFile = await writePacketFile({ index: 0, count: 1, name: mount.name, html: mount.html, characters: mount.html.length });
-  const existingMount = existing.find((embed) => embed.name === mount.name);
-  let mountId: string;
-  let mountCreated = false;
-  if (existingMount) {
-    mountId = existingMount.id;
-    await writeBridgePacket(alias, mountId, mountFile, true, false);
-  } else {
-    const receipt = await createBridgeSnippet(alias, {
-      name: mount.name,
-      htmlFile: mountFile,
-      allPages: true,
-      position: "BODY_END",
-      category: "ESSENTIAL",
-      apply: true,
-      loadOnce: false,
-    }) as { customEmbedId?: string; snippetId?: string; id?: string };
-    mountId = String(receipt.customEmbedId ?? receipt.snippetId ?? receipt.id ?? "");
-    if (!mountId) throw new WixEarlyPacketError("The bridge did not return the new mount embed id", 502);
-    mountCreated = true;
-  }
-  const mountReadback = await readBridgeEmbed(alias, mountId) as { embed?: { htmlSha256?: string } };
-
   const url = siteUrl(site.domain, route);
 
-  // An embed delivered earlier replaces the page container, which would wipe
-  // the element this mount adds. It is disabled before the page is checked.
+  // An embed delivered earlier replaces the page container, which would hide
+  // the placed element. It is disabled before the page is checked.
   const previous = await db.deliveryTarget.findUnique({
     where: { siteId_key: { siteId: site.id, key: `page:${route}` } },
     select: { snippetId: true },
@@ -461,20 +416,13 @@ export async function deliverWixPageComponent(input: {
     sourceSha256: sha256(source),
     packetKey: sha256(source).slice(0, 16),
     packets: results,
-    mount: {
-      id: mountId,
-      name: mount.name,
-      characters: mount.html.length,
-      created: mountCreated,
-      readback: mountReadback.embed?.htmlSha256 === sha256(mount.html) ? "match" : "mismatch",
-    },
     placement: await checkComponentPlacement(url, tag),
     disabled,
   };
 }
 
 /**
- * A page is only live once its mount embed has put the element on the page.
+ * A page is only live once its placed element appears in the rendered page.
  * Wix has no API for adding an element to a page, so the delivery waits for
  * the tag to appear in the rendered document.
  */
@@ -483,8 +431,8 @@ export async function checkComponentPlacement(
   tag: string,
   options: { attempts?: number; delayMs?: number } = {},
 ): Promise<"found" | "missing" | "unavailable"> {
-  // The mount embed adds the element after the document loads, so the server
-  // HTML never contains it. Only a rendered document proves the page is live.
+  // Wix may serve a cached shell, so the rendered document proves the page is
+  // live.
   //
   // A new Custom Embed is served on the next site render, and Wix's edge does
   // not switch every POP at once. One immediate check reported "missing" for a
@@ -595,13 +543,13 @@ function sameText(a: string | null, b: string | null): boolean {
  * Publish a site after its pages' packets and sources are written, then prove
  * what the live pages serve.
  *
- * Custom Embeds API writes are drafts: the live page keeps serving the last
- * published revision until the site is published. A publish also restores page
- * settings from its saved revision, which is why the SEO tags are written only
- * after the packet is live, and a publish triggered by a push to the connected
- * repository can restore an older revision over both — so this reads the live
- * documents, republishes when an older packet is served, and reports "pending"
- * instead of claiming success it did not see.
+ * The order is fixed: packet writes are done before this call, the page's
+ * `seo-tags` are written next, then `publish-site --apply`, then the live
+ * documents are checked. Nothing writes after the publish and nothing runs in
+ * parallel with it. A publish publishes the revision it started from, and a
+ * publish triggered by a push to the connected repository can restore an older
+ * revision, so this reads the live documents, republishes when an older packet
+ * is served, and reports "pending" instead of claiming success it did not see.
  */
 export async function publishDeliveredPages(input: {
   alias: string;
@@ -631,6 +579,19 @@ export async function publishDeliveredPages(input: {
   let publishes = 0;
   let seo: WixPagePublishResult["seo"] = null;
   let pages: WixPagePublishResult["pages"] = [];
+  let seoFailure: { error: string } | null = null;
+
+  // The SEO tags are written before the publish. A publish is the last write,
+  // so a failed SEO write is reported after the page itself is published.
+  if (input.seo) {
+    try {
+      seo = await setBridgePageSeo(input.alias, route, input.seo, true);
+    } catch (seoError) {
+      const error = seoError instanceof Error ? seoError.message.slice(0, 1_000) : String(seoError).slice(0, 1_000);
+      seo = { status: "failed", route, error };
+      seoFailure = { error };
+    }
+  }
 
   const readPackets = async () => {
     const states: Array<{ url: string; packet: boolean; injectedSeo?: boolean | null }> = [];
@@ -667,24 +628,16 @@ export async function publishDeliveredPages(input: {
       continue;
     }
 
-    if (input.seo && !seo) {
-      try {
-        seo = await setBridgePageSeo(input.alias, route, input.seo, true);
-      } catch (seoError) {
-        return {
-          status: "failed",
-          attempts: attempt,
-          publishes,
-          packetKey: primary.packetKey,
-          seo: {
-            status: "failed",
-            route,
-            error: seoError instanceof Error ? seoError.message.slice(0, 1_000) : String(seoError).slice(0, 1_000),
-          },
-          pages: live,
-          error: "SEO de la page non publié.",
-        };
-      }
+    if (seoFailure) {
+      return {
+        status: "failed",
+        attempts: attempt,
+        publishes,
+        packetKey: primary.packetKey,
+        seo,
+        pages: live,
+        error: "SEO de la page non publié.",
+      };
     }
 
     // The API's answer is the saved payload, not the rendered page.

@@ -337,8 +337,6 @@ slot. The worker refuses a slot whose generated client does not match its schema
 
 - Cron and the launchers run from the mutable `/SEO` checkout, so `/SEO` must stay
   on the released branch.
-- Wix delivery still creates a site-wide `BODY_END` mount and publishes before
-  writing `seo-tags`; SPEC phase 0 removes both.
 - `lib/delivery/` and its tests carry tenant-named packet formats (Atelier, and
   Susi's retired Wix site). Nothing new may use them; removing Atelier's needs its
   live page re-delivered.

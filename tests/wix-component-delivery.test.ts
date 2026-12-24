@@ -63,49 +63,47 @@ afterEach(() => {
 });
 
 describe("Wix component delivery", () => {
-  it("deploys the packet and the mount as two separate embeds", async () => {
+  it("writes only a HEAD packet entry and never a BODY_END entry", async () => {
     const result = await deliverWixPageComponent({ siteId: "site-1", route: "/condos", html, taskId: "task-1" });
 
     expect(h.state.created.map((embed: any) => [embed.name, embed.position])).toEqual([
       [`CrawlSEO early packet — ${result.tag} — 1`, "HEAD"],
-      [`CrawlSEO page mount — ${result.tag}`, "BODY_END"],
     ]);
-    // The packet registers the element; only the mount touches the container.
+    expect(h.state.created.every((embed: any) => embed.position !== "BODY_END")).toBe(true);
     expect(h.state.created[0].htmlFile).toBeTruthy();
-    // Both entries must run when their page renders, not only at first load.
-    expect(h.state.created.map((embed: any) => embed.loadOnce)).toEqual([false, false]);
-    expect(result.mount.name).toBe(`CrawlSEO page mount — ${result.tag}`);
+    // The packet must run when its page renders, not only at first load.
+    expect(h.state.created.map((embed: any) => embed.loadOnce)).toEqual([false]);
     expect(result.packets).toHaveLength(1);
+    expect(result).not.toHaveProperty("mount");
   });
 
   it("rewrites existing entries to reload on every page and disables a stale chunk", async () => {
     h.state.snippets = [{ id: "stale", name: "CrawlSEO early packet — crawlseo-condos-v1 — 2" }];
-    // First delivery creates the pair, with the stale chunk still listed.
+    // First delivery creates the packet, with the stale chunk still listed.
     const first = await deliverWixPageComponent({ siteId: "site-1", route: "/condos", html, taskId: "task-1" });
     expect(first.disabled).toEqual([{ id: "stale", name: "CrawlSEO early packet — crawlseo-condos-v1 — 2" }]);
     expect(h.state.disabled).toContain("stale");
     expect(h.state.created.every((embed: any) => embed.loadOnce === false)).toBe(true);
 
-    // A retry rewrites both entries in place with the same setting.
+    // A retry rewrites the existing packet in place with the same setting.
     h.state.written = [];
     await deliverWixPageComponent({ siteId: "site-1", route: "/condos", html, taskId: "task-1" });
-    expect(h.state.written.map((entry: any) => entry.loadOnce)).toEqual([false, false]);
+    expect(h.state.written.map((entry: any) => entry.loadOnce)).toEqual([false]);
   });
 
-  it("reuses the existing mount embed on a retry instead of creating a duplicate", async () => {
+  it("reuses the existing packet entry on a retry instead of creating a duplicate", async () => {
     const first = await deliverWixPageComponent({ siteId: "site-1", route: "/condos", html, taskId: "task-1" });
     h.state.created = [];
 
     const second = await deliverWixPageComponent({ siteId: "site-1", route: "/condos", html, taskId: "task-1" });
 
     expect(h.state.created).toHaveLength(0);
-    expect(second.mount.id).toBe(first.mount.id);
-    expect(second.mount.created).toBe(false);
+    expect(second.packets[0].id).toBe(first.packets[0].id);
     expect(second.packets[0].created).toBe(false);
-    expect(h.state.written.length).toBe(2);
+    expect(h.state.written.length).toBe(1);
   });
 
-  it("gives each locale its own tag, packet and mount", async () => {
+  it("gives each locale its own tag and packet", async () => {
     const fr = await deliverWixPageComponent({ siteId: "site-1", route: "/condos", html, taskId: "task-1" });
     const en = await deliverWixPageComponent({
       siteId: "site-1",
@@ -116,7 +114,7 @@ describe("Wix component delivery", () => {
     });
 
     expect(en.tag).not.toBe(fr.tag);
-    expect(en.mount.name).not.toBe(fr.mount.name);
+    expect(en.packets[0].name).not.toBe(fr.packets[0].name);
     expect(en.packets[0].id).not.toBe(fr.packets[0].id);
   });
 });

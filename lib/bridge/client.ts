@@ -93,7 +93,7 @@ function runBridge(
     title?: string;
     description?: string;
     allPages?: boolean;
-    position?: "HEAD" | "BODY_START" | "BODY_END";
+    position?: "HEAD" | "BODY_START";
     category?: string;
     loadOnce?: boolean;
     extraArgs?: string[];
@@ -248,7 +248,7 @@ export type CreateBridgeSnippetInput = {
   htmlFile: string;
   route?: string;
   allPages?: boolean;
-  position?: "HEAD" | "BODY_START" | "BODY_END";
+  position?: "HEAD" | "BODY_START";
   category?: string;
   loadOnce?: boolean;
   apply?: boolean;
@@ -265,7 +265,7 @@ export async function createBridgeSnippet(alias: string, input: CreateBridgeSnip
     htmlFile: input.htmlFile,
     route: input.route,
     allPages: input.allPages,
-    position: input.position ?? "BODY_END",
+    position: input.position ?? "HEAD",
     category: input.category ?? "FUNCTIONAL",
     loadOnce: input.loadOnce ?? false,
     apply: input.apply ?? false,

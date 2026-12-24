@@ -241,9 +241,12 @@ describe("chatJson through the AI Gateway", () => {
     ]);
     expect(bodies[3]!.usage).toEqual({ include: true });
     expect(answered).toEqual(["OPENROUTER"]);
-    // Only opencode gets the session header.
+    // Only opencode gets the opencode session header; CommandCode needs its own.
     expect(new Headers(calls[0]!.headers).get("x-opencode-session")?.startsWith("crawlseo-")).toBe(true);
     expect(new Headers(calls[1]!.headers).get("x-opencode-session")).toBeNull();
+    expect(new Headers(calls[0]!.headers).get("commandcode-session-id")).toBeNull();
+    expect(new Headers(calls[2]!.headers).get("commandcode-session-id")?.startsWith("crawlseo-")).toBe(true);
+    expect(new Headers(calls[3]!.headers).get("commandcode-session-id")).toBeNull();
   });
 
   it("fails at once on a plain 400 without spending the next account", async () => {

@@ -116,15 +116,7 @@ export async function livePageSeo(url: string): Promise<{ title: string | null; 
   return { title: liveTitle(html), description: liveDescription(html) };
 }
 
-/**
- * Make sure a static page carries its own title and meta description.
- *
- * A page with its own override keeps whatever a human wrote; only a missing
- * field is filled. A page that still inherits the Wix pattern gets both fields
- * written from its copy. The result is read back from the live document,
- * because the SEO API's response is not a rendered-page check.
- */
-export async function ensurePageSeo(input: {
+type PageSeoInput = {
   alias: string;
   route: string;
   url: string;
@@ -138,7 +130,23 @@ export async function ensurePageSeo(input: {
   pageTitle?: string | null;
   /** How long to wait before the one re-read of the live page. */
   retryDelayMs?: number;
-}): Promise<PageSeoResult> {
+  /** Skip the pre-write live read; deliveries write before publishing and verify after. */
+  skipLiveCheck?: boolean;
+};
+
+export type PreparedPageSeo = {
+  result: PageSeoResult;
+  /** Whether this call wrote the tags through `seo-tags --apply`. */
+  wrote: boolean;
+  /** Whether the live page already matched its saved tags before any write. */
+  liveMatched: boolean;
+};
+
+/**
+ * Decide the page's title and description and write them before a publish.
+ * The caller verifies the live document after the publish with `verifyPageSeo`.
+ */
+export async function preparePageSeo(input: PageSeoInput): Promise<PreparedPageSeo> {
   await assertNegotiatedWixBridgeOperations(input.alias, ["seo_tags"]);
   const current: BridgePageSeo = await readBridgePageSeo(input.alias, input.route);
   const owned = current.hasOverride === true;
@@ -147,20 +155,25 @@ export async function ensurePageSeo(input: {
 
   // The saved tags and the published page are two revisions: a site publish
   // can restore an older one, so "saved" is not "served". The live document
-  // decides whether there is anything to do.
-  const liveBefore = existingTitle && existingDescription ? await livePageSeo(input.url) : null;
+  // decides whether there is anything to do, unless a delivery is about to
+  // publish and verify both after it.
+  const liveBefore = !input.skipLiveCheck && existingTitle && existingDescription ? await livePageSeo(input.url) : null;
   if (
     existingTitle &&
     existingDescription &&
-    (liveBefore === null || (sameText(liveBefore.title, existingTitle) && sameText(liveBefore.description, existingDescription)))
+    (input.skipLiveCheck || liveBefore === null || (sameText(liveBefore.title, existingTitle) && sameText(liveBefore.description, existingDescription)))
   ) {
     return {
-      status: "present",
-      route: input.route,
-      pageId: current.pageId,
-      title: existingTitle,
-      description: existingDescription,
-      source: "page",
+      result: {
+        status: "present",
+        route: input.route,
+        pageId: current.pageId,
+        title: existingTitle,
+        description: existingDescription,
+        source: "page",
+      },
+      wrote: false,
+      liveMatched: true,
     };
   }
 
@@ -181,13 +194,17 @@ export async function ensurePageSeo(input: {
     const text = htmlToText(rendered ?? "");
     if (text.length < 80) {
       return {
-        status: "failed",
-        route: input.route,
-        pageId: current.pageId,
-        title: title || null,
-        description: description || null,
-        source: "none",
-        error: "The page copy is too short to describe; deliver the page first, then set its SEO.",
+        result: {
+          status: "failed",
+          route: input.route,
+          pageId: current.pageId,
+          title: title || null,
+          description: description || null,
+          source: "none",
+          error: "The page copy is too short to describe; deliver the page first, then set its SEO.",
+        },
+        wrote: false,
+        liveMatched: false,
       };
     }
     const generated = await generatePageSeo({
@@ -204,6 +221,29 @@ export async function ensurePageSeo(input: {
 
   await setBridgePageSeo(input.alias, input.route, { title, description }, true);
 
+  return {
+    result: {
+      status: "updated",
+      route: input.route,
+      pageId: current.pageId,
+      title,
+      description,
+      source,
+    },
+    wrote: true,
+    liveMatched: false,
+  };
+}
+
+/** Verify after a publish that the live page serves the prepared tags. */
+export async function verifyPageSeo(
+  input: { url: string; retryDelayMs?: number },
+  prepared: PreparedPageSeo,
+): Promise<PageSeoResult> {
+  if (prepared.result.status === "failed") return prepared.result;
+  const title = prepared.result.title;
+  const description = prepared.result.description;
+
   // The API response is the saved payload, not the page a visitor sees.
   let live = await livePageSeo(input.url);
   if (!live || !sameText(live.title, title) || !sameText(live.description, description)) {
@@ -212,22 +252,26 @@ export async function ensurePageSeo(input: {
   }
   if (!live || !sameText(live.title, title) || !sameText(live.description, description)) {
     return {
+      ...prepared.result,
       status: "failed",
-      route: input.route,
-      pageId: current.pageId,
-      title,
-      description,
-      source,
-      error: "The page was written but the live document does not serve the new title and description yet.",
+      error: prepared.wrote
+        ? "The page was written but the live document does not serve the new title and description yet."
+        : "The live document does not serve the page's own title and description yet.",
     };
   }
+  return prepared.result;
+}
 
-  return {
-    status: "updated",
-    route: input.route,
-    pageId: current.pageId,
-    title,
-    description,
-    source,
-  };
+/**
+ * Make sure a static page carries its own title and meta description.
+ *
+ * A page with its own override keeps whatever a human wrote; only a missing
+ * field is filled. A page that still inherits the Wix pattern gets both fields
+ * written from its copy. The result is read back from the live document,
+ * because the SEO API's response is not a rendered-page check.
+ */
+export async function ensurePageSeo(input: PageSeoInput): Promise<PageSeoResult> {
+  const prepared = await preparePageSeo(input);
+  if (prepared.result.status === "failed" || prepared.liveMatched) return prepared.result;
+  return verifyPageSeo(input, prepared);
 }

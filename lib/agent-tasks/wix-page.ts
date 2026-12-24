@@ -13,7 +13,7 @@ import { markOpportunityTaskDelivered } from "@/lib/agent-tasks/opportunity-task
 import { ResearchServiceError } from "@/lib/research/service";
 import { deliverWixPageHtml, probeWixRoute } from "@/lib/delivery/wix-page";
 import { checkComponentPlacement, deliverWixPageComponent, publishDeliveredPages, type WixPagePublishResult } from "@/lib/delivery/wix-early-packet";
-import { ensurePageSeo, type PageSeoResult } from "@/lib/delivery/page-seo";
+import { preparePageSeo, verifyPageSeo, type PageSeoResult } from "@/lib/delivery/page-seo";
 import { disableBridgeEmbed, publishBridgeSite } from "@/lib/bridge/client";
 import { applyNavigationEdit } from "@/lib/delivery/wix-navigation";
 import { commitAndPushFiles, type CodeSyncResult } from "@/lib/agent-tasks/code-sync";
@@ -471,7 +471,7 @@ async function deliver(task: {
     // pages are built. Without a repository the page is an HTML embed.
     const config = await getSiteDeliveryConfig(task.siteId);
     if (config?.repoPath) {
-      const delivered: Array<PageVariant & { tag: string; placement: string; packets: unknown[]; mount: unknown; sourcePath: string | null; packetKey: string; seoHead: { title: string; description: string } | null }> = [];
+      const delivered: Array<PageVariant & { tag: string; placement: string; packets: unknown[]; sourcePath: string | null; packetKey: string; seoHead: { title: string; description: string } | null }> = [];
       for (const variant of variants) {
         const html = await latestPageHtml(task.id, multiLocale && !variant.isDefault ? `page_html:${variant.code}` : "page_html");
         const component = await deliverWixPageComponent({
@@ -489,7 +489,6 @@ async function deliver(task: {
           tag: component.tag,
           placement: component.placement,
           packets: component.packets,
-          mount: component.mount,
           sourcePath: component.sourcePath,
           packetKey: component.packetKey,
           // Wix writes SEO tags for the primary language only; a translated
@@ -527,7 +526,7 @@ async function deliver(task: {
             : {
                 variants: missing.map((variant) => ({ tag: variant.tag, route: variant.route, url: variant.url })),
                 attempts: 0,
-                instruction: `The page's mount embed is deployed for every locale; Wix may still be serving a cached document. Check again shortly.`,
+                instruction: `The early packet is deployed for every locale; the element must be placed in each page. Wix may still be serving a cached document. Check again shortly.`,
               },
           progress: {
             ...record(priorResult.progress),
@@ -558,24 +557,45 @@ async function deliver(task: {
     const liveVerified = result.live.marker === "found";
     const embedConfig = await getSiteDeliveryConfig(task.siteId);
     let embedPublish: Awaited<ReturnType<typeof publishBridgeSite>> | null = null;
-    let embedSeo: Awaited<ReturnType<typeof ensurePageSeo>> | null = null;
+    let embedSeo: PageSeoResult | null = null;
     let embedSeoError: string | null = null;
     if (embedConfig?.bridgeAlias) {
-      // The embed is a draft until the site is published, and the page's own
-      // title and description are a separate setting from its content.
+      // The page's own title and description are written before the publish;
+      // the embed is a draft until the site is published, then the live page
+      // is checked.
+      const seoInput = {
+        alias: embedConfig.bridgeAlias,
+        route: task.route,
+        url: result.url,
+        siteName: site.domain,
+        language: site.siteProfile?.language ?? "fr",
+        html,
+        skipLiveCheck: true,
+      };
+      let prepared: Awaited<ReturnType<typeof preparePageSeo>> | null = null;
       try {
-        embedPublish = await publishBridgeSite(embedConfig.bridgeAlias, true);
-        embedSeo = await ensurePageSeo({
-          alias: embedConfig.bridgeAlias,
-          route: task.route,
-          url: result.url,
-          siteName: site.domain,
-          language: site.siteProfile?.language ?? "fr",
-          html,
-        });
-        if (embedSeo.status === "failed") embedSeoError = embedSeo.error ?? "Page title and description were not confirmed.";
+        prepared = await preparePageSeo(seoInput);
+        if (prepared.result.status === "failed") {
+          embedSeo = prepared.result;
+          embedSeoError = prepared.result.error ?? "Page title and description were not confirmed.";
+        }
       } catch (error) {
         embedSeoError = error instanceof Error ? error.message.slice(0, 1_000) : String(error).slice(0, 1_000);
+      }
+      let embedPublished = false;
+      try {
+        embedPublish = await publishBridgeSite(embedConfig.bridgeAlias, true);
+        embedPublished = true;
+      } catch (error) {
+        embedSeoError = embedSeoError ?? (error instanceof Error ? error.message.slice(0, 1_000) : String(error).slice(0, 1_000));
+      }
+      if (embedPublished && prepared && prepared.result.status !== "failed") {
+        try {
+          embedSeo = await verifyPageSeo(seoInput, prepared);
+          if (embedSeo.status === "failed") embedSeoError = embedSeo.error ?? "Page title and description were not confirmed.";
+        } catch (error) {
+          embedSeoError = error instanceof Error ? error.message.slice(0, 1_000) : String(error).slice(0, 1_000);
+        }
       }
     }
     if (!task.actionId) throw new ResearchServiceError("A delivered page must belong to a research action", 409);
@@ -643,12 +663,14 @@ async function deliver(task: {
  * be worse than reporting it.
  */
 /**
- * Publish the site and make sure the page carries its own title and
- * description. This runs after the code push on purpose: a push triggers a Wix
- * build whose publish restores the saved revision, which would undo a publish
- * done before it.
+ * Write the page's SEO tags, publish the site, then check the live documents.
+ * Packet writes already happened in `deliver`. The order is fixed: `seo-tags`
+ * before `publish-site --apply`, nothing writes after the publish, and the live
+ * checks run last. This runs after the code push on purpose: a push triggers a
+ * Wix build whose publish restores the saved revision, which would undo a
+ * publish done before it.
  */
-async function finalizeDeliveredPage(
+export async function finalizeDeliveredPage(
   task: { id: string; siteId: string; route: string | null },
   result: unknown,
 ): Promise<{ publish: WixPagePublishResult | null; seo: PageSeoResult | null; error: string | null }> {
@@ -674,24 +696,40 @@ async function finalizeDeliveredPage(
         injectedSeo: (variant.seoHead as { title: string; description: string } | null) ?? null,
       })),
   ];
-  const publish = await publishDeliveredPages({ alias: config.bridgeAlias, pages, seo: null });
-
+  const seoInput = {
+    alias: config.bridgeAlias,
+    route: String(primary.route ?? task.route ?? ""),
+    url: primary.url,
+    siteName: site?.domain ?? "",
+    language: site?.siteProfile?.language ?? "fr",
+    html: await latestPageHtml(task.id, "page_html").catch(() => ""),
+    skipLiveCheck: true,
+  };
+  let prepared: Awaited<ReturnType<typeof preparePageSeo>> | null = null;
   let seo: PageSeoResult | null = null;
   let error: string | null = null;
   try {
     // A page without its own title and description falls back to a Wix
-    // pattern and no description, which is what search results show.
-    seo = await ensurePageSeo({
-      alias: config.bridgeAlias,
-      route: String(primary.route ?? task.route ?? ""),
-      url: primary.url,
-      siteName: site?.domain ?? "",
-      language: site?.siteProfile?.language ?? "fr",
-      html: await latestPageHtml(task.id, "page_html").catch(() => ""),
-    });
-    if (seo.status === "failed") error = seo.error ?? "Page title and description were not confirmed on the live page.";
+    // pattern and no description, which is what search results show. Write
+    // them before the publish.
+    prepared = await preparePageSeo(seoInput);
+    if (prepared.result.status === "failed") {
+      seo = prepared.result;
+      error = prepared.result.error ?? "Page title and description were not confirmed on the live page.";
+    }
   } catch (seoFailure) {
     error = seoFailure instanceof Error ? seoFailure.message.slice(0, 1_000) : String(seoFailure).slice(0, 1_000);
+  }
+
+  const publish = await publishDeliveredPages({ alias: config.bridgeAlias, pages, seo: null });
+
+  if (prepared && prepared.result.status !== "failed") {
+    try {
+      seo = await verifyPageSeo(seoInput, prepared);
+      if (seo.status === "failed") error = seo.error ?? "Page title and description were not confirmed on the live page.";
+    } catch (seoFailure) {
+      error = seoFailure instanceof Error ? seoFailure.message.slice(0, 1_000) : String(seoFailure).slice(0, 1_000);
+    }
   }
   if (publish.status !== "verified" && !error) {
     error = publish.status === "failed"
@@ -819,7 +857,7 @@ export async function resumeWixPageDelivery(taskId: string) {
   const result = record(task.result);
   const delivery = record(result.delivery);
 
-  // A component delivery is already deployed; only the element mount is
+  // A component delivery is already deployed; only the placed element is
   // missing. Re-deploying the packets every probe would rewrite the same
   // bytes, so this path only checks the live documents.
   const deliveredVariants = Array.isArray(delivery.variants)
