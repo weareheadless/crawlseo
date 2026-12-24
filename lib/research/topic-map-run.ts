@@ -271,6 +271,9 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
           now,
         })
       : null;
+    for (const retired of proposed.retiredJobs ?? []) {
+      warnings.push(`stored format job ${retired.slug} retired; queries released for re-judging: ${retired.queries.join(", ") || "(none)"}`);
+    }
     for (const row of proposed.rejected) warnings.push(`job map row skipped: ${row.title} — ${row.reason}`);
     for (const row of proposed.jobIssues ?? []) warnings.push(`job contract issue: ${row.title} — ${row.reason}`);
     if (proposed.jobIssuesBefore?.length) {

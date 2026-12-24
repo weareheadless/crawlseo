@@ -182,6 +182,9 @@ export async function runTopicMapStage(
       previous: jobMap,
     };
     const proposed = await proposeJobMap(proposalInput);
+    for (const retired of proposed.retiredJobs ?? []) {
+      note(`stored format job ${retired.slug} retired; queries released for re-judging: ${retired.queries.join(", ") || "(none)"}`);
+    }
     if (proposed.jobMap) {
       for (const row of proposed.rejected) note(`job map row skipped: ${row.title} — ${row.reason}`);
       for (const row of proposed.jobIssues ?? []) note(`job contract issue: ${row.title} — ${row.reason}`);

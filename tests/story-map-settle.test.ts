@@ -10,6 +10,7 @@ vi.mock("@/lib/ai-seo/writer", () => ({ contentWriterConfig: mocks.contentWriter
 
 import type { Job, JobMap, JobMapInput } from "@/lib/research/job-map";
 import {
+  evaluateJobMapRefreshGate,
   loadJobMap,
   mergeJobs,
   proposeJobMap,
@@ -460,6 +461,81 @@ describe("job-map story checks and no_job revision", () => {
         carriedJobsRestored: [],
       },
     ]);
+  });
+
+  it("retires a stored format job, re-judges its released query and saves clean", async () => {
+    const retiredJob: Job = {
+      ...parsedJob({ slug: "blog-section", segments: [], page: "/p1" }),
+      statement: "I want to read the blog",
+      topic: {
+        ...parsedJob({ slug: "blog-section", segments: [], page: "/p1" }).topic,
+        name: "Blog section",
+        offerKey: "Blog",
+      },
+      reason: "Stored format job.",
+    };
+    const previous = jobMapWith([retiredJob]);
+    previous.verdicts = [{
+      query: "retired query",
+      verdict: "demand",
+      job: "blog-section",
+      reason: "Owned by the retired format job.",
+      judgedAt: "2026-12-20T10:00:00.000Z",
+    }];
+    const input = proposalInput();
+    input.queries = [
+      { query: "retired query", impressions: 0, volume: 0 },
+      ...Array.from({ length: 250 }, (_, index) => ({
+        query: `other query ${index}`,
+        impressions: 0,
+        volume: 1000 + index,
+      })),
+    ];
+    input.previous = previous;
+    let jobMapUser: string | null = null;
+    const verdictQueries: string[] = [];
+    mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
+      if (call.system.startsWith("You map search demand")) {
+        jobMapUser = call.user;
+        return {
+          jobs: [
+            rawJob({ slug: "buy-a", segments: ["families"], page: "/p1", queries: ["retired query"] }),
+            rawJob({ slug: "brand", kind: "brand", segments: ["families"] }),
+          ],
+        };
+      }
+      if (call.system.startsWith("You receive the jobs")) {
+        const user = JSON.parse(call.user) as { queries: Array<{ query: string }> };
+        verdictQueries.push(...user.queries.map((query) => query.query));
+        return {
+          verdicts: user.queries.map((query) => ({
+            query: query.query,
+            verdict: query.query === "retired query" ? "demand" : "context",
+            job: query.query === "retired query" ? "buy-a" : null,
+            reason: "Judged against current jobs.",
+          })),
+        };
+      }
+      throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
+    });
+
+    const result = await proposeJobMap(input);
+    expect(result.retiredJobs).toEqual([{ slug: "blog-section", queries: ["retired query"] }]);
+    expect(JSON.parse(jobMapUser ?? "{}").previous.jobs.some((job: { slug: string }) => job.slug === "blog-section")).toBe(false);
+    expect(verdictQueries.filter((query) => query === "retired query")).toHaveLength(1);
+    expect(result.jobMap).not.toBeNull();
+    expect(result.jobMap?.verdicts.find((verdict) => verdict.query === "retired query")).toMatchObject({
+      verdict: "demand",
+      job: "buy-a",
+    });
+    expect(result.jobMap?.verdicts.some((verdict) => verdict.job === "blog-section")).toBe(false);
+    const jobs = result.jobMap?.jobs ?? [];
+    const slugs = new Set(jobs.map((job) => job.slug));
+    expect((result.jobMap?.verdicts ?? []).filter((verdict) => verdict.job && !slugs.has(verdict.job))).toEqual([]);
+    expect(evaluateJobMapRefreshGate({ jobMap: result.jobMap, proposal: input })).toEqual({
+      status: "saved",
+      issues: [],
+    });
   });
 
   it("replaces a returned slug in place and keeps every omitted job", () => {

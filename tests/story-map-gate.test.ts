@@ -129,6 +129,7 @@ describe("job map save gate", () => {
         model: "test-model",
         jobIssuesBefore: [],
         jobIssues: [],
+        retiredJobs: [],
       },
       settlement: null,
     })).toEqual({ status: "saved", issues: [] });
@@ -221,24 +222,69 @@ describe("job map save gate", () => {
       reason: 'verdict points at job "gone-job" missing from the job map',
     });
 
-    const format = gate([
-      ...cleanJobs(),
-      job({ slug: "blog-section", statement: "I want to read the blog", segments: ["alpha"], queries: ["blog query"] }),
-    ]);
-    expect(format.issues).toContainEqual({
+  });
+
+  it("flags only a section slug or topic name whose offerKey is not a supplied offer", () => {
+    const statementWords = gate(cleanJobs().map((entry) =>
+      entry.slug === "buy-a"
+        ? { ...entry, statement: "I want the latest news and blog updates about this need" }
+        : entry
+    ));
+    expect(statementWords).toEqual({ status: "saved", issues: [] });
+
+    const suppliedFormatOffer = gate(cleanJobs().map((entry) =>
+      entry.slug === "buy-a"
+        ? {
+            ...entry,
+            slug: "blog-guide",
+            statement: "I want the blog guide",
+            topic: { ...entry.topic, name: "Blog guide", offerKey: "Catalog" },
+          }
+        : entry
+    ));
+    expect(suppliedFormatOffer).toEqual({ status: "saved", issues: [] });
+
+    const formatSlug = gate(cleanJobs().map((entry) =>
+      entry.slug === "buy-a"
+        ? {
+            ...entry,
+            slug: "blog-section",
+            statement: "I want the section",
+            topic: { ...entry.topic, name: "Editorial", offerKey: "Blog" },
+          }
+        : entry
+    ));
+    expect(formatSlug.issues).toContainEqual({
       title: "job blog-section",
       reason: "a job is a need, never a blog, news or resources section",
     });
-    const news = gate([
-      ...cleanJobs(),
-      job({ slug: "news-section", statement: "I want the news", segments: ["alpha"], queries: ["news query"] }),
-    ]);
-    expect(news.issues.some((issue) => /never a blog, news or resources section/.test(issue.reason))).toBe(true);
-    const resources = gate([
-      ...cleanJobs(),
-      job({ slug: "resources-section", statement: "I want resources", segments: ["alpha"], queries: ["resources query"] }),
-    ]);
-    expect(resources.issues.some((issue) => /never a blog, news or resources section/.test(issue.reason))).toBe(true);
+
+    const formatTopic = gate(cleanJobs().map((entry) =>
+      entry.slug === "buy-a"
+        ? {
+            ...entry,
+            slug: "section-updates",
+            statement: "I want the updates",
+            topic: { ...entry.topic, name: "News section", offerKey: "News" },
+          }
+        : entry
+    ));
+    expect(formatTopic.issues).toContainEqual({
+      title: "job section-updates",
+      reason: "a job is a need, never a blog, news or resources section",
+    });
+
+    const resourcesTopic = gate(cleanJobs().map((entry) =>
+      entry.slug === "buy-a"
+        ? {
+            ...entry,
+            slug: "topic-center",
+            statement: "I want the topic center",
+            topic: { ...entry.topic, name: "Resources center", offerKey: "Other" },
+          }
+        : entry
+    ));
+    expect(resourcesTopic.issues.some((issue) => /never a blog, news or resources section/.test(issue.reason))).toBe(true);
   });
 
   it("refuses a missing carried job and invalid pageTypeRules or excludePaths", () => {
@@ -304,6 +350,7 @@ describe("job map save gate", () => {
       model: "test-model",
       jobIssuesBefore: [],
       jobIssues: [],
+      retiredJobs: [],
     };
     const baseSettlement = {
       jobMap: map,

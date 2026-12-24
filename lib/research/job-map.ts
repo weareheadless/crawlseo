@@ -637,27 +637,78 @@ function formatSectionWords(value: string): string[] {
     .filter(Boolean);
 }
 
-/** Whether a job's own name or statement turns a site section into a job. */
-export function jobIsContentFormat(job: Job): boolean {
-  return [job.slug, job.topic.name, job.statement].some((value) =>
+/**
+ * Whether a job's own name turns a site section into a job. Only the slug and
+ * topic name are read, never the statement or who: buyers can name a format as
+ * what they want. A job whose offerKey is a supplied offer is allowed because
+ * the business actually sells that format.
+ */
+export function jobIsContentFormat(job: Job, suppliedOffers: ReadonlySet<string> = new Set()): boolean {
+  const namedAsFormat = [job.slug, job.topic.name].some((value) =>
     formatSectionWords(value).some((word) => CONTENT_FORMAT_SECTION_WORDS.has(word))
   );
+  return namedAsFormat && !suppliedOffers.has(job.topic.offerKey);
+}
+
+export type RetiredJob = { slug: string; queries: string[] };
+
+/**
+ * Stored jobs that fail the format check are retired before a refresh: they are
+ * not sent in previous and their carried verdicts are removed so they are judged
+ * again against the current jobs instead of becoming orphans.
+ */
+export function retireStoredFormatJobs(
+  previous: JobMap | null | undefined,
+  offers: readonly { offer: string }[]
+): { previous: JobMap | null; retiredJobs: RetiredJob[] } {
+  if (!previous) return { previous: null, retiredJobs: [] };
+  const suppliedOffers = new Set(offers.map((offer) => offer.offer));
+  const retiredSlugs = new Set<string>();
+  const retiredJobs: RetiredJob[] = [];
+  for (const job of previous.jobs) {
+    if (!jobIsContentFormat(job, suppliedOffers)) continue;
+    retiredSlugs.add(job.slug);
+    retiredJobs.push({
+      slug: job.slug,
+      queries: [
+        ...new Set(
+          previous.verdicts
+            .filter((verdict) => verdict.job === job.slug)
+            .map((verdict) => verdict.query)
+        ),
+      ],
+    });
+  }
+  if (retiredSlugs.size === 0) return { previous, retiredJobs: [] };
+  return {
+    previous: {
+      ...previous,
+      jobs: previous.jobs.filter((job) => !retiredSlugs.has(job.slug)),
+      verdicts: previous.verdicts.filter((verdict) => !verdict.job || !retiredSlugs.has(verdict.job)),
+    },
+    retiredJobs,
+  };
 }
 
 /**
  * Whole-map checks over a merged job list: every trusted segment must lead a
  * non-brand job, a trusted story needs a brand job, required carried jobs must
- * exist, no job is a blog/news/resources section, and no verdict may point at a
- * job missing from the map.
+ * exist, no unsupplied job is a blog/news/resources section, and no verdict may
+ * point at a job missing from the map.
  */
 export function wholeMapJobIssues(
   jobs: readonly Job[],
   storySegments: ReadonlyArray<{ key: string }>,
-  options: { verdicts?: readonly JobVerdict[]; requiredJobSlugs?: readonly string[] } = {}
+  options: {
+    verdicts?: readonly JobVerdict[];
+    requiredJobSlugs?: readonly string[];
+    offers?: readonly { offer: string }[];
+  } = {}
 ): JobMapIssue[] {
   const issues: JobMapIssue[] = [];
+  const suppliedOffers = new Set((options.offers ?? []).map((offer) => offer.offer));
   for (const job of jobs) {
-    if (jobIsContentFormat(job)) {
+    if (jobIsContentFormat(job, suppliedOffers)) {
       issues.push({
         title: `job ${job.slug}`,
         reason: "a job is a need, never a blog, news or resources section",
@@ -838,7 +889,8 @@ export function evaluateJobMapRefreshGate(input: {
   issues.push(...jobMapConfigIssues(input.jobMap));
   issues.push(...finalJobContractIssues(input.jobMap.jobs, input.proposal));
   const storySegments = Array.isArray(input.proposal.story?.segments) ? input.proposal.story.segments : [];
-  const selection = selectTranche(input.proposal.queries, input.proposal.previous?.verdicts);
+  const activePrevious = retireStoredFormatJobs(input.proposal.previous, input.proposal.offers).previous;
+  const selection = selectTranche(input.proposal.queries, activePrevious?.verdicts);
   const requiredJobSlugs = [
     ...new Set(
       selection.carried
@@ -850,6 +902,7 @@ export function evaluateJobMapRefreshGate(input: {
     ...wholeMapJobIssues(input.jobMap.jobs, storySegments, {
       verdicts: input.jobMap.verdicts,
       requiredJobSlugs,
+      offers: input.proposal.offers,
     })
   );
   const unique = dedupeIssues(issues);
@@ -1036,7 +1089,7 @@ export function parseJobMap(
   rejected.push(...parsedVerdicts.rejected);
   const verdicts = parsedVerdicts.verdicts;
   if (options.wholeMap !== false) {
-    issues.push(...wholeMapJobIssues(jobs, storySegments, { verdicts }));
+    issues.push(...wholeMapJobIssues(jobs, storySegments, { verdicts, offers: input.offers }));
   }
 
   const pageTypeRules: JobMap["pageTypeRules"] = [];
@@ -1273,25 +1326,47 @@ export async function proposeJobMap(
   jobIssuesBefore: JobMapIssue[];
   /** Job contract issues left after the one re-proposal. */
   jobIssues: JobMapIssue[];
+  /** Stored format jobs retired before this refresh and their released queries. */
+  retiredJobs: RetiredJob[];
   /** Timing of the job-map proposal call(s). */
   jobMapCall?: JobMapCallInfo;
   /** Timing and usage of the verdict batches against the settled jobs. */
   verdictCall?: VerdictCallInfo;
 }> {
   const config = contentWriterConfig();
-  if (!config) return { jobMap: null, rejected: [], unassigned: [], error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null, jobIssuesBefore: [], jobIssues: [] };
-  if (input.queries.length === 0) return { jobMap: null, rejected: [], unassigned: [], error: "no measured query to model", model: null, jobIssuesBefore: [], jobIssues: [] };
+  if (!config) return { jobMap: null, rejected: [], unassigned: [], error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null, jobIssuesBefore: [], jobIssues: [], retiredJobs: [] };
+  if (input.queries.length === 0) return { jobMap: null, rejected: [], unassigned: [], error: "no measured query to model", model: null, jobIssuesBefore: [], jobIssues: [], retiredJobs: [] };
 
   const now = new Date().toISOString();
-  const selection = selectTranche(input.queries, input.previous?.verdicts);
-  const sample = selection.tranche;
+  const preparedPrevious = retireStoredFormatJobs(input.previous, input.offers);
+  const activePrevious = preparedPrevious.previous;
+  const windowByQuery = new Map(input.queries.map((query) => [query.query, query]));
+  const windowByNormalized = new Map(input.queries.map((query) => [normalizeQuery(query.query), query]));
+  const releasedRows = new Map<string, { query: string; impressions: number; volume: number | null }>();
+  const retiredJobs: RetiredJob[] = preparedPrevious.retiredJobs.map((entry) => {
+    const queries: string[] = [];
+    for (const query of entry.queries) {
+      const row = windowByQuery.get(query) ?? windowByNormalized.get(normalizeQuery(query));
+      if (!row) continue;
+      if (!queries.includes(row.query)) queries.push(row.query);
+      releasedRows.set(row.query, row);
+    }
+    return { slug: entry.slug, queries };
+  });
+  const selection = selectTranche(input.queries, activePrevious?.verdicts);
+  const sample = [...selection.tranche];
   const sampleQueries = sample.map((query) => query.query);
+  const sampleSet = new Set(sampleQueries);
+  for (const row of releasedRows.values()) {
+    if (sampleSet.has(row.query)) continue;
+    sample.push(row);
+    sampleQueries.push(row.query);
+    sampleSet.add(row.query);
+  }
   // A job kept from a previous cycle may cite a query that is carried rather
   // than judged again; those queries are still measured evidence for the job.
-  const windowByQuery = new Map(input.queries.map((query) => [query.query, query]));
-  const sampleSet = new Set(sampleQueries);
   const citeable = [...sample];
-  for (const job of input.previous?.jobs ?? []) {
+  for (const job of activePrevious?.jobs ?? []) {
     for (const query of job.queries) {
       const row = windowByQuery.get(query);
       if (!row || sampleSet.has(query)) continue;
@@ -1314,10 +1389,10 @@ export async function proposeJobMap(
     story: input.story ? { segments: input.story.segments } : null,
     today: new Date().toISOString().slice(0, 10),
     queries: sample,
-    previous: input.previous
+    previous: activePrevious
       ? {
-          summary: input.previous.summary,
-          jobs: input.previous.jobs.map((job) => ({
+          summary: activePrevious.summary,
+          jobs: activePrevious.jobs.map((job) => ({
             slug: job.slug,
             statement: job.statement,
             marketScope: job.market.scope,
@@ -1331,7 +1406,7 @@ export async function proposeJobMap(
         }
       : null,
     queriesNotSent: Math.max(0, input.queries.length - sample.length),
-    queriesAlreadyJudged: selection.carried.length + selection.revalidated,
+    queriesAlreadyJudged: selection.carried.length + selection.revalidated + (sample.length - selection.tranche.length),
   };
 
   // Phase 1: the jobs and site config. One streamed call.
@@ -1405,7 +1480,7 @@ export async function proposeJobMap(
       };
       const currentJobs = jobsResult.jobMap.jobs;
       const beforeCount = currentJobs.length;
-      const previousBySlug = new Map((input.previous?.jobs ?? []).map((job) => [job.slug, job]));
+      const previousBySlug = new Map((activePrevious?.jobs ?? []).map((job) => [job.slug, job]));
       const corrected = await jobsRun({
         reason: "The first job proposal was incomplete or failed the job contract.",
         currentJobs: currentJobs.map(rawJob),
@@ -1446,6 +1521,7 @@ export async function proposeJobMap(
         ...corrected.issues.filter((issue) => !isSiteConfigIssue(issue)),
         ...wholeMapJobIssues(mergedJobs, input.story?.segments ?? [], {
           requiredJobSlugs: [...carriedDemandJobs],
+          offers: input.offers,
         }),
       ];
       jobMapCall.followUps.push({
@@ -1477,6 +1553,7 @@ export async function proposeJobMap(
       model: config.model,
       jobIssuesBefore,
       jobIssues: jobsResult?.issues ?? [],
+      retiredJobs,
       jobMapCall,
     };
   }
@@ -1494,6 +1571,7 @@ export async function proposeJobMap(
       model: config.model,
       jobIssuesBefore,
       jobIssues: jobsResult.issues,
+      retiredJobs,
       jobMapCall,
     };
   }
@@ -1557,7 +1635,7 @@ export async function proposeJobMap(
   };
   const finalJobIssues = [
     ...jobsResult.issues,
-    ...wholeMapJobIssues(jobs, [], { verdicts: allVerdicts }),
+    ...wholeMapJobIssues(jobs, [], { verdicts: allVerdicts, offers: input.offers }),
   ];
   return {
     jobMap,
@@ -1567,6 +1645,7 @@ export async function proposeJobMap(
     model: config.model,
     jobIssuesBefore,
     jobIssues: finalJobIssues,
+    retiredJobs,
     jobMapCall,
     verdictCall,
   };
@@ -1794,6 +1873,7 @@ export async function reviseJobMapForNoJobPages(input: {
         ...parsedResponse.issues,
         ...wholeMapJobIssues(mergedJobs, input.proposal.story?.segments ?? [], {
           verdicts: input.jobMap.verdicts,
+          offers: input.proposal.offers,
         }),
       ];
       revisionCall.followUps.push({

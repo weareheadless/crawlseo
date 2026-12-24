@@ -112,8 +112,14 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   and checkout) and reasoned `excludePaths`; it no longer proposes `pages[]`.
   Code checks that every trusted segment is the first segment of at least one
   non-brand job, that a trusted story has a brand job voicing every segment, and that
-  no job is a blog, news or resources section; a failed check triggers the one
-  re-proposal. Follow-up calls (correction re-proposal and no_job revision) return
+  no job's slug or topic name is a blog, news or resources section unless its
+  offerKey is a supplied offer (the statement and who are never read for this); a
+  failed check triggers the one re-proposal. A stored job that fails the format
+  check is retired before the refresh: it is not sent in previous and not required
+  by the carried guard; its carried verdicts (demand or context) are removed and
+  their query rows go back into this cycle's tranche to be judged against the
+  current jobs, reported on the proposal as `retiredJobs` (slug and queries), and
+  page-job verdicts pointing at it are re-judged. Follow-up calls (correction re-proposal and no_job revision) return
   only the jobs they add or change; code merges them into the current list by slug
   (returned slug replaces, new slug adds, omitted stays; a carried job the correction
   still omits is restored only when its stored definition has decided segments, a

@@ -485,19 +485,90 @@ describe("job segments and site config", () => {
     expect(issues.filter((issue) => issue.title === "excludePaths")).toHaveLength(2);
   });
 
-  it("reports a job that turns a blog, news or resources section into a need", () => {
-    const { issues } = parseJobMap(
+  it("reads only the slug and topic name for the format check and allows a supplied format offer", () => {
+    const statementWords = parseJobMap(
       {
         jobs: [
-          job({ slug: "blog-topic", statement: "I want to read the blog", segments: ["buyers"], page: "/properties" }),
+          job({ slug: "topic-job", statement: "I want the latest news and blog updates", segments: ["buyers"], page: "/properties" }),
         ],
         verdicts: [],
       },
       storyInput,
       { proposedBy: "ai", model: "test-model" }
     );
-    expect(issues).toContainEqual({
+    expect(statementWords.issues.some((issue) => /blog, news or resources/.test(issue.reason))).toBe(false);
+
+    const suppliedOffer = parseJobMap(
+      {
+        jobs: [
+          job({ slug: "blog-topic", statement: "I want the blog", segments: ["buyers"], page: "/properties" }),
+        ],
+        verdicts: [],
+      },
+      storyInput,
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(suppliedOffer.issues.some((issue) => /blog, news or resources/.test(issue.reason))).toBe(false);
+
+    const noOffer = parseJobMap(
+      {
+        jobs: [
+          job({
+            slug: "blog-topic",
+            statement: "I want the blog",
+            segments: ["buyers"],
+            page: "/properties",
+            topic: {
+              name: "Blog topic",
+              kind: "market",
+              intent: "informational",
+              relevance: "medium",
+              coverageKind: "content",
+              offerKey: "Blog",
+              needTerms: ["blog"],
+              localIntent: [],
+              actionHint: "",
+            },
+          }),
+        ],
+        verdicts: [],
+      },
+      { ...storyInput, offers: [] },
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(noOffer.issues).toContainEqual({
       title: "job blog-topic",
+      reason: "a job is a need, never a blog, news or resources section",
+    });
+
+    const topicOnly = parseJobMap(
+      {
+        jobs: [
+          job({
+            slug: "section-updates",
+            statement: "I want the updates",
+            segments: ["buyers"],
+            page: "/properties",
+            topic: {
+              name: "News section",
+              kind: "market",
+              intent: "informational",
+              relevance: "medium",
+              coverageKind: "content",
+              offerKey: "News",
+              needTerms: ["news"],
+              localIntent: [],
+              actionHint: "",
+            },
+          }),
+        ],
+        verdicts: [],
+      },
+      { ...storyInput, offers: [] },
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(topicOnly.issues).toContainEqual({
+      title: "job section-updates",
       reason: "a job is a need, never a blog, news or resources section",
     });
   });

@@ -232,6 +232,7 @@ export async function main(): Promise<void> {
           jobIssues,
           jobMapCall: proposed.jobMapCall ?? null,
           verdictCall: proposed.verdictCall ?? null,
+          retiredJobs: proposed.retiredJobs ?? [],
           jobMap,
         },
       };
@@ -250,6 +251,7 @@ export async function main(): Promise<void> {
         (noJobRevision
           ? `no_job revision: pages=${noJobRevision.pages.length}, stillNoJob=${noJobRevision.stillNoJob}, jobMapCall=${JSON.stringify(noJobRevision.jobMapCall)}, rejudgeCall=${JSON.stringify(noJobRevision.rejudgeCall)}, verdictRefresh=${JSON.stringify(noJobRevision.verdictRefresh)}, jobIssues=${noJobRevision.issues.length}, rejudgeIssues=${noJobRevision.rejudgeIssues.length}, error=${JSON.stringify(noJobRevision.error)}, rejudgeError=${JSON.stringify(noJobRevision.rejudgeError)}\n`
           : "no_job revision: none\n") +
+        `retired stored jobs: ${JSON.stringify(proposed.retiredJobs ?? [])}\n` +
         `save gate: ${gate.status}${gate.issues.length ? ` (${gate.issues.length} issue(s): ${gate.issues.map((row) => `${row.title} — ${row.reason}`).join("; ")})` : ""}\n` +
         (pageJobsProposal?.error ? `page-job error: ${pageJobsProposal.error}\n` : "") +
         (pageJobsIssues.length > 0 ? `page-job issues remaining: ${pageJobsIssues.length}\n` : "") +
