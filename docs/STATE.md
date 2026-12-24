@@ -304,8 +304,11 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   item, and equal standing keeps the oldest baseline (earliest `createdAt`, then
   the row already at the successor key); the survivor keeps its status, decision
   and baseline and the other row is removed with its decision and baseline
-  discarded. It runs at the end of the crawl job (`scripts/job-worker.ts`), at
-  the end of `runTopicMap` execute mode, and from `scripts/plan.ts` (non-dry-run).
+  discarded. The refresh result lists every collision (successor key, kept row id
+  and status, each discarded row id, old key, status, decidedBy and decidedAt),
+  and the CLI and worker log print it. It runs at the end of the crawl job
+  (`scripts/job-worker.ts`), at the end of `runTopicMap` execute mode, and from
+  `scripts/plan.ts` (non-dry-run).
 - The crawler stores every crawled page's links in `AuditLink`, deduped within a
   page by `(targetUrl, isNofollow)` keeping the first anchor text, with no
   crawl-wide or per-page cap. It decodes HTML entities in href before

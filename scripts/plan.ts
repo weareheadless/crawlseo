@@ -23,7 +23,7 @@ import { PrismaClient } from "@prisma/client";
 import { readFile, writeFile } from "node:fs/promises";
 
 import { loadPlanContext } from "@/lib/plan/context";
-import { refreshPlanForSite, type PlanRefreshOptions } from "@/lib/plan/refresh";
+import { formatPlanCollision, refreshPlanForSite, type PlanRefreshOptions } from "@/lib/plan/refresh";
 import { readPlanForSite } from "@/lib/plan/read";
 import { buildHolePreviewRecords } from "@/lib/plan/view";
 import { buildPlanReadFromContext } from "@/lib/plan/view";
@@ -303,6 +303,9 @@ export async function main(): Promise<void> {
         topTen: read.items.slice(0, 10).map(compactItem),
       };
       writeSummary(read);
+      for (const collision of refresh.collisions) {
+        process.stderr.write(`plan: collision ${formatPlanCollision(collision)}\n`);
+      }
     }
 
     const json = `${JSON.stringify(output, null, 2)}\n`;

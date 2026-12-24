@@ -344,7 +344,9 @@ never reopened, a non-hole (review) row is never displaced, an accepted decision
 beats a proposed item, and equal standing keeps the oldest baseline (earliest
 `createdAt`, then the row already at the successor key); the survivor keeps its
 status, decision and baseline and the other row is removed with its decision and
-baseline discarded. `scripts/plan.ts --site
+baseline discarded. The refresh result lists every collision (successor key,
+kept row id and status, each discarded row id, old key, status, decidedBy and
+decidedAt), and the CLI and worker log print it. `scripts/plan.ts --site
 <id> [--dry-run] [--segment-order <key,…>] [--story-map-file <json>]
 [--no-search-console]` refreshes and reads the plan for one site; `--dry-run`
 writes the would-be items and ordered plan to JSON and never queries the

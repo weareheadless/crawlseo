@@ -21,6 +21,20 @@ export type PlanRefreshOptions = {
   segmentOrderOverride?: readonly string[] | null;
 };
 
+export type PlanCollisionDiscardedRow = {
+  id: string;
+  oldKey: string;
+  status: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+};
+
+export type PlanCollisionReport = {
+  successorKey: string;
+  kept: { id: string; status: string };
+  discarded: PlanCollisionDiscardedRow[];
+};
+
 export type RefreshPlanResult = {
   status: "refreshed" | PlanReasonCode;
   reason: string | null;
@@ -30,7 +44,19 @@ export type RefreshPlanResult = {
   completed: number;
   skippedDismissed: number;
   skippedDone: number;
+  collisions: PlanCollisionReport[];
 };
+
+/** One-line collision report shared by the CLI and worker logs. */
+export function formatPlanCollision(collision: PlanCollisionReport): string {
+  const discarded = collision.discarded
+    .map((row) =>
+      `${row.id} (old key ${row.oldKey}, status ${row.status}, ` +
+      `decidedBy ${row.decidedBy ?? "—"}, decidedAt ${row.decidedAt ?? "—"})`
+    )
+    .join("; ");
+  return `successor key ${collision.successorKey}; kept ${collision.kept.id} (${collision.kept.status}); discarded ${discarded}`;
+}
 
 function blockedResult(
   code: PlanReasonCode,
@@ -45,6 +71,7 @@ function blockedResult(
     completed: 0,
     skippedDismissed: 0,
     skippedDone: 0,
+    collisions: [],
   };
 }
 
@@ -70,9 +97,17 @@ type ExistingPlanRow = {
   hole: string | null;
   targetUrl: string | null;
   pages: unknown;
+  decidedBy: string | null;
+  decidedAt: Date | string | null;
   createdAt: Date | string;
   [key: string]: unknown;
 };
+
+function isoDecisionTime(value: unknown): string | null {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (typeof value === "string" && value) return value;
+  return null;
+}
 
 function rowTime(row: ExistingPlanRow): number {
   const value = row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt);
@@ -182,6 +217,7 @@ export async function refreshPlanForSite(
   }
   const deletedIds = new Set<string>();
   const movedIds = new Set<string>();
+  const collisions: PlanCollisionReport[] = [];
   for (const [targetKey, group] of collisionGroups) {
     const participants = [...group.ids]
       .map((id) => rowsById.get(id))
@@ -189,9 +225,23 @@ export async function refreshPlanForSite(
     if (participants.length === 0) continue;
     participants.sort((left, right) => compareCollisionRows(left, right, targetKey));
     const survivor = participants[0]!;
-    for (const loser of participants.slice(1)) {
+    const discardedRows = participants.slice(1);
+    for (const loser of discardedRows) {
       await db.planItem.delete({ where: { id: loser.id } });
       deletedIds.add(loser.id);
+    }
+    if (discardedRows.length > 0) {
+      collisions.push({
+        successorKey: targetKey,
+        kept: { id: survivor.id, status: survivor.status },
+        discarded: discardedRows.map((row) => ({
+          id: row.id,
+          oldKey: row.key,
+          status: row.status,
+          decidedBy: typeof row.decidedBy === "string" && row.decidedBy ? row.decidedBy : null,
+          decidedAt: isoDecisionTime(row.decidedAt),
+        })),
+      });
     }
     if (candidateTarget.has(survivor.id)) {
       await db.planItem.update({
@@ -281,5 +331,6 @@ export async function refreshPlanForSite(
     completed,
     skippedDismissed,
     skippedDone,
+    collisions,
   };
 }

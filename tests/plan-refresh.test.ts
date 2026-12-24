@@ -12,7 +12,7 @@ import { pageIdentity } from "@/lib/opportunities/page-identity";
 import { attributeStoryPages } from "@/lib/research/story-pages";
 import type { Job, JobMap } from "@/lib/research/job-map";
 import type { PlanContext } from "@/lib/plan/context";
-import { refreshPlanForSite } from "@/lib/plan/refresh";
+import { formatPlanCollision, refreshPlanForSite } from "@/lib/plan/refresh";
 import { readPlanForSite } from "@/lib/plan/read";
 
 function job(slug: string, page: string, segment: string): Job {
@@ -251,6 +251,7 @@ describe("plan refresh", () => {
       completed: 1,
       skippedDismissed: 1,
       skippedDone: 1,
+      collisions: [],
     });
     expect(fake.create).toHaveBeenCalledTimes(1);
     const created = fake.rows.find((row) => row.key === "not_ranking:job:job-d");
@@ -444,6 +445,7 @@ describe("plan refresh", () => {
         jobSlug: "job-a",
         status: "accepted",
         decidedBy: "Alice",
+        decidedAt: new Date("2026-12-03T10:00:00.000Z"),
         baseline: { value: 9, window: { start: "2026-12-01", end: "2026-12-01" }, source: "crawl:retired" },
       }),
       item({
@@ -466,6 +468,21 @@ describe("plan refresh", () => {
     expect(survivor.status).toBe("dismissed");
     expect(survivor.decidedBy).toBe("Bob");
     expect(survivor.baseline).toEqual(successorBaseline);
+    expect(result.collisions).toEqual([{
+      successorKey: "not_ranking:job:job-b",
+      kept: { id: "successor", status: "dismissed" },
+      discarded: [{
+        id: "retired",
+        oldKey: "not_ranking:job:job-a",
+        status: "accepted",
+        decidedBy: "Alice",
+        decidedAt: "2026-12-03T10:00:00.000Z",
+      }],
+    }]);
+    const report = formatPlanCollision(result.collisions[0]!);
+    expect(report).toContain("successor key not_ranking:job:job-b");
+    expect(report).toContain("kept successor (dismissed)");
+    expect(report).toContain("retired (old key not_ranking:job:job-a, status accepted, decidedBy Alice, decidedAt 2026-12-03T10:00:00.000Z)");
   });
 
   it("leaves existing open items alone when there is no trusted story or story map", async () => {

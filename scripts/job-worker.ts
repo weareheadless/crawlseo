@@ -36,7 +36,7 @@ import { runSiteCycle } from "@/lib/jobs/site-cycle";
 import { BundleError, runMonthlyBundle } from "@/lib/research/monthly-bundle";
 import { runMonthlySiteReview } from "@/lib/reports/monthly-review-run";
 import { reapStaleResearchRuns } from "@/lib/research/recovery";
-import { refreshPlanForSite } from "@/lib/plan/refresh";
+import { formatPlanCollision, refreshPlanForSite } from "@/lib/plan/refresh";
 
 loadEnvConfig(process.cwd());
 
@@ -166,6 +166,9 @@ async function executeJob(
           console.log(
             `[CrawlSEO worker] plan refreshed for ${job.siteId}: ${plan.created} created, ${plan.updated} updated, ${plan.completed} done`
           );
+          for (const collision of plan.collisions) {
+            console.log(`[CrawlSEO worker] plan collision ${formatPlanCollision(collision)}`);
+          }
         }
       } catch (error) {
         console.error("[CrawlSEO worker] plan refresh after crawl failed", error);
