@@ -2527,6 +2527,11 @@ export type JobMapNoJobPage = {
   title: string;
   h1: string;
   description: string;
+  /**
+   * Set when the page is a category or service page the page-job call judged
+   * to a broader job whose own page is another page: the job it was folded into.
+   */
+  foldedInto?: string;
 };
 
 export type JobMapRevisionInfo = {
@@ -2777,7 +2782,7 @@ export async function reviseJobMapForNoJobPages(input: {
     pagesWithoutJob: input.pages,
     currentJobs: currentJobs.map(rawJob),
     instruction:
-      "Return only the jobs you add or change; an omitted job stays as it is. A job grounded in one of these pages may have queries []. Under a trusted story, a brand job that voices every segment is grounded by the story and needs no query, offer or page. When jobs in currentJobs are one need, retire one into the other in top-level retirements: [{ slug, successor, reason }] and never return the retired slug as a job; a product, service or place with its own category, service or place page is never one need with a broader job, and never retire a job only to make the map smaller; when two jobs on one page are different needs, only the job whose searches the page answers names that page and the other has page null. Decide every job's segments by the story segment rule: a job grounded in something the business sells (a supplied offer or a catalog page that sells it) gets [] only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the segment whose desire is nearest with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search. Use [] only with a reason naming who the searchers are.",
+      "Return only the jobs you add or change; an omitted job stays as it is. A page with foldedInto is a category or service page the page-job call judged to that broader job, whose own page is another page: the product, service or place it lists is its own job with this page as its own page, unless one of the two pages answers both needs (then return no job for it). A job grounded in one of these pages may have queries []. Under a trusted story, a brand job that voices every segment is grounded by the story and needs no query, offer or page. When jobs in currentJobs are one need, retire one into the other in top-level retirements: [{ slug, successor, reason }] and never return the retired slug as a job; a product, service or place with its own category, service or place page is never one need with a broader job, and never retire a job only to make the map smaller; when two jobs on one page are different needs, only the job whose searches the page answers names that page and the other has page null. Decide every job's segments by the story segment rule: a job grounded in something the business sells (a supplied offer or a catalog page that sells it) gets [] only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the segment whose desire is nearest with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search. Use [] only with a reason naming who the searchers are.",
   };
   let result: RevisionAttempt | null = null;
   let issuesBefore: JobMapIssue[] = [];

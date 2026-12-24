@@ -190,7 +190,12 @@ that fails again is a failed call for the save gate. Verdicts, with their note, 
 stored as `pageJobs` on the job map.
 
 Pages the page-job call leaves `no_job` go back once to the job map as
-`pagesWithoutJob` (path, title, h1, description). Its page inventory is only those
+`pagesWithoutJob` (path, title, h1, description), and with them, computed by code,
+every category or service page (by `pageTypeRules`) judged to a job whose own page
+is another page and is not a translation of a job's own page (locale prefix
+removed), marked `foldedInto` that job: the product, service or place it lists is
+its own job unless one of the two pages answers both needs, and a folded page the
+revision gives no job keeps the job it was judged to. Its page inventory is only those
 pages; the settled jobs arrive in `previous` with their own pages. The revision adds the jobs they
 answer (zero-query allowed when grounded in the supplied offer or page), decides
 their segments as for any job (`[]` only with a reason naming who the searchers

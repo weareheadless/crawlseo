@@ -73,10 +73,50 @@ function sortVerdicts(verdicts: Iterable<PageJobVerdict>): PageJobVerdict[] {
   return [...verdicts].sort((left, right) => left.path.localeCompare(right.path));
 }
 
+/** A leading locale segment such as /en, /es or /pt-br. */
+const LOCALE_PREFIX = /^\/[a-z]{2}(?:-[a-z]{2})?(?=\/|$)/i;
+
+/** The path without its locale prefix, so a translation reads as its original. */
+function pathWithoutLocale(key: string): string {
+  return key.replace(LOCALE_PREFIX, "") || "/";
+}
+
+/**
+ * Category and service pages the page-job call judged to a broader job whose own
+ * page is another page. SPEC §2: a product, service or place with its own
+ * category or service page is its own job, so these pages go to the revision
+ * with the no_job pages. A translation of a job's own page is that job's page,
+ * not a fold, and a page no job could own (home, action, listing) never counts.
+ */
+export function foldedOwnPages(jobMap: JobMap, pageJobs: readonly PageJobVerdict[]): PageJobVerdict[] {
+  const rules = jobMap.pageTypeRules ?? [];
+  const ownPage = new Map<string, string>();
+  const ownBase = new Set<string>();
+  for (const job of jobMap.jobs) {
+    if (!job.page) continue;
+    const key = storyMapPathKey(job.page);
+    if (!key) continue;
+    ownPage.set(job.slug, key);
+    ownBase.add(pathWithoutLocale(key));
+  }
+  const brand = new Set(jobMap.jobs.filter((job) => job.topic.kind === "brand").map((job) => job.slug));
+  return pageJobs.filter((verdict) => {
+    if (!verdict.job || brand.has(verdict.job)) return false;
+    const key = storyMapPathKey(verdict.path);
+    if (!key) return false;
+    const type = pageTypeFromRules(key, rules);
+    if (type !== "category" && type !== "service") return false;
+    const jobPage = ownPage.get(verdict.job);
+    if (!jobPage || jobPage === key) return false;
+    return !ownBase.has(pathWithoutLocale(key));
+  });
+}
+
 /**
  * Settle the page-job verdicts after a job map. Pages this page-job call leaves
- * no_job go back once to the job map as pagesWithoutJob; the revision adds the
- * jobs they answer, then only those pages are re-judged against the revised
+ * no_job, and category or service pages it folded into a broader job
+ * (`foldedOwnPages`), go back once to the job map as pagesWithoutJob; the
+ * revision adds the jobs they answer, then only those pages are re-judged against the revised
  * jobs. A page that is still no_job remains stored as no_job and attribution
  * reports it off_story with basis no_job and reason no_job.
  */
@@ -116,7 +156,8 @@ export async function settleStoryMapJobs(input: {
       verdict.job === null &&
       verdict.reason.toLowerCase() === "no_job"
   );
-  if (noJobVerdicts.length === 0) {
+  const folded = foldedOwnPages(input.jobMap, first.pageJobs);
+  if (noJobVerdicts.length === 0 && folded.length === 0) {
     return finish({ ...input.jobMap, pageJobs: sortVerdicts(first.pageJobs) }, null);
   }
 
@@ -125,15 +166,21 @@ export async function settleStoryMapJobs(input: {
     const key = storyMapPathKey(page.url || page.path || "");
     if (key && !pageByPath.has(key)) pageByPath.set(key, page);
   }
-  const noJobPages: JobMapNoJobPage[] = noJobVerdicts.map((verdict) => {
+  const toRevisionPage = (verdict: PageJobVerdict, foldedInto?: string): JobMapNoJobPage => {
     const page = pageByPath.get(storyMapPathKey(verdict.path));
     return {
       path: verdict.path,
       title: (page?.title ?? verdict.title ?? "").trim(),
       h1: (page?.h1 ?? "").trim(),
       description: (page?.description ?? "").trim(),
+      ...(foldedInto ? { foldedInto } : {}),
     };
-  });
+  };
+  const noJobPages: JobMapNoJobPage[] = [
+    ...noJobVerdicts.map((verdict) => toRevisionPage(verdict)),
+    ...folded.map((verdict) => toRevisionPage(verdict, verdict.job ?? undefined)),
+  ];
+  const noJobOnlyKeys = new Set(noJobVerdicts.map((verdict) => storyMapPathKey(verdict.path)));
   const revision = await reviseJobMapForNoJobPages({
     proposal: input.proposalInput,
     jobMap: { ...input.jobMap, pageJobs: first.pageJobs },
@@ -152,7 +199,7 @@ export async function settleStoryMapJobs(input: {
         rejudgeCall: null,
         rejudgeIssues: [],
         rejudgeError: null,
-        stillNoJob: noJobPages.length,
+        stillNoJob: noJobVerdicts.length,
         verdictRefresh: { ...EMPTY_VERDICT_REFRESH, queries: [] },
         retirements: revision.retirements,
       }
@@ -269,6 +316,14 @@ export async function settleStoryMapJobs(input: {
     if (!key || jobOwnedKeys.has(key)) continue;
     merged.set(key, verdict);
   }
+  // A folded page the revision gave no job of its own and the re-judge did not
+  // answer keeps the job it was judged to.
+  for (const verdict of folded) {
+    const key = storyMapPathKey(verdict.path);
+    if (!key || jobOwnedKeys.has(key) || merged.has(key) || !verdict.job) continue;
+    const job = revisionSuccessors.get(verdict.job) ?? verdict.job;
+    if (revisedSlugs.has(job)) merged.set(key, { ...verdict, job });
+  }
   // A page owned by a job at the start of the no-job revision was skipped by the
   // first page-job call. If the revision retires that job or moves it to another
   // page, keep the page answered: follow the job to its retirement successor
@@ -307,6 +362,7 @@ export async function settleStoryMapJobs(input: {
   const finalPageJobs = sortVerdicts(merged.values());
   const stillNoJob = noJobPages.filter((page) => {
     const key = storyMapPathKey(page.path);
+    if (!noJobOnlyKeys.has(key)) return false;
     if (jobOwnedKeys.has(key)) return false;
     const verdict = merged.get(key);
     return !verdict || verdict.job === null;

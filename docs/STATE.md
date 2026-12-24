@@ -201,7 +201,10 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   re-proposes once, a batch whose call fails is sent once more as two halves, and
   `pageJobsCall` records timing, batches, retried batches, tranche/carried/deferred
   sizes and the reason. Pages this call leaves `no_job` go back once to the job map as
-  `pagesWithoutJob` (path, title, h1, description); the revision's page inventory is
+  `pagesWithoutJob` (path, title, h1, description), together with the category and
+  service pages folded into a job owning another page (`foldedOwnPages`, translations
+  by locale prefix excluded, marked `foldedInto`; one the revision gives no job keeps
+  its job); the revision's page inventory is
   only those pages (the settled jobs arrive in `previous` with their own pages), it adds the jobs they
   answer (zero-query allowed), passes the same job-map checks with one re-proposal,
   and then only those pages are re-judged under the same note contract. A page that

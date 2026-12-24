@@ -41,7 +41,7 @@ import {
 } from "@/lib/research/job-map";
 import { proposePageJobs } from "@/lib/research/page-jobs";
 import { attributeStoryPages } from "@/lib/research/story-pages";
-import { settleStoryMapJobs } from "@/lib/research/story-map-settle";
+import { foldedOwnPages, settleStoryMapJobs } from "@/lib/research/story-map-settle";
 
 function rawJob(input: {
   slug: string;
@@ -1170,3 +1170,67 @@ describe("verdict batches", () => {
     expect(result.verdicts.map((row) => row.query)).toEqual(["buy a"]);
   });
 });
+
+describe("category and service pages folded into a broader job", () => {
+  function foldMap(): JobMap {
+    const map = jobMapWith([
+      parsedJob({ slug: "buy-town", segments: ["families"], page: "/town-homes" }),
+      parsedJob({ slug: "brand", kind: "brand", segments: ["families"], page: "/" }),
+    ]);
+    map.pageTypeRules = [
+      { type: "category", pattern: "/town-*" },
+      { type: "category", pattern: "/es/town-*" },
+      { type: "category", pattern: "/shop" },
+      { type: "blog", pattern: "/post/*" },
+    ];
+    return map;
+  }
+  const verdict = (path: string, job: string | null) => ({ path, title: path, job, reason: "judged", judgedAt: "2026-12-24T00:00:00.000Z" });
+
+  it("finds a category page judged to a job whose own page is another page, never a translation, brand or blog page", () => {
+    const folded = foldedOwnPages(foldMap(), [
+      verdict("/town-penthouses", "buy-town"),
+      verdict("/es/town-homes", "buy-town"),
+      verdict("/es/town-penthouses", "buy-town"),
+      verdict("/shop", "brand"),
+      verdict("/post/town-guide", "buy-town"),
+      verdict("/town-homes", "buy-town"),
+      verdict("/town-other", null),
+    ]);
+    expect(folded.map((entry) => entry.path)).toEqual(["/town-penthouses", "/es/town-penthouses"]);
+  });
+
+  it("sends a folded page to the revision and keeps its job when the revision adds none", async () => {
+    const map = foldMap();
+    mocks.chatJson.mockImplementation(async (input: { system: string; user: string }) => {
+      if (input.system.startsWith("You match each supplied indexable page")) {
+        const user = JSON.parse(input.user) as { pages: Array<{ path: string }> };
+        if (user.pages.length > 1) {
+          return { pageJobs: [{ path: "/town-penthouses", job: "buy-town", reason: "Lists town homes." }, { path: "/post/a", job: null, reason: "utility", note: "Index." }] };
+        }
+        throw new Error("re-judge unavailable");
+      }
+      if (input.system.startsWith("You map search demand")) {
+        const user = JSON.parse(input.user) as { pagesWithoutJob: Array<{ path: string; foldedInto?: string }> };
+        expect(user.pagesWithoutJob).toEqual([expect.objectContaining({ path: "/town-penthouses", foldedInto: "buy-town" })]);
+        return { summary: "No new job.", jobs: [] };
+      }
+      throw new Error(`unexpected prompt: ${input.system.slice(0, 40)}`);
+    });
+    const input = proposalInput();
+    const result = await settleStoryMapJobs({
+      proposalInput: input,
+      jobMap: map,
+      pages: [
+        { url: "https://example.test/town-penthouses", path: "/town-penthouses", title: "Town penthouses" },
+        { url: "https://example.test/post/a", path: "/post/a", title: "Post" },
+      ],
+      previousPageJobs: [],
+      now: new Date("2026-12-23T10:00:00.000Z"),
+    });
+    expect(result.noJobRevision?.pages.map((page) => page.path)).toEqual(["/town-penthouses"]);
+    expect(result.noJobRevision?.stillNoJob).toBe(0);
+    expect(result.jobMap.pageJobs.find((entry) => entry.path === "/town-penthouses")?.job).toBe("buy-town");
+  });
+});
+
