@@ -173,6 +173,40 @@ describe("site cycle dependency order", () => {
     }));
   });
 
+  it("reports a refused job-map refresh as a failed topic-map stage while the bundle and review still run", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    vi.mocked(runTopicMap).mockResolvedValueOnce({
+      status: "completed",
+      month: "2027-01",
+      site: { id: "s1", domain: "new.example", projectId: "p1" },
+      jobMap: null,
+      taxonomy: { generatedAt: "2027-01-02T00:00:00.000Z", topics: [] },
+      map: { clusters: [] },
+      runId: "tm-1",
+      report: null,
+      stored: { created: 0, updated: 0, superseded: 0, memberships: 0 },
+      approvalReference: "auto:site-cycle:2027-01",
+      warnings: [],
+      jobMapRefresh: {
+        status: "refused",
+        issues: [{ title: "job blog-section", reason: "a job is a need, never a blog, news or resources section" }],
+      },
+    } as never);
+    const results = await runSiteCycle(
+      dbFor(activeSite(), { id: "run-1", status: "COMPLETED" }) as never,
+      { now: new Date("2027-01-02T12:00:00.000Z") }
+    );
+    const stages = results[0].stages;
+    expect(stages.find((stage) => stage.stage === "topic-map")).toMatchObject({
+      status: "failed",
+      detail: "job map refresh refused (1 issues); topic map built from the stored job map",
+    });
+    expect(stages.find((stage) => stage.stage === "bundle")?.status).toBe("queued");
+    expect(stages.find((stage) => stage.stage === "monthly-review")?.status).toBe("queued");
+    expect(store.enqueue).toHaveBeenCalledWith(expect.objectContaining({ kind: "BUNDLE" }));
+    expect(store.enqueue).toHaveBeenCalledWith(expect.objectContaining({ kind: "MONTHLY_REVIEW" }));
+  });
+
   it("runs the bundle from first-party demand when research is disabled", async () => {
     store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
     const site = activeSite({ researchPolicy: { enabled: false, cadence: "weekly" } });

@@ -443,10 +443,19 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
           refreshJobMap: true,
           now,
         });
-        push("topic-map", "monthly", map.status === "existing" ? "skipped" : "completed",
-          map.map
-            ? `${map.map.clusters.length} cluster(s), ${map.taxonomy?.topics.length ?? 0} topic(s), auto-approved for review`
-            : `existing run ${map.runId}`);
+        if (map.jobMapRefresh?.status === "refused") {
+          push(
+            "topic-map",
+            "monthly",
+            "failed",
+            `job map refresh refused (${map.jobMapRefresh.issues.length} issues); topic map built from the stored job map`
+          );
+        } else {
+          push("topic-map", "monthly", map.status === "existing" ? "skipped" : "completed",
+            map.map
+              ? `${map.map.clusters.length} cluster(s), ${map.taxonomy?.topics.length ?? 0} topic(s), auto-approved for review`
+              : `existing run ${map.runId}`);
+        }
       } catch (error) {
         push("topic-map", "monthly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
       }

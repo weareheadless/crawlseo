@@ -130,7 +130,7 @@ describe("page-job contract", () => {
       {
         pageJobs: [
           { path: "/a", job: "job-a", reason: "Sells the catalog item." },
-          { path: "/b", job: null, reason: "utility" },
+          { path: "/b", job: null, reason: "utility", note: "A privacy policy page." },
         ],
       },
       tranche,
@@ -140,7 +140,7 @@ describe("page-job contract", () => {
     expect(parsed.issues).toEqual([]);
     expect(parsed.verdicts).toEqual([
       { path: "/a", title: "A", job: "job-a", reason: "Sells the catalog item.", judgedAt: "2026-12-23T10:00:00.000Z" },
-      { path: "/b", title: "B", job: null, reason: "utility", judgedAt: "2026-12-23T10:00:00.000Z" },
+      { path: "/b", title: "B", job: null, reason: "utility", note: "A privacy policy page.", judgedAt: "2026-12-23T10:00:00.000Z" },
     ]);
   });
 
@@ -151,7 +151,7 @@ describe("page-job contract", () => {
           { path: "/a", job: "unknown-job", reason: "No such job." },
           { path: "/a", job: "job-a", reason: "Duplicate." },
           { path: "/elsewhere", job: "job-a", reason: "Not in tranche." },
-          { path: "/b", job: null, reason: "something else" },
+          { path: "/b", job: null, reason: "something else", note: "Not a label." },
         ],
       },
       tranche,
@@ -162,6 +162,43 @@ describe("page-job contract", () => {
     expect(parsed.duplicatePages).toBe(1);
     expect(parsed.unexpectedPages).toBe(1);
     expect(parsed.missingPages).toEqual(["/a", "/b"]);
+  });
+
+  it("requires the note on a null job and carries a stored note window", () => {
+    const missingNote = parsePageJobVerdicts(
+      {
+        pageJobs: [
+          { path: "/a", job: "job-a", reason: "Sells the item." },
+          { path: "/b", job: null, reason: "no_job" },
+        ],
+      },
+      tranche,
+      jobSlugs,
+      "2026-12-23T10:00:00.000Z"
+    );
+    expect(missingNote.issues).toContainEqual({
+      title: "/b",
+      reason: "a null job needs a note saying what kind of page it is or who searches it",
+    });
+    expect(missingNote.missingPages).toEqual(["/b"]);
+
+    const carried = selectPageJobTranche({
+      jobMap: makeJobMap([makeJob("job-a", null)]),
+      pages: [{ url: "https://example.test/b", path: "/b", title: "B", h1: "B" }],
+      previous: [{
+        path: "/b",
+        title: "B",
+        job: null,
+        reason: "no_job",
+        note: "Searchers want a topic no supplied job covers.",
+      }],
+    });
+    expect(carried.carried[0]).toMatchObject({
+      path: "/b",
+      job: null,
+      reason: "no_job",
+      note: "Searchers want a topic no supplied job covers.",
+    });
   });
 });
 
@@ -174,7 +211,7 @@ describe("page-job proposal", () => {
       .mockResolvedValueOnce({
         pageJobs: [
           { path: "/p1", job: "job-a", reason: "Answers the first job." },
-          { path: "/p2", job: null, reason: "no_job" },
+          { path: "/p2", job: null, reason: "no_job", note: "Searchers want a topic no supplied job covers." },
         ],
       });
     const jobMap = makeJobMap([makeJob("job-a", null)]);

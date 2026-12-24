@@ -183,8 +183,8 @@ describe("job-map story checks and no_job revision", () => {
         if (user.pages.some((page) => page.path === "/p2")) {
           return {
             pageJobs: [
-              { path: "/p1", job: null, reason: "no_job" },
-              { path: "/p2", job: null, reason: "utility" },
+              { path: "/p1", job: null, reason: "no_job", note: "Searchers want a topic no supplied job covers." },
+              { path: "/p2", job: null, reason: "utility", note: "A utility page." },
             ],
           };
         }
@@ -233,9 +233,9 @@ describe("job-map story checks and no_job revision", () => {
     expect(result.jobMap.jobs.map((job) => job.slug).sort()).toEqual(["brand", "buy-a", "new-page-job"]);
     expect(result.jobMap.pageTypeRules).toEqual(current.pageTypeRules);
     expect(result.jobMap.excludePaths).toEqual(current.excludePaths);
-    expect(result.jobMap.pageJobs.map((row) => [row.path, row.job, row.reason])).toEqual([
-      ["/p1", "new-page-job", "P1 answers the new need."],
-      ["/p2", null, "utility"],
+    expect(result.jobMap.pageJobs.map((row) => [row.path, row.job, row.reason, row.note])).toEqual([
+      ["/p1", "new-page-job", "P1 answers the new need.", undefined],
+      ["/p2", null, "utility", "A utility page."],
     ]);
     expect(result.noJobRevision).toMatchObject({
       issues: [],
@@ -276,8 +276,8 @@ describe("job-map story checks and no_job revision", () => {
         if (user.pages.length === 2) {
           return {
             pageJobs: [
-              { path: "/p1", job: null, reason: "no_job" },
-              { path: "/p2", job: null, reason: "utility" },
+              { path: "/p1", job: null, reason: "no_job", note: "Searchers want a topic no supplied job covers." },
+              { path: "/p2", job: null, reason: "utility", note: "A utility page." },
             ],
           };
         }

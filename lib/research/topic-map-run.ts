@@ -3,8 +3,19 @@ import type { PrismaClient } from "@prisma/client";
 import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
 import { readBrandscriptStory, trustedStorySegments } from "@/lib/brandscript/story";
 import { demandCandidateSince, researchCandidateQueries } from "@/lib/research/demand-candidates";
-import { buildQueryLandingPages, loadJobMap, proposeJobMap, saveJobMap, type JobMap, type JobMapInput } from "@/lib/research/job-map";
-import { settleStoryMapJobs } from "@/lib/research/story-map-settle";
+import {
+  buildQueryLandingPages,
+  evaluateJobMapRefreshGate,
+  isSiteConfigIssue,
+  loadJobMap,
+  proposeJobMap,
+  saveJobMap,
+  type JobMap,
+  type JobMapInput,
+  type JobMapIssue,
+  type JobMapRefreshGate,
+} from "@/lib/research/job-map";
+import { settleStoryMapJobs, type StoryMapSettlement } from "@/lib/research/story-map-settle";
 import { loadStoryPageTraffic } from "@/lib/research/story-pages";
 import {
   buildTopicMap,
@@ -63,6 +74,8 @@ export type RunTopicMapResult = {
   approvalReference: string | null;
   /** Non-fatal facts the operator should see (rejected rows, unassigned queries). */
   warnings: string[];
+  /** The save gate's verdict for a refresh; null when an existing run was reused. */
+  jobMapRefresh: JobMapRefreshGate | null;
 };
 
 type TopicMapRunDb = PrismaClient;
@@ -186,6 +199,36 @@ export async function buildJobMapProposalContext(
   return { input, rawData, formQueries };
 }
 
+/** Collect the save gate's verdict from a proposal and its settlement. */
+export function jobMapRefreshGate(input: {
+  proposal: JobMapInput;
+  proposed: Awaited<ReturnType<typeof proposeJobMap>>;
+  settlement: StoryMapSettlement | null;
+}): JobMapRefreshGate {
+  const jobMap = input.settlement?.jobMap ?? input.proposed.jobMap;
+  const callErrors: JobMapIssue[] = [];
+  if (!input.proposed.jobMap) {
+    callErrors.push({ title: "job map call", reason: input.proposed.error ?? "no usable job map" });
+  } else if (input.proposed.error) {
+    callErrors.push({ title: "verdict call", reason: input.proposed.error });
+  }
+  const first = input.settlement?.pageJobsProposal;
+  if (first?.error) callErrors.push({ title: "page-job call", reason: first.error });
+  const revision = input.settlement?.noJobRevision;
+  if (revision?.error) callErrors.push({ title: "no_job revision call", reason: revision.error });
+  if (revision?.rejudgeError) callErrors.push({ title: "no_job re-judge call", reason: revision.rejudgeError });
+  if (revision?.verdictRefresh.error) {
+    callErrors.push({ title: "verdict refresh call", reason: revision.verdictRefresh.error });
+  }
+  const configIssues = (input.proposed.jobIssues ?? []).filter(isSiteConfigIssue);
+  return evaluateJobMapRefreshGate({
+    jobMap,
+    proposal: input.proposal,
+    configIssues,
+    callErrors,
+  });
+}
+
 export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): Promise<RunTopicMapResult> {
   const now = input.now ?? new Date();
   const month = monthOf(input.month, now);
@@ -205,7 +248,7 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
       status: "existing", month, site: siteRef, jobMap: null, taxonomy: null, map: null,
       runId: existing.id, report: existing.report ?? null, stored: null,
       approvalReference: (existing.brief as { approvalReference?: string } | null)?.approvalReference ?? null,
-      warnings: [],
+      warnings: [], jobMapRefresh: null,
     };
   }
 
@@ -215,12 +258,19 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
   const proposalContext = await buildJobMapProposalContext(db, siteRef, month, now, jobMap);
   const rawData: TopicMapData = proposalContext.rawData;
   const formQueries = proposalContext.formQueries;
+  let jobMapRefresh: JobMapRefreshGate | null = null;
   if (!jobMap || input.refreshJobMap) {
     const proposed = await proposeJobMap(proposalContext.input);
-    if (!proposed.jobMap) {
-      throw new TopicMapRunError(`could not propose a job map for ${site.domain}: ${proposed.error ?? "unknown error"}`);
-    }
-    jobMap = proposed.jobMap;
+    const settlement = proposed.jobMap
+      ? await settleStoryMapJobs({
+          proposalInput: proposalContext.input,
+          jobMap: proposed.jobMap,
+          pages: proposalContext.rawData.indexablePages ?? proposalContext.input.pages,
+          previousPageJobs: previousJobMap?.pageJobs ?? [],
+          loadTraffic: () => loadStoryPageTraffic(db, site.id),
+          now,
+        })
+      : null;
     for (const row of proposed.rejected) warnings.push(`job map row skipped: ${row.title} — ${row.reason}`);
     for (const row of proposed.jobIssues ?? []) warnings.push(`job contract issue: ${row.title} — ${row.reason}`);
     if (proposed.jobIssuesBefore?.length) {
@@ -229,40 +279,55 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     if (proposed.unassigned.length > 0) {
       warnings.push(`job map left ${proposed.unassigned.length} tranche queries unassigned: ${proposed.unassigned.slice(0, 10).join(", ")}`);
     }
-    const settlement = await settleStoryMapJobs({
-      proposalInput: proposalContext.input,
-      jobMap,
-      pages: proposalContext.rawData.indexablePages ?? proposalContext.input.pages,
-      previousPageJobs: previousJobMap?.pageJobs ?? [],
-      loadTraffic: () => loadStoryPageTraffic(db, site.id),
-      now,
-    });
-    const pageJobsProposal = settlement.pageJobsProposal;
-    jobMap = settlement.jobMap;
-    if (pageJobsProposal.error) warnings.push(`page-job call failed: ${pageJobsProposal.error}`);
-    for (const row of pageJobsProposal.issues) warnings.push(`page-job issue: ${row.title} — ${row.reason}`);
-    if (pageJobsProposal.pageJobsCall.reproposed) {
-      const reason = pageJobsProposal.pageJobsCall.reproposalReason;
-      warnings.push(
-        `page-job first pass was incomplete; one re-proposal ran` +
-        (reason
-          ? ` (missing pages ${reason.missingPages.length}, unexpected ${reason.unexpectedPages}, duplicates ${reason.duplicatePages}, invalid ${reason.invalidVerdicts})`
-          : "")
-      );
+    if (settlement) {
+      const pageJobsProposal = settlement.pageJobsProposal;
+      if (pageJobsProposal.error) warnings.push(`page-job call failed: ${pageJobsProposal.error}`);
+      for (const row of pageJobsProposal.issues) warnings.push(`page-job issue: ${row.title} — ${row.reason}`);
+      if (pageJobsProposal.pageJobsCall.reproposed) {
+        const reason = pageJobsProposal.pageJobsCall.reproposalReason;
+        warnings.push(
+          `page-job first pass was incomplete; one re-proposal ran` +
+          (reason
+            ? ` (missing pages ${reason.missingPages.length}, unexpected ${reason.unexpectedPages}, duplicates ${reason.duplicatePages}, invalid ${reason.invalidVerdicts})`
+            : "")
+        );
+      }
+      if (pageJobsProposal.pageJobsCall.deferred > 0) {
+        warnings.push(`page-job tranche deferred ${pageJobsProposal.pageJobsCall.deferred} indexable page(s) to a later cycle`);
+      }
+      const noJobRevision = settlement.noJobRevision;
+      if (noJobRevision) {
+        if (noJobRevision.error) warnings.push(`job-map revision for no_job pages failed: ${noJobRevision.error}`);
+        for (const row of noJobRevision.issues) warnings.push(`job-map revision issue: ${row.title} — ${row.reason}`);
+        if (noJobRevision.rejudgeError) warnings.push(`page-job re-judge for no_job pages failed: ${noJobRevision.rejudgeError}`);
+        for (const row of noJobRevision.rejudgeIssues) warnings.push(`page-job re-judge issue: ${row.title} — ${row.reason}`);
+        if (noJobRevision.verdictRefresh.error) warnings.push(`verdict refresh for re-judged pages failed: ${noJobRevision.verdictRefresh.error}`);
+        for (const row of noJobRevision.verdictRefresh.rejected) warnings.push(`verdict refresh issue: ${row.title} — ${row.reason}`);
+      }
     }
-    if (pageJobsProposal.pageJobsCall.deferred > 0) {
-      warnings.push(`page-job tranche deferred ${pageJobsProposal.pageJobsCall.deferred} indexable page(s) to a later cycle`);
+    const gate = jobMapRefreshGate({ proposal: proposalContext.input, proposed, settlement });
+    jobMapRefresh = gate;
+    if (gate.status === "refused") {
+      const detail = gate.issues.map((row) => `${row.title} — ${row.reason}`).join("; ");
+      warnings.push(`job map refresh refused (${gate.issues.length} issues): ${detail}`);
+      if (previousJobMap) {
+        // Keep the stored map and still build this month's taxonomy and topic
+        // map from it, so the completed run stops the cycle re-proposing.
+        jobMap = previousJobMap;
+      } else {
+        throw new TopicMapRunError(`could not propose a job map for ${site.domain}: ${detail || "job map refresh refused"}`);
+      }
+    } else {
+      const finalMap = settlement?.jobMap ?? proposed.jobMap;
+      if (!finalMap) {
+        throw new TopicMapRunError(`could not propose a job map for ${site.domain}: no usable job map`);
+      }
+      jobMap = finalMap;
+      if (input.mode === "execute") await saveJobMap(db, site.id, jobMap);
     }
-    const noJobRevision = settlement.noJobRevision;
-    if (noJobRevision) {
-      if (noJobRevision.error) warnings.push(`job-map revision for no_job pages failed: ${noJobRevision.error}`);
-      for (const row of noJobRevision.issues) warnings.push(`job-map revision issue: ${row.title} — ${row.reason}`);
-      if (noJobRevision.rejudgeError) warnings.push(`page-job re-judge for no_job pages failed: ${noJobRevision.rejudgeError}`);
-      for (const row of noJobRevision.rejudgeIssues) warnings.push(`page-job re-judge issue: ${row.title} — ${row.reason}`);
-      if (noJobRevision.verdictRefresh.error) warnings.push(`verdict refresh for re-judged pages failed: ${noJobRevision.verdictRefresh.error}`);
-      for (const row of noJobRevision.verdictRefresh.rejected) warnings.push(`verdict refresh issue: ${row.title} — ${row.reason}`);
-    }
-    if (input.mode === "execute") await saveJobMap(db, site.id, jobMap);
+  }
+  if (!jobMap) {
+    throw new TopicMapRunError(`could not propose a job map for ${site.domain}: no usable job map`);
   }
 
   const taxonomy = projectTopicTaxonomy(jobMap);
@@ -274,7 +339,7 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
   if (input.mode === "dry-run") {
     return {
       status: "planned", month, site: siteRef, jobMap, taxonomy, map, runId: existing?.id ?? null,
-      report: null, stored: null, approvalReference: input.approval ?? null, warnings,
+      report: null, stored: null, approvalReference: input.approval ?? null, warnings, jobMapRefresh,
     };
   }
 
@@ -341,6 +406,6 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
 
   return {
     status: "completed", month, site: siteRef, jobMap, taxonomy, map, runId,
-    report, stored, approvalReference: input.approval ?? null, warnings,
+    report, stored, approvalReference: input.approval ?? null, warnings, jobMapRefresh,
   };
 }

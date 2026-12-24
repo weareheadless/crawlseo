@@ -41,6 +41,11 @@ export type StoryMapExclusion = {
 
 export type JobMapIssue = { title: string; reason: string };
 
+/** Site-config contract issues from parsing a proposal. */
+export function isSiteConfigIssue(issue: JobMapIssue): boolean {
+  return issue.title === "pageTypeRules" || issue.title === "excludePaths";
+}
+
 /** Provider usage for one story-map call, beside the documented output ceiling sent. */
 export type StoryMapCallUsage = ChatUsage & { maxOutputTokens: number | null };
 
@@ -55,6 +60,8 @@ export type PageJobVerdict = {
   job: string | null;
   /** `utility` or `no_job` when job is null; a short reason otherwise. */
   reason: string;
+  /** Why a null job was left: what kind of utility page, or who searches and why no job covers it. */
+  note?: string;
   judgedAt?: string;
 };
 
@@ -340,6 +347,7 @@ export function buildQueryLandingPages(
 }
 
 const UNDECIDED_SEGMENTS = Symbol("undecidedSegments");
+const JOB_CONTRACT_ISSUES = Symbol("jobContractIssues");
 
 /**
  * Whether a stored job has segments this code decided: a non-empty list, or an
@@ -514,9 +522,9 @@ export function selectTranche(
 
 const SYSTEM = [
   "You map search demand to the jobs people are trying to do for this business.",
-  "A job is what the searcher is trying to accomplish, in their words: 'I want to buy a condo in Tulum', 'I want to check whether this project is legitimate', 'I want to learn to freedive'. A keyword is not a job.",
+  "A job is what the searcher is trying to accomplish, in their words: 'I want to buy the product this business sells', 'I want to check whether this provider is legitimate', 'I want to learn a skill this business teaches'. A keyword is not a job.",
   "A job is a need a searcher has, never a site section or content format such as a blog, news or resources; a content page goes to the need its text answers.",
-  "Read the crawled business facts, the services and offers it sells, and the page inventory. Those facts are authoritative: a job is served only when the supplied services or offers include it, or a supplied page sells it. A blog guide is not an offer. If the facts do not say, use unknown; do not invent an offer or a page. Every distinct offer and every catalog group the supplied pages sell is a job the business serves: include a job for it, grouped rather than one per record, even when no measured query in this cycle expresses it.",
+  "Read the crawled business facts, the services and offers it sells, and the page inventory. Those facts are authoritative: a job is served only when the supplied services or offers include it, or a supplied page sells or answers it. A page that only teaches is not an offer, but it still serves the research job its text answers. If the facts do not say, use unknown; do not invent an offer or a page. Every distinct offer and every catalog group the supplied pages sell is a job the business serves: include a job for it, grouped rather than one per record, even when no measured query in this cycle expresses it.",
   "When a job names a supplied offer or page but no measured query expresses it, set queries to [] and say in its reason that it comes from the supplied offer or page. When a job does have measured queries, list the tranche queries that express it.",
   "A topic is a roll-up of one job. Decide the topic in the same response: topicName (the short label), kind (brand or market), intent (informational, commercial, transactional, local or mixed), relevance (high, medium or low), coverageKind (service, product, content, local, brand, business or mixed), offerKey (the supplied offer, or the topic name when no offer fits), needTerms (the forms buyers search, in their language, including singular/plural and word order), localIntent (phrases that signal local intent without naming a place, in the buyer language), and actionHint (one sentence).",
   "For every job set statement (buyer language), who, stage (research, compare, buy, after_sale), language (two-letter ISO 639-1), marketScope (local, national, international), marketPlaces, businessFit (serves, does_not_serve, unknown), segments, topic, the tranche queries that express it (or [] when none does and the job is grounded in a supplied offer or page), and the page that does the job or null.",
@@ -525,8 +533,8 @@ const SYSTEM = [
   "language is the ISO 639-1 code the buyers search in for this job. market.scope is local, national or international; a local or national job must name its places.",
   "businessFit is serves, does_not_serve or unknown. Use unknown when the facts do not say; do not invent an offer or a page.",
   "queries is this cycle's tranche, not the whole query set: list the tranche queries that express this job, or [] for a job grounded only in its supplied offer or page. A later call assigns every tranche query to a verdict.",
-  "Do not create a job for a query the business does not serve. A query about buying what a supplied offer or catalog page sells is demand for that job, not noise or context.",
-  "story.segments is the owner-accepted trusted story with its segments in priority order. Each segment carries its key, name, desire (what its people want) and externalProblem (the external problem they face): read name, desire and externalProblem, not only the key, to judge which segments a job voices. Decide every job's segments fresh from that job's current searches even when previous lists old segments; never copy an old empty segments array without checking it. A demand search for an offer the business sells voices the buyer segment whose name and desire describe wanting that offer, even when the query only names the offer or place and does not repeat the segment's own wording. A search whose purpose is the benefit or outcome a segment's desire names voices that segment. When a supplied segment's externalProblem is a specific risk, condition or requirement, list that segment only when the queries actually voice that risk, condition or requirement, never merely because that segment's people would face it. Most jobs voice one segment; list another only when the queries voice its desire or external problem too, never because that segment's people might also make the search. A job with no measured query decides segments from its statement, who, page and offer the same way: read the supplied offer and the page's title, h1 and description, and assign the segment whose people want what that offer or page supplies. That includes a material, tool or component they use to pursue the segment's desired outcome, and a product or finished piece that is itself the outcome of the segment's craft or service; do not use [] when the offer or page serves one of the story segments. Brand searches (topic.kind is brand) voice every story segment. Use [] only when no supplied segment's name, desire or externalProblem applies to the job at all, and say why in the job's reason. Use only supplied segment keys; never invent one. If no story is supplied, set every job's segments to [].",
+  "Do not create a job for a query the business does not serve. A query about buying what a supplied offer or catalog page sells is demand for that job, not noise or context. A supplied page the business published to answer a need for a segment's hero makes that research job served even when the business sells nothing for that exact need.",
+  "story.segments is the owner-accepted trusted story with its segments in priority order. Each segment carries its key, name, desire (what its people want) and externalProblem (the external problem they face): read name, desire and externalProblem, not only the key, to decide which segments a job serves. Segments name the story's heroes, and a job takes the segment whose hero makes that search. The hero is defined by what they want: someone who wants what a segment's desire is about, in any type, size, place or price the business offers, is that segment's hero, even when the search names only the product or the place and not the desire's own words, and even when the segment names a narrower form of it. A demand search for something the business sells to its heroes never gets [] because the segment names a narrower form of it. A search whose purpose is the benefit or outcome a segment's desire names serves that segment. A research need that a supplied page answers for a segment's hero (a guide, an agenda of makers or events, a comparison) is that segment's research job, served by that page, even when the business sells nothing for that exact need. When a supplied segment's externalProblem is a specific risk, condition or requirement, list that segment only when the queries actually voice that risk, condition or requirement, never merely because that segment's people would face it. Most jobs serve one segment; list another only when another segment's hero makes the search just as much, never because that segment's people might also make the search. Decide every job's segments fresh from that job's current searches even when previous lists old segments; never copy an old empty segments array without checking it. A job with no measured query decides segments from its statement, who, page and offer the same way: read the supplied offer and the page's title, h1 and description, and assign the segment whose hero wants what that offer or page supplies. Use [] only when the people making the search want something no segment wants (to rent where every segment buys, to find a hospital, to visit as a tourist), and say in the job's reason who those people are. Brand searches (topic.kind is brand) voice every story segment. Use only supplied segment keys; never invent one. If no story is supplied, set every job's segments to [].",
   "excludePaths entries are { path, reason }: a URL path, a prefix ending with /, or a glob containing *, for pages excluded from story attribution (legal, account, checkout, utility). Every exclusion must carry a reason.",
   "Also return the site config: pageTypeRules (map the inventory's URL paths to home, service, category, product, blog, other or action; action is a page where the call to action completes, such as contact, quote, booking or checkout; a more specific pattern wins; a pattern is a URL prefix or a glob containing *; article and post paths are blog), excludePaths, and newsQueries (4 to 6 searches in the site language that find current news or regulation for this business).",
   "previous lists the job map in use, including the measured queries each job already owns. Revise it; do not replace it with a fresh guess. Keep a job whose carried queries still express it: verdicts from earlier cycles are carried forward and are not sent again, so a job may cite a query outside this cycle's tranche when previous lists it. Its segments may be stale or empty: decide them fresh from the job's current queries as above.",
@@ -588,17 +596,27 @@ export function parseVerdicts(
   return { verdicts, rejected };
 }
 
-function parseExcludePaths(record: Record<string, unknown>): StoryMapExclusion[] {
+function parseExcludePaths(record: Record<string, unknown>): {
+  excludePaths: StoryMapExclusion[];
+  issues: JobMapIssue[];
+} {
   const excludePaths: StoryMapExclusion[] = [];
+  const issues: JobMapIssue[] = [];
   for (const raw of Array.isArray(record.excludePaths) ? record.excludePaths : []) {
-    if (typeof raw === "string") continue;
+    if (typeof raw === "string") {
+      issues.push({ title: "excludePaths", reason: "each exclusion needs a path and a reason" });
+      continue;
+    }
     const row = asRecord(raw);
     const rawPath = text(row.path) ?? text(row.pattern);
     const reason = text(row.reason);
-    if (!rawPath || !reason) continue;
+    if (!rawPath || !reason) {
+      issues.push({ title: "excludePaths", reason: "each exclusion needs a path and a reason" });
+      continue;
+    }
     excludePaths.push({ path: normalizeRulePath(rawPath).slice(0, 300), reason: reason.slice(0, 300) });
   }
-  return excludePaths;
+  return { excludePaths, issues };
 }
 
 export function mergeJobs(current: readonly Job[], updates: readonly Job[]): Job[] {
@@ -607,10 +625,30 @@ export function mergeJobs(current: readonly Job[], updates: readonly Job[]): Job
   return [...bySlug.values()];
 }
 
+/** Words that name a site section or content format, never a job's need. */
+const CONTENT_FORMAT_SECTION_WORDS = new Set(["blog", "blogs", "news", "resources", "resource"]);
+
+function formatSectionWords(value: string): string[] {
+  return value
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/** Whether a job's own name or statement turns a site section into a job. */
+export function jobIsContentFormat(job: Job): boolean {
+  return [job.slug, job.topic.name, job.statement].some((value) =>
+    formatSectionWords(value).some((word) => CONTENT_FORMAT_SECTION_WORDS.has(word))
+  );
+}
+
 /**
  * Whole-map checks over a merged job list: every trusted segment must lead a
  * non-brand job, a trusted story needs a brand job, required carried jobs must
- * exist, and no verdict may point at a job missing from the map.
+ * exist, no job is a blog/news/resources section, and no verdict may point at a
+ * job missing from the map.
  */
 export function wholeMapJobIssues(
   jobs: readonly Job[],
@@ -618,6 +656,14 @@ export function wholeMapJobIssues(
   options: { verdicts?: readonly JobVerdict[]; requiredJobSlugs?: readonly string[] } = {}
 ): JobMapIssue[] {
   const issues: JobMapIssue[] = [];
+  for (const job of jobs) {
+    if (jobIsContentFormat(job)) {
+      issues.push({
+        title: `job ${job.slug}`,
+        reason: "a job is a need, never a blog, news or resources section",
+      });
+    }
+  }
   if (storySegments.length > 0) {
     for (const segment of storySegments) {
       const hasLead = jobs.some((job) => job.topic.kind !== "brand" && job.segments[0] === segment.key);
@@ -647,6 +693,179 @@ export function wholeMapJobIssues(
     }
   }
   return issues;
+}
+
+/** Validate every job in the final map, including carried jobs not returned by a call. */
+export function finalJobContractIssues(
+  jobs: readonly Job[],
+  input: Pick<JobMapInput, "offers" | "pages" | "story">
+): JobMapIssue[] {
+  const issues: JobMapIssue[] = [];
+  const storySegments = Array.isArray(input.story?.segments) ? input.story.segments : [];
+  const storyKeys = new Set(storySegments.map((segment) => segment.key));
+  const offerKeys = new Set(input.offers.map((offer) => offer.offer));
+  const pageKeys = new Set(
+    input.pages.flatMap((page) => [
+      pageReferenceKey(page.path),
+      ...(page.url ? [pageReferenceKey(page.url)] : []),
+    ])
+  );
+  for (const job of jobs) {
+    const title = `job ${job.slug || "(missing)"}`;
+    const attached = (job as unknown as Record<symbol, JobMapIssue[] | undefined>)[JOB_CONTRACT_ISSUES];
+    if (Array.isArray(attached)) issues.push(...attached);
+    if (!job.slug?.trim() || !job.statement?.trim()) {
+      issues.push({ title, reason: "missing statement" });
+    }
+    if (!STAGES.includes(job.stage)) {
+      issues.push({ title, reason: "stage must be research, compare, buy or after_sale" });
+    }
+    if (!FITS.includes(job.businessFit)) {
+      issues.push({ title, reason: "businessFit must be serves, does_not_serve or unknown" });
+    }
+    if (!job.market || !SCOPES.includes(job.market.scope)) {
+      issues.push({ title, reason: "marketScope must be local, national or international" });
+    } else if (job.market.scope !== "international" && (job.market.places ?? []).length === 0) {
+      issues.push({ title, reason: "local or national job needs market places" });
+    }
+    if (!job.language || !/^[a-z]{2}$/.test(job.language)) {
+      issues.push({ title, reason: "language must be a two-letter code" });
+    }
+    const topic = job.topic;
+    if (
+      !topic ||
+      !topic.name ||
+      !KINDS.includes(topic.kind) ||
+      !INTENTS.includes(topic.intent) ||
+      !RELEVANCES.includes(topic.relevance) ||
+      !COVERAGE_KINDS.includes(topic.coverageKind) ||
+      !topic.offerKey
+    ) {
+      issues.push({ title, reason: "incomplete topic contract" });
+    } else {
+      if (!Array.isArray(topic.needTerms) || topic.needTerms.length === 0) {
+        issues.push({ title, reason: "topic has no need terms" });
+      }
+      if (input.offers.length > 0 && !offerKeys.has(topic.offerKey)) {
+        issues.push({ title, reason: "offerKey is not a supplied offer" });
+      }
+    }
+    if (job.page && !pageKeys.has(pageReferenceKey(job.page))) {
+      issues.push({ title, reason: "page is not in the supplied inventory" });
+    }
+    const groundedInOffer = input.offers.some((offer) => offer.offer === topic?.offerKey);
+    if ((job.queries?.length ?? 0) === 0 && !groundedInOffer && !job.page) {
+      issues.push({ title, reason: "cites no measured query and names no supplied offer or page" });
+    }
+    if (storyKeys.size > 0) {
+      const segments = Array.isArray(job.segments) ? job.segments : [];
+      for (const segment of segments) {
+        if (!storyKeys.has(segment)) {
+          issues.push({ title, reason: `segment "${segment}" is not a key of the trusted story` });
+        }
+      }
+      if (segments.length === 0 && !job.reason?.trim()) {
+        issues.push({ title, reason: "job voices no story segment and its reason does not say why" });
+      }
+      if (
+        topic?.kind === "brand" &&
+        new Set(segments.filter((segment) => storyKeys.has(segment))).size !== storyKeys.size
+      ) {
+        issues.push({ title, reason: "a brand job voices every segment of the trusted story" });
+      }
+    }
+  }
+  return issues;
+}
+
+/** Check the stored site config shape the save gate requires to be valid. */
+export function jobMapConfigIssues(jobMap: Pick<JobMap, "pageTypeRules" | "excludePaths">): JobMapIssue[] {
+  const issues: JobMapIssue[] = [];
+  if (!Array.isArray(jobMap.pageTypeRules)) {
+    issues.push({ title: "pageTypeRules", reason: "pageTypeRules must be an array" });
+  } else {
+    for (const rule of jobMap.pageTypeRules) {
+      if (
+        !rule ||
+        !(PAGE_TYPES as readonly string[]).includes(rule.type) ||
+        typeof rule.pattern !== "string" ||
+        !rule.pattern.startsWith("/")
+      ) {
+        issues.push({
+          title: "pageTypeRules",
+          reason: "each page type rule needs a valid type and a pattern starting with /",
+        });
+      }
+    }
+  }
+  if (!Array.isArray(jobMap.excludePaths)) {
+    issues.push({ title: "excludePaths", reason: "excludePaths must be an array" });
+  } else {
+    for (const exclusion of jobMap.excludePaths) {
+      if (!exclusion || !exclusion.path?.trim() || !exclusion.reason?.trim()) {
+        issues.push({ title: "excludePaths", reason: "each exclusion needs a path and a reason" });
+      }
+    }
+  }
+  return issues;
+}
+
+export type JobMapRefreshGate = { status: "saved" | "refused"; issues: JobMapIssue[] };
+
+/**
+ * The save gate: a refresh saves only the final map after every correction and
+ * the no_job revision, when all jobs meet the contract, the whole-map story
+ * checks pass, the site config is valid, and every story-map call succeeded.
+ * Rejected rows, deferrals and page-level page-job issues stay warnings.
+ */
+export function evaluateJobMapRefreshGate(input: {
+  jobMap: JobMap | null;
+  proposal: Pick<JobMapInput, "offers" | "pages" | "queries" | "story" | "previous">;
+  configIssues?: readonly JobMapIssue[];
+  callErrors?: readonly JobMapIssue[];
+}): JobMapRefreshGate {
+  const issues: JobMapIssue[] = [...(input.callErrors ?? [])];
+  if (!input.jobMap) {
+    if (!issues.some((issue) => issue.title === "job map call")) {
+      issues.push({ title: "job map", reason: "no usable job map" });
+    }
+    return { status: "refused", issues: dedupeIssues(issues) };
+  }
+  if (input.jobMap.jobs.length === 0) {
+    issues.push({ title: "job map", reason: "the job map has no jobs" });
+  }
+  issues.push(...(input.configIssues ?? []).filter(isSiteConfigIssue));
+  issues.push(...jobMapConfigIssues(input.jobMap));
+  issues.push(...finalJobContractIssues(input.jobMap.jobs, input.proposal));
+  const storySegments = Array.isArray(input.proposal.story?.segments) ? input.proposal.story.segments : [];
+  const selection = selectTranche(input.proposal.queries, input.proposal.previous?.verdicts);
+  const requiredJobSlugs = [
+    ...new Set(
+      selection.carried
+        .filter((verdict) => verdict.verdict === "demand" && verdict.job)
+        .map((verdict) => verdict.job as string)
+    ),
+  ];
+  issues.push(
+    ...wholeMapJobIssues(input.jobMap.jobs, storySegments, {
+      verdicts: input.jobMap.verdicts,
+      requiredJobSlugs,
+    })
+  );
+  const unique = dedupeIssues(issues);
+  return { status: unique.length > 0 ? "refused" : "saved", issues: unique };
+}
+
+function dedupeIssues(issues: readonly JobMapIssue[]): JobMapIssue[] {
+  const seen = new Set<string>();
+  const out: JobMapIssue[] = [];
+  for (const issue of issues) {
+    const key = `${issue.title}\u0000${issue.reason}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(issue);
+  }
+  return out;
 }
 
 export function parseJobMap(
@@ -749,20 +968,21 @@ export function parseJobMap(
     }
     const jobReason = text(row.reason)?.slice(0, 400) ?? "";
     const segments: string[] = [];
+    const contractIssues: JobMapIssue[] = [];
     if (storySegmentKeys.size > 0) {
       if (!Array.isArray(row.segments)) {
-        issues.push({ title: `job ${slug}`, reason: "segments must be an array of story segment keys" });
+        contractIssues.push({ title: `job ${slug}`, reason: "segments must be an array of story segment keys" });
       } else {
         let invalidKey = false;
         for (const rawKey of row.segments) {
           if (typeof rawKey !== "string" || !rawKey.trim()) {
-            issues.push({ title: `job ${slug}`, reason: "segment key is empty" });
+            contractIssues.push({ title: `job ${slug}`, reason: "segment key is empty" });
             invalidKey = true;
             continue;
           }
           const key = rawKey.trim();
           if (!storySegmentKeys.has(key)) {
-            issues.push({ title: `job ${slug}`, reason: `segment "${key}" is not a key of the trusted story` });
+            contractIssues.push({ title: `job ${slug}`, reason: `segment "${key}" is not a key of the trusted story` });
             invalidKey = true;
             continue;
           }
@@ -770,15 +990,16 @@ export function parseJobMap(
         }
         segments.sort((left, right) => (storySegmentOrder.get(left) ?? 0) - (storySegmentOrder.get(right) ?? 0));
         if (!invalidKey && kind === "brand" && segments.length !== storySegmentKeys.size) {
-          issues.push({ title: `job ${slug}`, reason: "a brand job voices every segment of the trusted story" });
+          contractIssues.push({ title: `job ${slug}`, reason: "a brand job voices every segment of the trusted story" });
         }
       }
       if (segments.length === 0 && !jobReason) {
-        issues.push({ title: `job ${slug}`, reason: "job voices no story segment and its reason does not say why" });
+        contractIssues.push({ title: `job ${slug}`, reason: "job voices no story segment and its reason does not say why" });
       }
     }
+    issues.push(...contractIssues);
     seen.add(slug);
-    jobs.push({
+    const parsedJob: Job = {
       slug,
       statement: statement.slice(0, 240),
       who: text(row.who)?.slice(0, 200) ?? "",
@@ -801,7 +1022,14 @@ export function parseJobMap(
       page: page ? pageKey(page, input.pages) : null,
       segments,
       reason: jobReason,
-    });
+    };
+    if (contractIssues.length > 0) {
+      Object.defineProperty(parsedJob, JOB_CONTRACT_ISSUES, {
+        value: contractIssues,
+        enumerable: false,
+      });
+    }
+    jobs.push(parsedJob);
   }
 
   const parsedVerdicts = parseVerdicts(record, sample, jobs);
@@ -816,10 +1044,18 @@ export function parseJobMap(
     const row = asRecord(raw);
     const type = text(row.type) as JobMap["pageTypeRules"][number]["type"] | null;
     const pattern = text(row.pattern);
-    if (!type || !(PAGE_TYPES as readonly string[]).includes(type) || !pattern || !pattern.startsWith("/")) continue;
+    if (!type || !(PAGE_TYPES as readonly string[]).includes(type) || !pattern || !pattern.startsWith("/")) {
+      issues.push({
+        title: "pageTypeRules",
+        reason: "each page type rule needs a valid type and a pattern starting with /",
+      });
+      continue;
+    }
     pageTypeRules.push({ type, pattern: pattern.slice(0, 200) });
   }
-  const excludePaths = parseExcludePaths(record);
+  const parsedExclusions = parseExcludePaths(record);
+  const excludePaths = parsedExclusions.excludePaths;
+  issues.push(...parsedExclusions.issues);
   const newsQueries = stringList(record.newsQueries, 8);
 
   const assignedQueries = new Set(verdicts.map((verdict) => verdict.query));
@@ -1201,11 +1437,13 @@ export async function proposeJobMap(
       const mergedJobs = mergeJobs(mergeJobs(currentJobs, corrected.jobMap.jobs), restoredCarried);
       const updatedSlugs = new Set(corrected.jobMap.jobs.map((job) => job.slug));
       const carriedJobIssues = jobsResult.issues.filter(
-        (issue) => issue.title.startsWith("job ") && !updatedSlugs.has(issue.title.slice(4))
+        (issue) =>
+          isSiteConfigIssue(issue) ||
+          (issue.title.startsWith("job ") && !updatedSlugs.has(issue.title.slice(4)))
       );
       const mergedIssues = [
         ...carriedJobIssues,
-        ...corrected.issues,
+        ...corrected.issues.filter((issue) => !isSiteConfigIssue(issue)),
         ...wholeMapJobIssues(mergedJobs, input.story?.segments ?? [], {
           requiredJobSlugs: [...carriedDemandJobs],
         }),
@@ -1691,7 +1929,15 @@ export async function loadJobMap(db: JobMapDb, siteId: string): Promise<JobMap |
           if (row.job === null || row.job === undefined) {
             const normalizedReason = reason.toLowerCase();
             if (normalizedReason !== "utility" && normalizedReason !== "no_job") return [];
-            return [{ path: storyMapPathKey(path), title, job: null, reason: normalizedReason, ...(text(row.judgedAt) ? { judgedAt: text(row.judgedAt) as string } : {}) }];
+            const note = text(row.note);
+            return [{
+              path: storyMapPathKey(path),
+              title,
+              job: null,
+              reason: normalizedReason,
+              ...(note ? { note: note.slice(0, 400) } : {}),
+              ...(text(row.judgedAt) ? { judgedAt: text(row.judgedAt) as string } : {}),
+            }];
           }
           const job = text(row.job);
           if (!job) return [];

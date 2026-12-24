@@ -31,6 +31,7 @@ import {
 } from "@/lib/research/story-pages";
 import {
   buildJobMapProposalContext,
+  jobMapRefreshGate,
   runTopicMap,
 } from "@/lib/research/topic-map-run";
 
@@ -140,7 +141,7 @@ function compactAttribution(row: StoryPageAttribution) {
   };
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   if (!process.env.DATABASE_URL) loadEnvConfig(process.cwd());
   const db = new PrismaClient();
@@ -193,23 +194,14 @@ async function main(): Promise<void> {
       const summary = jobMap
         ? summarizeAttribution(attribution, jobMap)
         : { pagesByStatus: {}, pagesByFirstSegment: {}, offStory: [], wrongAudience: [], notRankingByJob: {} };
-      const jobIssues = [
-        ...(proposed.jobIssues ?? []),
-        ...(noJobRevision?.issues ?? []),
-      ];
+      const gate = jobMapRefreshGate({ proposal: context.input, proposed, settlement });
+      const jobIssues = gate.issues;
       const pageJobsIssues = [
         ...(pageJobsProposal?.issues ?? []),
         ...(noJobRevision?.rejudgeIssues ?? []),
       ];
       const pageJobsCall = pageJobsProposal?.pageJobsCall ?? null;
-      failed =
-        !jobMap ||
-        jobIssues.length > 0 ||
-        Boolean(pageJobsProposal?.error) ||
-        Boolean(noJobRevision?.error) ||
-        Boolean(noJobRevision?.rejudgeError) ||
-        Boolean(noJobRevision?.verdictRefresh.error) ||
-        pageJobsIssues.length > 0;
+      failed = gate.status === "refused";
       output = {
         dryRun: true,
         noSearchConsole: args.noSearchConsole,
@@ -230,6 +222,7 @@ async function main(): Promise<void> {
         pageJobsCall,
         pageJobsIssues,
         noJobRevision,
+        jobMapRefresh: gate,
         proposal: {
           error: proposed.error,
           model: proposed.model,
@@ -257,6 +250,7 @@ async function main(): Promise<void> {
         (noJobRevision
           ? `no_job revision: pages=${noJobRevision.pages.length}, stillNoJob=${noJobRevision.stillNoJob}, jobMapCall=${JSON.stringify(noJobRevision.jobMapCall)}, rejudgeCall=${JSON.stringify(noJobRevision.rejudgeCall)}, verdictRefresh=${JSON.stringify(noJobRevision.verdictRefresh)}, jobIssues=${noJobRevision.issues.length}, rejudgeIssues=${noJobRevision.rejudgeIssues.length}, error=${JSON.stringify(noJobRevision.error)}, rejudgeError=${JSON.stringify(noJobRevision.rejudgeError)}\n`
           : "no_job revision: none\n") +
+        `save gate: ${gate.status}${gate.issues.length ? ` (${gate.issues.length} issue(s): ${gate.issues.map((row) => `${row.title} — ${row.reason}`).join("; ")})` : ""}\n` +
         (pageJobsProposal?.error ? `page-job error: ${pageJobsProposal.error}\n` : "") +
         (pageJobsIssues.length > 0 ? `page-job issues remaining: ${pageJobsIssues.length}\n` : "") +
         (noJobRevision?.issues.length ? `no-job revision issues remaining: ${noJobRevision.issues.length}\n` : "")
@@ -270,7 +264,7 @@ async function main(): Promise<void> {
         refreshJobMap: true,
         refresh: true,
       });
-      failed = result.status !== "completed" || !result.jobMap;
+      failed = result.status !== "completed" || !result.jobMap || result.jobMapRefresh?.status === "refused";
       output = {
         dryRun: false,
         site: siteRef,
@@ -279,10 +273,12 @@ async function main(): Promise<void> {
         status: result.status,
         runId: result.runId,
         warnings: result.warnings,
+        jobMapRefresh: result.jobMapRefresh,
         jobMap: result.jobMap,
       };
       process.stderr.write(
-        `${site.domain}: ${result.status}; job map ${result.jobMap ? `${result.jobMap.jobs.length} jobs, ${result.jobMap.pageJobs.length} page-job verdicts` : "not written"}\n`
+        `${site.domain}: ${result.status}; job map ${result.jobMap ? `${result.jobMap.jobs.length} jobs, ${result.jobMap.pageJobs.length} page-job verdicts` : "not written"}` +
+        `${result.jobMapRefresh?.status === "refused" ? `; save gate refused (${result.jobMapRefresh.issues.length} issue(s))` : ""}\n`
       );
     }
 
@@ -299,7 +295,9 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.stack ?? error.message : error);
-  process.exit(1);
-});
+if (process.argv[1]?.endsWith("story-map.ts")) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.stack ?? error.message : error);
+    process.exit(1);
+  });
+}

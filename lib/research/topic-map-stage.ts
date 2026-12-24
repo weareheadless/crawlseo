@@ -7,8 +7,10 @@ import {
   proposeJobMap,
   saveJobMap,
   type JobMap,
+  type JobMapRefreshGate,
 } from "@/lib/research/job-map";
 import { settleStoryMapJobs } from "@/lib/research/story-map-settle";
+import { jobMapRefreshGate } from "@/lib/research/topic-map-run";
 import { loadStoryPageTraffic } from "@/lib/research/story-pages";
 import {
   buildTopicMap,
@@ -63,6 +65,8 @@ export type TopicMapStageResult = {
   runId: string | null;
   map: TopicMap | null;
   detail: string;
+  /** The save gate's verdict when this run proposed a job map. */
+  jobMapRefresh?: JobMapRefreshGate | null;
 };
 
 function asString(value: unknown): string | null {
@@ -132,6 +136,7 @@ export async function runTopicMapStage(
   // one job, one topic, owner = job page.
   let jobMap: JobMap | null = await loadJobMap(db, site.id);
   const previousJobMap = jobMap;
+  let jobMapRefresh: JobMapRefreshGate | null = null;
   const rawData = await loadTopicMapData(db, site.id, month);
   const story = await readBrandscriptStory(db, site.projectId);
   const storySegments = trustedStorySegments(story);
@@ -177,56 +182,73 @@ export async function runTopicMapStage(
       previous: jobMap,
     };
     const proposed = await proposeJobMap(proposalInput);
-    if (!proposed.jobMap) {
-      return {
-        status: "failed",
-        runId: null,
-        map: null,
-        detail: `could not propose a job map for ${site.domain}: ${proposed.error ?? "unknown error"}`,
-      };
+    if (proposed.jobMap) {
+      for (const row of proposed.rejected) note(`job map row skipped: ${row.title} — ${row.reason}`);
+      for (const row of proposed.jobIssues ?? []) note(`job contract issue: ${row.title} — ${row.reason}`);
+      if (proposed.unassigned.length > 0) {
+        note(
+          `job map left ${proposed.unassigned.length} tranche queries unassigned: ${proposed.unassigned
+            .slice(0, 10)
+            .join(", ")}${proposed.unassigned.length > 10 ? ", …" : ""}`
+        );
+      }
     }
-    jobMap = proposed.jobMap;
-    for (const row of proposed.rejected) note(`job map row skipped: ${row.title} — ${row.reason}`);
-    for (const row of proposed.jobIssues ?? []) note(`job contract issue: ${row.title} — ${row.reason}`);
-    if (proposed.unassigned.length > 0) {
+    const settlement = proposed.jobMap
+      ? await settleStoryMapJobs({
+          proposalInput,
+          jobMap: proposed.jobMap,
+          pages: rawData.indexablePages ?? rawData.pages,
+          previousPageJobs: previousJobMap?.pageJobs ?? [],
+          loadTraffic: () => loadStoryPageTraffic(db, site.id),
+        })
+      : null;
+    if (settlement) {
+      const pageJobsProposal = settlement.pageJobsProposal;
+      if (pageJobsProposal.error) note(`page-job call failed: ${pageJobsProposal.error}`);
+      for (const row of pageJobsProposal.issues) note(`page-job issue: ${row.title} — ${row.reason}`);
+      if (pageJobsProposal.pageJobsCall.deferred > 0) {
+        note(`page-job tranche deferred ${pageJobsProposal.pageJobsCall.deferred} page(s) to a later cycle`);
+      }
+      const noJobRevision = settlement.noJobRevision;
+      if (noJobRevision) {
+        if (noJobRevision.error) note(`job-map revision for no_job pages failed: ${noJobRevision.error}`);
+        for (const row of noJobRevision.issues) note(`job-map revision issue: ${row.title} — ${row.reason}`);
+        if (noJobRevision.rejudgeError) note(`page-job re-judge for no_job pages failed: ${noJobRevision.rejudgeError}`);
+        for (const row of noJobRevision.rejudgeIssues) note(`page-job re-judge issue: ${row.title} — ${row.reason}`);
+        if (noJobRevision.verdictRefresh.error) note(`verdict refresh for re-judged pages failed: ${noJobRevision.verdictRefresh.error}`);
+        for (const row of noJobRevision.verdictRefresh.rejected) note(`verdict refresh issue: ${row.title} — ${row.reason}`);
+      }
+    }
+    const gate = jobMapRefreshGate({ proposal: proposalInput, proposed, settlement });
+    jobMapRefresh = gate;
+    if (gate.status === "refused") {
+      const detail = gate.issues.map((row) => `${row.title} — ${row.reason}`).join("; ");
+      note(`job map refresh refused (${gate.issues.length} issues): ${detail}`);
+      if (previousJobMap) {
+        jobMap = previousJobMap;
+      } else {
+        return {
+          status: "failed",
+          runId: null,
+          map: null,
+          detail: `could not propose a job map for ${site.domain}: ${detail || proposed.error || "unknown error"}`,
+          jobMapRefresh: gate,
+        };
+      }
+    } else {
+      jobMap = settlement?.jobMap ?? proposed.jobMap;
+      if (input.reports) {
+        await input.reports.write(`${site.domain}-job-map-${month}.json`, JSON.stringify(jobMap, null, 2));
+      }
+      if (input.mode === "execute" && jobMap) await saveJobMap(db, site.id, jobMap);
+    }
+    if (jobMap) {
       note(
-        `job map left ${proposed.unassigned.length} tranche queries unassigned: ${proposed.unassigned
-          .slice(0, 10)
-          .join(", ")}${proposed.unassigned.length > 10 ? ", …" : ""}`
+        `job map: ${jobMap.jobs.length} jobs, ${jobMap.counts.assigned}/${jobMap.counts.sent} tranche queries assigned, ` +
+          `${jobMap.counts.judged}/${jobMap.counts.queries} judged so far (${jobMap.counts.carried} carried), ` +
+          `${jobMap.counts.deferred} unjudged`
       );
     }
-    const settlement = await settleStoryMapJobs({
-      proposalInput,
-      jobMap,
-      pages: rawData.indexablePages ?? rawData.pages,
-      previousPageJobs: previousJobMap?.pageJobs ?? [],
-      loadTraffic: () => loadStoryPageTraffic(db, site.id),
-    });
-    const pageJobsProposal = settlement.pageJobsProposal;
-    jobMap = settlement.jobMap;
-    if (pageJobsProposal.error) note(`page-job call failed: ${pageJobsProposal.error}`);
-    for (const row of pageJobsProposal.issues) note(`page-job issue: ${row.title} — ${row.reason}`);
-    if (pageJobsProposal.pageJobsCall.deferred > 0) {
-      note(`page-job tranche deferred ${pageJobsProposal.pageJobsCall.deferred} page(s) to a later cycle`);
-    }
-    const noJobRevision = settlement.noJobRevision;
-    if (noJobRevision) {
-      if (noJobRevision.error) note(`job-map revision for no_job pages failed: ${noJobRevision.error}`);
-      for (const row of noJobRevision.issues) note(`job-map revision issue: ${row.title} — ${row.reason}`);
-      if (noJobRevision.rejudgeError) note(`page-job re-judge for no_job pages failed: ${noJobRevision.rejudgeError}`);
-      for (const row of noJobRevision.rejudgeIssues) note(`page-job re-judge issue: ${row.title} — ${row.reason}`);
-      if (noJobRevision.verdictRefresh.error) note(`verdict refresh for re-judged pages failed: ${noJobRevision.verdictRefresh.error}`);
-      for (const row of noJobRevision.verdictRefresh.rejected) note(`verdict refresh issue: ${row.title} — ${row.reason}`);
-    }
-    if (input.reports) {
-      await input.reports.write(`${site.domain}-job-map-${month}.json`, JSON.stringify(jobMap, null, 2));
-    }
-    if (input.mode === "execute") await saveJobMap(db, site.id, jobMap);
-    note(
-      `job map: ${jobMap.jobs.length} jobs, ${jobMap.counts.assigned}/${jobMap.counts.sent} tranche queries assigned, ` +
-        `${jobMap.counts.judged}/${jobMap.counts.queries} judged so far (${jobMap.counts.carried} carried), ` +
-        `${jobMap.counts.deferred} unjudged`
-    );
   }
   if (!jobMap) return { status: "failed", runId: null, map: null, detail: `no job map for ${site.domain}` };
 
@@ -241,7 +263,7 @@ export async function runTopicMapStage(
 
   if (input.mode === "dry-run") {
     if (input.reports) await input.reports.write(`${site.domain}-topic-map-${month}.md`, renderMap(map));
-    return { status: "completed", runId: existing?.id ?? null, map, detail: `dry run: ${describeMap(map)}` };
+    return { status: "completed", runId: existing?.id ?? null, map, detail: `dry run: ${describeMap(map)}`, jobMapRefresh };
   }
 
   const approval = input.approval?.trim();
@@ -297,6 +319,7 @@ export async function runTopicMapStage(
     runId,
     map,
     detail: `${describeMap(map)}; stored ${stored.created} created, ${stored.updated} updated, ${stored.memberships} memberships`,
+    jobMapRefresh,
   };
 }
 

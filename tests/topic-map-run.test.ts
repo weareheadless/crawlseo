@@ -49,13 +49,39 @@ vi.mock("@/lib/site/context", () => ({
   readBusinessKnowledgeSplit: vi.fn(async () => null),
 }));
 
-import { buildJobMapProposalContext, runTopicMap } from "@/lib/research/topic-map-run";
+import { TopicMapRunError, buildJobMapProposalContext, runTopicMap } from "@/lib/research/topic-map-run";
 
 const jobMap = {
+  version: 1,
   proposedBy: "ai",
   model: "test-model",
   generatedAt: "2026-11-21T10:00:00.000Z",
-  jobs: [],
+  jobs: [
+    {
+      slug: "guide-job",
+      statement: "I want to read the guide",
+      who: "buyer",
+      stage: "research",
+      language: "en",
+      market: { scope: "international", places: [] },
+      businessFit: "serves",
+      topic: {
+        name: "Guide",
+        kind: "market",
+        intent: "informational",
+        relevance: "medium",
+        coverageKind: "content",
+        offerKey: "Catalog",
+        needTerms: ["guide"],
+        localIntent: [],
+        actionHint: "",
+      },
+      queries: [],
+      page: "/guide",
+      segments: [],
+      reason: "Grounded in the supplied page.",
+    },
+  ],
   verdicts: [],
   counts: { sent: 0, assigned: 0, judged: 0, queries: 0, carried: 0, deferred: 0 },
   pageTypeRules: [],
@@ -142,6 +168,7 @@ describe("automatic topic map", () => {
     });
 
     expect(result.status).toBe("completed");
+    expect(result.jobMapRefresh).toEqual({ status: "saved", issues: [] });
     expect(mocks.saveJobMap).toHaveBeenCalled();
     // Research already named the demand: the job map models those phrases as
     // unmeasured hypotheses instead of waiting for a bundle that has not run.
@@ -224,6 +251,82 @@ describe("automatic topic map", () => {
     expect(context.input.queryLandingPages).toEqual({
       "lamp coquelicot": { path: "/b", title: "Page B" },
     });
+  });
+
+  it("refuses a bad refresh, keeps the stored map and builds the complete run from it", async () => {
+    const stored = jobMap;
+    const badMap = {
+      ...jobMap,
+      jobs: [
+        {
+          ...jobMap.jobs[0],
+          slug: "blog-section",
+          statement: "I want to read the blog",
+          topic: { ...jobMap.jobs[0].topic, name: "Blog section", needTerms: ["blog"] },
+        },
+      ],
+    };
+    mocks.loadJobMap.mockResolvedValue(stored);
+    mocks.proposeJobMap.mockResolvedValue({
+      jobMap: badMap,
+      rejected: [],
+      unassigned: [],
+      error: null,
+      model: "test-model",
+      jobIssuesBefore: [],
+      jobIssues: [],
+    });
+    const database = db();
+    const result = await runTopicMap(database as never, {
+      siteId: "s1",
+      month: "2026-11",
+      mode: "execute",
+      approval: "auto:site-cycle:2026-11",
+      ai: true,
+      refreshJobMap: true,
+    });
+    expect(result.status).toBe("completed");
+    expect(result.jobMap).toEqual(stored);
+    expect(result.jobMapRefresh).toMatchObject({ status: "refused" });
+    expect(result.jobMapRefresh?.issues).toContainEqual({
+      title: "job blog-section",
+      reason: "a job is a need, never a blog, news or resources section",
+    });
+    expect(mocks.saveJobMap).not.toHaveBeenCalled();
+    expect(mocks.storeTopicMap).toHaveBeenCalled();
+    expect(mocks.buildTopicMap).toHaveBeenCalledWith(expect.anything(), expect.anything(), undefined, stored);
+    expect(database.researchRun.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: "COMPLETED" }),
+    }));
+  });
+
+  it("fails a refused refresh when no stored map exists", async () => {
+    const badMap = {
+      ...jobMap,
+      jobs: [],
+    };
+    mocks.loadJobMap.mockResolvedValue(null);
+    mocks.proposeJobMap.mockResolvedValue({
+      jobMap: badMap,
+      rejected: [],
+      unassigned: [],
+      error: "no usable job",
+      model: "test-model",
+      jobIssuesBefore: [],
+      jobIssues: [],
+    });
+    const database = db();
+    await expect(runTopicMap(database as never, {
+      siteId: "s1",
+      month: "2026-11",
+      mode: "execute",
+      approval: "auto:site-cycle:2026-11",
+      ai: true,
+      refreshJobMap: true,
+    })).rejects.toBeInstanceOf(TopicMapRunError);
+    expect(mocks.saveJobMap).not.toHaveBeenCalled();
+    expect(mocks.storeTopicMap).not.toHaveBeenCalled();
+    expect(database.researchRun.create).not.toHaveBeenCalled();
   });
 
   it("drops measured queries from the job-map input with noSearchConsole", async () => {

@@ -449,8 +449,8 @@ describe("job segments and site config", () => {
     expect(notLeading.issues.some((issue) => issue.title === "story segment investors" && /first story segment/.test(issue.reason))).toBe(true);
   });
 
-  it("accepts excludePaths and action page type rules while dropping malformed exclusions", () => {
-    const { jobMap } = parseJobMap(
+  it("accepts valid pageTypeRules and excludePaths and reports malformed config entries", () => {
+    const { jobMap, issues } = parseJobMap(
       {
         jobs: [job({ segments: ["buyers"], page: "/properties" })],
         verdicts: [verdict()],
@@ -478,6 +478,28 @@ describe("job segments and site config", () => {
       { path: "/cart", reason: "Cart is utility." },
     ]);
     expect(jobMap.pageJobs).toEqual([]);
+    expect(issues).toContainEqual({
+      title: "pageTypeRules",
+      reason: "each page type rule needs a valid type and a pattern starting with /",
+    });
+    expect(issues.filter((issue) => issue.title === "excludePaths")).toHaveLength(2);
+  });
+
+  it("reports a job that turns a blog, news or resources section into a need", () => {
+    const { issues } = parseJobMap(
+      {
+        jobs: [
+          job({ slug: "blog-topic", statement: "I want to read the blog", segments: ["buyers"], page: "/properties" }),
+        ],
+        verdicts: [],
+      },
+      storyInput,
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(issues).toContainEqual({
+      title: "job blog-topic",
+      reason: "a job is a need, never a blog, news or resources section",
+    });
   });
 
   it("leaves job segments empty when there is no trusted story", () => {
@@ -583,6 +605,7 @@ describe("indexable pages and legacy job maps", () => {
       pageJobs: [
         { path: "/catalog/a", title: "A", job: "buy-a", reason: "sells the item", judgedAt: "2026-12-22T10:00:00.000Z" },
         { path: "/privacy", title: "Privacy", job: null, reason: "Utility" },
+        { path: "/no-job", title: "No job", job: null, reason: "no_job", note: "Searchers want a service no job covers.", judgedAt: "2026-12-22T10:00:00.000Z" },
         { path: "/invented", title: "Invented", job: null, reason: "something" },
         { path: "/no-reason", title: "No reason", job: "buy-a" },
       ],
@@ -597,6 +620,7 @@ describe("indexable pages and legacy job maps", () => {
     expect(loaded?.pageJobs).toEqual([
       { path: "/catalog/a", title: "A", job: "buy-a", reason: "sells the item", judgedAt: "2026-12-22T10:00:00.000Z" },
       { path: "/privacy", title: "Privacy", job: null, reason: "utility" },
+      { path: "/no-job", title: "No job", job: null, reason: "no_job", note: "Searchers want a service no job covers.", judgedAt: "2026-12-22T10:00:00.000Z" },
     ]);
   });
 

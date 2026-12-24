@@ -65,7 +65,7 @@ export type StoryPageAttribution = {
   role: StoryMapRole;
   basis: StoryPageBasis;
   status: StoryPageStatus;
-  /** An off_story page's job reason, or `no_job`; other pages keep their job/verdict reason. */
+  /** An off_story page's job reason or no_job note (`no_job` only for a legacy carried verdict); other pages keep their job/verdict reason. */
   reason: string;
   /** All measured Search Console impressions on this page in the window. */
   impressions: number;
@@ -107,8 +107,9 @@ function uniqueInOrder(values: readonly string[]): string[] {
  *
  * Intent jobs are the jobs whose `page` is this page plus the page's page-job
  * verdict. Their segments (in trusted story order) are the page's intent;
- * home and action pages serve every trusted segment. A page with no intent job
- * takes its evidence segments, so it still has segments from the searchers.
+ * home and action pages serve every trusted segment ahead of utility and no_job
+ * verdicts. A page with no intent job takes its evidence segments, so it still
+ * has segments from the searchers.
  *
  * Evidence counts only impressions from judged non-brand queries whose verdict
  * ties them to a job (a demand verdict, or a context verdict with a job).
@@ -255,21 +256,20 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
     if (excluded) {
       basis = "excluded";
       segments = [];
-      status = "excluded";
-    } else if (utility) {
-      basis = "utility";
-      segments = [];
-      status = "utility";
-    } else if (stillNoJob) {
-      basis = "no_job";
-      segments = [];
-      status = "off_story";
     } else if (pageType === "action") {
+      // The conversion step serves every segment even when the page-job call
+      // judged the page utility or no_job.
       basis = "action";
       segments = [...segmentKeys];
     } else if (pageType === "home") {
       basis = "home";
       segments = [...segmentKeys];
+    } else if (utility) {
+      basis = "utility";
+      segments = [];
+    } else if (stillNoJob) {
+      basis = "no_job";
+      segments = [];
     } else if (hasIntentJob) {
       basis = "intent";
       segments = intentSegments;
@@ -278,9 +278,9 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
       segments = evidenceSegments;
     }
 
-    if (excluded) status = "excluded";
-    else if (utility) status = "utility";
-    else if (stillNoJob) status = "off_story";
+    if (basis === "excluded") status = "excluded";
+    else if (basis === "utility") status = "utility";
+    else if (basis === "no_job") status = "off_story";
     else if (segments.length === 0) status = "off_story";
     else if (!evidencePresent) status = "not_ranking";
     else if (evidenceSegments.some((segment) => segments.includes(segment))) status = "ranking";
@@ -288,7 +288,9 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
 
     const attributedJob = verdictJob ?? targetJobs[0] ?? null;
     const reason = status === "off_story"
-      ? attributedJob?.reason || "no_job"
+      ? basis === "no_job"
+        ? pageJob?.note?.trim() || "no_job"
+        : attributedJob?.reason || "no_job"
       : attributedJob?.reason ?? pageJob?.reason ?? "";
 
     records.push({

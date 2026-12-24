@@ -242,6 +242,7 @@ export function parsePageJobVerdicts(
       continue;
     }
     let reason = rawReason.slice(0, 400);
+    let note: string | undefined;
     if (job === null) {
       const normalized = rawReason.toLowerCase();
       if (normalized !== "utility" && normalized !== "no_job") {
@@ -249,10 +250,17 @@ export function parsePageJobVerdicts(
         invalidVerdicts += 1;
         continue;
       }
+      const rawNote = text(row.note);
+      if (!rawNote) {
+        issues.push({ title: rawPath, reason: "a null job needs a note saying what kind of page it is or who searches it" });
+        invalidVerdicts += 1;
+        continue;
+      }
       reason = normalized;
+      note = rawNote.slice(0, 400);
     }
     answered.add(path);
-    verdicts.push({ path, title: entry.title, job, reason, judgedAt });
+    verdicts.push({ path, title: entry.title, job, reason, ...(note ? { note } : {}), judgedAt });
   }
 
   const missingPages = tranche.map((entry) => entry.path).filter((path) => !answered.has(path));
@@ -267,17 +275,18 @@ const PAGE_JOBS_SYSTEM = [
   "Judge every page by its own title, h1 and meta description only. Never judge it by its URL folder or by its neighbouring pages.",
   "The path identifies the page: copy each supplied path character for character. Never add, remove, translate, extend or shorten any part of a path from the title or page type.",
   "Each job has slug, statement, stage, segments and page. A job's own page (its page field) is that job's page and is not in this tranche.",
-  "For every supplied page return one row: path (exactly one of the supplied paths), job (one supplied job slug, or null), and reason.",
-  "When a page is written to answer a job's searches, set job to that single job slug and give a short reason naming those searches.",
+  "For every supplied page return one row: path (exactly one of the supplied paths), job (one supplied job slug, or null), reason, and note.",
+  "When a page is written to answer a job's searches, set job to that single job slug and give a short reason naming those searches; omit note or set it to an empty string.",
+  "A page the business published to answer a research need for a story segment's hero (a guide, an agenda of makers or events, a comparison) answers that segment's research job when the supplied jobs include one.",
   "A catalog record (pageType product) does the buy job of what it sells: every product page answers the buy job for that product. Choose the supplied job at stage buy whose statement matches what the product is for; if no supplied buy job matches, choose the closest supplied job that sells that offer and never no_job for a product the business sells.",
   "A category page (pageType category) lists one offer or the catalog as a whole: assign it to the job for the offer it lists; when it covers the whole catalog or business, assign the brand's job if the supplied jobs include one.",
-  "Set job to null with reason exactly utility for a utility page: legal, account, cart, search or thank-you.",
+  "Set job to null with reason exactly utility for a utility page: legal, account, cart, search or thank-you. Give note as one sentence saying what kind of utility page it is.",
   "A page that only lists articles (a blog index, category, archive or tag page) is utility.",
   "A page about the business itself (about, team, reviews or testimonials) answers the brand job.",
   "A page goes to a job with segments whenever its text answers that job's need at any stage (research, guide or offer); a job without segments takes a page only when no job with segments fits.",
-  "Set job to null with reason exactly no_job only when the page's topic is not covered by any supplied job or offer, such as an unrelated article or event.",
+  "Set job to null with reason exactly no_job only when the page's topic is not covered by any supplied job or offer, such as an unrelated article or event. Give note as one sentence naming the page's topic and who searches it, and why no supplied job or story segment covers it.",
   "Return every supplied page exactly once. Never invent a job slug or a page path.",
-  "Return exactly one JSON object: { pageJobs: [{ path, job, reason }] }.",
+  "Return exactly one JSON object: { pageJobs: [{ path, job, reason, note }] }.",
 ].join("\n");
 
 export async function proposePageJobs(input: {
@@ -390,7 +399,7 @@ export async function proposePageJobs(input: {
           reason: "The first page-job verdict list was incomplete or failed its contract.",
           issues: first.issues,
           instruction:
-            "Return one page-job verdict for every supplied page exactly once, copying each path character for character from the supplied pages. Set job to a supplied slug or null with reason utility or no_job.",
+            "Return one page-job verdict for every supplied page exactly once, copying each path character for character from the supplied pages. Set job to a supplied slug or null with reason utility or no_job; for a null job also give note saying what kind of utility page it is or, for no_job, the page's topic, who searches it and why no supplied job or story segment covers it.",
         });
         if (corrected.verdicts.length > 0 || first.verdicts.length === 0) {
           // A corrected row wins; a page the correction omitted keeps its

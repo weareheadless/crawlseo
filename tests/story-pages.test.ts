@@ -53,8 +53,14 @@ function verdict(query: string, slug: string | null, kind: JobVerdict["verdict"]
   return { query, verdict: kind, job: slug, reason: "" };
 }
 
-function pageJob(path: string, job: string | null, reason = "matches the job", title = path): PageJobVerdict {
-  return { path, title, job, reason };
+function pageJob(
+  path: string,
+  job: string | null,
+  reason = "matches the job",
+  title = path,
+  note?: string
+): PageJobVerdict {
+  return { path, title, job, reason, ...(note ? { note } : {}) };
 }
 
 function page(path: string) {
@@ -453,6 +459,64 @@ describe("story page attribution", () => {
     expect(byPath(records, "/")).toMatchObject({ status: "not_ranking", segments: SEGMENTS });
     expect(byPath(records, "/contact")).toMatchObject({ status: "not_ranking", segments: SEGMENTS, role: "action" });
     expect(byPath(records, "/privacy")).toMatchObject({ status: "utility", segments: [] });
+  });
+
+  it("lets home and action pages serve every segment even when judged utility or no_job", () => {
+    const records = attribute({
+      jobs: [makeJob({ slug: "buy-offer", page: "/buy", segments: ["trade"] })],
+      pageJobs: [
+        pageJob("/", null, "no_job", undefined, "Visitors want the home page."),
+        pageJob("/contact", null, "utility", undefined, "A contact conversion page."),
+        pageJob("/book", null, "no_job", undefined, "A booking conversion page."),
+      ],
+      pages: ["/", "/contact", "/book", "/privacy"],
+      pageTypeRules: [
+        { type: "action", pattern: "/contact" },
+        { type: "action", pattern: "/book" },
+      ],
+      excludePaths: [],
+      traffic: [],
+    });
+    expect(byPath(records, "/")).toMatchObject({
+      basis: "home",
+      status: "not_ranking",
+      segments: SEGMENTS,
+      role: "entry",
+    });
+    expect(byPath(records, "/contact")).toMatchObject({
+      basis: "action",
+      status: "not_ranking",
+      segments: SEGMENTS,
+      role: "action",
+    });
+    expect(byPath(records, "/book")).toMatchObject({
+      basis: "action",
+      status: "not_ranking",
+      segments: SEGMENTS,
+      role: "action",
+    });
+  });
+
+  it("reports the no_job note as the off_story reason and falls back to no_job for a legacy verdict", () => {
+    const noted = attribute({
+      jobs: [makeJob({ slug: "buy-offer", segments: ["families"] })],
+      pageJobs: [
+        pageJob("/noted", null, "no_job", undefined, "Searchers want a service no supplied job covers."),
+        pageJob("/legacy", null, "no_job"),
+      ],
+      pages: ["/noted", "/legacy"],
+      pageTypeRules: [{ type: "blog", pattern: "/noted" }, { type: "blog", pattern: "/legacy" }],
+    });
+    expect(byPath(noted, "/noted")).toMatchObject({
+      basis: "no_job",
+      status: "off_story",
+      reason: "Searchers want a service no supplied job covers.",
+    });
+    expect(byPath(noted, "/legacy")).toMatchObject({
+      basis: "no_job",
+      status: "off_story",
+      reason: "no_job",
+    });
   });
 
   it("matches excludePaths as path prefixes and globs", () => {
