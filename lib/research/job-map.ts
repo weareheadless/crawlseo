@@ -1674,6 +1674,8 @@ export type JobMapCallInfo = {
     pages?: number;
     offers?: number;
     error?: string;
+    /** On a story unit's failed first call: the unit was sent once more. */
+    resent?: boolean;
   }>;
 };
 
@@ -2114,7 +2116,19 @@ export async function proposeJobMap(
       const before = candidates.length;
       let returned = 0;
       try {
-        const raw = asRecord(await callJobMapModel(site ? SYSTEM_SITE_UNIT : SYSTEM_SEGMENT_UNIT, JSON.stringify(unitPayload)));
+        const unitSystem = site ? SYSTEM_SITE_UNIT : SYSTEM_SEGMENT_UNIT;
+        const unitUser = JSON.stringify(unitPayload);
+        // A unit whose call fails on every account is sent once more: the
+        // model's answer to the same prompt varies, and one run of runaway
+        // output (an answer cut at the output limit) must not fail the map.
+        let raw: Record<string, unknown>;
+        try {
+          raw = asRecord(await callJobMapModel(unitSystem, unitUser));
+        } catch (first) {
+          const firstError = first instanceof Error ? first.message.slice(0, 300) : String(first).slice(0, 300);
+          jobMapCall.followUps.push({ kind: "story-unit", unit: unit.key, part: index + 1, of: units.length, jobsBefore: before, jobsReturned: 0, jobsAfter: before, error: firstError, resent: true });
+          raw = asRecord(await callJobMapModel(unitSystem, unitUser));
+        }
         const parsed = parseJobMap(
           {
             ...raw,

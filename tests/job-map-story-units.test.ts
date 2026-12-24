@@ -286,5 +286,25 @@ describe("proposeJobMap under a trusted story", () => {
     expect(result.jobMap).toBeNull();
     expect(result.error).toContain("story unit investors");
     expect(result.jobMapCall?.followUps.at(-1)).toMatchObject({ kind: "story-unit", unit: "investors" });
+    const investorCalls = mocks.chatJson.mock.calls.filter((args) => (JSON.parse((args[0] as { user: string }).user) as UnitUser).storyUnit?.segment === "investors");
+    expect(investorCalls).toHaveLength(2);
+  });
+
+  it("sends a story unit once more when its first call fails, and keeps the second answer", async () => {
+    let investorCalls = 0;
+    mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
+      const user = JSON.parse(call.user) as UnitUser;
+      if (call.system.startsWith("You receive the jobs")) return verdictAnswer(user);
+      if (user.storyUnit?.segment === "investors") {
+        investorCalls += 1;
+        if (investorCalls === 1) throw new Error("The model returned a truncated JSON response");
+        return { jobs: [rawJob({ slug: "buy-b", segments: ["investors"], page: "/p002", queries: ["buy b"] })] };
+      }
+      return { jobs: [rawJob({ slug: "buy-a", segments: ["families"], page: "/p001", queries: ["buy a"] })] };
+    });
+    const result = await proposeJobMap(largeInput());
+    expect(investorCalls).toBe(2);
+    expect(result.jobMap?.jobs.map((job) => job.slug)).toEqual(expect.arrayContaining(["buy-a", "buy-b"]));
+    expect(result.jobMapCall?.followUps).toEqual(expect.arrayContaining([expect.objectContaining({ unit: "investors", resent: true })]));
   });
 });

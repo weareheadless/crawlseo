@@ -161,7 +161,8 @@ page and segments, so it never duplicates them. An answer is bounded by one
 segment's jobs, whatever the size of the site. There is no merge call: the units
 together are the first pass, and the one correction, carried-job, listing and
 page-claim rules above apply to it unchanged. A unit whose call fails on every
-account fails the run and the stored map stays. Without a trusted story the map
+account is sent once more; if that fails too the run fails and the stored map
+stays. Without a trusted story the map
 is one call.
 
 After the job map is settled, a separate page-job call (`pageJobsCall`) assigns every
