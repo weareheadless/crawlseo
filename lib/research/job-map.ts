@@ -1673,6 +1673,8 @@ export type VerdictCallInfo = {
   calls: number;
   attempts: number;
   totalDurationMs: number;
+  /** Batches whose call failed and were sent once more as two halves. */
+  retriedBatches: number;
   usage: StoryMapCallUsage[];
 };
 
@@ -1775,24 +1777,40 @@ async function runVerdictCalls(input: {
         input.call.totalDurationMs += Date.now() - startedAt;
       }
     };
+    /** One batch: a call, and one more when it leaves queries unassigned. */
+    const judge = async (queries: typeof batch) => {
+      const parsed = await runBatch(queries);
+      const missing = queries.filter((query) => !parsed.verdicts.some((verdict) => verdict.query === query.query));
+      if (missing.length === 0) return parsed;
+      const retry = await runBatch(queries, {
+        reason: "The first pass left queries in this batch unassigned.",
+        unassigned: missing.map((query) => query.query),
+        instruction: "Assign every query in the batch. Return the complete batch, not a diff.",
+      });
+      const byQuery = new Map(parsed.verdicts.map((verdict) => [verdict.query, verdict]));
+      for (const verdict of retry.verdicts) byQuery.set(verdict.query, verdict);
+      return { verdicts: [...byQuery.values()], rejected: [...parsed.rejected, ...retry.rejected] };
+    };
+    const keep = (judged: Awaited<ReturnType<typeof judge>>) => {
+      rejected.push(...judged.rejected);
+      verdicts.push(...judged.verdicts);
+    };
     try {
-      let parsed = await runBatch(batch);
-      rejected.push(...parsed.rejected);
-      const missing = batch.filter((query) => !parsed.verdicts.some((verdict) => verdict.query === query.query));
-      if (missing.length > 0) {
-        const retry = await runBatch(batch, {
-          reason: "The first pass left queries in this batch unassigned.",
-          unassigned: missing.map((query) => query.query),
-          instruction: "Assign every query in the batch. Return the complete batch, not a diff.",
-        });
-        rejected.push(...retry.rejected);
-        const byQuery = new Map(parsed.verdicts.map((verdict) => [verdict.query, verdict]));
-        for (const verdict of retry.verdicts) byQuery.set(verdict.query, verdict);
-        parsed = { verdicts: [...byQuery.values()], rejected: [] };
+      keep(await judge(batch));
+    } catch {
+      // A failed call (an empty answer at the output limit, a timeout) is sent
+      // once more as two halves, so one runaway answer does not refuse the map;
+      // a half that fails again is the run's error.
+      input.call.retriedBatches += 1;
+      const middle = Math.ceil(batch.length / 2);
+      const halves = batch.length > 1 ? [batch.slice(0, middle), batch.slice(middle)] : [batch];
+      for (const half of halves) {
+        try {
+          keep(await judge(half));
+        } catch (cause) {
+          error ??= cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
+        }
       }
-      verdicts.push(...parsed.verdicts);
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
     }
   }
   return { verdicts, rejected, error };
@@ -2180,7 +2198,7 @@ export async function proposeJobMap(
   // Each query also carries the page it lands on most, so the model can see
   // what the site offers under a name its own words may not repeat.
   const rejected = [...jobsResult.rejected];
-  const verdictCall: VerdictCallInfo = { calls: 0, attempts: 0, totalDurationMs: 0, usage: [] };
+  const verdictCall: VerdictCallInfo = { calls: 0, attempts: 0, totalDurationMs: 0, retriedBatches: 0, usage: [] };
   const landingPages = input.queryLandingPages ?? {};
   const verdictQueries: VerdictBatchQuery[] = sample.map((query) => ({
     query: query.query,
@@ -2278,7 +2296,7 @@ export async function refreshVerdictsForJobMap(input: {
   error: string | null;
   verdictCall: VerdictCallInfo;
 }> {
-  const verdictCall: VerdictCallInfo = { calls: 0, attempts: 0, totalDurationMs: 0, usage: [] };
+  const verdictCall: VerdictCallInfo = { calls: 0, attempts: 0, totalDurationMs: 0, retriedBatches: 0, usage: [] };
   const config = contentWriterConfig();
   if (!config || input.queries.length === 0) {
     return { verdicts: [], rejected: [], error: null, verdictCall };

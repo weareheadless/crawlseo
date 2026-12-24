@@ -14,6 +14,7 @@ import {
   loadJobMap,
   mergeJobs,
   proposeJobMap,
+  refreshVerdictsForJobMap,
   resolveCurrentJobSlug,
   reviseJobMapForNoJobPages,
   wholeMapJobIssues,
@@ -1093,5 +1094,47 @@ describe("job-map story checks and no_job revision", () => {
       title: "verdict orphan query",
       reason: 'verdict points at job "gone-job" missing from the job map',
     });
+  });
+});
+
+describe("verdict batches", () => {
+  const jobMap = () =>
+    jobMapWith([
+      parsedJob({ slug: "buy-a", segments: ["families"], page: "/p1" }),
+      parsedJob({ slug: "buy-b", segments: ["families"], page: "/p2" }),
+    ]);
+  const queries = [
+    { query: "buy a", impressions: 20, volume: 100 },
+    { query: "buy b", impressions: 10, volume: 50 },
+  ];
+  const outputLimit = "The model returned an empty response at its output limit";
+
+  it("sends a batch whose call failed once more as two halves instead of refusing the map", async () => {
+    mocks.chatJson
+      .mockRejectedValueOnce(new Error(outputLimit))
+      .mockResolvedValueOnce({ verdicts: [{ query: "buy a", verdict: "demand", job: "buy-a", reason: "Buys a." }] })
+      .mockResolvedValueOnce({ verdicts: [{ query: "buy b", verdict: "demand", job: "buy-b", reason: "Buys b." }] });
+    const result = await refreshVerdictsForJobMap({ proposal: proposalInput(), jobMap: jobMap(), queries });
+    const sent = mocks.chatJson.mock.calls.map(([arg]) =>
+      (JSON.parse(arg.user).queries as Array<{ query: string }>).map((row) => row.query)
+    );
+    expect(sent).toEqual([["buy a", "buy b"], ["buy a"], ["buy b"]]);
+    expect(result.error).toBeNull();
+    expect(result.verdictCall).toMatchObject({ calls: 3, retriedBatches: 1 });
+    expect(result.verdicts.map((row) => [row.query, row.job])).toEqual([
+      ["buy a", "buy-a"],
+      ["buy b", "buy-b"],
+    ]);
+  });
+
+  it("keeps the judged half and reports the error when a half fails again", async () => {
+    mocks.chatJson
+      .mockRejectedValueOnce(new Error(outputLimit))
+      .mockResolvedValueOnce({ verdicts: [{ query: "buy a", verdict: "demand", job: "buy-a", reason: "Buys a." }] })
+      .mockRejectedValueOnce(new Error(outputLimit));
+    const result = await refreshVerdictsForJobMap({ proposal: proposalInput(), jobMap: jobMap(), queries });
+    expect(result.error).toBe(outputLimit);
+    expect(result.verdictCall).toMatchObject({ calls: 3, retriedBatches: 1 });
+    expect(result.verdicts.map((row) => row.query)).toEqual(["buy a"]);
   });
 });

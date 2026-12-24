@@ -176,7 +176,8 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   completed run stops re-proposal for the month and the bundle and review still run.
   `jobMapCall` records call duration, follow-up job counts and, when re-proposed, the
   rejected-job count, missing carried jobs and job issue count; `verdictCall` records
-  the verdict batch calls. Every story-map call (job map,
+  the verdict batch calls and `retriedBatches`, the batches whose call failed and
+  were sent once more as two halves. Every story-map call (job map,
   verdicts, page jobs, no_job revision and re-judge) carries the documented output
   ceiling from `ANALYST_OUTPUT_CEILINGS` for subscription models, so a provider
   default cannot cut a reasoning answer short; metered providers keep the provider
@@ -184,7 +185,7 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   beside the ceiling sent. Old stored `pages`, `storyMapIssues` and string
   `excludePaths` load without them / with a fallback reason.
   A separate **page-job call** (`lib/research/page-jobs.ts`, stored as `pageJobs` on
-  the job map) assigns every indexable page in its tranche (cap 500) to the one
+  the job map) assigns every indexable page in its tranche (cap 500, sent in batches of 100) to the one
   settled job whose searches it answers, or null with `utility` / `no_job` and a
   `note`: for `no_job` one sentence naming the page's topic, who searches it and why
   no supplied job or story segment covers it; for `utility` what kind of utility page
@@ -196,9 +197,10 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   title and job still exist; retitled pages, pages whose job was retired and pages
   of a job that handed a page to a new job (`pageJobsCall.splitJobs`,
   `rejudgedSplit`) are re-judged. A blog index/category/archive/tag page is utility; an
-  about/team/reviews/testimonials page answers the brand job. Its contract
-  re-proposes once and `pageJobsCall` records timing, tranche/carried/deferred sizes
-  and the reason. Pages this call leaves `no_job` go back once to the job map as
+  about/team/reviews/testimonials page answers the brand job. Each batch's contract
+  re-proposes once, a batch whose call fails is sent once more as two halves, and
+  `pageJobsCall` records timing, batches, retried batches, tranche/carried/deferred
+  sizes and the reason. Pages this call leaves `no_job` go back once to the job map as
   `pagesWithoutJob` (path, title, h1, description); the revision adds the jobs they
   answer (zero-query allowed), passes the same job-map checks with one re-proposal,
   and then only those pages are re-judged under the same note contract. A page that

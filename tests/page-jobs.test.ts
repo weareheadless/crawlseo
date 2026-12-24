@@ -10,6 +10,7 @@ vi.mock("@/lib/ai-seo/writer", () => ({ contentWriterConfig: mocks.contentWriter
 
 import type { Job, JobMap, PageJobVerdict } from "@/lib/research/job-map";
 import {
+  PAGE_JOB_BATCH_SIZE,
   parsePageJobVerdicts,
   proposePageJobs,
   selectPageJobTranche,
@@ -330,5 +331,80 @@ describe("page-job proposal", () => {
     });
     expect(result.issues).toEqual([]);
     expect(result.pageJobs.map((row) => row.path).sort()).toEqual(["/p1", "/p2"]);
+  });
+
+  it("judges the tranche in batches, one call per batch", async () => {
+    mocks.chatJson.mockImplementation(async ({ user }: { user: string }) => ({
+      pageJobs: (JSON.parse(user).pages as Array<{ path: string }>).map((page) => ({
+        path: page.path,
+        job: "job-a",
+        reason: "Answers the first job.",
+      })),
+    }));
+    const count = PAGE_JOB_BATCH_SIZE * 2 + 5;
+    const result = await proposePageJobs({
+      jobMap: makeJobMap([makeJob("job-a", null)]),
+      pages: Array.from({ length: count }, (_, index) => ({
+        url: `https://example.test/p${index}`,
+        path: `/p${index}`,
+        title: `P${index}`,
+        h1: `P${index}`,
+      })),
+      previous: [],
+      now: new Date("2026-12-23T10:00:00.000Z"),
+    });
+    const sent = mocks.chatJson.mock.calls.map(([arg]) => (JSON.parse(arg.user).pages as unknown[]).length);
+    mocks.chatJson.mockReset();
+    expect(sent).toEqual([PAGE_JOB_BATCH_SIZE, PAGE_JOB_BATCH_SIZE, 5]);
+    expect(result.pageJobsCall).toMatchObject({ calls: 3, batches: 3, retriedBatches: 0, reproposed: false, trancheSize: count });
+    expect(result.error).toBeNull();
+    expect(result.issues).toEqual([]);
+    expect(result.pageJobs).toHaveLength(count);
+  });
+
+  it("sends a batch whose call failed once more as two halves", async () => {
+    mocks.chatJson
+      .mockRejectedValueOnce(new Error("The model returned an empty response at its output limit"))
+      .mockResolvedValueOnce({ pageJobs: [{ path: "/p1", job: "job-a", reason: "Answers the first job." }] })
+      .mockResolvedValueOnce({ pageJobs: [{ path: "/p2", job: "job-a", reason: "Answers the first job." }] });
+    const result = await proposePageJobs({
+      jobMap: makeJobMap([makeJob("job-a", null)]),
+      pages: [
+        { url: "https://example.test/p1", path: "/p1", title: "P1", h1: "P1" },
+        { url: "https://example.test/p2", path: "/p2", title: "P2", h1: "P2" },
+      ],
+      previous: [],
+      now: new Date("2026-12-23T10:00:00.000Z"),
+    });
+    const sent = mocks.chatJson.mock.calls.map(([arg]) =>
+      (JSON.parse(arg.user).pages as Array<{ path: string }>).map((page) => page.path)
+    );
+    expect(sent).toEqual([["/p1", "/p2"], ["/p1"], ["/p2"]]);
+    expect(result.pageJobsCall).toMatchObject({ calls: 3, batches: 1, retriedBatches: 1 });
+    expect(result.error).toBeNull();
+    expect(result.issues).toEqual([]);
+    expect(result.pageJobs.map((row) => row.path)).toEqual(["/p1", "/p2"]);
+  });
+
+  it("keeps the judged half and reports the error when a half fails again", async () => {
+    mocks.chatJson
+      .mockRejectedValueOnce(new Error("The model returned an empty response at its output limit"))
+      .mockResolvedValueOnce({ pageJobs: [{ path: "/p1", job: "job-a", reason: "Answers the first job." }] })
+      .mockRejectedValueOnce(new Error("The model returned an empty response at its output limit"));
+    const result = await proposePageJobs({
+      jobMap: makeJobMap([makeJob("job-a", null)]),
+      pages: [
+        { url: "https://example.test/p1", path: "/p1", title: "P1", h1: "P1" },
+        { url: "https://example.test/p2", path: "/p2", title: "P2", h1: "P2" },
+      ],
+      previous: [],
+      now: new Date("2026-12-23T10:00:00.000Z"),
+    });
+    expect(result.pageJobsCall).toMatchObject({ calls: 3, batches: 1, retriedBatches: 1 });
+    expect(result.error).toBe("The model returned an empty response at its output limit");
+    expect(result.issues).toEqual([
+      { title: "pageJobs", reason: "The model returned an empty response at its output limit" },
+    ]);
+    expect(result.pageJobs.map((row) => row.path)).toEqual(["/p1"]);
   });
 });

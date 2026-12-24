@@ -24,6 +24,13 @@ import {
 /** Pages judged per cycle. A crawl is capped at 500 pages; overflow carries over. */
 export const PAGE_JOB_SAMPLE_LIMIT = 500;
 
+/**
+ * Pages per page-job call. One call over a whole tranche (Susi's 388 pages took
+ * 62k of a provider's 65k output tokens) can end at the output limit with no
+ * answer; a batch keeps each call far below it.
+ */
+export const PAGE_JOB_BATCH_SIZE = 100;
+
 export type PageJobPage = {
   url: string;
   path?: string;
@@ -188,12 +195,17 @@ export type PageJobsCallInfo = {
   firstDurationMs: number;
   /** Total time spent in page-job calls, including any re-proposal. */
   totalDurationMs: number;
-  /** How many page-job calls were made: 1, or 2 when re-proposed. */
+  /** Page-job calls made across batches, re-proposals and retried halves. */
   calls: number;
   /** Transport attempts observed across the page-job calls. */
   attempts: number;
+  /** Tranche batches of at most `PAGE_JOB_BATCH_SIZE` pages. */
+  batches: number;
+  /** Batches whose call failed and were sent once more as two halves. */
+  retriedBatches: number;
+  /** Whether any batch re-proposed after a failed contract. */
   reproposed: boolean;
-  /** What failed in the first proposal when a re-proposal ran. */
+  /** What failed in the first proposals that re-proposed, summed over batches. */
   reproposalReason: PageJobsReproposalReason | null;
   /** Pages sent to the model this cycle. */
   trancheSize: number;
@@ -385,6 +397,8 @@ export async function proposePageJobs(input: {
     totalDurationMs: 0,
     calls: 0,
     attempts: 0,
+    batches: 0,
+    retriedBatches: 0,
     reproposed: false,
     reproposalReason: null,
     trancheSize: selection.tranche.length,
@@ -416,25 +430,25 @@ export async function proposePageJobs(input: {
 
   const now = (input.now ?? new Date()).toISOString();
   const jobSlugs = new Set(input.jobMap.jobs.map((job) => job.slug));
-  const payload = {
-    jobs: input.jobMap.jobs.map((job) => ({
-      slug: job.slug,
-      statement: job.statement,
-      stage: job.stage,
-      segments: job.segments,
-      page: job.page,
-    })),
-    pages: selection.tranche,
-  };
+  const jobs = input.jobMap.jobs.map((job) => ({
+    slug: job.slug,
+    statement: job.statement,
+    stage: job.stage,
+    segments: job.segments,
+    page: job.page,
+  }));
+  const message = (cause: unknown) =>
+    cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
 
-  const run = async (extra?: Record<string, unknown>) => {
+  const run = async (pages: readonly PageJobTrancheEntry[], extra?: Record<string, unknown>) => {
     const startedAt = Date.now();
     pageJobsCall.calls += 1;
+    const first = pageJobsCall.calls === 1;
     try {
       const parsed = await chatJson({
         config,
         system: PAGE_JOBS_SYSTEM,
-        user: JSON.stringify(extra ? { ...payload, correction: extra } : payload),
+        user: JSON.stringify(extra ? { jobs, pages, correction: extra } : { jobs, pages }),
         temperature: 0.2,
         attempts: 3,
         timeoutMs: 600_000,
@@ -446,63 +460,97 @@ export async function proposePageJobs(input: {
           pageJobsCall.usage.push({ ...usage, maxOutputTokens: config.maxOutputTokens ?? null });
         },
       });
-      return parsePageJobVerdicts(asRecord(parsed), selection.tranche, jobSlugs, now);
+      return parsePageJobVerdicts(asRecord(parsed), pages, jobSlugs, now);
     } finally {
       const elapsed = Date.now() - startedAt;
-      if (pageJobsCall.calls === 1) pageJobsCall.firstDurationMs = elapsed;
+      if (first) pageJobsCall.firstDurationMs = elapsed;
       pageJobsCall.totalDurationMs += elapsed;
     }
   };
 
-  let result: PageJobParseResult | null = null;
-  let error: string | null = null;
-  try {
-    result = await run();
-    if (result.issues.length > 0) {
-      const first = result;
-      pageJobsCall.reproposed = true;
-      pageJobsCall.reproposalReason = summarizeIssues(first);
-      try {
-        const corrected = await run({
-          reason: "The first page-job verdict list was incomplete or failed its contract.",
-          issues: first.issues,
-          instruction:
-            "Return one page-job verdict for every supplied page exactly once, copying each path character for character from the supplied pages. Set job to a supplied slug or null with reason utility or no_job; for a null job also give note saying what kind of utility page it is or, for no_job, the page's topic, who searches it and why no supplied job or story segment covers it.",
-        });
-        if (corrected.verdicts.length > 0 || first.verdicts.length === 0) {
-          // A corrected row wins; a page the correction omitted keeps its
-          // valid first-pass verdict so one bad retry never drops a page.
-          const byPath = new Map<string, PageJobVerdict>();
-          for (const row of first.verdicts) byPath.set(row.path, row);
-          for (const row of corrected.verdicts) byPath.set(row.path, row);
-          const verdicts = [...byPath.values()];
-          const answered = new Set(verdicts.map((row) => row.path));
-          const issues = corrected.issues.filter((issue) => {
-            const path = storyMapPathKey(issue.title);
-            if (issue.reason === "page is missing its page-job verdict") {
-              return !answered.has(path);
-            }
-            return true;
-          });
-          result = {
-            verdicts,
-            issues,
-            missingPages: corrected.missingPages.filter((path) => !answered.has(path)),
-            unexpectedPages: corrected.unexpectedPages,
-            duplicatePages: corrected.duplicatePages,
-            invalidVerdicts: corrected.invalidVerdicts,
-          };
+  type BatchOutcome = { verdicts: PageJobVerdict[]; issues: PageJobIssue[]; error: string | null };
+
+  /** One batch: a call, and one re-proposal when its contract fails. */
+  const judge = async (pages: readonly PageJobTrancheEntry[]): Promise<BatchOutcome> => {
+    const first = await run(pages);
+    if (first.issues.length === 0) return { verdicts: first.verdicts, issues: [], error: null };
+    pageJobsCall.reproposed = true;
+    const reason = summarizeIssues(first);
+    const summed = pageJobsCall.reproposalReason;
+    pageJobsCall.reproposalReason = summed
+      ? {
+          missingPages: [...summed.missingPages, ...reason.missingPages],
+          unexpectedPages: summed.unexpectedPages + reason.unexpectedPages,
+          duplicatePages: summed.duplicatePages + reason.duplicatePages,
+          invalidVerdicts: summed.invalidVerdicts + reason.invalidVerdicts,
         }
-      } catch (cause) {
-        error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
-      }
+      : reason;
+    let corrected: PageJobParseResult;
+    try {
+      corrected = await run(pages, {
+        reason: "The first page-job verdict list was incomplete or failed its contract.",
+        issues: first.issues,
+        instruction:
+          "Return one page-job verdict for every supplied page exactly once, copying each path character for character from the supplied pages. Set job to a supplied slug or null with reason utility or no_job; for a null job also give note saying what kind of utility page it is or, for no_job, the page's topic, who searches it and why no supplied job or story segment covers it.",
+      });
+    } catch (cause) {
+      return { verdicts: first.verdicts, issues: first.issues, error: message(cause) };
     }
-  } catch (cause) {
-    error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
+    if (corrected.verdicts.length === 0 && first.verdicts.length > 0) {
+      return { verdicts: first.verdicts, issues: first.issues, error: null };
+    }
+    // A corrected row wins; a page the correction omitted keeps its valid
+    // first-pass verdict so one bad retry never drops a page.
+    const byPath = new Map<string, PageJobVerdict>();
+    for (const row of first.verdicts) byPath.set(row.path, row);
+    for (const row of corrected.verdicts) byPath.set(row.path, row);
+    const answered = new Set(byPath.keys());
+    const issues = corrected.issues.filter(
+      (issue) =>
+        issue.reason !== "page is missing its page-job verdict" || !answered.has(storyMapPathKey(issue.title))
+    );
+    return { verdicts: [...byPath.values()], issues, error: null };
+  };
+
+  /**
+   * A batch whose call fails (an empty answer at the output limit, a timeout)
+   * is sent once more as two halves; a half that fails again is the run's error.
+   */
+  const judgeBatch = async (pages: readonly PageJobTrancheEntry[]): Promise<BatchOutcome> => {
+    try {
+      return await judge(pages);
+    } catch {
+      pageJobsCall.retriedBatches += 1;
+      const middle = Math.ceil(pages.length / 2);
+      const halves = pages.length > 1 ? [pages.slice(0, middle), pages.slice(middle)] : [pages];
+      const outcome: BatchOutcome = { verdicts: [], issues: [], error: null };
+      for (const half of halves) {
+        try {
+          const judged = await judge(half);
+          outcome.verdicts.push(...judged.verdicts);
+          outcome.issues.push(...judged.issues);
+          outcome.error ??= judged.error;
+        } catch (cause) {
+          const reason = message(cause);
+          outcome.issues.push({ title: "pageJobs", reason });
+          outcome.error ??= reason;
+        }
+      }
+      return outcome;
+    }
+  };
+
+  const verdicts: PageJobVerdict[] = [];
+  const issues: PageJobIssue[] = [];
+  let error: string | null = null;
+  for (let index = 0; index < selection.tranche.length; index += PAGE_JOB_BATCH_SIZE) {
+    pageJobsCall.batches += 1;
+    const judged = await judgeBatch(selection.tranche.slice(index, index + PAGE_JOB_BATCH_SIZE));
+    verdicts.push(...judged.verdicts);
+    issues.push(...judged.issues);
+    error ??= judged.error;
   }
 
-  const verdicts = result?.verdicts ?? [];
-  const issues = result?.issues ?? (error ? [{ title: "pageJobs", reason: error }] : []);
   return {
     pageJobs: sortVerdicts([...selection.carried, ...verdicts]),
     issues,

@@ -133,6 +133,8 @@ beforeEach(() => {
       totalDurationMs: 0,
       calls: 0,
       attempts: 0,
+      batches: 0,
+      retriedBatches: 0,
       reproposed: false,
       reproposalReason: null,
       trancheSize: 0,
