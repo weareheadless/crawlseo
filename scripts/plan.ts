@@ -144,7 +144,9 @@ function writeSummary(read: PlanReadResult): void {
     `by segment: ${JSON.stringify(summary.bySegment)}\n` +
     `by status: ${JSON.stringify(summary.byStatus)}\n` +
     `link coverage: ${summary.linkCoverage.pagesWithSegments} pages with segments, ` +
-    `${summary.linkCoverage.complete} complete, ${summary.linkCoverage.unknown} unknown\n` +
+    `${summary.linkCoverage.complete} complete, ` +
+    `${summary.linkCoverage.linksNotStored} links not stored, ` +
+    `${summary.linkCoverage.linksOutsideCrawl} links to pages outside the crawl\n` +
     `first ten\x3a\n` +
     read.items.slice(0, 10).map((item) =>
       `  ${item.key} | seg ${item.segment ?? "(outside)"} | role ${item.role} | pages ${item.pages.length} | ` +
@@ -201,7 +203,7 @@ export async function main(): Promise<void> {
           plan: [],
           outside: [],
           slots: [],
-          linkCoverage: { pagesWithSegments: 0, complete: 0, unknown: 0 },
+          linkCoverage: { pagesWithSegments: 0, complete: 0, linksNotStored: 0, linksOutsideCrawl: 0 },
           storySegments: [],
           meta: { hasSearchConsole: false, current28: null, previous28: null, evidence90: null, crawlId: null, crawlDate: null },
           generatedAt: nowIso,
@@ -222,7 +224,7 @@ export async function main(): Promise<void> {
           summary: summarize(read),
           wouldBeItems: [],
           slots: [],
-          linkCoverage: { pagesWithSegments: 0, complete: 0, unknown: 0 },
+          linkCoverage: { pagesWithSegments: 0, complete: 0, linksNotStored: 0, linksOutsideCrawl: 0 },
           plan: [],
           outside: [],
           items: [],

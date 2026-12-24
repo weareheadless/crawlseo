@@ -91,6 +91,7 @@ function context(): PlanContext {
         },
       ])
     ),
+    crawledPageIdentities: new Set(pages.map((page) => pageIdentity(page.url))),
     redirects: new Map(),
     hasSearchConsole: true,
     window28: { start: "2026-11-25", end: "2026-12-22" },
@@ -303,6 +304,29 @@ describe("plan refresh", () => {
     expect(fake.update).not.toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: "n" }, data: { status: "done" } })
     );
+  });
+
+  it("never closes an open no_next_step item while a target is outside the crawl", async () => {
+    const ctx = context();
+    ctx.links = ctx.links.filter((link) => !link.sourceUrl.endsWith("/a"));
+    ctx.links.push({
+      sourceUrl: "https://example.test/a",
+      targetUrl: "https://example.test/outside-action",
+    });
+    mocks.loadPlanContext.mockResolvedValue({ ok: true, context: ctx });
+    const fake = fakePlanDb([
+      item({
+        id: "n",
+        key: "no_next_step:job:job-a",
+        hole: "no_next_step",
+        jobSlug: "job-a",
+        pages: ["https://example.test/a"],
+      }),
+    ]);
+    const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T00:00:00Z") });
+    expect(result.status).toBe("refreshed");
+    expect(result.completed).toBe(0);
+    expect(fake.rows[0]!.status).toBe("proposed");
   });
 
   it("leaves existing open items alone when there is no trusted story or story map", async () => {

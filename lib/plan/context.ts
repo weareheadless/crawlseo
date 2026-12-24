@@ -62,6 +62,8 @@ export type PlanContext = {
   links: Array<{ sourceUrl: string; targetUrl: string }>;
   /** By pageIdentity(url): AuditPage.internalLinks vs distinct stored internal targets. */
   linkCoverage: Map<string, PlanPageLinkEvidence>;
+  /** pageIdentity(url) of every page in the crawl. */
+  crawledPageIdentities: Set<string>;
   /** One redirect hop: pageIdentity(source url) -> pageIdentity(redirect target). */
   redirects: Map<string, string>;
   hasSearchConsole: boolean;
@@ -264,9 +266,11 @@ export async function loadPlanContext(
     storedTargetsBySource.set(source, targets);
   }
   const linkCoverage = new Map<string, PlanPageLinkEvidence>();
+  const crawledPageIdentities = new Set<string>();
   for (const page of auditPages) {
     const identity = pageIdentity(page.url);
     if (!identity) continue;
+    crawledPageIdentities.add(identity);
     const previous = linkCoverage.get(identity);
     linkCoverage.set(identity, {
       internalLinks: Math.max(previous?.internalLinks ?? 0, page.internalLinks),
@@ -383,6 +387,7 @@ export async function loadPlanContext(
       attributionByPageIdentity,
       links,
       linkCoverage,
+      crawledPageIdentities,
       redirects,
       hasSearchConsole,
       window28,

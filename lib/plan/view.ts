@@ -76,7 +76,7 @@ export function emptyPlanRead(
     plan: [],
     outside: [],
     slots: [],
-    linkCoverage: { pagesWithSegments: 0, complete: 0, unknown: 0 },
+    linkCoverage: { pagesWithSegments: 0, complete: 0, linksNotStored: 0, linksOutsideCrawl: 0 },
     storySegments: [],
     meta: {
       hasSearchConsole: false,

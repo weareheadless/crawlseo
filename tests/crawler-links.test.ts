@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { pageIdentity } from "@/lib/opportunities/page-identity";
 import {
   parseHtml,
   persistCrawlLinks,
@@ -49,6 +50,22 @@ describe("crawler link storage", () => {
       "https://example.test/b",
     ]);
     expect(page.externalOutlinks).toEqual(["https://other.test/x"]);
+  });
+
+  it("decodes HTML entities in href before normalizing the URL", () => {
+    const page = parse(
+      '<a href="/es/contact?from=listing&amp;reference=abc">Contact</a>'
+    );
+    expect(page.links).toHaveLength(1);
+    expect(page.links[0]?.targetUrl).toBe(
+      "https://example.test/es/contact?from=listing&reference=abc"
+    );
+    expect(page.internalOutlinks).toEqual([
+      "https://example.test/es/contact?from=listing&reference=abc",
+    ]);
+    expect(pageIdentity(page.links[0]!.targetUrl)).toBe(
+      "/es/contact?from=listing&reference=abc"
+    );
   });
 
   it("does not cap links on one page", () => {

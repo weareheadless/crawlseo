@@ -117,7 +117,8 @@ export type PlanReadMeta = {
 export type PlanLinkCoverage = {
   pagesWithSegments: number;
   complete: number;
-  unknown: number;
+  linksNotStored: number;
+  linksOutsideCrawl: number;
 };
 
 export type PlanPageLinkEvidence = {
@@ -137,7 +138,7 @@ export type PlanReadResult = {
   outside: PlanItemView[];
   /** Every page with segments as a slot, plus the new pages holes call for, in slot order. */
   slots: PlanSlotView[];
-  /** Link evidence for pages with segments: complete vs unknown (incomplete). */
+  /** Link evidence for pages with segments: complete vs the two unknown kinds. */
   linkCoverage: PlanLinkCoverage;
   storySegments: Array<{ key: string; name: string }>;
   meta: PlanReadMeta;

@@ -648,7 +648,8 @@ export function parseHtml(
     const hrefMatch = attrs.match(/href=["']([^"'#][^"']*)["']/i);
     if (!hrefMatch) continue;
 
-    const abs = normalizeUrl(hrefMatch[1], url);
+    // Browsers decode HTML entities in an href before requesting the URL.
+    const abs = normalizeUrl(decodeEntities(hrefMatch[1]), url);
     if (!abs) continue;
 
     const anchorText = decodeEntities(stripTags(anchorContent)).slice(0, 200) || null;

@@ -274,11 +274,17 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   internal followed link counts for `no_next_step`. A `no_next_step` page needs
   complete link evidence: stored distinct internal targets for the page at least
   `AuditPage.internalLinks`; a stored next step counts even when links are
-  incomplete; incomplete pages without a stored next step are unknown, get no
-  item, and never close an open item. The plan read and board Plan section show
-  link coverage in one line: pages with segments, complete vs unknown. No trusted
-  story or no story map proposes nothing and leaves existing open items alone;
-  the plan reads empty with that reason.
+  incomplete. Evidence covers the targets too: each internal followed target
+  resolves through one redirect hop first. A page with complete links and no
+  next step is a `no_next_step` page, including a page with `internalLinks` 0,
+  only when every one of those targets is in the crawl; a next step found among
+  crawled targets still counts. If any target is outside the crawl, or its links
+  are not stored, the page is unknown: no item, and it never closes an item.
+  The plan read, the CLI and the board's Plan section show
+  link coverage in one line: pages with segments, complete, links not stored,
+  links to pages outside the crawl. No trusted story or no story map proposes
+  nothing and leaves existing open items alone; the plan reads empty with that
+  reason.
 - `refreshPlanForSite` (`lib/plan/refresh.ts`) upserts proposed items per hole,
   leaves dismissed items dismissed, marks open items done when the hole is gone
   (never closing an open `no_next_step` item while its link evidence is unknown),
@@ -287,9 +293,11 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   end of `runTopicMap` execute mode, and from `scripts/plan.ts` (non-dry-run).
 - The crawler stores every crawled page's links in `AuditLink`, deduped within a
   page by `(targetUrl, isNofollow)` keeping the first anchor text, with no
-  crawl-wide or per-page cap. A page whose stored link targets are fewer than its
-  `AuditPage.internalLinks` is unknown evidence for the plan. The backlinks route
-  pages crawl links in a stable `id` order.
+  crawl-wide or per-page cap. It decodes HTML entities in href before
+  `normalizeUrl`, so stored targets match the URL a browser requests. A page
+  whose stored link targets are fewer than its `AuditPage.internalLinks`, or
+  whose target is outside the crawl, is unknown evidence for the plan. The
+  backlinks route pages crawl links in a stable `id` order.
 - Slot order (`lib/plan/order.ts`) is computed when read: segment priority in the
   current story order (null last, "Outside the plan"), role (action, offer, guide,
   entry), demand desc (28-day Search Console impressions; without them stored

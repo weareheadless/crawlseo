@@ -176,6 +176,7 @@ function makeContext(input: ContextInput): PlanContext {
       targetUrl: url(link.targetUrl),
     })),
     linkCoverage,
+    crawledPageIdentities: new Set(input.pages.map((path) => pageIdentity(url(path)))),
     redirects: new Map(
       (input.redirects ?? []).map((entry) => [pageIdentity(url(entry.from)), pageIdentity(url(entry.to))])
     ),
@@ -410,7 +411,54 @@ describe("plan holes", () => {
       analysis.unknownByIdentity.has(pageIdentity("https://example.test/partial-step"))
     ).toBe(false);
     const read = buildPlanReadFromContext(ctx, buildHolePreviewRecords(ctx, { projectId: "project-1", siteId: "site-1" }));
-    expect(read.linkCoverage).toEqual({ pagesWithSegments: 5, complete: 3, unknown: 2 });
+    expect(read.linkCoverage).toEqual({
+      pagesWithSegments: 5,
+      complete: 3,
+      linksNotStored: 2,
+      linksOutsideCrawl: 0,
+    });
+  });
+
+  it("treats complete links whose target is outside the crawl as unknown, while a crawled next step still counts", () => {
+    const jobs = [
+      makeJob({ slug: "entry-outside", stage: "research", page: "/a", segments: ["alpha"] }),
+      makeJob({ slug: "entry-mixed", stage: "research", page: "/b", segments: ["alpha"] }),
+      makeJob({ slug: "entry-inside", stage: "research", page: "/c", segments: ["alpha"] }),
+      makeJob({ slug: "offer-alpha", stage: "buy", page: "/offer-a", segments: ["alpha"] }),
+    ];
+    const ctx = makeContext({
+      jobs,
+      pages: ["/a", "/b", "/c", "/offer-a"],
+      links: [
+        { sourceUrl: "/a", targetUrl: "/missing" },
+        { sourceUrl: "/b", targetUrl: "/missing" },
+        { sourceUrl: "/b", targetUrl: "/offer-a" },
+        { sourceUrl: "/c", targetUrl: "/a" },
+      ],
+    });
+    const analysis = analyzeHoles(ctx);
+    // Complete links, but a target outside the crawl: unknown, so no item.
+    expect(analysis.holesByKey.has("no_next_step:job:entry-outside")).toBe(false);
+    expect(analysis.unknownByIdentity.has(pageIdentity("https://example.test/a"))).toBe(true);
+    // A crawled next step still counts, even with another target outside the crawl.
+    expect(analysis.holesByKey.has("no_next_step:job:entry-mixed")).toBe(false);
+    expect(analysis.unknownByIdentity.has(pageIdentity("https://example.test/b"))).toBe(false);
+    // Every target is in the crawl and no target is a later role: a hole.
+    expect(analysis.holesByKey.get("no_next_step:job:entry-inside")).toMatchObject({
+      pages: ["https://example.test/c"],
+      value: 1,
+    });
+    expect(analysis.holesByKey.get("no_next_step:job:offer-alpha")).toMatchObject({
+      pages: ["https://example.test/offer-a"],
+      value: 1,
+    });
+    const read = buildPlanReadFromContext(ctx, buildHolePreviewRecords(ctx, { projectId: "project-1", siteId: "site-1" }));
+    expect(read.linkCoverage).toEqual({
+      pagesWithSegments: 4,
+      complete: 2,
+      linksNotStored: 0,
+      linksOutsideCrawl: 2,
+    });
   });
 
   it("labels demand measured, estimate or absent and computes urgency as floored click loss", () => {

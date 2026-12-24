@@ -185,7 +185,8 @@ export function PlanSection({ siteId, plan }: { siteId: string; plan: PlanReadRe
           </p>
           <p className="mt-1 break-words text-xs text-muted-foreground">
             Link coverage: {plan.linkCoverage.pagesWithSegments} pages with segments ·{" "}
-            {plan.linkCoverage.complete} complete · {plan.linkCoverage.unknown} unknown
+            {plan.linkCoverage.complete} complete · {plan.linkCoverage.linksNotStored} links not stored ·{" "}
+            {plan.linkCoverage.linksOutsideCrawl} links to pages outside the crawl
           </p>
 
           {plan.plan.length === 0 ? (

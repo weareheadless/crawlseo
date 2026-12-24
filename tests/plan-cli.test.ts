@@ -55,6 +55,7 @@ function contextStub() {
     attributionByPageIdentity: new Map(),
     links: [],
     linkCoverage: new Map(),
+    crawledPageIdentities: new Set(),
     redirects: new Map(),
     hasSearchConsole: false,
     window28: null,
@@ -140,7 +141,12 @@ describe("plan CLI", () => {
       "missing_page:segment:beta",
     ]);
     expect(written.wouldBeItems).toHaveLength(2);
-    expect(written.linkCoverage).toEqual({ pagesWithSegments: 0, complete: 0, unknown: 0 });
+    expect(written.linkCoverage).toEqual({
+      pagesWithSegments: 0,
+      complete: 0,
+      linksNotStored: 0,
+      linksOutsideCrawl: 0,
+    });
   });
 
   it("writes an empty plan with the reason when there is no trusted story", async () => {

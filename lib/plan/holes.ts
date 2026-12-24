@@ -46,7 +46,7 @@ export type HoleAnalysis = {
   failingByIdentity: Map<string, StoryPageAttribution>;
   /** The group of a failing page: its job slug, or null for a page with no job. */
   failingGroupByIdentity: Map<string, string | null>;
-  /** Eligible pages whose stored links are incomplete and show no next step: no item. */
+  /** Eligible pages whose links or targets are incomplete and show no next step: no item. */
   unknownByIdentity: Map<string, StoryPageAttribution>;
 };
 
@@ -71,15 +71,52 @@ export function pageLinksComplete(ctx: PlanContext, record: StoryPageAttribution
   return evidence.storedTargets >= evidence.internalLinks;
 }
 
+type LinkEvidenceStatus = "complete" | "links_not_stored" | "links_outside_crawl";
+
+function resolvedLinksBySource(ctx: PlanContext): Map<string, Set<string>> {
+  const linksBySource = new Map<string, Set<string>>();
+  for (const link of ctx.links) {
+    const source = pageIdentity(link.sourceUrl);
+    let target = pageIdentity(link.targetUrl);
+    if (!source || !target) continue;
+    const hop = ctx.redirects.get(target);
+    if (hop) target = hop;
+    if (!target) continue;
+    const bucket = linksBySource.get(source) ?? new Set<string>();
+    bucket.add(target);
+    linksBySource.set(source, bucket);
+  }
+  return linksBySource;
+}
+
+function linkEvidenceStatus(
+  ctx: PlanContext,
+  record: StoryPageAttribution,
+  linksBySource: ReadonlyMap<string, Set<string>>
+): LinkEvidenceStatus {
+  if (!pageLinksComplete(ctx, record)) return "links_not_stored";
+  const identity = pageIdentity(record.url || record.path);
+  for (const target of linksBySource.get(identity) ?? []) {
+    if (!ctx.crawledPageIdentities.has(target)) return "links_outside_crawl";
+  }
+  return "complete";
+}
+
 export function linkCoverageForContext(ctx: PlanContext): PlanLinkCoverage {
+  const linksBySource = resolvedLinksBySource(ctx);
   let pagesWithSegments = 0;
   let complete = 0;
+  let linksNotStored = 0;
+  let linksOutsideCrawl = 0;
   for (const record of ctx.attribution) {
     if (record.segments.length === 0) continue;
     pagesWithSegments += 1;
-    if (pageLinksComplete(ctx, record)) complete += 1;
+    const status = linkEvidenceStatus(ctx, record, linksBySource);
+    if (status === "complete") complete += 1;
+    else if (status === "links_not_stored") linksNotStored += 1;
+    else linksOutsideCrawl += 1;
   }
-  return { pagesWithSegments, complete, unknown: pagesWithSegments - complete };
+  return { pagesWithSegments, complete, linksNotStored, linksOutsideCrawl };
 }
 
 function uniqueStrings(values: readonly string[]): string[] {
@@ -238,19 +275,7 @@ function offStoryClicks(ctx: PlanContext, record: StoryPageAttribution): number 
 }
 
 function analyzeNextStep(ctx: PlanContext): Pick<HoleAnalysis, "failingByIdentity" | "failingGroupByIdentity" | "unknownByIdentity"> {
-  const linksBySource = new Map<string, Set<string>>();
-  for (const link of ctx.links) {
-    const source = pageIdentity(link.sourceUrl);
-    let target = pageIdentity(link.targetUrl);
-    if (!source || !target) continue;
-    const hop = ctx.redirects.get(target);
-    if (hop) target = hop;
-    if (!target) continue;
-    const bucket = linksBySource.get(source) ?? new Set<string>();
-    bucket.add(target);
-    linksBySource.set(source, bucket);
-  }
-
+  const linksBySource = resolvedLinksBySource(ctx);
   const jobBySlug = new Map(ctx.jobMap.jobs.map((job) => [job.slug, job]));
   const failingByIdentity = new Map<string, StoryPageAttribution>();
   const failingGroupByIdentity = new Map<string, string | null>();
@@ -268,9 +293,11 @@ function analyzeNextStep(ctx: PlanContext): Pick<HoleAnalysis, "failingByIdentit
       hasNext = true;
       break;
     }
-    // A stored next step counts even when the page's links are incomplete.
+    // A stored next step counts even when the page's links are incomplete or
+    // another target is outside the crawl.
     if (hasNext) continue;
-    if (!pageLinksComplete(ctx, record)) {
+    const status = linkEvidenceStatus(ctx, record, linksBySource);
+    if (status !== "complete") {
       unknownByIdentity.set(source, record);
       continue;
     }

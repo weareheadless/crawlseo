@@ -303,16 +303,20 @@ Brand jobs (`topic.kind === "brand"`) get no `not_ranking` or `missing_page`
 item: evidence skips brand searches by design. For `no_next_step`, a hole needs
 evidence: a page's links are complete when the crawl stored as many distinct
 internal targets for it as `AuditPage.internalLinks`. A page with a next step
-among its stored links has one, even if its links are incomplete. A page with
-complete links and no next step is a `no_next_step` page, including a page with
-`internalLinks` 0. Any other page is unknown: it gets no item, and an unknown
-page never closes an open item. `AuditLink` records internal followed links; it
-does not record whether a link sits in navigation, footer or content, so every
-internal followed link counts. The plan read and the board's Plan section show
-link coverage in one line: pages with segments, complete vs unknown. Keys are
-stable and never contain a priority: `<hole>:<target>`, where target is the url,
-`job:<slug>` or `segment:<key>`. An item stores the pages it covers so the board
-can list them.
+among its stored links has one, even if its links are incomplete. Evidence
+covers the targets too: each internal followed target resolves through one
+redirect hop first. A page with complete links and no next step is a
+`no_next_step` page, including a page with `internalLinks` 0, only when every
+one of those targets is in the crawl; a next step found among crawled targets
+still counts. If any target is outside the crawl, or its links are not stored,
+the page is unknown: no item, and it never closes an item.
+`AuditLink` records internal followed links; it does not record whether a link
+sits in navigation, footer or content, so every internal followed link counts.
+The plan read, the CLI and the board's Plan section show link coverage in one
+line: pages with segments, complete, links not stored, links to pages outside
+the crawl. Keys are stable and never contain a priority: `<hole>:<target>`,
+where target is the url, `job:<slug>` or `segment:<key>`. An item stores the
+pages it covers so the board can list them.
 
 A **baseline** is `{ value, window: { start, end }, source }`, set when the item
 is created and never changed. Search Console windows end on the latest date with

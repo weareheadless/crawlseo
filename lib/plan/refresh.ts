@@ -62,7 +62,8 @@ function storedPageUrls(raw: unknown): string[] {
 
 /**
  * An open no_next_step item stays open when evidence about one of its pages is
- * unknown (incomplete stored links), because unknown is not proof the hole is gone.
+ * unknown (links not stored, or a target outside the crawl), because unknown is
+ * not proof the hole is gone.
  */
 function noNextStepStillUnknown(
   ctx: PlanContext,
