@@ -55,7 +55,7 @@ function jobMap(jobs: Job[], overrides: Partial<JobMap> = {}): JobMap {
     jobs,
     verdicts: [],
     summary: null,
-    pageTypeRules: [],
+    pageTypeRules: [{ type: "product", pattern: "/*" }],
     excludePaths: [],
     pageJobs: [],
     newsQueries: [],
@@ -108,13 +108,40 @@ function input(overrides: Partial<JobMapInput> = {}): JobMapInput {
   };
 }
 
-function gate(jobs: Job[], overrides: { map?: Partial<JobMap>; input?: Partial<JobMapInput>; configIssues?: Array<{ title: string; reason: string }>; callErrors?: Array<{ title: string; reason: string }> } = {}) {
+function gate(jobs: Job[], overrides: { map?: Partial<JobMap>; input?: Partial<JobMapInput>; callErrors?: Array<{ title: string; reason: string }> } = {}) {
   return evaluateJobMapRefreshGate({
     jobMap: jobMap(jobs, overrides.map),
     proposal: input(overrides.input),
-    configIssues: overrides.configIssues,
     callErrors: overrides.callErrors,
   });
+}
+
+function rawJob(job: Job): Record<string, unknown> {
+  return {
+    slug: job.slug,
+    statement: job.statement,
+    who: job.who,
+    stage: job.stage,
+    language: job.language,
+    marketScope: job.market.scope,
+    marketPlaces: job.market.places,
+    businessFit: job.businessFit,
+    topic: {
+      name: job.topic.name,
+      kind: job.topic.kind,
+      intent: job.topic.intent,
+      relevance: job.topic.relevance,
+      coverageKind: job.topic.coverageKind,
+      offerKey: job.topic.offerKey,
+      needTerms: job.topic.needTerms,
+      localIntent: job.topic.localIntent,
+      actionHint: job.topic.actionHint,
+    },
+    queries: job.queries,
+    page: job.page,
+    segments: job.segments,
+    reason: job.reason,
+  };
 }
 
 describe("job map save gate", () => {
@@ -286,7 +313,7 @@ describe("job map save gate", () => {
     expect(fromOtherOffer.issues.some((issue) => /never a blog, news or resources section/.test(issue.reason))).toBe(true);
   });
 
-  it("refuses a missing carried job and invalid pageTypeRules or excludePaths", () => {
+  it("refuses a missing carried job and config only when arrays are missing or a multi-page inventory has no rule", () => {
     const carriedInput = input({
       queries: [
         { query: "carried query", impressions: 5, volume: null },
@@ -315,28 +342,75 @@ describe("job map save gate", () => {
       reason: "a job that still owns carried demand is missing from the job map",
     });
 
-    const badRules = gate(cleanJobs(), {
-      map: {
-        pageTypeRules: [{ type: "invented" as never, pattern: "/x" }],
-        excludePaths: [{ path: "/legal", reason: "" }],
-      },
-    });
-    expect(badRules.status).toBe("refused");
-    expect(badRules.issues).toContainEqual({
+    const noRule = gate(cleanJobs(), { map: { pageTypeRules: [] } });
+    expect(noRule.status).toBe("refused");
+    expect(noRule.issues).toContainEqual({
       title: "pageTypeRules",
-      reason: "each page type rule needs a valid type and a pattern starting with /",
-    });
-    expect(badRules.issues).toContainEqual({
-      title: "excludePaths",
-      reason: "each exclusion needs a path and a reason",
+      reason: "the inventory has pages other than / but the map has no valid page type rule",
     });
 
-    const droppedConfig = gate(cleanJobs(), {
-      configIssues: [
-        { title: "pageTypeRules", reason: "each page type rule needs a valid type and a pattern starting with /" },
-      ],
+    const missingRules = gate(cleanJobs(), { map: { pageTypeRules: undefined as never } });
+    expect(missingRules.issues).toContainEqual({ title: "pageTypeRules", reason: "pageTypeRules must be an array" });
+
+    const missingExclusions = gate(cleanJobs(), { map: { excludePaths: undefined as never } });
+    expect(missingExclusions.issues).toContainEqual({ title: "excludePaths", reason: "excludePaths must be an array" });
+
+    const homeOnly = gate(cleanJobs().map((entry) => ({ ...entry, page: null })), {
+      map: { pageTypeRules: [] },
+      input: {
+        pages: [{ url: "https://example.test/", path: "/", title: "Home", h1: "Home", wordCount: 300 }],
+      },
     });
-    expect(droppedConfig.status).toBe("refused");
+    expect(homeOnly).toEqual({ status: "saved", issues: [] });
+  });
+
+  it("saves with one dropped config row among valid rules and keeps first-pass config issues as warnings", () => {
+    const parsed = parseJobMap(
+      {
+        jobs: cleanJobs().map(rawJob),
+        verdicts: [],
+        pageTypeRules: [
+          { type: "product", pattern: "/a" },
+          { type: "invented", pattern: "/x" },
+        ],
+        excludePaths: [
+          { path: "https://example.test/legal/", reason: "Legal." },
+          { path: "/missing" },
+        ],
+      },
+      input(),
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(parsed.rejected).toContainEqual({
+      title: 'pageTypeRule type="invented" pattern="/x"',
+      reason: "page type rule needs a known type and a valid URL path",
+    });
+    expect(parsed.rejected).toContainEqual({
+      title: 'excludePath path="/missing" reason=undefined',
+      reason: "each exclusion needs a path and a reason",
+    });
+    expect(parsed.jobMap.pageTypeRules).toEqual([{ type: "product", pattern: "/a" }]);
+    expect(parsed.jobMap.excludePaths).toEqual([{ path: "/legal/", reason: "Legal." }]);
+    expect(evaluateJobMapRefreshGate({ jobMap: parsed.jobMap, proposal: input() })).toEqual({
+      status: "saved",
+      issues: [],
+    });
+
+    const firstPassWarning = jobMapRefreshGate({
+      proposal: input(),
+      proposed: {
+        jobMap: jobMap(cleanJobs()),
+        rejected: parsed.rejected,
+        unassigned: [],
+        error: null,
+        model: "test-model",
+        jobIssuesBefore: [{ title: "pageTypeRules", reason: "each page type rule needs a valid type and a pattern starting with /" }],
+        jobIssues: [{ title: "pageTypeRules", reason: "each page type rule needs a valid type and a pattern starting with /" }],
+        retiredJobs: [],
+      },
+      settlement: null,
+    });
+    expect(firstPassWarning).toEqual({ status: "saved", issues: [] });
   });
 
   it("refuses on every failed story-map call", () => {

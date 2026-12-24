@@ -85,10 +85,16 @@ such as a blog, news or resources; a content page goes to the need its text answ
 A job is grounded in a supplied offer or a catalog page the site sells: when no
 measured query in the cycle expresses it, its `queries` is empty, so a new site
 without Search Console still has jobs for what it sells. The job-map call also
-decides `pageTypeRules` (home, service, category, product, blog, other, and `action`
-for contact, quote, booking and checkout pages where the call to action completes)
-and `excludePaths`. It still receives the page inventory so each job can name its own
-`page`; it no longer proposes `pages[]`. Code checks that every trusted segment is
+decides `pageTypeRules` (home, service, category, product, blog, `listing` for a page
+that only lists articles or posts such as a blog/news index or an article category,
+tag, archive or author page while a product/service category stays category, other,
+and `action` for contact, quote, booking and checkout pages where the call to action
+completes) and `excludePaths`. A `listing` rule without `*` matches only its exact
+path, never a prefix; config parsing normalizes a full URL to its path and adds a
+missing leading `/`, dropping still-malformed rows into `rejected` warnings. It
+still receives the page inventory so each job can name its own `page`; it no longer
+proposes `pages[]`, and a job's page claim on a listing page is dropped with a
+warning while the job stays. Code checks that every trusted segment is
 the first segment of at least one non-brand job, that a trusted story has a brand job
 (topic.kind brand) voicing every segment, and that no job is a blog, news or
 resources section. The format check reads only the job's slug and topic name, never
@@ -119,7 +125,8 @@ story segment covers it; for `utility` what kind of utility page it is. Generic
 rules only: judge each page by its title, h1 and meta description, never by its URL
 folder or neighbouring pages; a catalog record does the buy job of what it sells; a
 page about the business itself (about, team, reviews or testimonials) answers the
-brand job; a job's own page (`jobs[].page`) is that job's page and is not re-judged.
+brand job; a job's own page (`jobs[].page`) is that job's page and is not re-judged;
+listing pages are not sent to the page-job call at all.
 The named cap limits pages per cycle; an unchanged page keeps its verdict while its
 path, title and job still exist, and a retitled page or a page whose job was retired
 is re-judged. Every tranche page must be answered once with a known slug or `null`
@@ -145,8 +152,9 @@ decide the verdict.
 correction and the no_job revision — passes the job contract checks over all jobs,
 the whole-map story checks (segment leads, brand job, carried jobs, orphaned
 verdicts, the format check over slug/topic name whose format word must come from a
-supplied offer naming more than the section) and valid `pageTypeRules` and
-`excludePaths`, and when every
+supplied offer naming more than the section) and a final map whose `pageTypeRules`
+and `excludePaths` arrays exist, with at least one valid `pageTypeRules` rule when
+the inventory has pages other than `/`, and when every
 story-map call in the refresh succeeded (job map, verdicts, page jobs, the no_job
 revision and re-judge, and the verdict refresh). Rejected rows, deferrals and
 page-level page-job issues stay warnings. When the gate refuses and a stored map
@@ -179,7 +187,8 @@ and 90 days of Search Console query × page impressions:
   job-tied impressions; a segment counts at 25% or more. Evidence segments, judged
   impressions and shares are reported beside intent, never merged into it. A page
   with no intent job takes its evidence segments (the searchers placed it), basis
-  `evidence`.
+  `evidence`. A listing page is `utility` with no segments unless its job-tied
+  evidence reaches the threshold, when it takes its evidence segments.
 - **Status:** `excluded` matches `excludePaths`; `utility` is a null page-job verdict
   with reason `utility` and no evidence; a null page-job verdict with reason `no_job`
   stays `off_story` with basis `no_job`, reason its note (or `no_job` for a carried

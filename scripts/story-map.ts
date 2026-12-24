@@ -246,7 +246,7 @@ export async function main(): Promise<void> {
         `wrong_audience (${summary.wrongAudience.length} total, top 10 by impressions):\n` +
         `${formatPageList(summary.wrongAudience.slice(0, 10)).join("\n") || "  (none)"}\n` +
         (pageJobsCall
-          ? `page-job call: calls=${pageJobsCall.calls}, first=${pageJobsCall.firstDurationMs}ms, total=${pageJobsCall.totalDurationMs}ms, tranche=${pageJobsCall.trancheSize}, carried=${pageJobsCall.carried}, deferred=${pageJobsCall.deferred}, skippedJobPages=${pageJobsCall.skippedJobPages}, reproposed=${pageJobsCall.reproposed}, reason=${JSON.stringify(pageJobsCall.reproposalReason)}\n`
+          ? `page-job call: calls=${pageJobsCall.calls}, first=${pageJobsCall.firstDurationMs}ms, total=${pageJobsCall.totalDurationMs}ms, tranche=${pageJobsCall.trancheSize}, carried=${pageJobsCall.carried}, deferred=${pageJobsCall.deferred}, skippedJobPages=${pageJobsCall.skippedJobPages}, skippedListingPages=${pageJobsCall.skippedListingPages}, reproposed=${pageJobsCall.reproposed}, reason=${JSON.stringify(pageJobsCall.reproposalReason)}\n`
           : "page-job call: none\n") +
         (noJobRevision
           ? `no_job revision: pages=${noJobRevision.pages.length}, stillNoJob=${noJobRevision.stillNoJob}, jobMapCall=${JSON.stringify(noJobRevision.jobMapCall)}, rejudgeCall=${JSON.stringify(noJobRevision.rejudgeCall)}, verdictRefresh=${JSON.stringify(noJobRevision.verdictRefresh)}, jobIssues=${noJobRevision.issues.length}, rejudgeIssues=${noJobRevision.rejudgeIssues.length}, error=${JSON.stringify(noJobRevision.error)}, rejudgeError=${JSON.stringify(noJobRevision.rejudgeError)}\n`

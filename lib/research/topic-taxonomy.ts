@@ -291,6 +291,15 @@ const COVERAGE_KINDS: TopicCoverageKind[] = ["service", "product", "content", "l
 const MARKET_SCOPES: TopicMarketScope[] = ["local", "national", "international"];
 const PAGE_TYPES: TopicPageType[] = ["home", "service", "category", "product", "blog", "other"];
 
+/** The taxonomy's own page types: a listing rule is blog there, action is other. */
+function taxonomyPageType(value: unknown): TopicPageType | null {
+  const type = text(value);
+  if (!type) return null;
+  if (type === "listing") return "blog";
+  if (type === "action") return "other";
+  return (PAGE_TYPES as readonly string[]).includes(type) ? (type as TopicPageType) : null;
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
@@ -425,9 +434,9 @@ export function parseTopicTaxonomy(
   const pageTypeRules: TopicPageTypeRule[] = [];
   for (const raw of Array.isArray(record.pageTypeRules) ? record.pageTypeRules : []) {
     const row = asRecord(raw);
-    const type = text(row.type) as TopicPageType | null;
+    const type = taxonomyPageType(row.type);
     const pattern = text(row.pattern);
-    if (!type || !PAGE_TYPES.includes(type) || !pattern || !pattern.startsWith("/")) continue;
+    if (!type || !pattern || !pattern.startsWith("/")) continue;
     pageTypeRules.push({ type, pattern: pattern.slice(0, 200) });
   }
   return {
@@ -489,13 +498,12 @@ export function projectTopicTaxonomy(jobMap: JobMap): TopicTaxonomy {
     model: jobMap.model,
     generatedAt: jobMap.generatedAt,
     topics: projectTopicsFromJobs(jobMap.jobs),
-    // The taxonomy keeps its own page type list; the job map's `action` type
-    // belongs to story attribution and is not a taxonomy page type.
-    pageTypeRules: jobMap.pageTypeRules.flatMap((rule) =>
-      (PAGE_TYPES as readonly string[]).includes(rule.type)
-        ? [{ type: rule.type as TopicPageType, pattern: rule.pattern }]
-        : []
-    ),
+    // The taxonomy keeps its own page type list: the job map's `listing`
+    // rule is read as `blog` and its `action` rule as `other`.
+    pageTypeRules: jobMap.pageTypeRules.flatMap((rule) => {
+      const type = taxonomyPageType(rule.type);
+      return type ? [{ type, pattern: rule.pattern }] : [];
+    }),
     excludePaths: jobMap.excludePaths.map((entry) => entry.path),
     newsQueries: jobMap.newsQueries,
     summary: jobMap.summary,

@@ -117,7 +117,11 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   catalog page may have `queries: []` when no measured query expresses it, so a new
   site without Search Console still has jobs for its offers. It also proposes
   `pageTypeRules` (including `action` for CTA pages such as contact, quote, booking
-  and checkout) and reasoned `excludePaths`; it no longer proposes `pages[]`.
+  and checkout, and `listing` for article/post-only pages whose rule without `*`
+  matches the exact path only) and reasoned `excludePaths`; parsing normalizes full
+  URLs to paths and adds missing leading `/`, still-malformed rows go to `rejected`
+  warnings, and a listing page claim on a job is dropped with a warning while the
+  job stays; it no longer proposes `pages[]`.
   Code checks that every trusted segment is the first segment of at least one
   non-brand job, that a trusted story has a brand job voicing every segment, and that
   no job's slug or topic name turns a blog, news or resources section into a job: a
@@ -136,8 +140,9 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   stays) and runs the whole-map checks on the merged list: carried demand owned,
   every segment led by a non-brand job, a brand job, no format job, and no verdict
   pointing at a missing job. The save gate refuses unless the final map (after every
-  correction and the no_job revision) passes all job contract and whole-map checks
-  with valid `pageTypeRules` and `excludePaths`, and every story-map call succeeded;
+  correction and the no_job revision) passes all job contract and whole-map checks,
+  has both config arrays and at least one valid pageTypeRule on a multi-page
+  inventory, and every story-map call succeeded;
   rejected rows, deferrals and page-level page-job issues stay warnings. A refused
   refresh with a stored map saves nothing, builds the month's taxonomy and topic map
   from the stored map, completes the run and returns
@@ -162,7 +167,8 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   it is. It judges by title, h1 and description only, never URL folder or neighbours;
   a catalog record does the buy job of what it sells; a page answering a research
   need for a hero's segment answers that research job when one exists; a job's own
-  page is not re-judged. Unchanged pages carry their verdict and note while path,
+  page is not re-judged and listing pages are not sent to the call. Unchanged pages
+  carry their verdict and note while path,
   title and job still exist; retitled pages and pages whose job was retired are
   re-judged. A blog index/category/archive/tag page is utility; an
   about/team/reviews/testimonials page answers the brand job. Its contract
@@ -185,7 +191,9 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   out-of-market, job-less context and unjudged traffic stay out of the denominator,
   brand is skipped, and a job without segments counts as no segment. Evidence starts
   at 10 job-tied impressions with a 25% segment share and is reported beside intent,
-  never merged. A page with no intent job takes its evidence segments.
+  never merged. A page with no intent job takes its evidence segments; a listing
+  page is utility unless its job-tied evidence reaches that threshold; topic map and
+  taxonomy read listing as blog and action as other.
   Status is `excluded`, `utility`, `off_story`, `not_ranking`, `ranking` or
   `wrong_audience`; nothing with segments is outside the plan. `scripts/story-map.ts --dry-run` writes attribution records and reports the page-job call;
   `--no-search-console` drops Keyword rows from the job-map input and evidence.

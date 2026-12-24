@@ -455,9 +455,12 @@ export function pageType(
   rules: readonly (TopicPageTypeRule | StoryMapPageTypeRule)[] = []
 ): TopicPageType {
   // The topic map reads the job map's classification rules but keeps its own
-  // page type vocabulary; an action page is "other" to the topic map.
+  // page type vocabulary; an action page is "other" and a listing page is
+  // "blog" to the topic map, so trends and coverage keep their buckets.
   const type = pageTypeFromRules(path, rules);
-  return type === "action" ? "other" : type;
+  if (type === "action") return "other";
+  if (type === "listing") return "blog";
+  return type;
 }
 
 function pageAllowed(page: TopicCoveragePage, kind: TopicDefinition["coverageKind"]): boolean {

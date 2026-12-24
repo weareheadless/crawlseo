@@ -546,6 +546,20 @@ describe("page type and owner coverage", () => {
     expect(pageType("/lampes/suspensions", rules)).toBe("category");
   });
 
+  it("reads a listing rule as blog and an action rule as other", () => {
+    expect(pageType("/blog", [{ type: "listing", pattern: "/blog" }])).toBe("blog");
+    expect(pageType("/blog", [{ type: "action", pattern: "/blog" }])).toBe("other");
+    expect(pageType("/blog/my-post", [{ type: "listing", pattern: "/blog" }])).toBe("other");
+    expect(pageType("/blog/my-post", [
+      { type: "listing", pattern: "/blog" },
+      { type: "blog", pattern: "/post/*" },
+    ])).toBe("other");
+    expect(pageType("/post/my-post", [
+      { type: "listing", pattern: "/blog" },
+      { type: "blog", pattern: "/post/*" },
+    ])).toBe("blog");
+  });
+
   it("counts the owner page even when the page type is wrong", () => {
     const lampes = {
       ...taxonomy[0],

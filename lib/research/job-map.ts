@@ -41,11 +41,6 @@ export type StoryMapExclusion = {
 
 export type JobMapIssue = { title: string; reason: string };
 
-/** Site-config contract issues from parsing a proposal. */
-export function isSiteConfigIssue(issue: JobMapIssue): boolean {
-  return issue.title === "pageTypeRules" || issue.title === "excludePaths";
-}
-
 /** Provider usage for one story-map call, beside the documented output ceiling sent. */
 export type StoryMapCallUsage = ChatUsage & { maxOutputTokens: number | null };
 
@@ -65,7 +60,7 @@ export type PageJobVerdict = {
   judgedAt?: string;
 };
 
-export type StoryMapPageType = "home" | "service" | "category" | "product" | "blog" | "other" | "action";
+export type StoryMapPageType = "home" | "service" | "category" | "product" | "blog" | "listing" | "other" | "action";
 
 export type StoryMapPageTypeRule = {
   type: StoryMapPageType;
@@ -201,7 +196,7 @@ const KINDS: JobKind[] = ["brand", "market"];
 const INTENTS: JobIntent[] = ["informational", "commercial", "transactional", "local", "mixed"];
 const RELEVANCES: JobRelevance[] = ["high", "medium", "low"];
 const COVERAGE_KINDS: JobCoverageKind[] = ["service", "product", "content", "local", "brand", "business", "mixed"];
-const PAGE_TYPES = ["home", "service", "category", "product", "blog", "other", "action"] as const;
+const PAGE_TYPES = ["home", "service", "category", "product", "blog", "listing", "other", "action"] as const;
 
 /**
  * How many queries one job-map call sends. This is the cycle's tranche, not a
@@ -370,13 +365,18 @@ export function pageTypeFromRules(
 ): StoryMapPageType {
   if (path === "/") return "home";
   const pathKey = normalizeRuleMatch(path);
+  const exactPath = pathKey.length > 1 ? pathKey.replace(/\/+$/, "") : pathKey;
   let best: { type: StoryMapPageType; specificity: number } | null = null;
   for (const rule of rules) {
     if (!rule.pattern || rule.pattern === "/") continue;
     const pattern = normalizeRuleMatch(rule.pattern);
     if (!pattern) continue;
     const glob = pattern.includes("*");
-    const matched = glob ? storyMapRuleMatches(pattern, pathKey) : pathKey.startsWith(pattern);
+    const matched = glob
+      ? storyMapRuleMatches(pattern, pathKey)
+      : rule.type === "listing"
+        ? exactPath === (pattern.length > 1 ? pattern.replace(/\/+$/, "") : pattern)
+        : pathKey.startsWith(pattern);
     if (!matched) continue;
     // A more specific prefix or glob wins over a broad prefix such as "/es".
     const specificity = glob ? pattern.replace(/\*/g, "").length : pattern.length;
@@ -527,7 +527,7 @@ const SYSTEM = [
   "Read the crawled business facts, the services and offers it sells, and the page inventory. Those facts are authoritative: a job is served only when the supplied services or offers include it, or a supplied page sells or answers it. A page that only teaches is not an offer, but it still serves the research job its text answers. If the facts do not say, use unknown; do not invent an offer or a page. Every distinct offer and every catalog group the supplied pages sell is a job the business serves: include a job for it, grouped rather than one per record, even when no measured query in this cycle expresses it.",
   "When a job names a supplied offer or page but no measured query expresses it, set queries to [] and say in its reason that it comes from the supplied offer or page. When a job does have measured queries, list the tranche queries that express it.",
   "A topic is a roll-up of one job. Decide the topic in the same response: topicName (the short label), kind (brand or market), intent (informational, commercial, transactional, local or mixed), relevance (high, medium or low), coverageKind (service, product, content, local, brand, business or mixed), offerKey (the supplied offer, or the topic name when no offer fits), needTerms (the forms buyers search, in their language, including singular/plural and word order), localIntent (phrases that signal local intent without naming a place, in the buyer language), and actionHint (one sentence).",
-  "For every job set statement (buyer language), who, stage (research, compare, buy, after_sale), language (two-letter ISO 639-1), marketScope (local, national, international), marketPlaces, businessFit (serves, does_not_serve, unknown), segments, topic, the tranche queries that express it (or [] when none does and the job is grounded in a supplied offer or page), and the page that does the job or null.",
+  "For every job set statement (buyer language), who, stage (research, compare, buy, after_sale), language (two-letter ISO 639-1), marketScope (local, national, international), marketPlaces, businessFit (serves, does_not_serve, unknown), segments, topic, the tranche queries that express it (or [] when none does and the job is grounded in a supplied offer or page), and the page that does the job or null (a listing page is never a job's page).",
   "Stage meanings: research is learning about the problem; compare is weighing options or providers; buy is ready to act on an offer (for sale, price, book); after_sale is owning or using it.",
   "The supplied page inventory lists the site's indexable pages with their path, title and H1: use it to set each job's page to the page that does the job, or null. A job may have no page: set page to null. Do not classify a query as context or noise only because no page exists.",
   "language is the ISO 639-1 code the buyers search in for this job. market.scope is local, national or international; a local or national job must name its places.",
@@ -536,7 +536,7 @@ const SYSTEM = [
   "Do not create a job for a query the business does not serve. A query about buying what a supplied offer or catalog page sells is demand for that job, not noise or context. A supplied page the business published to answer a need for a segment's hero makes that research job served even when the business sells nothing for that exact need.",
   "story.segments is the owner-accepted trusted story with its segments in priority order. Each segment carries its key, name, desire (what its people want) and externalProblem (the external problem they face): read name, desire and externalProblem, not only the key, to decide which segments a job serves. Segments name the story's heroes, and a job takes the segment whose hero makes that search. The hero is defined by what they want: someone who wants what a segment's desire is about, in any type, size, place or price the business offers, is that segment's hero, even when the search names only the product or the place and not the desire's own words, and even when the segment names a narrower form of it. A demand search for something the business sells to its heroes never gets [] because the segment names a narrower form of it. Buyers who want a segment's outcome in another form are that segment's heroes: a finished piece instead of having their own made or repaired, a product instead of a service, another type, size, place or price; give the job the segment whose desire is nearest and say in its reason the outcome they share. A search whose purpose is the benefit or outcome a segment's desire names serves that segment. A research need that a supplied page answers for a segment's hero (a guide, an agenda of makers or events, a comparison) is that segment's research job, served by that page, even when the business sells nothing for that exact need. When a supplied segment's externalProblem is a specific risk, condition or requirement, list that segment only when the queries actually voice that risk, condition or requirement, never merely because that segment's people would face it. Most jobs serve one segment; list another only when another segment's hero makes the search just as much, never because that segment's people might also make the search. Decide every job's segments fresh from that job's current searches even when previous lists old segments; never copy an old empty segments array without checking it. A job with no measured query decides segments from its statement, who, page and offer the same way: read the supplied offer and the page's title, h1 and description, and assign the segment whose hero wants what that offer or page supplies. A job grounded in something the business sells (a supplied offer or a catalog page that sells it) gets [] only when its searchers want an outcome no segment's hero wants (to rent where every segment buys, to find a hospital, to visit as a tourist); it never gets [] because no segment names that product, piece or form. Research and content jobs keep the rule that a segment is listed only when its hero makes the search. Use [] only when the people making the search want an outcome no segment's hero wants, and say in the job's reason who those people are. Brand searches (topic.kind is brand) voice every story segment. Use only supplied segment keys; never invent one. If no story is supplied, set every job's segments to [].",
   "excludePaths entries are { path, reason }: a URL path, a prefix ending with /, or a glob containing *, for pages excluded from story attribution (legal, account, checkout, utility). Every exclusion must carry a reason.",
-  "Also return the site config: pageTypeRules (map the inventory's URL paths to home, service, category, product, blog, other or action; action is a page where the call to action completes, such as contact, quote, booking or checkout; a more specific pattern wins; a pattern is a URL prefix or a glob containing *; article and post paths are blog), excludePaths, and newsQueries (4 to 6 searches in the site language that find current news or regulation for this business).",
+  "Also return the site config: pageTypeRules (map the inventory's URL paths to home, service, category, product, blog, listing, other or action; listing is a page that only lists articles or posts, such as a blog or news index or an article category, tag, archive or author page; a product or service category stays category; action is a page where the call to action completes, such as contact, quote, booking or checkout; a more specific pattern wins; a pattern is a URL prefix or a glob containing *; a listing rule without * matches only its exact path, never the articles under it; article and post paths are blog), excludePaths, and newsQueries (4 to 6 searches in the site language that find current news or regulation for this business).",
   "previous lists the job map in use, including the measured queries each job already owns. Revise it; do not replace it with a fresh guess. Keep a job whose carried queries still express it: verdicts from earlier cycles are carried forward and are not sent again, so a job may cite a query outside this cycle's tranche when previous lists it. Its segments may be stale or empty: decide them fresh from the job's current queries as above.",
   "Return exactly one JSON object: { summary, jobs: [{ slug, statement, who, stage, language, marketScope, marketPlaces, businessFit, segments, topic: { name, kind, intent, relevance, coverageKind, offerKey, needTerms, localIntent, actionHint }, queries, page, reason }], pageTypeRules: [{ type, pattern }], excludePaths: [{ path, reason }], newsQueries: [] }. Keep summary under 400 characters, each reason and actionHint under 200, at most 24 jobs.",
 ].join("\n");
@@ -596,27 +596,79 @@ export function parseVerdicts(
   return { verdicts, rejected };
 }
 
+function rawConfigValue(value: unknown): string {
+  if (value === undefined) return "undefined";
+  if (typeof value === "string") return JSON.stringify(value);
+  try {
+    const encoded = JSON.stringify(value);
+    return encoded === undefined ? String(value) : encoded;
+  } catch {
+    return String(value);
+  }
+}
+
+/** Mechanically fixable config path: a full URL becomes its path, and a missing leading / is added. */
+function normalizeConfigPath(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  let path = value.trim();
+  if (!path) return null;
+  if (/^https?:\/\//i.test(path)) {
+    try {
+      path = new URL(path).pathname || "/";
+    } catch {
+      return null;
+    }
+  }
+  if (!path.startsWith("/")) path = `/${path}`;
+  path = path.replace(/\/{2,}/g, "/");
+  return path || null;
+}
+
+function parsePageTypeRules(record: Record<string, unknown>): {
+  pageTypeRules: StoryMapPageTypeRule[];
+  rejected: Array<{ title: string; reason: string }>;
+} {
+  const pageTypeRules: StoryMapPageTypeRule[] = [];
+  const rejected: Array<{ title: string; reason: string }> = [];
+  for (const raw of Array.isArray(record.pageTypeRules) ? record.pageTypeRules : []) {
+    const row = typeof raw === "string" ? {} : asRecord(raw);
+    const rawType = row.type;
+    const rawPattern = typeof raw === "string" ? raw : row.pattern;
+    const type = text(rawType) as StoryMapPageType | null;
+    const pattern = normalizeConfigPath(rawPattern);
+    if (!type || !(PAGE_TYPES as readonly string[]).includes(type) || !pattern) {
+      rejected.push({
+        title: `pageTypeRule type=${rawConfigValue(rawType)} pattern=${rawConfigValue(rawPattern)}`,
+        reason: "page type rule needs a known type and a valid URL path",
+      });
+      continue;
+    }
+    pageTypeRules.push({ type, pattern: pattern.slice(0, 200) });
+  }
+  return { pageTypeRules, rejected };
+}
+
 function parseExcludePaths(record: Record<string, unknown>): {
   excludePaths: StoryMapExclusion[];
-  issues: JobMapIssue[];
+  rejected: Array<{ title: string; reason: string }>;
 } {
   const excludePaths: StoryMapExclusion[] = [];
-  const issues: JobMapIssue[] = [];
+  const rejected: Array<{ title: string; reason: string }> = [];
   for (const raw of Array.isArray(record.excludePaths) ? record.excludePaths : []) {
-    if (typeof raw === "string") {
-      issues.push({ title: "excludePaths", reason: "each exclusion needs a path and a reason" });
-      continue;
-    }
-    const row = asRecord(raw);
-    const rawPath = text(row.path) ?? text(row.pattern);
+    const row = typeof raw === "string" ? {} : asRecord(raw);
+    const rawPath = typeof raw === "string" ? raw : row.path ?? row.pattern;
+    const path = normalizeConfigPath(rawPath);
     const reason = text(row.reason);
-    if (!rawPath || !reason) {
-      issues.push({ title: "excludePaths", reason: "each exclusion needs a path and a reason" });
+    if (!path || !reason) {
+      rejected.push({
+        title: `excludePath path=${rawConfigValue(rawPath)} reason=${rawConfigValue(row.reason)}`,
+        reason: "each exclusion needs a path and a reason",
+      });
       continue;
     }
-    excludePaths.push({ path: normalizeRulePath(rawPath).slice(0, 300), reason: reason.slice(0, 300) });
+    excludePaths.push({ path: path.slice(0, 300), reason: reason.slice(0, 300) });
   }
-  return { excludePaths, issues };
+  return { excludePaths, rejected };
 }
 
 export function mergeJobs(current: readonly Job[], updates: readonly Job[]): Job[] {
@@ -833,34 +885,35 @@ export function finalJobContractIssues(
   return issues;
 }
 
-/** Check the stored site config shape the save gate requires to be valid. */
-export function jobMapConfigIssues(jobMap: Pick<JobMap, "pageTypeRules" | "excludePaths">): JobMapIssue[] {
+/** The final map must carry both config arrays and be able to type a non-home inventory. */
+export function jobMapConfigIssues(
+  jobMap: Pick<JobMap, "pageTypeRules" | "excludePaths">,
+  pages: JobMapInput["pages"] = []
+): JobMapIssue[] {
   const issues: JobMapIssue[] = [];
   if (!Array.isArray(jobMap.pageTypeRules)) {
     issues.push({ title: "pageTypeRules", reason: "pageTypeRules must be an array" });
   } else {
-    for (const rule of jobMap.pageTypeRules) {
-      if (
-        !rule ||
-        !(PAGE_TYPES as readonly string[]).includes(rule.type) ||
-        typeof rule.pattern !== "string" ||
-        !rule.pattern.startsWith("/")
-      ) {
-        issues.push({
-          title: "pageTypeRules",
-          reason: "each page type rule needs a valid type and a pattern starting with /",
-        });
-      }
+    const hasRule = jobMap.pageTypeRules.some(
+      (rule) =>
+        rule &&
+        (PAGE_TYPES as readonly string[]).includes(rule.type) &&
+        typeof rule.pattern === "string" &&
+        rule.pattern.startsWith("/")
+    );
+    const hasOtherPages = pages.some((page) => {
+      const key = storyMapPathKey(page.path || page.url || "");
+      return Boolean(key) && key !== "/";
+    });
+    if (!hasRule && hasOtherPages) {
+      issues.push({
+        title: "pageTypeRules",
+        reason: "the inventory has pages other than / but the map has no valid page type rule",
+      });
     }
   }
   if (!Array.isArray(jobMap.excludePaths)) {
     issues.push({ title: "excludePaths", reason: "excludePaths must be an array" });
-  } else {
-    for (const exclusion of jobMap.excludePaths) {
-      if (!exclusion || !exclusion.path?.trim() || !exclusion.reason?.trim()) {
-        issues.push({ title: "excludePaths", reason: "each exclusion needs a path and a reason" });
-      }
-    }
   }
   return issues;
 }
@@ -876,7 +929,6 @@ export type JobMapRefreshGate = { status: "saved" | "refused"; issues: JobMapIss
 export function evaluateJobMapRefreshGate(input: {
   jobMap: JobMap | null;
   proposal: Pick<JobMapInput, "offers" | "pages" | "queries" | "story" | "previous">;
-  configIssues?: readonly JobMapIssue[];
   callErrors?: readonly JobMapIssue[];
 }): JobMapRefreshGate {
   const issues: JobMapIssue[] = [...(input.callErrors ?? [])];
@@ -889,8 +941,7 @@ export function evaluateJobMapRefreshGate(input: {
   if (input.jobMap.jobs.length === 0) {
     issues.push({ title: "job map", reason: "the job map has no jobs" });
   }
-  issues.push(...(input.configIssues ?? []).filter(isSiteConfigIssue));
-  issues.push(...jobMapConfigIssues(input.jobMap));
+  issues.push(...jobMapConfigIssues(input.jobMap, input.proposal.pages));
   issues.push(...finalJobContractIssues(input.jobMap.jobs, input.proposal));
   const storySegments = Array.isArray(input.proposal.story?.segments) ? input.proposal.story.segments : [];
   const activePrevious = retireStoredFormatJobs(input.proposal.previous, input.proposal.offers).previous;
@@ -950,6 +1001,12 @@ export function parseJobMap(
     ])
   );
   const offerKeys = new Set(input.offers.map((offer) => offer.offer));
+  const parsedRules = parsePageTypeRules(record);
+  const pageTypeRules = parsedRules.pageTypeRules;
+  rejected.push(...parsedRules.rejected);
+  const parsedExclusions = parseExcludePaths(record);
+  const excludePaths = parsedExclusions.excludePaths;
+  rejected.push(...parsedExclusions.rejected);
   const jobs: Job[] = [];
   const seen = new Set<string>();
   for (const raw of Array.isArray(record.jobs) ? record.jobs : []) {
@@ -1009,10 +1066,19 @@ export function parseJobMap(
       rejected.push({ title: statement, reason: "offerKey is not a supplied offer" });
       continue;
     }
-    const page = text(row.page);
-    if (page && !pageReferenceKeys.has(pageReferenceKey(page))) {
+    const suppliedPage = text(row.page);
+    if (suppliedPage && !pageReferenceKeys.has(pageReferenceKey(suppliedPage))) {
       rejected.push({ title: statement, reason: "page is not in the supplied inventory" });
       continue;
+    }
+    const resolvedPage = suppliedPage ? pageKey(suppliedPage, input.pages) : null;
+    let page = resolvedPage;
+    if (resolvedPage && pageTypeFromRules(resolvedPage, pageTypeRules) === "listing") {
+      issues.push({
+        title: `job ${slug}`,
+        reason: `page ${resolvedPage} is a listing page; a listing page is never a job's page, so the page claim was dropped`,
+      });
+      page = null;
     }
     const queries = stringList(row.queries, 60)
       .map((query) => citeableByKey.get(query.toLowerCase()))
@@ -1076,7 +1142,7 @@ export function parseJobMap(
         actionHint: text(topicRow.actionHint)?.slice(0, 240) ?? "",
       },
       queries,
-      page: page ? pageKey(page, input.pages) : null,
+      page,
       segments,
       reason: jobReason,
     };
@@ -1096,23 +1162,6 @@ export function parseJobMap(
     issues.push(...wholeMapJobIssues(jobs, storySegments, { verdicts, offers: input.offers }));
   }
 
-  const pageTypeRules: JobMap["pageTypeRules"] = [];
-  for (const raw of Array.isArray(record.pageTypeRules) ? record.pageTypeRules : []) {
-    const row = asRecord(raw);
-    const type = text(row.type) as JobMap["pageTypeRules"][number]["type"] | null;
-    const pattern = text(row.pattern);
-    if (!type || !(PAGE_TYPES as readonly string[]).includes(type) || !pattern || !pattern.startsWith("/")) {
-      issues.push({
-        title: "pageTypeRules",
-        reason: "each page type rule needs a valid type and a pattern starting with /",
-      });
-      continue;
-    }
-    pageTypeRules.push({ type, pattern: pattern.slice(0, 200) });
-  }
-  const parsedExclusions = parseExcludePaths(record);
-  const excludePaths = parsedExclusions.excludePaths;
-  issues.push(...parsedExclusions.issues);
   const newsQueries = stringList(record.newsQueries, 8);
 
   const assignedQueries = new Set(verdicts.map((verdict) => verdict.query));
@@ -1517,12 +1566,11 @@ export async function proposeJobMap(
       const updatedSlugs = new Set(corrected.jobMap.jobs.map((job) => job.slug));
       const carriedJobIssues = jobsResult.issues.filter(
         (issue) =>
-          isSiteConfigIssue(issue) ||
-          (issue.title.startsWith("job ") && !updatedSlugs.has(issue.title.slice(4)))
+          issue.title.startsWith("job ") && !updatedSlugs.has(issue.title.slice(4))
       );
       const mergedIssues = [
         ...carriedJobIssues,
-        ...corrected.issues.filter((issue) => !isSiteConfigIssue(issue)),
+        ...corrected.issues,
         ...wholeMapJobIssues(mergedJobs, input.story?.segments ?? [], {
           requiredJobSlugs: [...carriedDemandJobs],
           offers: input.offers,

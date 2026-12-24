@@ -519,6 +519,56 @@ describe("story page attribution", () => {
     });
   });
 
+  it("keeps a listing page utility without evidence or when a stale job claim names it, and takes evidence at the threshold", () => {
+    const records = attribute({
+      jobs: [
+        makeJob({ slug: "investor-job", segments: ["collectors"], page: "/blog/claimed" }),
+        makeJob({ slug: "family-job", segments: ["families"] }),
+      ],
+      verdicts: [verdict("listing query", "investor-job")],
+      pageJobs: [
+        pageJob("/blog/low", "investor-job"),
+        pageJob("/blog/claimed", null, "no_job", undefined, "Searchers want a topic."),
+      ],
+      pages: ["/blog", "/blog/low", "/blog/claimed"],
+      traffic: [
+        traffic("listing query", "/blog", 20),
+        traffic("listing query", "/blog/low", 9),
+      ],
+      pageTypeRules: [
+        { type: "listing", pattern: "/blog" },
+        { type: "listing", pattern: "/blog/low" },
+        { type: "listing", pattern: "/blog/claimed" },
+      ],
+    });
+    expect(byPath(records, "/blog")).toMatchObject({
+      pageType: "listing",
+      basis: "evidence",
+      status: "ranking",
+      segments: ["collectors"],
+      evidenceSegments: ["collectors"],
+      job: null,
+      role: "entry",
+      judgedImpressions: 20,
+    });
+    expect(byPath(records, "/blog/low")).toMatchObject({
+      pageType: "listing",
+      basis: "utility",
+      status: "utility",
+      segments: [],
+      evidenceSegments: [],
+      job: null,
+      judgedImpressions: 9,
+    });
+    expect(byPath(records, "/blog/claimed")).toMatchObject({
+      pageType: "listing",
+      basis: "utility",
+      status: "utility",
+      segments: [],
+      job: null,
+    });
+  });
+
   it("matches excludePaths as path prefixes and globs", () => {
     const records = attribute({
       pages: ["/legal/terms", "/account/profile", "/catalog/item", "/cart"],

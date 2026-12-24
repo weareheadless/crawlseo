@@ -508,6 +508,7 @@ describe("job-map story checks and no_job revision", () => {
             rawJob({ slug: "buy-a", segments: ["families"], page: "/p1", queries: ["retired query"] }),
             rawJob({ slug: "brand", kind: "brand", segments: ["families"] }),
           ],
+          pageTypeRules: [{ type: "blog", pattern: "/post/*" }],
         };
       }
       if (call.system.startsWith("You receive the jobs")) {

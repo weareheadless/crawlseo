@@ -165,8 +165,10 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
     const path = storyMapPathKey(url);
     if (!path) continue;
     const pageType = pageTypeFromRules(path, input.jobMap.pageTypeRules);
-    const targetJobs = targetJobsByPath.get(path) ?? [];
-    const pageJob = pageJobByPath.get(path) ?? null;
+    // A listing page is never a job's page or a page-job verdict target; it is
+    // utility unless its own job-tied search evidence reaches the threshold.
+    const targetJobs = pageType === "listing" ? [] : targetJobsByPath.get(path) ?? [];
+    const pageJob = pageType === "listing" ? null : pageJobByPath.get(path) ?? null;
     const verdictJob = pageJob?.job ? jobBySlug.get(pageJob.job) ?? null : null;
     const intentJobs = [
       ...new Set([
@@ -264,6 +266,14 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
     } else if (pageType === "home") {
       basis = "home";
       segments = [...segmentKeys];
+    } else if (pageType === "listing") {
+      if (evidencePresent) {
+        basis = "evidence";
+        segments = evidenceSegments;
+      } else {
+        basis = "utility";
+        segments = [];
+      }
     } else if (utility) {
       basis = "utility";
       segments = [];

@@ -101,6 +101,33 @@ describe("page-job carry-over", () => {
     expect(selection.tranche.find((row) => row.path === "/contact")?.pageType).toBe("action");
   });
 
+  it("never sends listing pages to the page-job call or carries their prior verdicts", () => {
+    const jobMap = {
+      ...makeJobMap([makeJob("job-a", null)]),
+      pageTypeRules: [
+        { type: "action" as const, pattern: "/contact" },
+        { type: "listing" as const, pattern: "/blog" },
+        { type: "blog" as const, pattern: "/post/*" },
+      ],
+    };
+    const selection = selectPageJobTranche({
+      jobMap,
+      pages: [
+        { url: "https://example.test/blog", path: "/blog", title: "Blog", h1: "Blog" },
+        { url: "https://example.test/blog/archive", path: "/blog/archive", title: "Archive", h1: "Archive" },
+        { url: "https://example.test/post/a", path: "/post/a", title: "A", h1: "A" },
+      ],
+      previous: [
+        prior("/blog", "Blog", "job-a"),
+        prior("/post/a", "A", "job-a"),
+      ],
+    });
+    expect(selection.skippedListingPages).toBe(1);
+    expect(selection.tranche.map((row) => row.path)).toEqual(["/blog/archive"]);
+    expect(selection.carried.map((row) => row.path)).toEqual(["/post/a"]);
+    expect(selection.tranche.find((row) => row.path === "/blog/archive")?.pageType).toBe("other");
+  });
+
   it("caps the tranche and reports deferred pages instead of dropping them silently", () => {
     const jobMap = makeJobMap([makeJob("job-a", null)]);
     const selection = selectPageJobTranche({

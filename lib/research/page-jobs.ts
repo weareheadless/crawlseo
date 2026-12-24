@@ -48,6 +48,8 @@ export type PageJobTrancheSelection = {
   deferred: number;
   /** Pages skipped because a settled job names them as that job's own page. */
   skippedJobPages: number;
+  /** Listing pages skipped: a listing page is never judged against a job. */
+  skippedListingPages: number;
 };
 
 /**
@@ -77,10 +79,16 @@ export function selectPageJobTranche(input: {
   const pending: PageJobTrancheEntry[] = [];
   const seen = new Set<string>();
   let skippedJobPages = 0;
+  let skippedListingPages = 0;
   for (const page of input.pages) {
     const path = storyMapPathKey(page.url || page.path || "");
     if (!path || seen.has(path)) continue;
     seen.add(path);
+    const pageType = pageTypeFromRules(path, input.jobMap.pageTypeRules);
+    if (pageType === "listing") {
+      skippedListingPages += 1;
+      continue;
+    }
     if (jobOwnedPaths.has(path)) {
       skippedJobPages += 1;
       continue;
@@ -105,7 +113,7 @@ export function selectPageJobTranche(input: {
       title,
       h1: (page.h1 ?? "").trim(),
       description: (page.description ?? "").trim(),
-      pageType: pageTypeFromRules(path, input.jobMap.pageTypeRules),
+      pageType,
     });
   }
 
@@ -115,6 +123,7 @@ export function selectPageJobTranche(input: {
     carried,
     deferred: pending.length - tranche.length,
     skippedJobPages,
+    skippedListingPages,
   };
 }
 
@@ -147,6 +156,8 @@ export type PageJobsCallInfo = {
   deferred: number;
   /** Pages skipped because a settled job names them as its own page. */
   skippedJobPages: number;
+  /** Listing pages skipped: a listing page is not judged against a job. */
+  skippedListingPages: number;
   /** Provider usage for each page-job call response. */
   usage: StoryMapCallUsage[];
 };
@@ -326,6 +337,7 @@ export async function proposePageJobs(input: {
     carried: selection.carried.length,
     deferred: selection.deferred,
     skippedJobPages: selection.skippedJobPages,
+    skippedListingPages: selection.skippedListingPages,
     usage: [],
   };
   const sortVerdicts = (verdicts: PageJobVerdict[]) =>

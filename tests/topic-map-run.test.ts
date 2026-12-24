@@ -84,7 +84,7 @@ const jobMap = {
   ],
   verdicts: [],
   counts: { sent: 0, assigned: 0, judged: 0, queries: 0, carried: 0, deferred: 0 },
-  pageTypeRules: [],
+  pageTypeRules: [{ type: "other", pattern: "/guide" }],
   excludePaths: [],
   pageJobs: [],
   newsQueries: [],
@@ -139,6 +139,7 @@ beforeEach(() => {
       carried: 0,
       deferred: 0,
       skippedJobPages: 0,
+      skippedListingPages: 0,
     },
   });
   mocks.loadTopicMapData.mockResolvedValue({

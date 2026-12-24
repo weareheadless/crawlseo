@@ -449,19 +449,19 @@ describe("job segments and site config", () => {
     expect(notLeading.issues.some((issue) => issue.title === "story segment investors" && /first story segment/.test(issue.reason))).toBe(true);
   });
 
-  it("accepts valid pageTypeRules and excludePaths and reports malformed config entries", () => {
-    const { jobMap, issues } = parseJobMap(
+  it("normalizes fixable config paths and lists dropped config rows in rejected", () => {
+    const { jobMap, issues, rejected } = parseJobMap(
       {
         jobs: [job({ segments: ["buyers"], page: "/properties" })],
         verdicts: [verdict()],
         pageTypeRules: [
-          { type: "product", pattern: "/products" },
-          { type: "action", pattern: "/contact" },
+          { type: "product", pattern: "https://example.test/products" },
+          { type: "action", pattern: "contact" },
           { type: "invented", pattern: "/x" },
         ],
         excludePaths: [
-          { path: "/legal/", reason: "Legal pages are excluded." },
-          { path: "/cart", reason: "Cart is utility." },
+          { path: "https://example.test/legal/", reason: "Legal pages are excluded." },
+          { path: "cart", reason: "Cart is utility." },
           { path: "/missing-reason" },
           "/string-exclusion",
         ],
@@ -478,11 +478,52 @@ describe("job segments and site config", () => {
       { path: "/cart", reason: "Cart is utility." },
     ]);
     expect(jobMap.pageJobs).toEqual([]);
-    expect(issues).toContainEqual({
-      title: "pageTypeRules",
-      reason: "each page type rule needs a valid type and a pattern starting with /",
+    expect(rejected).toContainEqual({
+      title: 'pageTypeRule type="invented" pattern="/x"',
+      reason: "page type rule needs a known type and a valid URL path",
     });
-    expect(issues.filter((issue) => issue.title === "excludePaths")).toHaveLength(2);
+    expect(rejected).toContainEqual({
+      title: 'excludePath path="/missing-reason" reason=undefined',
+      reason: "each exclusion needs a path and a reason",
+    });
+    expect(rejected).toContainEqual({
+      title: 'excludePath path="/string-exclusion" reason=undefined',
+      reason: "each exclusion needs a path and a reason",
+    });
+    expect(issues.some((issue) => issue.title === "pageTypeRules" || issue.title === "excludePaths")).toBe(false);
+  });
+
+  it("drops a job's listing page claim with a warning while keeping the job and its queries", () => {
+    const result = parseJobMap(
+      {
+        jobs: [
+          job({
+            slug: "buy-tulum",
+            segments: [],
+            page: "/blog",
+            queries: ["tulum condos for sale"],
+            reason: "Grounded in the supplied offer.",
+          }),
+        ],
+        verdicts: [verdict()],
+        pageTypeRules: [{ type: "listing", pattern: "/blog" }],
+      },
+      input({
+        pages: [{ url: "https://example.com/blog", path: "/blog", title: "Blog", h1: "Blog", wordCount: 300 }],
+      }),
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(result.rejected).toEqual([]);
+    expect(result.jobMap.jobs).toHaveLength(1);
+    expect(result.jobMap.jobs[0]).toMatchObject({
+      slug: "buy-tulum",
+      page: null,
+      queries: ["tulum condos for sale"],
+    });
+    expect(result.issues).toContainEqual({
+      title: "job buy-tulum",
+      reason: "page /blog is a listing page; a listing page is never a job's page, so the page claim was dropped",
+    });
   });
 
   it("reads only the slug and topic name for the format check and requires a real supplied offer naming it", () => {
@@ -646,6 +687,18 @@ describe("page type rules", () => {
   it("classifies an action page from an action rule", () => {
     expect(pageTypeFromRules("/contact", [{ type: "action", pattern: "/contact" }])).toBe("action");
     expect(pageTypeFromRules("/devis", [{ type: "action", pattern: "/devis" }])).toBe("action");
+  });
+
+  it("matches a listing rule without * only on its exact path", () => {
+    const rules = [
+      { type: "listing" as const, pattern: "/blog" },
+      { type: "blog" as const, pattern: "/post/*" },
+    ];
+    expect(pageTypeFromRules("/blog", rules)).toBe("listing");
+    expect(pageTypeFromRules("/blog/", rules)).toBe("listing");
+    expect(pageTypeFromRules("/blog/my-post", rules)).toBe("other");
+    expect(pageTypeFromRules("/post/my-post", rules)).toBe("blog");
+    expect(pageTypeFromRules("/blog/categories/guides", [{ type: "listing", pattern: "/blog/categories/*" }])).toBe("listing");
   });
 });
 

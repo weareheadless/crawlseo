@@ -6,7 +6,6 @@ import { demandCandidateSince, researchCandidateQueries } from "@/lib/research/d
 import {
   buildQueryLandingPages,
   evaluateJobMapRefreshGate,
-  isSiteConfigIssue,
   loadJobMap,
   proposeJobMap,
   saveJobMap,
@@ -220,11 +219,9 @@ export function jobMapRefreshGate(input: {
   if (revision?.verdictRefresh.error) {
     callErrors.push({ title: "verdict refresh call", reason: revision.verdictRefresh.error });
   }
-  const configIssues = (input.proposed.jobIssues ?? []).filter(isSiteConfigIssue);
   return evaluateJobMapRefreshGate({
     jobMap,
     proposal: input.proposal,
-    configIssues,
     callErrors,
   });
 }

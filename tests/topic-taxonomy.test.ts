@@ -5,6 +5,7 @@ import {
   isBrandTopic,
   loadTopicTaxonomy,
   parseTopicTaxonomy,
+  projectTopicTaxonomy,
   projectTopicsFromJobs,
   queryMatchesTopics,
   saveTopicTaxonomy,
@@ -12,7 +13,7 @@ import {
   validateTopic,
   type TopicDefinition,
 } from "@/lib/research/topic-taxonomy";
-import type { Job } from "@/lib/research/job-map";
+import type { Job, JobMap } from "@/lib/research/job-map";
 
 function topic(overrides: Record<string, unknown> = {}) {
   return {
@@ -76,6 +77,50 @@ describe("taxonomy validation", () => {
     expect(taxonomy.pageTypeRules).toEqual([{ type: "product", pattern: "/tulum-condos" }]);
     expect(taxonomy.excludePaths).toEqual(["/terms"]);
     expect(taxonomy.newsQueries).toEqual(["tulum real estate news"]);
+  });
+});
+
+describe("taxonomy page types", () => {
+  it("reads a listing rule as blog and an action rule as other when parsing and projecting", () => {
+    const { taxonomy } = parseTopicTaxonomy(
+      {
+        topics: [topic()],
+        pageTypeRules: [
+          { type: "listing", pattern: "/blog" },
+          { type: "action", pattern: "/contact" },
+          { type: "product", pattern: "/condos" },
+        ],
+      },
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(taxonomy.pageTypeRules).toEqual([
+      { type: "blog", pattern: "/blog" },
+      { type: "other", pattern: "/contact" },
+      { type: "product", pattern: "/condos" },
+    ]);
+    const projected = projectTopicTaxonomy({
+      version: 1,
+      proposedBy: "ai",
+      model: "test-model",
+      generatedAt: "2026-12-23T10:00:00.000Z",
+      jobs: [],
+      verdicts: [],
+      summary: null,
+      pageTypeRules: [
+        { type: "listing", pattern: "/blog" },
+        { type: "action", pattern: "/contact" },
+        { type: "product", pattern: "/condos" },
+      ],
+      excludePaths: [],
+      pageJobs: [],
+      newsQueries: [],
+      counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
+    } satisfies JobMap);
+    expect(projected.pageTypeRules).toEqual([
+      { type: "blog", pattern: "/blog" },
+      { type: "other", pattern: "/contact" },
+      { type: "product", pattern: "/condos" },
+    ]);
   });
 });
 
