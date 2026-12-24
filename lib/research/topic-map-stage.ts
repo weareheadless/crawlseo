@@ -11,7 +11,7 @@ import {
 } from "@/lib/research/job-map";
 import { settleStoryMapJobs } from "@/lib/research/story-map-settle";
 import { jobMapRefreshGate } from "@/lib/research/topic-map-run";
-import { loadStoryPageTraffic } from "@/lib/research/story-pages";
+import { loadStoryPageTraffic, storyPageVerdictIssues } from "@/lib/research/story-pages";
 import {
   buildTopicMap,
   loadTopicMapData,
@@ -263,6 +263,12 @@ export async function runTopicMapStage(
     }
   }
   if (!jobMap) return { status: "failed", runId: null, map: null, detail: `no job map for ${site.domain}` };
+  for (const issue of storyPageVerdictIssues({
+    jobMap,
+    pages: rawData.indexablePages ?? [],
+  })) {
+    note(`story page issue: ${issue.title} — ${issue.reason}`);
+  }
 
   const taxonomy = projectTopicTaxonomy(jobMap);
   if (input.reports) {

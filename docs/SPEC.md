@@ -160,13 +160,23 @@ Pages the page-job call leaves `no_job` go back once to the job map as
 `pagesWithoutJob` (path, title, h1, description). The revision adds the jobs they
 answer (zero-query allowed when grounded in the supplied offer or page), decides
 their segments as for any job (`[]` only with a reason naming who the searchers
-are), and is checked by the same job-map contract and one re-proposal. Then only
+are), and is checked by the same job-map contract and one re-proposal. A page that was a job's own page (`jobs[].page`) before this revision and
+loses that ownership when the revision retires the job or moves it to another page
+keeps a page-job verdict in the same run, pointing to the job that owned it or, when
+that job retired, its retirement successor, with a reason naming the owner and, when
+retired, the successor and retirement reason (for example `<owner> retired into
+<successor>: <retirement reason>`). Home, action and listing pages keep their own
+attribution rule instead; no extra model call is made. Then only
 those pages are re-judged against the revised jobs under the same note contract, and
 searches landing on them are judged against the revised jobs in the same run (Search
 Console only). A page still `no_job` stays `off_story` with basis `no_job`; an
 `off_story` attribution with basis `no_job` reports that note as its reason (`no_job`
 is only the fallback for a carried verdict from before notes existed), and any other
-`off_story` page reports its job's reason.
+`off_story` page reports its job's reason. A page with neither a job nor a page-job
+verdict (and not home, action, listing or excluded) is never reported `off_story`
+with reason `no_job`: it is listed with its path in the run's issues (a non-blocking
+warning, carried in the dry run's `pageJobsIssues` and `attributionIssues`) and,
+when it has no evidence segment, attributed as `unjudged`.
 Every verdict batch shows each query the page it lands on most (path and title) as
 context for what the site offers under that name; the query's own words still
 decide the verdict.
@@ -219,7 +229,9 @@ and 90 days of Search Console query × page impressions:
   stays `off_story` with basis `no_job`, reason its note (or `no_job` for a carried
   verdict from before notes); `off_story` otherwise has no segment from intent or
   evidence while it has a job or evidence (a job that voices no segment, or traffic
-  that voices none), reporting that job's reason;
+  that voices none), reporting that job's reason; `unjudged` has neither a job nor a
+  page-job verdict and no evidence segment, and its path is listed in the run's
+  issues rather than invented as `off_story`;
   `not_ranking` has segments and no evidence; `ranking` has evidence segments
   overlapping the page's segments; `wrong_audience` has 10+ job-tied evidence
   impressions and none of their segment shares reaches 25% for the page's segments,

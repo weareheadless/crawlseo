@@ -195,11 +195,19 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   and the reason. Pages this call leaves `no_job` go back once to the job map as
   `pagesWithoutJob` (path, title, h1, description); the revision adds the jobs they
   answer (zero-query allowed), passes the same job-map checks with one re-proposal,
-  and then only those pages are re-judged under the same note contract. Searches
+  and then only those pages are re-judged under the same note contract. A page that
+  was a job's own page before the revision and loses that ownership when the
+  revision retires or moves the job keeps a page-job verdict pointing to the owner
+  or its retirement successor, with a reason naming the owner and (when retired) the
+  successor and retirement reason; home, action and listing pages keep their rule. Searches
   landing on those re-judged pages are judged against the revised jobs in the same
   run (Search Console only). A page still `no_job` stays `off_story` with basis
   `no_job` and its note as reason (`no_job` only for a carried verdict from before
-  notes); every other `off_story` page carries its job's reason. Every verdict batch
+  notes); every other `off_story` page carries its job's reason. A page with neither
+  a job nor a page-job verdict (not home, action, listing or excluded) is never
+  reported `off_story` with reason `no_job`: its path is listed in the run's issues
+  (non-blocking; the dry run carries `pageJobsIssues` and `attributionIssues`), and
+  with no evidence segment it is attributed as `unjudged`. Every verdict batch
   shows each query the page it lands on most (path and title) as context for what the
   site offers under that name; the query's own words still decide the verdict.
   **Story attribution** (`lib/research/story-pages.ts`) is computed, never stored:
@@ -213,8 +221,8 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   never merged. A page with no intent job takes its evidence segments; a listing
   page is utility unless its job-tied evidence reaches that threshold; topic map and
   taxonomy read listing as blog and action as other.
-  Status is `excluded`, `utility`, `off_story`, `not_ranking`, `ranking` or
-  `wrong_audience`; nothing with segments is outside the plan. `scripts/story-map.ts --dry-run` writes attribution records and reports the page-job call;
+  Status is `excluded`, `utility`, `off_story`, `unjudged`, `not_ranking`, `ranking`
+  or `wrong_audience`; nothing with segments is outside the plan. `scripts/story-map.ts --dry-run` writes attribution records and reports the page-job call;
   `--no-search-console` drops Keyword rows from the job-map input and evidence.
   Story labels read a card's targeting job page, then its job, until the plan refresh
   consumes the computed attribution.

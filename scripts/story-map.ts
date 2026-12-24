@@ -26,6 +26,7 @@ import { settleStoryMapJobs } from "@/lib/research/story-map-settle";
 import {
   attributeStoryPages,
   loadStoryPageTraffic,
+  storyPageVerdictIssues,
   type StoryPageAttribution,
   type StoryPageStatus,
 } from "@/lib/research/story-pages";
@@ -76,6 +77,7 @@ const STATUS_ORDER: StoryPageStatus[] = [
   "ranking",
   "not_ranking",
   "wrong_audience",
+  "unjudged",
   "off_story",
   "utility",
   "excluded",
@@ -199,9 +201,16 @@ export async function main(): Promise<void> {
         ...(proposed.jobIssues ?? []),
         ...(settlement?.jobIssues ?? []),
       ];
+      const attributionIssues = jobMap
+        ? storyPageVerdictIssues({
+            jobMap,
+            pages: context.rawData.indexablePages ?? context.input.pages,
+          })
+        : [];
       const pageJobsIssues = [
         ...(pageJobsProposal?.issues ?? []),
         ...(noJobRevision?.rejudgeIssues ?? []),
+        ...attributionIssues,
       ];
       const pageJobsCall = pageJobsProposal?.pageJobsCall ?? null;
       failed = gate.status === "refused";
@@ -224,6 +233,7 @@ export async function main(): Promise<void> {
         },
         pageJobsCall,
         pageJobsIssues,
+        attributionIssues,
         noJobRevision,
         jobMapRefresh: gate,
         proposal: {
@@ -262,6 +272,9 @@ export async function main(): Promise<void> {
         `job retirements: ${JSON.stringify([...(proposed.retirements ?? []), ...(noJobRevision?.retirements ?? [])])}\n` +
         `save gate: ${gate.status}${gate.issues.length ? ` (${gate.issues.length} issue(s): ${gate.issues.map((row) => `${row.title} — ${row.reason}`).join("; ")})` : ""}\n` +
         (pageJobsProposal?.error ? `page-job error: ${pageJobsProposal.error}\n` : "") +
+        (attributionIssues.length > 0
+          ? `attribution issues (${attributionIssues.length}): ${attributionIssues.map((row) => `${row.title} — ${row.reason}`).join("; ")}\n`
+          : "") +
         (pageJobsIssues.length > 0 ? `page-job issues remaining: ${pageJobsIssues.length}\n` : "") +
         (noJobRevision?.issues.length ? `no-job revision issues remaining: ${noJobRevision.issues.length}\n` : "")
       );

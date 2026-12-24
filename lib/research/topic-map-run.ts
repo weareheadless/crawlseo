@@ -15,7 +15,7 @@ import {
   type JobMapRefreshGate,
 } from "@/lib/research/job-map";
 import { settleStoryMapJobs, type StoryMapSettlement } from "@/lib/research/story-map-settle";
-import { loadStoryPageTraffic } from "@/lib/research/story-pages";
+import { loadStoryPageTraffic, storyPageVerdictIssues } from "@/lib/research/story-pages";
 import {
   buildTopicMap,
   loadTopicMapData,
@@ -341,6 +341,12 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
   }
   if (!jobMap) {
     throw new TopicMapRunError(`could not propose a job map for ${site.domain}: no usable job map`);
+  }
+  for (const issue of storyPageVerdictIssues({
+    jobMap,
+    pages: rawData.indexablePages ?? [],
+  })) {
+    warnings.push(`story page issue: ${issue.title} — ${issue.reason}`);
   }
 
   const taxonomy = projectTopicTaxonomy(jobMap);

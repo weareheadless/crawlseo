@@ -261,6 +261,77 @@ describe("job-map story checks and no_job revision", () => {
     });
   });
 
+  it("keeps a page answered by the retirement successor when the no_job revision loses its job owner", async () => {
+    const current = jobMapWith([
+      parsedJob({ slug: "old-job", segments: ["families"], page: "/p1" }),
+      parsedJob({ slug: "successor-job", segments: ["families"], page: "/p3" }),
+      parsedJob({ slug: "brand", kind: "brand", segments: ["families"], page: null }),
+    ]);
+    const input = proposalInput();
+    input.pages.push({
+      url: "https://example.test/p3",
+      path: "/p3",
+      title: "P3",
+      h1: "P3 H1",
+      wordCount: 400,
+      description: "P3 description",
+    });
+    mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
+      if (call.system.startsWith("You match each supplied indexable page")) {
+        const user = JSON.parse(call.user) as { pages: Array<{ path: string }> };
+        if (user.pages.some((page) => page.path === "/p2")) {
+          return {
+            pageJobs: [{ path: "/p2", job: null, reason: "no_job", note: "Searchers want a topic no supplied job covers." }],
+          };
+        }
+        return { pageJobs: [{ path: "/p2", job: "successor-job", reason: "P2 answers the successor need." }] };
+      }
+      if (call.system.startsWith("You map search demand")) {
+        return {
+          jobs: [rawJob({ slug: "successor-job", segments: ["families"], page: "/p3" })],
+          retirements: [{ slug: "old-job", successor: "successor-job", reason: "Same need, regrouped." }],
+        };
+      }
+      throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
+    });
+
+    const result = await settleStoryMapJobs({
+      proposalInput: input,
+      jobMap: current,
+      pages: input.pages.map((page) => ({
+        url: page.url as string,
+        path: page.path,
+        title: page.title,
+        h1: page.h1,
+        description: page.description,
+      })),
+      previousPageJobs: [],
+      now: new Date("2026-12-23T10:00:00.000Z"),
+    });
+
+    expect(mocks.chatJson).toHaveBeenCalledTimes(3);
+    expect(result.jobMap.jobs.map((job) => job.slug).sort()).toEqual(["brand", "successor-job"]);
+    expect(result.jobMap.pageJobs.find((verdict) => verdict.path === "/p1")).toMatchObject({
+      path: "/p1",
+      title: "P1",
+      job: "successor-job",
+      reason: "old-job retired into successor-job: Same need, regrouped.",
+    });
+    const [lostPage] = attributeStoryPages({
+      jobMap: result.jobMap,
+      segmentKeys: ["families"],
+      pages: [{ url: "https://example.test/p1", path: "/p1" }],
+      traffic: [],
+    });
+    expect(lostPage).toMatchObject({
+      path: "/p1",
+      job: "successor-job",
+      segments: ["families"],
+      basis: "intent",
+      status: "not_ranking",
+    });
+  });
+
   it("re-judges only searches landing on the no_job pages against the revised jobs", async () => {
     const current = jobMapWith([
       parsedJob({ slug: "buy-a", segments: ["families"] }),

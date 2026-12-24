@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   attributeStoryPages,
+  storyPageVerdictIssues,
   type StoryPageAttribution,
 } from "@/lib/research/story-pages";
 import type {
@@ -202,6 +203,46 @@ describe("story page attribution", () => {
       role: "entry",
       judgedImpressions: 30,
     });
+  });
+
+  it("never invents an off_story for a page with no job or page-job verdict and lists it as an issue", () => {
+    const records = attribute({
+      jobs: [makeJob({ slug: "buy-offer", segments: ["families"] })],
+      pages: ["/unjudged", "/", "/blog", "/utility"],
+      pageJobs: [pageJob("/utility", null, "utility", undefined, "A utility page.")],
+      pageTypeRules: [
+        { type: "listing", pattern: "/blog" },
+      ],
+    });
+    const unjudged = byPath(records, "/unjudged");
+    expect(unjudged).toMatchObject({
+      basis: "unjudged",
+      status: "unjudged",
+      job: null,
+      segments: [],
+      intentSegments: [],
+      evidenceSegments: [],
+      reason: "No job or page-job verdict for this page yet.",
+    });
+    expect(unjudged.reason).not.toBe("no_job");
+    const issues = storyPageVerdictIssues({
+      jobMap: {
+        jobs: [makeJob({ slug: "buy-offer", segments: ["families"], page: "/owned" })],
+        pageTypeRules: [{ type: "listing", pattern: "/blog" }],
+        excludePaths: [],
+        pageJobs: [pageJob("/utility", null, "utility", undefined, "A utility page.")],
+      },
+      pages: [
+        { url: "https://example.test/unjudged", path: "/unjudged" },
+        { url: "https://example.test/", path: "/" },
+        { url: "https://example.test/blog", path: "/blog" },
+        { url: "https://example.test/utility", path: "/utility" },
+        { url: "https://example.test/owned", path: "/owned" },
+      ],
+    });
+    expect(issues).toEqual([
+      { title: "/unjudged", reason: "page has no job and no page-job verdict" },
+    ]);
   });
 
   it("attributes a page with no intent job from on-story traffic, basis evidence", () => {

@@ -1,6 +1,7 @@
 import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
 import {
   buildQueryLandingPages,
+  pageTypeFromRules,
   refreshVerdictsForJobMap,
   reviseJobMapForNoJobPages,
   storyMapPathKey,
@@ -244,6 +245,9 @@ export async function settleStoryMapJobs(input: {
     }
   }
   const revisedSlugs = new Set(revised.jobs.map((job) => job.slug));
+  const revisionRetirements = new Map(
+    (revision.retirements ?? []).map((retirement) => [retirement.slug, retirement])
+  );
   const revisionSuccessors = new Map(
     (revision.retirements ?? []).map((retirement) => [retirement.slug, retirement.successor])
   );
@@ -260,6 +264,41 @@ export async function settleStoryMapJobs(input: {
     const key = storyMapPathKey(verdict.path);
     if (!key || jobOwnedKeys.has(key)) continue;
     merged.set(key, verdict);
+  }
+  // A page owned by a job at the start of the no-job revision was skipped by the
+  // first page-job call. If the revision retires that job or moves it to another
+  // page, keep the page answered: follow the job to its retirement successor
+  // when it retired, and store the answer as a page-job without another model
+  // call. Home, action and listing pages keep the attribution rule for their
+  // type instead.
+  const revisedJobOwnedKeys = new Set(
+    revised.jobs.flatMap((job) => (job.page ? [storyMapPathKey(job.page)] : []))
+  );
+  const approvedNow = (input.now ?? new Date()).toISOString();
+  for (const oldJob of input.jobMap.jobs) {
+    if (!oldJob.page) continue;
+    const key = storyMapPathKey(oldJob.page);
+    if (!key) continue;
+    if (revisedJobOwnedKeys.has(key) || merged.has(key)) continue;
+    const pageType = pageTypeFromRules(key, revised.pageTypeRules ?? input.jobMap.pageTypeRules ?? []);
+    if (pageType === "home" || pageType === "action" || pageType === "listing") continue;
+    const retirement = revisionRetirements.get(oldJob.slug);
+    const successor = retirement?.successor ?? revisionSuccessors.get(oldJob.slug) ?? null;
+    const targetSlug = successor ?? oldJob.slug;
+    if (!revisedSlugs.has(targetSlug)) continue;
+    const reason = retirement
+      ? retirement.reason?.trim()
+        ? `${oldJob.slug} retired into ${targetSlug}: ${retirement.reason.trim()}`
+        : `${oldJob.slug} retired into ${targetSlug}`
+      : `${oldJob.slug} owned this page before the no_job revision`;
+    const page = pageByPath.get(key);
+    merged.set(key, {
+      path: key,
+      title: (page?.title ?? "").trim(),
+      job: targetSlug,
+      reason: reason.slice(0, 400),
+      judgedAt: approvedNow,
+    });
   }
   const finalPageJobs = sortVerdicts(merged.values());
   const stillNoJob = noJobPages.filter((page) => {

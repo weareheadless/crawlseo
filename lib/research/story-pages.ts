@@ -37,7 +37,15 @@ export const STORY_PAGE_MIN_JUDGED_IMPRESSIONS = 10;
 /** Share of judged non-brand impressions a segment needs to be an evidence segment. */
 export const STORY_PAGE_MIN_SEGMENT_SHARE = 0.25;
 
-export type StoryPageBasis = "intent" | "evidence" | "home" | "action" | "excluded" | "utility" | "no_job";
+export type StoryPageBasis =
+  | "intent"
+  | "evidence"
+  | "home"
+  | "action"
+  | "excluded"
+  | "utility"
+  | "no_job"
+  | "unjudged";
 
 export type StoryPageStatus =
   | "excluded"
@@ -45,7 +53,11 @@ export type StoryPageStatus =
   | "off_story"
   | "not_ranking"
   | "ranking"
-  | "wrong_audience";
+  | "wrong_audience"
+  | "unjudged";
+
+/** A non-blocking issue about a page's attribution coverage. */
+export type StoryPageIssue = { title: string; reason: string };
 
 export type StoryPageAttribution = {
   /** Normalized URL path, the record's identity inside one crawl. */
@@ -65,7 +77,7 @@ export type StoryPageAttribution = {
   role: StoryMapRole;
   basis: StoryPageBasis;
   status: StoryPageStatus;
-  /** An off_story page's job reason or no_job note (`no_job` only for a legacy carried verdict); other pages keep their job/verdict reason. */
+  /** An off_story page's job reason or no_job note (`no_job` only for a legacy carried verdict); an unjudged page says it has no verdict; other pages keep their job/verdict reason. */
   reason: string;
   /** All measured Search Console impressions on this page in the window. */
   impressions: number;
@@ -251,6 +263,12 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
       pageJob.job === null &&
       pageJob.reason.toLowerCase() === "no_job" &&
       targetJobs.length === 0;
+    const unjudged =
+      !hasIntentJob &&
+      pageJob === null &&
+      pageType !== "listing" &&
+      pageType !== "home" &&
+      pageType !== "action";
 
     let basis: StoryPageBasis;
     let segments: string[];
@@ -283,6 +301,11 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
     } else if (hasIntentJob) {
       basis = "intent";
       segments = intentSegments;
+    } else if (unjudged && evidenceSegments.length === 0) {
+      // No job, page-job verdict or evidence segment: report the missing
+      // verdict instead of inventing an off_story verdict with reason no_job.
+      basis = "unjudged";
+      segments = [];
     } else {
       basis = "evidence";
       segments = evidenceSegments;
@@ -291,6 +314,7 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
     if (basis === "excluded") status = "excluded";
     else if (basis === "utility") status = "utility";
     else if (basis === "no_job") status = "off_story";
+    else if (basis === "unjudged") status = "unjudged";
     else if (segments.length === 0) status = "off_story";
     else if (!evidencePresent) status = "not_ranking";
     else if (evidenceSegments.some((segment) => segments.includes(segment))) status = "ranking";
@@ -301,7 +325,9 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
       ? basis === "no_job"
         ? pageJob?.note?.trim() || "no_job"
         : attributedJob?.reason || "no_job"
-      : attributedJob?.reason ?? pageJob?.reason ?? "";
+      : status === "unjudged"
+        ? "No job or page-job verdict for this page yet."
+        : attributedJob?.reason ?? pageJob?.reason ?? "";
 
     records.push({
       path,
@@ -322,6 +348,40 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
     });
   }
   return records;
+}
+
+/**
+ * List indexable pages that have neither a job (`jobs[].page`) nor a page-job
+ * verdict. Home, action, listing and excluded pages have their own attribution
+ * rule and need no verdict. These pages are reported with their path as
+ * non-blocking run issues; attribution never invents an off_story for them.
+ */
+export function storyPageVerdictIssues(input: {
+  jobMap: Pick<JobMap, "jobs" | "pageTypeRules" | "excludePaths" | "pageJobs">;
+  pages: readonly { url?: string; path?: string }[];
+}): StoryPageIssue[] {
+  const pageJobKeys = new Set(
+    (input.jobMap.pageJobs ?? []).map((verdict) => storyMapPathKey(verdict.path)).filter(Boolean)
+  );
+  const jobPageKeys = new Set(
+    input.jobMap.jobs.flatMap((job) => (job.page ? [storyMapPathKey(job.page)] : [])).filter(Boolean)
+  );
+  const issues: StoryPageIssue[] = [];
+  const seen = new Set<string>();
+  for (const page of input.pages) {
+    const path = storyMapPathKey(page.url || page.path || "");
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    const pageType = pageTypeFromRules(path, input.jobMap.pageTypeRules ?? []);
+    if (pageType === "home" || pageType === "action" || pageType === "listing") continue;
+    if ((input.jobMap.excludePaths ?? []).some((rule) => storyMapRuleMatches(rule.path, path))) continue;
+    if (jobPageKeys.has(path) || pageJobKeys.has(path)) continue;
+    issues.push({
+      title: path,
+      reason: "page has no job and no page-job verdict",
+    });
+  }
+  return issues;
 }
 
 /** Load the Search Console query × page impressions for the 90-day window. */
