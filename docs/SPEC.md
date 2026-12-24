@@ -149,20 +149,23 @@ carried demand owned or moved to its retirement successor, every segment led by 
 non-brand job, a brand job, no format job, one page per job, and no verdict pointing
 at a job missing from the map.
 
-On an inventory larger than 250 pages (`JOB_MAP_PAGE_BATCH_SIZE`) the job-map
-proposal runs in inventory parts and one merge call, so no call carries the whole
-site. Pages are sorted by path into parts of at most 250; offers are split across
-parts (each part proposes jobs for its own offers while every offer stays available
-as `offerKey`); a stored job is owned by the part holding its page, else its offer,
-else the first part; and only the part with the home page `/` proposes the brand
-job. Each part returns only jobs grounded in its pages or offers, keeps, revises or
-retires the stored jobs it owns, and sees the other stored jobs by slug and
-statement. A part whose call fails is sent once more as two halves. The merge call
-sees the candidate jobs with a path-and-title inventory, the stored map, the story
-and the tranche queries, and returns only added, replaced or corrected jobs, named
-retirements for duplicates and duplicate page claims, and the site config and
-summary. The merged map then passes the same one-re-proposal contract and save gate
-as a single call.
+On an inventory larger than 120 pages (`JOB_MAP_CHUNK_THRESHOLD`) the job-map
+proposal always runs in inventory parts (at most 250 pages each,
+`JOB_MAP_PAGE_BATCH_SIZE`) and one merge call, so no proposal call carries the
+whole site and the job call never also returns the site config. Pages are sorted
+by path into parts; offers are split across parts (each part proposes jobs for its
+own offers while every offer stays available as `offerKey`); a stored job is owned
+by the part holding its page, else its offer, else the first part; and only the
+part with the home page `/` proposes the brand job. Each part returns only jobs
+grounded in its pages or offers, keeps, revises or retires the stored jobs it owns,
+and sees the other stored jobs by slug and statement. A part whose call fails is
+sent once more as two halves. The merge call sees the candidate jobs compact (slug,
+statement, who, page, segments, topic name/kind/offerKey, queries), every inventory
+page path, the stored map, the story and the tranche queries, and returns only
+added, replaced or corrected jobs (full contract), named retirements for duplicates,
+and the site config and summary. Listing claims are swept and a duplicate page
+claim is settled by code keeping the stored page-job winner; the merged map then
+passes the same one-re-proposal contract and save gate as a single call.
 
 After the job map is settled, a separate page-job call (`pageJobsCall`) assigns every
 indexable page in the cycle's tranche to the one job whose searches the page is

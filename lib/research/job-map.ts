@@ -1682,6 +1682,15 @@ export type JobMapCallInfo = {
  */
 export const JOB_MAP_PAGE_BATCH_SIZE = 250;
 
+/**
+ * Above this many pages the proposal always runs in inventory parts and a merge
+ * call, even when one part covers the inventory. A single call over the whole
+ * inventory also returns the site config, which can exceed a provider's output
+ * ceiling with reasoning included; part calls decide jobs only and stay
+ * bounded.
+ */
+export const JOB_MAP_CHUNK_THRESHOLD = 120;
+
 export type JobMapInventoryPart = {
   /** 0-based part index. */
   index: number;
@@ -1905,13 +1914,25 @@ const SYSTEM_INVENTORY_PART =
 const SYSTEM_INVENTORY_MERGE =
   `${SYSTEM}\n` +
   "This call merges the job map proposed from separate parts of the site's page inventory.\n" +
-  "candidateJobs are the jobs the parts proposed, including the stored jobs they keep; pages lists every page of the inventory by path and title; trancheQueries are this cycle's tranche queries (the queries a candidate cites are also valid citations); previousJobs is the stored map.\n" +
-  "Candidate jobs already cover the inventory. Return a job in jobs only when it must be added, replaced or fixed; never repeat an unchanged candidate. " +
-  "Two candidates that are one need are merged by retiring one into a candidate slug in retirements: [{ slug, successor, reason }], keeping the job whose page best answers the need. " +
-  "One page answers one job: no two non-brand jobs name the same page, and only the brand job may share the home page /. Resolve a duplicate page claim by a retirement or by the corrected job with page null. " +
-  "Every stored job in previousJobs must stay in the map or be retired into a candidate: return a job for it or retire it when no candidate keeps it. " +
-  "Under a trusted story every segment must be the first segment of a non-brand job and a brand job must voice every segment. " +
+  "candidateJobs lists every job the parts proposed, compact (slug, statement, who, page, segments, topic name/kind/offerKey and queries); pages lists every page of the inventory by path; trancheQueries are this cycle's tranche queries (the queries a candidate cites are also valid citations); previousJobs is the stored map.\n" +
+  "Candidate jobs already cover the inventory. Return a job in jobs only when it must be added, replaced or fixed; never repeat an unchanged candidate. A returned job uses the full job contract from the rules above (including the whole topic contract).\n" +
+  "Two candidates that are one need are merged by retiring one into a candidate slug in retirements: [{ slug, successor, reason }], keeping the job whose page best answers the need.\n" +
+  "One page answers one job: no two non-brand jobs name the same page, and only the brand job may share the home page /. Code settles a duplicate page claim deterministically; do not spend the answer on it, but never return two non-brand jobs naming the same page.\n" +
+  "Every stored job in previousJobs must stay in the map or be retired into a candidate: return a job for it or retire it when no candidate keeps it.\n" +
+  "Under a trusted story every segment must be the first segment of a non-brand job and a brand job must voice every segment.\n" +
   "Return exactly one JSON object: { summary, jobs, retirements, pageTypeRules, excludePaths, newsQueries }. Decide pageTypeRules, excludePaths and newsQueries for the whole site; keep summary under 400 characters.";
+
+function compactMergeJob(job: Job): Record<string, unknown> {
+  return {
+    slug: job.slug,
+    statement: job.statement,
+    who: job.who,
+    page: job.page,
+    segments: job.segments,
+    topic: { name: job.topic.name, kind: job.topic.kind, offerKey: job.topic.offerKey },
+    queries: job.queries,
+  };
+}
 
 function filterIssuesForRetiredJobs(issues: readonly JobMapIssue[], slugs: ReadonlySet<string>): JobMapIssue[] {
   if (slugs.size === 0) return [...issues];
@@ -2030,7 +2051,7 @@ export async function proposeJobMap(
     usage: [],
     followUps: [],
   };
-  const chunked = input.pages.length > JOB_MAP_PAGE_BATCH_SIZE;
+  const chunked = input.pages.length > JOB_MAP_CHUNK_THRESHOLD;
   const runPayload = chunked ? { ...payload, pages: compactInventoryPages(input.pages) } : payload;
   const callJobMapModel = async (system: string, user: string): Promise<unknown> => {
     const startedAt = Date.now();
@@ -2250,11 +2271,11 @@ export async function proposeJobMap(
       audienceLanguages: payload.audienceLanguages,
       business: payload.business,
       offers: payload.offers,
-      pages: compactInventoryPages(input.pages),
+      pages: input.pages.map((page) => page.path),
       story: payload.story,
       today: payload.today,
       trancheQueries: sample.map((query) => query.query),
-      candidateJobs: candidates.map(rawJob),
+      candidateJobs: candidates.map(compactMergeJob),
       previousJobs: (activePrevious?.jobs ?? []).map((job) => ({
         slug: job.slug,
         statement: job.statement,
@@ -2282,6 +2303,14 @@ export async function proposeJobMap(
     const swept = sweepListingJobPages({ jobs: candidates, pageTypeRules: consolidated.jobMap.pageTypeRules });
     candidates = swept.jobs;
     issues.push(...swept.warnings);
+    const settledClaims = settleJobPageClaims({
+      jobs: candidates,
+      pageTypeRules: consolidated.jobMap.pageTypeRules,
+      previous: activePrevious,
+      previousPageJobs: activePrevious?.pageJobs,
+    });
+    candidates = settledClaims.jobs;
+    issues.push(...settledClaims.warnings);
     issues.push(...jobMapConfigIssues(consolidated.jobMap, input.pages));
     jobMapCall.followUps.push({
       kind: "inventory-merge",

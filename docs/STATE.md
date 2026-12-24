@@ -182,7 +182,7 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   ceiling from `ANALYST_OUTPUT_CEILINGS` for subscription models, so a provider
   default cannot cut a reasoning answer short; metered providers keep the provider
   default. Each call info carries provider usage entries with prompt/completion tokens
-  beside the ceiling sent. A page inventory over 250 pages is proposed in inventory parts (`JOB_MAP_PAGE_BATCH_SIZE`): pages sorted by path, at most 250 per call, offers split across parts, stored jobs owned by the part holding their page else their offer else part 1, and the home part alone proposes the brand job; each part sees the other stored jobs only as slug, statement and page (`previousOtherJobs`), returns jobs grounded in its pages or offers, and a failed part call is sent once more as two halves; a stored job a part omits without retiring stays a candidate for the merge call. The merge call sees the candidates (`rawJob`), path-and-title pages, stored map and tranche queries, and returns only added/replaced/corrected jobs, duplicate retirements, `pageTypeRules`, `excludePaths`, `newsQueries` and summary; a chunked correction call sends the same path-and-title pages. The merged map passes the same one-re-proposal and save-gate checks; `jobMapCall.followUps` carries `inventory-part`, `inventory-part-split` and `inventory-merge` entries. Old stored `pages`, `storyMapIssues` and string
+  beside the ceiling sent. An inventory over 120 pages (`JOB_MAP_CHUNK_THRESHOLD`) is proposed in inventory parts (at most 250 pages each, `JOB_MAP_PAGE_BATCH_SIZE`): pages sorted by path, offers split across parts, stored jobs owned by the part holding their page else their offer else part 1, and the home part alone proposes the brand job; each part sees the other stored jobs only as slug, statement and page (`previousOtherJobs`), returns jobs grounded in its pages or offers, and a failed part call is sent once more as two halves; a stored job a part omits without retiring stays a candidate for the merge call. The merge call sees compact candidate jobs (`compactMergeJob`: slug, statement, who, page, segments, topic name/kind/offerKey, queries), every page path, stored map and tranche queries, and returns only added/replaced/corrected jobs (full contract), duplicate retirements, `pageTypeRules`, `excludePaths`, `newsQueries` and summary; a chunked correction call sends path-and-title pages. Listing claims are swept and duplicate page claims settled by `settleJobPageClaims` (stored page-job winner kept); the merged map passes the same one-re-proposal and save-gate checks; `jobMapCall.followUps` carries `inventory-part`, `inventory-part-split` and `inventory-merge` entries. Old stored `pages`, `storyMapIssues` and string
   `excludePaths` load without them / with a fallback reason.
   A separate **page-job call** (`lib/research/page-jobs.ts`, stored as `pageJobs` on
   the job map) assigns every indexable page in its tranche (cap 500, sent in batches of 100) to the one
@@ -249,7 +249,9 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   the legacy tables, and the keyword-research read falls back to them. The legacy
   tables are still live.
 - **AI providers.** `lib/ai/provider-chain.ts`, chains in `/SOCIAL/configs/llm.env`
-  (`LLM_*`, `ANALYST_LLM_*`, `CONTENT_LLM_*`).
+  (`LLM_*`, `ANALYST_LLM_*`, `CONTENT_LLM_*`). CommandCode is sent
+  `reasoning_effort: low` by default (`LLM_COMMANDCODE_REASONING_EFFORT` overrides;
+  `off` removes reasoning) because its 65,536-token output cap includes reasoning.
 
 ## Board
 

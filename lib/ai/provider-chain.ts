@@ -161,6 +161,17 @@ function baseOverride(env: Record<string, string | undefined>, provider: LlmChai
 }
 
 /**
+ * One provider's reasoning effort. CommandCode caps every answer at 65,536
+ * completion tokens including reasoning, so it is asked for low effort unless
+ * a shell override (LLM_<PROVIDER>_REASONING_EFFORT) says otherwise.
+ */
+function reasoningEffortOverride(env: Record<string, string | undefined>, provider: LlmChainProvider): string | undefined {
+  const override = (env[`LLM_${envName(provider.name)}_REASONING_EFFORT`] ?? "").trim();
+  if (override) return override;
+  return provider.name === "COMMANDCODE" ? "low" : undefined;
+}
+
+/**
  * The accounts this host can actually try, in order.
  *
  * With the AI Gateway configured, every provider in the shared order is
@@ -176,14 +187,18 @@ export function llmChainConfigs(options: {
   const env = options.env ?? process.env;
   const gateway = gatewayConfig(env);
   if (gateway) {
-    return LLM_CHAIN_PROVIDERS.map((provider) => ({
-      apiKey: gateway.token,
-      baseUrl: gateway.url,
-      model: modelOverride(env, provider),
-      provider: provider.name,
-      gateway: true,
-      gatewayPrefix: provider.gatewayPrefix,
-    }));
+    return LLM_CHAIN_PROVIDERS.map((provider) => {
+      const reasoningEffort = reasoningEffortOverride(env, provider);
+      return {
+        apiKey: gateway.token,
+        baseUrl: gateway.url,
+        model: modelOverride(env, provider),
+        provider: provider.name,
+        gateway: true,
+        gatewayPrefix: provider.gatewayPrefix,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      };
+    });
   }
 
   const file = options.envFile ?? env.LLM_ENV_FILE ?? DEFAULT_LLM_ENV_FILE;
@@ -198,12 +213,14 @@ export function llmChainConfigs(options: {
   for (const provider of LLM_CHAIN_PROVIDERS) {
     const apiKey = (values[provider.keyEnv] ?? "").trim();
     if (!apiKey) continue;
+    const reasoningEffort = reasoningEffortOverride({ ...values, ...env }, provider);
     configs.push({
       apiKey,
       baseUrl: baseOverride(env, provider),
       model: modelOverride(env, provider),
       provider: provider.name,
       gatewayPrefix: provider.gatewayPrefix,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
     });
   }
   return configs;

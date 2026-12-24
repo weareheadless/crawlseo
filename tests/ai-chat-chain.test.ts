@@ -165,6 +165,29 @@ describe("chatJson account chain", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("sends CommandCode's low reasoning effort by default and a shell override when set", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(success('{"ok":true}'));
+    vi.stubGlobal("fetch", fetchMock);
+    await chatJson({
+      config: { ...commandcode, reasoningEffort: "low" },
+      chain: [{ ...commandcode, reasoningEffort: "low" }],
+      system: "system",
+      user: "user",
+      attempts: 1,
+    });
+    const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body)) as Record<string, unknown>;
+    expect(body.reasoning_effort).toBe("low");
+
+    const configs = llmChainConfigs({ env: {}, read: () => "COMMANDCODE=cc\nOPENCODE=oc\n" });
+    expect(configs.find((config) => config.provider === "COMMANDCODE")?.reasoningEffort).toBe("low");
+    expect(configs.filter((config) => config.provider !== "COMMANDCODE").every((config) => config.reasoningEffort === undefined)).toBe(true);
+    const override = llmChainConfigs({
+      env: { LLM_COMMANDCODE_REASONING_EFFORT: "off" },
+      read: () => "COMMANDCODE=cc\n",
+    });
+    expect(override.find((config) => config.provider === "COMMANDCODE")?.reasoningEffort).toBe("off");
+  });
+
   it("uses the explicit config followed by the host chain by default", async () => {
     // The host file is pointed at a missing path so this test proves the order
     // without reading the shared credentials on this machine.

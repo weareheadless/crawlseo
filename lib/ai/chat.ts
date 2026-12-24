@@ -35,6 +35,11 @@ export type ChatConfig = {
    * unknown.
    */
   maxOutputTokens?: number;
+  /**
+   * Reasoning effort for a provider that accepts `reasoning_effort` (CommandCode
+   * takes off|low|medium|high|xhigh|max). Unset leaves the provider default.
+   */
+  reasoningEffort?: string;
 };
 
 export type ChatAttemptRecord = {
@@ -268,6 +273,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
                 stream: true,
                 ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
                 ...(config.provider?.toUpperCase() === "OPENROUTER" ? { usage: { include: true } } : {}),
+                ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
                 ...(config.maxOutputTokens ? { max_tokens: config.maxOutputTokens } : {}),
                 messages,
               }),
@@ -391,6 +397,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             model: config.model,
             temperature: input.temperature ?? 0.2,
             ...(input.jsonMode === false ? {} : { response_format: { type: "json_object" } }),
+            ...(config.reasoningEffort ? { reasoning_effort: config.reasoningEffort } : {}),
             ...(config.maxOutputTokens ? { max_tokens: config.maxOutputTokens } : {}),
             messages,
           }),

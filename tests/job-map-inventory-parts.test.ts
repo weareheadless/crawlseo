@@ -164,7 +164,7 @@ describe("proposeJobMap on a large inventory", () => {
     mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
       const user = JSON.parse(call.user) as {
         inventoryPart?: { index: number; count: number };
-        pages: Array<{ path: string; title: string; h1?: string }>;
+        pages: any[];
         offers: Array<{ offer: string }>;
         offersToPropose: Array<{ offer: string }>;
         trancheQueries?: string[];
@@ -199,7 +199,11 @@ describe("proposeJobMap on a large inventory", () => {
       }
       if (call.system.includes("merges the job map proposed from separate parts")) {
         expect(user.pages).toHaveLength(260);
-        expect(Object.keys(user.pages[0]).sort()).toEqual(["path", "title"]);
+        expect(typeof user.pages[0]).toBe("string");
+        expect(user.pages[0]).toBe("/");
+        expect((user.candidateJobs ?? []).map((job) => Object.keys(job).sort().join(","))[0]).toBe(
+          "page,queries,segments,slug,statement,topic,who"
+        );
         expect((user.candidateJobs ?? []).map((job) => job.slug).sort()).toEqual(["brand", "buy-a", "buy-a-copy", "buy-b"]);
         expect(user.trancheQueries).toEqual(["buy a", "buy b"]);
         return {
