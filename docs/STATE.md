@@ -41,6 +41,7 @@ credentials and mappings.
 | Market data | `dataforseo/` | Paid calls reserve against `ResearchBudgetReservation` |
 | Research | `research/` | Runs, providers, findings, job map and taxonomy, monthly bundle, weekly refresh |
 | Board | `funnel/`, `opportunities/`, `seo-opportunities.ts` | Evidence registry, detectors, scoring, lifecycle, outcomes |
+| Plan | `plan/` | `PlanItem` holes from the story map, attribution, crawl links and Search Console; slot order is computed on read; accept/dismiss records the decision only |
 | Monthly review | `reports/` | Pack, analyst, store, interventions, work advice, schedule |
 | Story | `brandscript/` | `story.ts` (the one reader, SB7 checklist), `draft.ts` (the drafter) |
 | Business knowledge | `projects/business-knowledge*.ts`, `site/context.ts`, `site/brief.ts` | See below |
@@ -257,6 +258,44 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   [`architecture/opportunity-capability-ownership.md`](architecture/opportunity-capability-ownership.md).
 - Owners decide in the UI (`components/funnel/decision-bar.tsx`) or over MCP
   (`seo_decide_opportunity`).
+
+## Plan
+
+- `PlanItem` (per site, unique `(siteId, key)`) holds hole items and, from phase
+  3, review items. `lib/plan/` loads the trusted story (`readBrandscriptStory`),
+  the stored job map, the latest completed crawl's indexable pages and internal
+  followed `AuditLink` rows, `attributeStoryPages` over 90 days of Search Console
+  and 28-day Page/Keyword data; `--no-search-console` reads no Search Console
+  data and falls back to stored `keyword_metrics` volume, labelled an estimate.
+- Holes (`lib/plan/holes.ts`): `not_ranking`, `wrong_audience`, `off_story`,
+  `missing_page` (job and segment), `no_next_step` (job and page). Brand jobs get
+  no `not_ranking` or `missing_page` item. Link targets resolve one redirect hop
+  and compare with `pageIdentity`; `AuditLink` has no location field, so every
+  internal followed link counts for `no_next_step`. No trusted story or no story
+  map proposes nothing and leaves existing open items alone; the plan reads empty
+  with that reason.
+- `refreshPlanForSite` (`lib/plan/refresh.ts`) upserts proposed items per hole,
+  leaves dismissed items dismissed, marks open items done when the hole is gone,
+  updates open items' current segment, role and pages, and never changes a
+  baseline. It runs at the end of the crawl job (`scripts/job-worker.ts`), at the
+  end of `runTopicMap` execute mode, and from `scripts/plan.ts` (non-dry-run).
+- Slot order (`lib/plan/order.ts`) is computed when read: segment priority in the
+  current story order (null last, "Outside the plan"), role (action, offer, guide,
+  entry), demand desc (28-day Search Console impressions; without them stored
+  keyword volume as an estimate; no number last), urgency desc (click loss on
+  the item's pages, previous 28 days minus current, floored at 0), key. The plan
+  read returns the ordered slots (every indexable page with segments, plus the
+  new pages holes call for) and the ordered hole items.
+- `scripts/plan.ts --site <id> [--dry-run] [--segment-order ...]
+  [--story-map-file ...] [--no-search-console]` refreshes and reads one site;
+  `--dry-run` writes the would-be items and ordered plan to JSON and never
+  queries `PlanItem`.
+- The opportunities page renders a minimal Plan section (`components/funnel/
+  plan-section.tsx`) in plan order, with off-story items collapsed under
+  "Outside the plan" and their attribution reason. Accept / dismiss records
+  `decidedBy`/`decidedAt`; accepting creates no task. Done is code-only.
+  Phase 3 adds the plan to the review pack and ties initiatives by `planItemId`;
+  phase 4 folds the section into the slot board.
 
 ## Monthly review
 

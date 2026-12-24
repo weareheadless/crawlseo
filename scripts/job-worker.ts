@@ -36,6 +36,7 @@ import { runSiteCycle } from "@/lib/jobs/site-cycle";
 import { BundleError, runMonthlyBundle } from "@/lib/research/monthly-bundle";
 import { runMonthlySiteReview } from "@/lib/reports/monthly-review-run";
 import { reapStaleResearchRuns } from "@/lib/research/recovery";
+import { refreshPlanForSite } from "@/lib/plan/refresh";
 
 loadEnvConfig(process.cwd());
 
@@ -156,6 +157,18 @@ async function executeJob(
         } catch (error) {
           console.error("[CrawlSEO worker] join follow-ups failed", error);
         }
+      }
+      // Keep the plan's hole items current after the crawl that defines its
+      // pages and internal links. A plan failure never fails the crawl.
+      try {
+        const plan = await refreshPlanForSite(db, job.siteId);
+        if (plan.status === "refreshed") {
+          console.log(
+            `[CrawlSEO worker] plan refreshed for ${job.siteId}: ${plan.created} created, ${plan.updated} updated, ${plan.completed} done`
+          );
+        }
+      } catch (error) {
+        console.error("[CrawlSEO worker] plan refresh after crawl failed", error);
       }
       return;
     }

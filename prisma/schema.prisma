@@ -102,6 +102,7 @@ model Project {
   opportunities              Opportunity[]
   demandMapClusters          DemandMapCluster[]
   monthlySiteReviews         MonthlySiteReview[]
+  planItems                  PlanItem[]
 
   @@unique([workspaceId, externalProjectId])
   @@index([workspaceId])
@@ -394,6 +395,7 @@ model MonthlySiteReview {
   site          Site                @relation(fields: [siteId], references: [id], onDelete: Cascade)
   initiatives   MonthlyInitiative[]
   workAdvice    MonthlyWorkAdvice[]
+  planItems     PlanItem[]
 
   @@index([projectId, cutoff])
   @@index([siteId, cutoff])
@@ -479,6 +481,49 @@ model MonthlyWorkAdvice {
   @@unique([reviewId, targetType, targetId, action])
   @@index([siteId, status])
   @@index([projectId, targetType, targetId])
+}
+
+/// One work item in the site's plan (SPEC §3). Hole items are found by code from
+/// the story map, attribution, crawl links and Search Console; review items and
+/// their tie to MonthlyInitiative (planItemId) are phase 3. `key` is stable
+/// (`<hole>:<target>`) and never carries a priority.
+model PlanItem {
+  id         String    @id @default(cuid())
+  projectId  String
+  siteId     String
+  /// Null for hole items; the monthly review that proposed a review item (phase 3).
+  reviewId   String?
+  key        String
+  /// Story segment key. Null only for an off_story item.
+  segment    String?
+  /// StoryMapRole: entry, guide, offer or action.
+  role       String
+  targetUrl  String?
+  /// True for a missing page item, false when the target already exists.
+  newPage    Boolean   @default(false)
+  jobSlug    String?
+  /// URLs of the pages the item covers, so the board can list them.
+  pages      Json      @default("[]")
+  source     String    @default("hole")
+  hole       String?
+  measure    String
+  /// { value, window: { start, end } | null, source }, set when created and never changed.
+  baseline   Json
+  doneWhen   String
+  status     String    @default("proposed")
+  decidedBy  String?
+  decidedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  project Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  site    Site               @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  review  MonthlySiteReview? @relation(fields: [reviewId], references: [id], onDelete: SetNull)
+
+  @@unique([siteId, key])
+  @@index([projectId, status])
+  @@index([siteId, status])
+  @@index([reviewId])
 }
 
 /// The typed lineage table (plan §4). Generic endpoints; relation carries the
@@ -1953,6 +1998,7 @@ model Site {
   aeoEvaluationRuns          AeoEvaluationRun[]
   opportunityExecutions      OpportunityExecution[]
   monthlySiteReviews         MonthlySiteReview[]
+  planItems                  PlanItem[]
 
   @@unique([userId, domain])
   @@unique([projectId, domain])

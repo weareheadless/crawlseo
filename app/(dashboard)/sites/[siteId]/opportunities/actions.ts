@@ -17,6 +17,7 @@ import {
 } from "@/lib/funnel/monthly-initiative-accept";
 import { decideMonthlyWorkAdvice } from "@/lib/reports/monthly-work-advice";
 import { prepareOpportunityWithAgent } from "@/lib/agent-tasks/opportunity-task";
+import { decidePlanItem } from "@/lib/plan/decide";
 
 
 /**
@@ -209,4 +210,30 @@ export async function attachAgentPlanAction(siteId: string, opportunityId: strin
   });
   revalidatePath(`/sites/${siteId}/opportunities/${opportunityId}`);
   revalidatePath(`/sites/${siteId}/work`);
+}
+
+/**
+ * Accept or dismiss a plan item. Accepting records the decision only: it
+ * creates no task. Work reaches the site through the monthly review's
+ * initiatives and their cards (phase 3).
+ */
+export async function decidePlanItemAction(
+  siteId: string,
+  itemId: string,
+  decision: "accepted" | "dismissed",
+): Promise<{ ok: true; message: string }> {
+  const userId = await getUserIdFromCookies();
+  if (!userId) redirect("/login");
+  await requireSiteAccess(siteId);
+  const user = await db.user.findUnique({ where: { id: userId }, select: { email: true, name: true } });
+  const decidedBy = user?.name || user?.email || userId;
+  await decidePlanItem(db, { siteId, itemId, decision, decidedBy });
+  revalidatePath(`/sites/${siteId}/opportunities`);
+  return {
+    ok: true,
+    message:
+      decision === "accepted"
+        ? "Accepted. This records the decision only; it creates no task."
+        : "Dismissed. It stays dismissed and will not be proposed again.",
+  };
 }

@@ -16,6 +16,8 @@ import { MonthlyReviewBoardSection } from "@/components/funnel/monthly-review-bo
 import { RefreshFunnelButton } from "@/components/funnel/refresh-button";
 import { MapStalenessNotice } from "@/components/funnel/map-staleness-notice";
 import { readLatestTopicMapStaleness } from "@/lib/research/map-staleness";
+import { readPlanForSite } from "@/lib/plan/read";
+import { PlanSection } from "@/components/funnel/plan-section";
 import { cn } from "@/lib/utils";
 import type { OpportunityStatus } from "@prisma/client";
 
@@ -159,7 +161,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
   const [reviewOrder] = await Promise.all([
     readReviewCardOrder(db, { projectId: site.projectId, siteId }),
   ]);
-  const [rows, counts, mapStaleness, reviewBoard] = await Promise.all([
+  const [rows, counts, mapStaleness, reviewBoard, plan] = await Promise.all([
     listOpportunities(db, {
       projectId: site.projectId,
       statuses: tab.statuses,
@@ -186,6 +188,8 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
     // The monthly review the board is a projection of. A project with no review
     // yet reads as an empty board, not as an error.
     loadMonthlyReviewBoardForSite({ siteId, projectId: site.projectId }),
+    // The plan (SPEC §3): hole items in the order computed from the current story.
+    readPlanForSite(db as never, siteId),
   ]);
 
   // An attached card is shown under its initiative, so the flat list would be
@@ -233,7 +237,10 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
         />
       ) : null}
 
-      {/* The review reads first: what happened, then the work it proposes. */}
+      {/* The plan reads first: the holes between the story and a working path. */}
+      <PlanSection siteId={siteId} plan={plan} />
+
+      {/* The review reads next: what happened, then the work it proposes. */}
       {showReviewBoard ? (
         <MonthlyReviewBoardSection siteId={siteId} board={reviewBoard} cardsByInitiative={attachedToReview} />
       ) : null}

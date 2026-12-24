@@ -1,0 +1,155 @@
+import type { StoryMapRole } from "@/lib/research/job-map";
+
+/**
+ * The plan (SPEC §3): holes found in the story map, kept as measured items.
+ *
+ * Types and vocabulary live here so the hole finder, the slot order, the board
+ * and the CLI agree on one shape. No tenant names or branches: every rule is
+ * arithmetic over the story, the map, the crawl and Search Console.
+ */
+
+export type PlanHole =
+  | "not_ranking"
+  | "wrong_audience"
+  | "off_story"
+  | "missing_page"
+  | "no_next_step";
+
+export type PlanMeasure =
+  | "not_ranking_pages"
+  | "wrong_audience_share"
+  | "off_story_clicks_28d"
+  | "demand_query_impressions_28d"
+  | "segment_offer_pages"
+  | "no_next_step_pages";
+
+export const PLAN_MEASURE_LABELS: Record<PlanMeasure, string> = {
+  not_ranking_pages: "Not-ranking pages (action pages excluded)",
+  wrong_audience_share: "Highest own-segment share of judged non-brand impressions (90d)",
+  off_story_clicks_28d: "Page clicks (28d)",
+  demand_query_impressions_28d: "Demand query impressions (28d)",
+  segment_offer_pages: "Offer pages serving segment",
+  no_next_step_pages: "Pages with no next step",
+};
+
+export type PlanBaselineWindow = { start: string; end: string };
+
+export type PlanBaseline = {
+  value: number | null;
+  window: PlanBaselineWindow | null;
+  source: string;
+};
+
+export type PlanDemandLabel = "measured" | "estimate" | "absent";
+
+export type PlanDemand = {
+  value: number | null;
+  label: PlanDemandLabel;
+  source: "search_console" | "keyword_volume" | "none";
+};
+
+export type PlanItemStatus = "proposed" | "accepted" | "dismissed" | "done";
+export type PlanItemSource = "hole" | "review";
+
+export type PlanReasonCode = "no_trusted_story" | "no_story_map" | "no_completed_crawl";
+
+export type PlanPageRef = {
+  url: string;
+  path: string;
+  role?: StoryMapRole;
+  status?: string;
+  /** The attribution reason on an off_story page: page-job note, else job reason. */
+  reason?: string;
+};
+
+export type PlanItemView = {
+  id: string | null;
+  key: string;
+  hole: PlanHole | string | null;
+  source: string;
+  /** Null only for off_story items ("Outside the plan"). */
+  segment: string | null;
+  segmentName: string | null;
+  role: StoryMapRole | string;
+  targetUrl: string | null;
+  newPage: boolean;
+  jobSlug: string | null;
+  pages: PlanPageRef[];
+  measure: PlanMeasure | string;
+  measureLabel: string;
+  baseline: PlanBaseline;
+  currentValue: number | null;
+  doneWhen: string;
+  status: PlanItemStatus | string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  demand: PlanDemand;
+  urgency: number;
+  createdAt: string | null;
+  updatedAt: string | null;
+};
+
+export type PlanSlotView = {
+  key: string;
+  url: string | null;
+  path: string | null;
+  pageType: string | null;
+  segment: string;
+  segmentName: string | null;
+  role: StoryMapRole | string;
+  status: string;
+  /** The page's job, when it has one. */
+  job: string | null;
+  newPage: boolean;
+  demand: PlanDemand;
+  urgency: number;
+};
+
+export type PlanReadMeta = {
+  hasSearchConsole: boolean;
+  current28: PlanBaselineWindow | null;
+  previous28: PlanBaselineWindow | null;
+  evidence90: PlanBaselineWindow | null;
+  crawlId: string | null;
+  crawlDate: string | null;
+};
+
+export type PlanReadResult = {
+  reason: string | null;
+  reasonCode: PlanReasonCode | null;
+  items: PlanItemView[];
+  /** Items with a segment, in plan order. */
+  plan: PlanItemView[];
+  /** Off-story items with segment null, in plan order, shown under "Outside the plan". */
+  outside: PlanItemView[];
+  /** Every page with segments as a slot, plus the new pages holes call for, in slot order. */
+  slots: PlanSlotView[];
+  storySegments: Array<{ key: string; name: string }>;
+  meta: PlanReadMeta;
+  generatedAt: string;
+};
+
+/** The fields the view needs from a stored or proposed PlanItem row. */
+export type PlanItemRecordInput = {
+  id?: string | null;
+  projectId: string;
+  siteId: string;
+  reviewId: string | null;
+  key: string;
+  segment: string | null;
+  role: string;
+  targetUrl: string | null;
+  newPage: boolean;
+  jobSlug: string | null;
+  pages: unknown;
+  source: string;
+  hole: string | null;
+  measure: string;
+  baseline: unknown;
+  doneWhen: string;
+  status: string;
+  decidedBy: string | null;
+  decidedAt: Date | string | null;
+  createdAt: Date | string | null;
+  updatedAt: Date | string | null;
+};

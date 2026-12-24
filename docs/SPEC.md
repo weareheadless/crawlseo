@@ -250,46 +250,96 @@ a new site is simulated.
 
 ### 3. The plan
 
-The plan is the story attribution put in order. Its **slots** are the pages with
-segments, plus the new pages a hole calls for. A slot takes the highest-priority segment its page
-serves (a card with no target page takes its job's highest-priority segment), and
-its role. Slot order is computed, never hand-sorted:
+Every page with segments is a slot in the plan, including a page that has no
+impressions yet, because the plan's job is to make it rank for the segment it
+was written for. Holes are what stands between a segment and a working path from
+search to the offer to the call to action. The plan is the story attribution put
+in order. Its **slots** are the pages with segments, plus the new pages a hole
+calls for. A slot takes the highest-priority segment its page serves (a card with
+no target page takes its job's highest-priority segment), and its role. A job's
+segment is its highest-priority segment in the current story order; a page's
+segment is the first of its segments in that order. Role order is entry, guide,
+offer, action; a job's role is `jobStageRole(job.stage)`. Slot order is computed
+when the plan is read, never stored or hand-sorted:
 
-1. segment priority (the brandscript's order);
+1. segment priority in the current story order (null last, shown as "Outside the
+   plan", so `off_story` never leads);
 2. role: action, offer, guide, entry;
-3. demand: 28-day Search Console impressions of the slot's queries (its page's,
-   or its job's for a new page); without them, the bundle's keyword volume,
-   labelled an estimate;
-4. urgency: click loss on the slot's page in the current window;
-5. URL.
+3. demand, highest first: a job item takes its job's demand queries' 28-day
+   Search Console impressions on any page; a segment item takes the sum over the
+   segment's buy-stage jobs; a page item takes the page's 28-day impressions;
+   without Search Console data, the stored bundle's keyword volume for those
+   queries, labelled an estimate; no number at all sorts last;
+4. urgency: click loss on the item's pages, previous 28 days minus current,
+   floored at 0;
+5. key.
 
 The owner changes the order by reordering segments in WAH Settings or by
-dismissing items, and in no other way.
+dismissing items, and in no other way. CrawlSEO only reads the order of the
+trusted story's segments; the WAH half owns the editor.
+
+No trusted story (`readBrandscriptStory` not trusted) or no stored story map
+proposes no hole items and leaves existing open hole items alone; the plan read
+returns an empty plan with that reason.
 
 A **plan item** is work the owner accepted in a slot, kept across months and
-measured by every review. Items come from two sources. Code finds holes in the map,
-using the latest crawl's internal links (`AuditLink`) and Search Console:
+measured by every review. Items come from two sources. Code finds holes in the
+map, using the latest completed crawl's indexable pages, its internal followed
+`AuditLink` rows and Search Console (Page and Keyword tables); it calls
+`attributeStoryPages` and never recomputes attribution. A link target is resolved
+through one redirect hop (`AuditPage.redirectUrl`) and URLs are compared with
+`pageIdentity` (`lib/opportunities/page-identity.ts`):
 
-| Hole | Found when |
-| --- | --- |
-| `no_offer` | a segment has no offer page |
-| `no_path_to_action` | an offer page links to no action page of its segment |
-| `dead_end` | an entry or guide page links to no page of its segment with a later role |
-| `uncovered_demand` | a demand job (verdict `demand`, fit `serves`) has no page |
-| `off_story` | an indexable page serves no segment |
+| Hole | Target (one item each) | Segment | Role | Measure | Done when |
+| --- | --- | --- | --- | --- | --- |
+| `not_ranking` | `job:<slug>` for the job's `not_ranking` pages (a page's job is its `job`); a `not_ranking` page with no job: its url | the job's (page's) segment | the job's (page's) role | the group's `not_ranking` pages, action pages left out (count) | 0 |
+| `wrong_audience` | the page url | the page's segment | the page's role | the highest share of the page's judged non-brand impressions among its own segments (90 days, as phase 1) | the page's status is `ranking` |
+| `off_story` | the page url | null | the page's role | the page's 28-day Search Console clicks | the page's status is anything but `off_story`, or it is gone from the crawl |
+| `missing_page` | `job:<slug>` for a `serves` job with at least one demand verdict and one segment that no indexable page answers (no attribution has it in `intentJobs`) | the job's segment | the job's role | 28-day Search Console impressions of the job's demand queries, any page | an indexable page has the job in `intentJobs` |
+| `missing_page` | `segment:<key>` when no indexable page with role `offer` serves the segment | the segment | offer | indexable offer pages serving the segment (count) | at least 1 |
+| `no_next_step` | `job:<slug>` for the job's pages with segments and a role before action that link to no page sharing one of their segments with a later role; a page with no job: its url | the job's (page's) segment | the job's (page's) role | those pages (count) | 0 |
+
+Brand jobs (`topic.kind === "brand"`) get no `not_ranking` or `missing_page`
+item: evidence skips brand searches by design. For `no_next_step`, `AuditLink`
+records internal followed links; it does not record whether a link sits in
+navigation, footer or content, so every internal followed link counts. Keys are
+stable and never contain a priority: `<hole>:<target>`, where target is the url,
+`job:<slug>` or `segment:<key>`. An item stores the pages it covers so the board
+can list them.
+
+A **baseline** is `{ value, window: { start, end }, source }`, set when the item
+is created and never changed. Search Console windows end on the latest date with
+Search Console data for the site: 28 days (`BOARD_EVIDENCE_WINDOW_DAYS`), 90 for
+`wrong_audience`; crawl measures are dated by the crawl (start = end = the
+crawl's completion date, source names the crawl id).
+
+**Refresh** is one function, run at the end of the crawl job, at the end of the
+job-map refresh and by `scripts/plan.ts`: it upserts a proposed item for each
+hole found; a dismissed item stays dismissed and is never re-proposed; any open
+item (proposed or accepted) whose hole is gone becomes done; open items get their
+current segment, role and pages, never a new baseline. `scripts/plan.ts --site
+<id> [--dry-run] [--segment-order <key,…>] [--story-map-file <json>]
+[--no-search-console]` refreshes and reads the plan for one site; `--dry-run`
+writes the would-be items and ordered plan to JSON and never queries the
+`PlanItem` table.
 
 The monthly review turns opportunities into proposals: an improvement to a slot's
 page, or a new page for demand no page serves.
 
-`PlanItem` (new Prisma model, per site) holds `key`, `segment`, `role`,
-`targetUrl` or `newPage`, `jobSlug`, `source` (`hole` or `review`), `hole`,
-`measure`, `baseline` (value and dated window), `doneWhen`, `status` (`proposed`,
-`accepted`, `dismissed` or `done`), `decidedBy` and `decidedAt`. The owner accepts
-or dismisses an item on the board; accepting an initiative accepts the item it
-proposed. Code marks a hole item done when the hole is gone after a crawl or map
-refresh. Changes to an accepted item go through `MonthlyWorkAdvice` with
-`targetType: "plan_item"`, decided by the owner. `MonthlyInitiative.planItemId`
-names the item; null means outside the plan.
+`PlanItem` (Prisma model, per site) holds `key`, `segment` (nullable only for
+`off_story`), `role`, `targetUrl` or `newPage`, `jobSlug`, `pages`, `source`
+(`hole` or `review`), `hole`, `measure`, `baseline`, `doneWhen`, `status`
+(`proposed`, `accepted`, `dismissed` or `done`), `decidedBy`, `decidedAt`,
+`projectId`, `siteId`, `reviewId` (null for holes), `createdAt` and `updatedAt`,
+unique on `(siteId, key)`. On the board a person accepts or dismisses an item:
+`proposed → accepted` or `dismissed`, `accepted → dismissed`; done is set by code
+only, and `decidedBy` is the signed-in user with `decidedAt` now. Accepting
+records the decision only: it creates no task. Work reaches the site through the
+monthly review's initiatives and their cards (phase 3). Accepting an initiative
+accepts the item it proposed. Code marks a hole item done when the hole is gone
+after a crawl or map refresh. Changes to an accepted item go through
+`MonthlyWorkAdvice` with `targetType: "plan_item"`, decided by the owner.
+`MonthlyInitiative.planItemId` names the item; null means outside the plan.
 
 **Work order**, used by the review and the board:
 
@@ -301,7 +351,12 @@ names the item; null means outside the plan.
    in the map.
 
 Traffic loss sets urgency inside that order, never importance. A page that is
-losing traffic but serves no segment stays outside the plan.
+losing traffic but serves no segment stays outside the plan. The phase 2 board
+shows the plan in this order (minimal; phase 4 folds it into slots): each item
+with its segment, role, hole, target, measure, dated baseline, current value,
+status and Accept / Dismiss on open items; off-story items collapse under
+"Outside the plan" with a count and each page's attribution reason (the page-job
+note for basis `no_job`, else the job's reason); estimates are labelled.
 
 ### 4. The monthly review
 
@@ -392,7 +447,7 @@ or lane change is proven on a disposable tenant, never on a customer.
 | --- | --- | --- |
 | 0 Align | This spec; contradicting docs removed; Wix delivery HEAD-only: no code creates a `BODY_END` entry, and `publishDeliveredPages` and `finalizeDeliveredPage` write `seo-tags` before they publish | No other doc sets direction; no writer of a `BODY_END` entry is left in `lib/`; a test asserts writes → `seo-tags` → publish → live check |
 | 1 Story map | `jobs[].segments` under the hero rule (a job takes the segment whose hero makes the search; a research need a supplied page answers is that hero's research job; a job grounded in something the business sells gets `[]` only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the nearest segment with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search; `[]` only with a reason naming who the searchers are), `pageJobs` with the page-job call, its null-job note contract and the no_job revision pass, the whole-map story checks including the slug/topic-name format check whose format word must come from a supplied offer naming more than the section and which retires stored format jobs before the refresh (releasing their carried verdict queries back to the tranche, re-judging pages that pointed at them and reporting `retiredJobs`), the save gate (final map checks and successful calls; refused refresh keeps the stored map and completes the run from it), the deterministic story attribution (`lib/research/story-pages.ts`, home and action before utility and no_job) and `scripts/story-map.ts`, which exits 1 on a refusal; no stored `pages[]`; the drafter stops writing `searchStages` | On both sites the save gate would save; every indexable page has segments and a status, or is excluded or utility; every trusted segment is led by a non-brand job and every trusted story has a brand job; every page in an off_story/no_job basis (with its note as reason) has searchers who want what no segment wants; every page selling property carries a segment; no job is a blog, news or resources section without a real supplied offer naming it; Atelier's agenda pages (fr and en), /objets-deco, /, tapisserie posts, products and upholstery/how-to posts carry the same on-story answer in the GSC and no-SC runs; Susi's buying-process, risk, scam and vet posts and /desarrollos-irregulares lead pre-deposit-due-diligence, /about and /testimonials serve every segment, blog category pages are utility, and the hospitals guide, rentals and tourism posts stay off_story with a reason naming who searches; Atelier's lamp product pages lead with luminaires; Susi's city condo pages lead with budget-condo-buyers; both sites have 0 orphaned verdicts and carry job counts before/after follow-ups and carried return/restore counts. |
-| 2 Plan | `PlanItem`, holes, measure and baseline, slot order, accept and dismiss on the board; segment reordering in WAH Settings | Every item has a source, a measure and a dated baseline; reordering segments in WAH reorders the plan; Susi's hospitals guide (a traffic loss on an entry page) no longer leads, her top segment's offer work does |
+| 2 Plan | `PlanItem`, holes, measure and dated baseline, slot order, accept and dismiss on the board; segment reordering in WAH Settings | Every item has a source, a measure and a dated baseline; reordering segments in WAH reorders the plan; accepting records the decision only; Susi's hospitals guide (a traffic loss on an entry page) no longer leads, her top segment's offer work does; Atelier's restoration offer page, lamp product pages and seat/decor catalog pages are in the plan under a segment |
 | 3 Review | The plan in the pack, item status, plan proposals, initiatives named by item, work order in code | A replay on each site reports on every accepted item; every initiative names an item or `outside_plan`; three runs give the same top three |
 | 4 Board | Slots, "Outside the plan", the no-story prompt; WAH shows the same order | The board and WAH list work in the plan's order; a site without a trusted story shows the prompt |
 | 5 Briefs | Segment, role, next page and trusted proof in every brief; the SB7 check on the draft | A brief for one of Susi's offer pages names its segment, role and next page and cites only trusted proof |

@@ -29,6 +29,7 @@ import {
 import { projectTopicTaxonomy, saveTopicTaxonomy, type TopicTaxonomy } from "@/lib/research/topic-taxonomy";
 import { recordTaxonomyApproval } from "@/lib/research/taxonomy-review";
 import { providerCountry } from "@/lib/site/context";
+import { refreshPlanForSite } from "@/lib/plan/refresh";
 
 /**
  * One semantic pass over a site's demand: the job map decides the jobs and their
@@ -422,6 +423,14 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     generatedAt: taxonomy.generatedAt,
     now,
   });
+
+  // The job map is the plan's input: keep its hole items current after a
+  // successful execute-mode refresh. A plan failure never fails the map run.
+  try {
+    await refreshPlanForSite(db, site.id, { now });
+  } catch (error) {
+    warnings.push(`plan refresh failed: ${error instanceof Error ? error.message : "unknown error"}`);
+  }
 
   return {
     status: "completed", month, site: siteRef, jobMap, taxonomy, map, runId,

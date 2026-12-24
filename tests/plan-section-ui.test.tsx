@@ -1,0 +1,144 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+
+import type { PlanItemView, PlanReadResult } from "@/lib/plan/types";
+
+vi.mock("@/components/funnel/plan-item-decision-bar", async () => {
+  const React = await import("react");
+  return {
+    PlanItemDecisionBar: ({ status, keyName }: { status: string; keyName?: string }) =>
+      status === "proposed" || status === "accepted"
+        ? React.createElement("div", { "data-decision-bar": keyName }, `Accept / Dismiss (${status})`)
+        : null,
+  };
+});
+
+import { PlanSection } from "@/components/funnel/plan-section";
+
+function planItem(overrides: Partial<PlanItemView> & { key: string }): PlanItemView {
+  return {
+    id: overrides.key,
+    hole: "not_ranking",
+    source: "hole",
+    segment: "budget-condo-buyers",
+    segmentName: "Budget condo buyers",
+    role: "offer",
+    targetUrl: null,
+    newPage: false,
+    jobSlug: "buy-condo",
+    pages: [
+      { url: "https://example.test/condos", path: "/condos", role: "offer", status: "not_ranking" },
+    ],
+    measure: "not_ranking_pages",
+    measureLabel: "Not-ranking pages (action pages excluded)",
+    baseline: { value: 2, window: { start: "2026-12-24", end: "2026-12-24" }, source: "crawl:crawl-1" },
+    currentValue: 2,
+    doneWhen: "0 not-ranking pages (action pages excluded)",
+    status: "proposed",
+    decidedBy: null,
+    decidedAt: null,
+    demand: { value: 120, label: "measured", source: "search_console" },
+    urgency: 5,
+    createdAt: "2026-12-24T00:00:00.000Z",
+    updatedAt: "2026-12-24T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function plan(overrides: Partial<PlanReadResult> = {}): PlanReadResult {
+  return {
+    reason: null,
+    reasonCode: null,
+    items: [],
+    plan: [],
+    outside: [],
+    slots: [],
+    storySegments: [{ key: "budget-condo-buyers", name: "Budget condo buyers" }],
+    meta: {
+      hasSearchConsole: true,
+      current28: { start: "2026-11-25", end: "2026-12-22" },
+      previous28: null,
+      evidence90: null,
+      crawlId: "crawl-1",
+      crawlDate: "2026-12-24",
+    },
+    generatedAt: "2026-12-24T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("plan section UI", () => {
+  it("lists items in plan order with measure, dated baseline, current value, estimate label and open decisions", () => {
+    const first = planItem({
+      key: "missing_page:segment:budget-condo-buyers",
+      hole: "missing_page",
+      newPage: true,
+      jobSlug: null,
+      role: "offer",
+      pages: [],
+      demand: { value: 80, label: "estimate", source: "keyword_volume" },
+      baseline: { value: 0, window: { start: "2026-12-24", end: "2026-12-24" }, source: "crawl:crawl-1" },
+      currentValue: 0,
+    });
+    const second = planItem({ key: "not_ranking:job:buy-condo" });
+    const outside = planItem({
+      key: "off_story:https://example.test/hospitals",
+      hole: "off_story",
+      segment: null,
+      segmentName: null,
+      role: "entry",
+      jobSlug: null,
+      targetUrl: "https://example.test/hospitals",
+      pages: [
+        {
+          url: "https://example.test/hospitals",
+          path: "/hospitals",
+          role: "entry",
+          status: "off_story",
+          reason: "Travellers looking for a hospital, not buyers.",
+        },
+      ],
+      measure: "off_story_clicks_28d",
+      measureLabel: "Page clicks (28d)",
+      baseline: { value: 12, window: { start: "2026-11-25", end: "2026-12-22" }, source: "search_console:page" },
+      currentValue: 12,
+      doneWhen: "page status is not off_story or page is gone from the crawl",
+      demand: { value: 12, label: "measured", source: "search_console" },
+    });
+    const html = renderToStaticMarkup(
+      <PlanSection
+        siteId="site-1"
+        plan={plan({ items: [first, second, outside], plan: [first, second], outside: [outside] })}
+      />
+    );
+    expect(html).toContain("Plan");
+    expect(html).toContain("Accepting records the decision only; it creates no task.");
+    expect(html).toContain("segment Budget condo buyers");
+    expect(html).toContain("new page");
+    expect(html).toContain("Not-ranking pages (action pages excluded)");
+    expect(html).toContain("2026-12-24");
+    expect(html).toContain("80 (estimate)");
+    expect(html).toContain("120 (measured)");
+    expect(html).toContain("Accept / Dismiss (proposed)");
+    expect(html).toContain("Outside the plan · 1");
+    expect(html).toContain("Travellers looking for a hospital, not buyers.");
+    // The outside item stays collapsed under its count after the planned items.
+    expect(html.indexOf("missing_page:segment")).toBeLessThan(html.indexOf("Outside the plan · 1"));
+    expect(html.indexOf("Outside the plan · 1")).toBeLessThan(html.indexOf("off_story:https://example.test/hospitals"));
+  });
+
+  it("shows the reason and no plan items when there is no trusted story", () => {
+    const html = renderToStaticMarkup(
+      <PlanSection
+        siteId="site-1"
+        plan={plan({
+          reason: "No trusted story: the owner has not accepted a story in Settings, so no plan is proposed",
+          reasonCode: "no_trusted_story",
+        })}
+      />
+    );
+    expect(html).toContain("No trusted story");
+    expect(html).not.toContain("Outside the plan");
+    expect(html).not.toContain("Accept / Dismiss");
+  });
+});
