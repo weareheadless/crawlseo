@@ -109,6 +109,19 @@ describe("chat client backoff", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("asks the same account once more with reasoning off when reasoning ran to the output limit", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: "" }, finish_reason: "length" }] }))
+      .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }] }));
+    const thinking = { ...config, reasoningEffort: "low" };
+
+    await expect(chatJson({ config: thinking, chain: [thinking], system: "s", user: "u", attempts: 3 })).resolves.toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const bodies = fetchMock.mock.calls.map((call) => JSON.parse(String((call[1] as RequestInit).body)) as Record<string, unknown>);
+    expect(bodies.map((body) => body.reasoning_effort)).toEqual(["low", "off"]);
+  });
+
   it("does not retry a truncated JSON answer", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
       jsonResponse({ choices: [{ message: { content: '{"proposals":[{"title":"a"' }, finish_reason: "length" }] })

@@ -601,7 +601,7 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
   const failures: string[] = [];
   for (const config of chain) {
     try {
-      const result = await chatJsonOnce(input, config);
+      const result = await chatJsonOnceThinkingOff(input, config);
       lastGoodAccount = configKey(config);
       return result;
     } catch (error) {
@@ -622,6 +622,24 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
     undefined,
     true
   );
+}
+
+/**
+ * A reasoning model can loop in its reasoning until the account's output limit
+ * and return nothing (CommandCode: 65,536 tokens, all reasoning, on a prompt it
+ * otherwise answers in 13k). When the account was asked for reasoning effort,
+ * the same request is sent once more on that account with reasoning off before
+ * the chain moves on: the loop is the reasoning, not the request.
+ */
+async function chatJsonOnceThinkingOff(input: ChatJsonInput, config: ChatConfig): Promise<unknown> {
+  try {
+    return await chatJsonOnce(input, config);
+  } catch (error) {
+    const cutAtLimit =
+      error instanceof ChatError && error.fallback && error.message.includes("at its output limit");
+    if (!cutAtLimit || !config.reasoningEffort || config.reasoningEffort === "off") throw error;
+    return await chatJsonOnce(input, { ...config, reasoningEffort: "off" });
+  }
 }
 
 /** JSON with fences or trailing prose is common; take the balanced object. */
