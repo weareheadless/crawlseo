@@ -149,6 +149,21 @@ carried demand owned or moved to its retirement successor, every segment led by 
 non-brand job, a brand job, no format job, one page per job, and no verdict pointing
 at a job missing from the map.
 
+On an inventory larger than 250 pages (`JOB_MAP_PAGE_BATCH_SIZE`) the job-map
+proposal runs in inventory parts and one merge call, so no call carries the whole
+site. Pages are sorted by path into parts of at most 250; offers are split across
+parts (each part proposes jobs for its own offers while every offer stays available
+as `offerKey`); a stored job is owned by the part holding its page, else its offer,
+else the first part; and only the part with the home page `/` proposes the brand
+job. Each part returns only jobs grounded in its pages or offers, keeps, revises or
+retires the stored jobs it owns, and sees the other stored jobs by slug and
+statement. A part whose call fails is sent once more as two halves. The merge call
+sees the candidate jobs with a path-and-title inventory, the stored map, the story
+and the tranche queries, and returns only added, replaced or corrected jobs, named
+retirements for duplicates and duplicate page claims, and the site config and
+summary. The merged map then passes the same one-re-proposal contract and save gate
+as a single call.
+
 After the job map is settled, a separate page-job call (`pageJobsCall`) assigns every
 indexable page in the cycle's tranche to the one job whose searches the page is
 written to answer, or `null` with reason `utility` (legal, account, cart, search,
@@ -175,7 +190,8 @@ that fails again is a failed call for the save gate. Verdicts, with their note, 
 stored as `pageJobs` on the job map.
 
 Pages the page-job call leaves `no_job` go back once to the job map as
-`pagesWithoutJob` (path, title, h1, description). The revision adds the jobs they
+`pagesWithoutJob` (path, title, h1, description). Its page inventory is only those
+pages; the settled jobs arrive in `previous` with their own pages. The revision adds the jobs they
 answer (zero-query allowed when grounded in the supplied offer or page), decides
 their segments as for any job (`[]` only with a reason naming who the searchers
 are), and is checked by the same job-map contract and one re-proposal. A page that was a job's own page (`jobs[].page`) before this revision and

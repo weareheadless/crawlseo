@@ -182,7 +182,7 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   ceiling from `ANALYST_OUTPUT_CEILINGS` for subscription models, so a provider
   default cannot cut a reasoning answer short; metered providers keep the provider
   default. Each call info carries provider usage entries with prompt/completion tokens
-  beside the ceiling sent. Old stored `pages`, `storyMapIssues` and string
+  beside the ceiling sent. A page inventory over 250 pages is proposed in inventory parts (`JOB_MAP_PAGE_BATCH_SIZE`): pages sorted by path, at most 250 per call, offers split across parts, stored jobs owned by the part holding their page else their offer else part 1, and the home part alone proposes the brand job; each part sees the other stored jobs only as slug, statement and page (`previousOtherJobs`), returns jobs grounded in its pages or offers, and a failed part call is sent once more as two halves; a stored job a part omits without retiring stays a candidate for the merge call. The merge call sees the candidates (`rawJob`), path-and-title pages, stored map and tranche queries, and returns only added/replaced/corrected jobs, duplicate retirements, `pageTypeRules`, `excludePaths`, `newsQueries` and summary; a chunked correction call sends the same path-and-title pages. The merged map passes the same one-re-proposal and save-gate checks; `jobMapCall.followUps` carries `inventory-part`, `inventory-part-split` and `inventory-merge` entries. Old stored `pages`, `storyMapIssues` and string
   `excludePaths` load without them / with a fallback reason.
   A separate **page-job call** (`lib/research/page-jobs.ts`, stored as `pageJobs` on
   the job map) assigns every indexable page in its tranche (cap 500, sent in batches of 100) to the one
@@ -201,7 +201,8 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   re-proposes once, a batch whose call fails is sent once more as two halves, and
   `pageJobsCall` records timing, batches, retried batches, tranche/carried/deferred
   sizes and the reason. Pages this call leaves `no_job` go back once to the job map as
-  `pagesWithoutJob` (path, title, h1, description); the revision adds the jobs they
+  `pagesWithoutJob` (path, title, h1, description); the revision's page inventory is
+  only those pages (the settled jobs arrive in `previous` with their own pages), it adds the jobs they
   answer (zero-query allowed), passes the same job-map checks with one re-proposal,
   and then only those pages are re-judged under the same note contract. A page that
   was a job's own page before the revision and loses that ownership when the
