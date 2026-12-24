@@ -1,6 +1,7 @@
 import { analyzeHoles, type HoleAnalysis } from "@/lib/plan/holes";
 import { loadPlanContext, type PlanContext, type PlanDb, type LoadPlanContextInput } from "@/lib/plan/context";
 import { pageIdentity } from "@/lib/opportunities/page-identity";
+import { resolveCurrentJobSlug } from "@/lib/research/job-map";
 import type { PlanReasonCode } from "@/lib/plan/types";
 
 /**
@@ -58,6 +59,44 @@ function storedPageUrls(raw: unknown): string[] {
     }
   }
   return out;
+}
+
+type ExistingPlanRow = {
+  id: string;
+  key: string;
+  jobSlug: string | null;
+  status: string;
+  source: string;
+  hole: string | null;
+  targetUrl: string | null;
+  pages: unknown;
+  createdAt: Date | string;
+  [key: string]: unknown;
+};
+
+function rowTime(row: ExistingPlanRow): number {
+  const value = row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt);
+  const time = value.getTime();
+  return Number.isFinite(time) ? time : 0;
+}
+
+/** Existing target rows and open retired rows compete for one successor key. */
+function planRowPriority(row: ExistingPlanRow): number {
+  if (row.source !== "hole") return 6;
+  if (row.status === "dismissed" || row.status === "done") return 4;
+  if (row.status === "accepted") return 3;
+  if (row.status === "proposed") return 2;
+  return 1;
+}
+
+function compareCollisionRows(a: ExistingPlanRow, b: ExistingPlanRow, targetKey: string): number {
+  const priority = planRowPriority(b) - planRowPriority(a);
+  if (priority !== 0) return priority;
+  const created = rowTime(a) - rowTime(b);
+  if (created !== 0) return created;
+  const atTarget = (a.key === targetKey ? 0 : 1) - (b.key === targetKey ? 0 : 1);
+  if (atTarget !== 0) return atTarget;
+  return a.id.localeCompare(b.id);
 }
 
 /**
@@ -120,7 +159,52 @@ export async function refreshPlanForSite(
 
   const analysis = analyzeHoles(loaded.context);
   const existing = await db.planItem.findMany({ where: { siteId } });
-  const existingByKey = new Map(existing.map((item) => [item.key, item]));
+
+  // Job retirements are read from the saved job map, so every refresh path
+  // (job-map end, CLI, and the end of a CRAWL job) moves open items the same way.
+  const rowsById = new Map((existing as ExistingPlanRow[]).map((row) => [row.id, row]));
+  const candidateTarget = new Map<string, { key: string; slug: string }>();
+  for (const row of existing as ExistingPlanRow[]) {
+    if (row.status !== "proposed" && row.status !== "accepted") continue;
+    const match = /^([^:]+):job:(.+)$/.exec(row.key);
+    if (!match) continue;
+    const currentSlug = resolveCurrentJobSlug(loaded.context.jobMap, match[2]!);
+    if (currentSlug === match[2]) continue;
+    candidateTarget.set(row.id, { key: `${match[1]}:job:${currentSlug}`, slug: currentSlug });
+  }
+  const collisionGroups = new Map<string, { slug: string; ids: Set<string> }>();
+  for (const [id, target] of candidateTarget) {
+    const group = collisionGroups.get(target.key) ?? { slug: target.slug, ids: new Set<string>() };
+    group.ids.add(id);
+    const atTarget = (existing as ExistingPlanRow[]).find((row) => row.key === target.key);
+    if (atTarget) group.ids.add(atTarget.id);
+    collisionGroups.set(target.key, group);
+  }
+  const deletedIds = new Set<string>();
+  const movedIds = new Set<string>();
+  for (const [targetKey, group] of collisionGroups) {
+    const participants = [...group.ids]
+      .map((id) => rowsById.get(id))
+      .filter((row): row is ExistingPlanRow => Boolean(row));
+    if (participants.length === 0) continue;
+    participants.sort((left, right) => compareCollisionRows(left, right, targetKey));
+    const survivor = participants[0]!;
+    for (const loser of participants.slice(1)) {
+      await db.planItem.delete({ where: { id: loser.id } });
+      deletedIds.add(loser.id);
+    }
+    if (candidateTarget.has(survivor.id)) {
+      await db.planItem.update({
+        where: { id: survivor.id },
+        data: { key: targetKey, jobSlug: group.slug },
+      });
+      survivor.key = targetKey;
+      survivor.jobSlug = group.slug;
+      movedIds.add(survivor.id);
+    }
+  }
+  const currentRows = (existing as ExistingPlanRow[]).filter((row) => !deletedIds.has(row.id));
+  const existingByKey = new Map(currentRows.map((item) => [item.key, item]));
 
   let created = 0;
   let updated = 0;
@@ -173,10 +257,13 @@ export async function refreshPlanForSite(
     updated += 1;
   }
 
-  for (const item of existing) {
+  for (const item of currentRows) {
     if (item.source !== "hole") continue;
     if (item.status !== "proposed" && item.status !== "accepted") continue;
     if (analysis.holesByKey.has(item.key)) continue;
+    // Moving to a successor keeps status, decision and baseline; this refresh
+    // never closes an item because its job retired.
+    if (movedIds.has(item.id)) continue;
     if (noNextStepStillUnknown(loaded.context, analysis, item)) continue;
     await db.planItem.update({
       where: { id: item.id },

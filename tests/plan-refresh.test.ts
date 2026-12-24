@@ -60,6 +60,7 @@ function context(): PlanContext {
     pageTypeRules: [{ type: "action", pattern: "/contact" }],
     excludePaths: [],
     pageJobs: [],
+    retirements: [],
     newsQueries: [],
     counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
   };
@@ -190,17 +191,24 @@ function fakePlanDb(items: StoredItem[]) {
     Object.assign(row, data);
     return row;
   });
+  const remove = vi.fn(async ({ where }: { where: { id: string } }) => {
+    const index = rows.findIndex((entry) => entry.id === where.id);
+    if (index === -1) throw new Error("missing row");
+    const [row] = rows.splice(index, 1);
+    return row;
+  });
   return {
     db: {
       site: {
         findUnique: vi.fn(async () => ({ id: "site-1", projectId: "project-1" })),
       },
-      planItem: { findMany, create, update },
+      planItem: { findMany, create, update, delete: remove },
     } as never,
     rows,
     findMany,
     create,
     update,
+    remove,
   };
 }
 
@@ -327,6 +335,137 @@ describe("plan refresh", () => {
     expect(result.status).toBe("refreshed");
     expect(result.completed).toBe(0);
     expect(fake.rows[0]!.status).toBe("proposed");
+  });
+
+  it("moves open items through a retirement chain to the job that exists now, keeping status, decision and baseline", async () => {
+    const ctx = context();
+    ctx.jobMap.jobs = ctx.jobMap.jobs.filter((entry) => entry.slug !== "job-a");
+    ctx.jobMap.retirements = [
+      { slug: "oldest-job", successor: "job-a", retiredAt: "2026-11-01T00:00:00.000Z", reason: "First merge." },
+      { slug: "job-a", successor: "job-b", retiredAt: "2026-12-24T00:00:00.000Z", reason: "Second merge." },
+    ];
+    mocks.loadPlanContext.mockResolvedValue({ ok: true, context: ctx });
+    const acceptedBaseline = { value: 7, window: { start: "2026-11-01", end: "2026-11-01" }, source: "crawl:old" };
+    const proposedBaseline = { value: 3, window: { start: "2026-12-01", end: "2026-12-01" }, source: "crawl:old-2" };
+    const fake = fakePlanDb([
+      item({
+        id: "accepted-item",
+        key: "missing_page:job:oldest-job",
+        hole: "missing_page",
+        jobSlug: "oldest-job",
+        status: "accepted",
+        decidedBy: "Alice",
+        decidedAt: new Date("2026-12-02T10:00:00.000Z"),
+        baseline: acceptedBaseline,
+      }),
+      item({
+        id: "not-ranking-item",
+        key: "not_ranking:job:oldest-job",
+        hole: "not_ranking",
+        jobSlug: "oldest-job",
+        status: "proposed",
+        baseline: proposedBaseline,
+      }),
+    ]);
+    const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T12:00:00Z") });
+    expect(result.status).toBe("refreshed");
+    expect(fake.remove).not.toHaveBeenCalled();
+
+    const accepted = fake.rows.find((row) => row.id === "accepted-item")!;
+    expect(accepted.key).toBe("missing_page:job:job-b");
+    expect(accepted.jobSlug).toBe("job-b");
+    expect(accepted.status).toBe("accepted");
+    expect(accepted.decidedBy).toBe("Alice");
+    expect(accepted.decidedAt).toEqual(new Date("2026-12-02T10:00:00.000Z"));
+    expect(accepted.baseline).toEqual(acceptedBaseline);
+
+    const notRanking = fake.rows.find((row) => row.id === "not-ranking-item")!;
+    expect(notRanking.key).toBe("not_ranking:job:job-b");
+    expect(notRanking.jobSlug).toBe("job-b");
+    expect(notRanking.status).toBe("proposed");
+    expect(notRanking.baseline).toEqual(proposedBaseline);
+  });
+
+  it("keeps the stronger decision when a retired job's item and the successor's item share a key", async () => {
+    const ctx = context();
+    ctx.jobMap.jobs = ctx.jobMap.jobs.filter((entry) => entry.slug !== "job-a");
+    ctx.jobMap.retirements = [
+      { slug: "job-a", successor: "job-b", retiredAt: "2026-12-24T00:00:00.000Z", reason: "Same need." },
+    ];
+    mocks.loadPlanContext.mockResolvedValue({ ok: true, context: ctx });
+    const retiredBaseline = { value: 9, window: { start: "2026-12-01", end: "2026-12-01" }, source: "crawl:retired" };
+    const successorBaseline = { value: 2, window: { start: "2026-11-01", end: "2026-11-01" }, source: "crawl:successor" };
+    const fake = fakePlanDb([
+      item({
+        id: "retired",
+        key: "not_ranking:job:job-a",
+        jobSlug: "job-a",
+        status: "accepted",
+        decidedBy: "Alice",
+        decidedAt: new Date("2026-12-03T10:00:00.000Z"),
+        baseline: retiredBaseline,
+        createdAt: new Date("2026-12-03T00:00:00Z"),
+      }),
+      item({
+        id: "successor",
+        key: "not_ranking:job:job-b",
+        jobSlug: "job-b",
+        status: "proposed",
+        baseline: successorBaseline,
+        createdAt: new Date("2026-11-01T00:00:00Z"),
+      }),
+    ]);
+    const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T12:00:00Z") });
+    expect(result.status).toBe("refreshed");
+    expect(fake.remove).toHaveBeenCalledWith({ where: { id: "successor" } });
+    expect(fake.rows.some((row) => row.id === "successor")).toBe(false);
+    const sameKey = fake.rows.filter((row) => row.key === "not_ranking:job:job-b");
+    expect(sameKey).toHaveLength(1);
+    const survivor = sameKey[0]!;
+    expect(survivor.id).toBe("retired");
+    expect(survivor.jobSlug).toBe("job-b");
+    expect(survivor.status).toBe("accepted");
+    expect(survivor.decidedBy).toBe("Alice");
+    expect(survivor.baseline).toEqual(retiredBaseline);
+  });
+
+  it("keeps a dismissed successor item and discards the retired item's accepted decision and baseline", async () => {
+    const ctx = context();
+    ctx.jobMap.jobs = ctx.jobMap.jobs.filter((entry) => entry.slug !== "job-a");
+    ctx.jobMap.retirements = [
+      { slug: "job-a", successor: "job-b", retiredAt: "2026-12-24T00:00:00.000Z", reason: "Same need." },
+    ];
+    mocks.loadPlanContext.mockResolvedValue({ ok: true, context: ctx });
+    const successorBaseline = { value: 2, window: { start: "2026-11-01", end: "2026-11-01" }, source: "crawl:successor" };
+    const fake = fakePlanDb([
+      item({
+        id: "retired",
+        key: "not_ranking:job:job-a",
+        jobSlug: "job-a",
+        status: "accepted",
+        decidedBy: "Alice",
+        baseline: { value: 9, window: { start: "2026-12-01", end: "2026-12-01" }, source: "crawl:retired" },
+      }),
+      item({
+        id: "successor",
+        key: "not_ranking:job:job-b",
+        jobSlug: "job-b",
+        status: "dismissed",
+        decidedBy: "Bob",
+        baseline: successorBaseline,
+      }),
+    ]);
+    const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T12:00:00Z") });
+    expect(result.status).toBe("refreshed");
+    expect(fake.remove).toHaveBeenCalledWith({ where: { id: "retired" } });
+    expect(fake.rows.some((row) => row.id === "retired")).toBe(false);
+    const sameKey = fake.rows.filter((row) => row.key === "not_ranking:job:job-b");
+    expect(sameKey).toHaveLength(1);
+    const survivor = sameKey[0]!;
+    expect(survivor.id).toBe("successor");
+    expect(survivor.status).toBe("dismissed");
+    expect(survivor.decidedBy).toBe("Bob");
+    expect(survivor.baseline).toEqual(successorBaseline);
   });
 
   it("leaves existing open items alone when there is no trusted story or story map", async () => {

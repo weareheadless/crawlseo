@@ -58,6 +58,7 @@ function jobMap(jobs: Job[], overrides: Partial<JobMap> = {}): JobMap {
     pageTypeRules: [{ type: "product", pattern: "/*" }],
     excludePaths: [],
     pageJobs: [],
+    retirements: [],
     newsQueries: [],
     counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
     ...overrides,

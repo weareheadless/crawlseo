@@ -53,6 +53,18 @@ export type JobRetirement = {
   reason: string | null;
 };
 
+/**
+ * A retirement kept on the saved job map across cycles: which job retired into
+ * which successor, and when. A later retirement of the successor appends a new
+ * record, so the chain resolves to the job that exists now.
+ */
+export type JobRetirementRecord = {
+  slug: string;
+  successor: string;
+  retiredAt: string;
+  reason: string | null;
+};
+
 /** A non-fatal record of a page claim settled by code after the one correction. */
 export type JobPageSettlement = {
   path: string;
@@ -152,6 +164,8 @@ export type JobMap = {
   excludePaths: StoryMapExclusion[];
   /** One page-job verdict per judged indexable page (not job-owned pages). */
   pageJobs: PageJobVerdict[];
+  /** Retired jobs kept across cycles: slug, successor and when it happened. */
+  retirements: JobRetirementRecord[];
   newsQueries: string[];
   counts: {
     /** Unique measured queries in the window. */
@@ -700,6 +714,62 @@ export function applyJobRetirements(input: {
       return copyAttachedJobIssues(job, { ...job, queries: merged });
     });
   return { jobs, retirements, successorBySlug, issues };
+}
+
+/**
+ * Keep earlier retirements and record this cycle's additions with their time.
+ * A duplicate slug with the same successor keeps its first retirement time.
+ */
+export function mergeJobRetirementHistory(
+  previous: readonly JobRetirementRecord[] | null | undefined,
+  additions: readonly Pick<JobRetirement, "slug" | "successor" | "reason">[],
+  retiredAt: string
+): JobRetirementRecord[] {
+  const bySlug = new Map<string, JobRetirementRecord>();
+  for (const record of previous ?? []) {
+    if (!record || !record.slug || !record.successor || record.slug === record.successor) continue;
+    bySlug.set(record.slug, {
+      slug: record.slug,
+      successor: record.successor,
+      retiredAt: record.retiredAt,
+      reason: record.reason ?? null,
+    });
+  }
+  for (const addition of additions) {
+    if (!addition.slug || !addition.successor || addition.slug === addition.successor) continue;
+    const existing = bySlug.get(addition.slug);
+    if (existing && existing.successor === addition.successor) continue;
+    bySlug.set(addition.slug, {
+      slug: addition.slug,
+      successor: addition.successor,
+      retiredAt,
+      reason: addition.reason ?? null,
+    });
+  }
+  return [...bySlug.values()].sort((left, right) => left.slug.localeCompare(right.slug));
+}
+
+/**
+ * Follow persisted retirements from a slug to the job that exists now. An
+ * active job stays itself; a chain A -> B -> C resolves to C.
+ */
+export function resolveCurrentJobSlug(
+  jobMap: Pick<JobMap, "jobs" | "retirements"> | null | undefined,
+  slug: string
+): string {
+  if (!jobMap) return slug;
+  const active = new Set(jobMap.jobs.map((job) => job.slug));
+  const successors = new Map((jobMap.retirements ?? []).map((record) => [record.slug, record.successor]));
+  const seen = new Set<string>();
+  let current = slug;
+  while (!active.has(current)) {
+    if (seen.has(current)) break;
+    const next = successors.get(current);
+    if (!next) break;
+    seen.add(current);
+    current = next;
+  }
+  return current;
 }
 
 /** Re-point every verdict that named a retired job to its terminal successor. */
@@ -1539,6 +1609,7 @@ export function parseJobMap(
       pageTypeRules,
       excludePaths,
       pageJobs: [],
+      retirements: [],
       newsQueries,
       counts: {
         queries: input.queries.length,
@@ -2147,6 +2218,11 @@ export async function proposeJobMap(
     ...jobsResult.jobMap,
     jobs,
     verdicts: allVerdicts,
+    retirements: mergeJobRetirementHistory(
+      input.previous?.retirements,
+      retirementApply.retirements,
+      now
+    ),
     counts: {
       queries: input.queries.length,
       sent: sample.length,
@@ -2528,6 +2604,11 @@ export async function reviseJobMapForNoJobPages(input: {
       excludePaths: input.jobMap.excludePaths,
       newsQueries: input.jobMap.newsQueries,
       pageJobs: input.jobMap.pageJobs,
+      retirements: mergeJobRetirementHistory(
+        input.jobMap.retirements,
+        result.retirements,
+        now
+      ),
       model: result.parsed.jobMap.model ?? input.jobMap.model,
     },
     error,
@@ -2620,6 +2701,21 @@ export async function loadJobMap(db: JobMapDb, siteId: string): Promise<JobMap |
           return [{
             path: path.startsWith("/") ? path : `/${path}`,
             reason: text(row.reason) ?? "excluded in a stored map that did not record a reason",
+          }];
+        })
+      : [],
+    retirements: Array.isArray(record.retirements)
+      ? (record.retirements as unknown[]).flatMap((raw): JobRetirementRecord[] => {
+          const row = asRecord(raw);
+          const slug = text(row.slug);
+          const successor = text(row.successor);
+          const retiredAt = text(row.retiredAt);
+          if (!slug || !successor || slug === successor || !retiredAt) return [];
+          return [{
+            slug,
+            successor,
+            retiredAt,
+            reason: text(row.reason) ?? null,
           }];
         })
       : [],

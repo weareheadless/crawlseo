@@ -137,7 +137,11 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   into its successor in `retirements: [{ slug, successor, reason }]` on the first
   pass or correction when two jobs are one need: code removes the retired job, moves
   its queries and every verdict pointing at it to the successor, never restores it,
-  and reports each retirement as `retirements` next to `retiredJobs`. Code checks
+  and reports each retirement as `retirements` next to `retiredJobs`. The saved job
+  map persists retirement history as `retirements: [{ slug, successor, retiredAt, reason }]`,
+  kept across cycles (each cycle's retirements, including the no_job revision's,
+  are appended), so a chain (A retired into B, later B into C) resolves to the job
+  that exists now (`resolveCurrentJobSlug`). Code checks
   that every trusted segment is the first segment of at least one
   non-brand job, that a trusted story has a brand job voicing every segment, that no
   two non-brand jobs name the same page (the brand job may share only `/`), and that
@@ -289,8 +293,19 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   leaves dismissed items dismissed, marks open items done when the hole is gone
   (never closing an open `no_next_step` item while its link evidence is unknown),
   updates open items' current segment, role and pages, and never changes a
-  baseline. It runs at the end of the crawl job (`scripts/job-worker.ts`), at the
-  end of `runTopicMap` execute mode, and from `scripts/plan.ts` (non-dry-run).
+  baseline. On every refresh, read from the saved job map rather than a
+  same-process hook, an open item keyed `<hole>:job:<retired slug>` follows the
+  saved retirement history to the job that exists now and moves to
+  `<hole>:job:<successor>`, keeping status, decision and baseline; the refresh
+  never closes an item because its job retired. When a retired job's open item
+  and a row already at the successor key share the same hole key, one row
+  survives: a dismissed or done row at the successor key is never reopened, a
+  non-hole (review) row is never displaced, an accepted decision beats a proposed
+  item, and equal standing keeps the oldest baseline (earliest `createdAt`, then
+  the row already at the successor key); the survivor keeps its status, decision
+  and baseline and the other row is removed with its decision and baseline
+  discarded. It runs at the end of the crawl job (`scripts/job-worker.ts`), at
+  the end of `runTopicMap` execute mode, and from `scripts/plan.ts` (non-dry-run).
 - The crawler stores every crawled page's links in `AuditLink`, deduped within a
   page by `(targetUrl, isNofollow)` keeping the first anchor text, with no
   crawl-wide or per-page cap. It decodes HTML entities in href before

@@ -55,6 +55,7 @@ function makeJobMap(jobs: Job[]): JobMap {
     pageTypeRules: [{ type: "action", pattern: "/contact" }],
     excludePaths: [],
     pageJobs: [],
+    retirements: [],
     newsQueries: [],
     counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
   };

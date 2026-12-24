@@ -14,6 +14,7 @@ import {
   loadJobMap,
   mergeJobs,
   proposeJobMap,
+  resolveCurrentJobSlug,
   reviseJobMapForNoJobPages,
   wholeMapJobIssues,
 } from "@/lib/research/job-map";
@@ -100,6 +101,7 @@ function jobMapWith(jobs: Job[]): JobMap {
     pageTypeRules: [{ type: "blog", pattern: "/post/*" }],
     excludePaths: [{ path: "/privacy", reason: "Legal." }],
     pageJobs: [],
+    retirements: [],
     newsQueries: [],
     counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
   };
@@ -411,6 +413,46 @@ describe("job-map story checks and no_job revision", () => {
       error: null,
     });
     expect(result.noJobRevision?.verdictRefresh.verdictCall).toMatchObject({ calls: 1 });
+  });
+
+  it("persists retirements from the no_job revision with the saved job map", async () => {
+    const current = jobMapWith([
+      parsedJob({ slug: "buy-a", segments: ["families"] }),
+      parsedJob({ slug: "brand", kind: "brand", segments: ["families"] }),
+      parsedJob({ slug: "obsolete", segments: ["families"] }),
+    ]);
+    current.retirements = [{
+      slug: "ancient",
+      successor: "obsolete",
+      retiredAt: "2026-11-01T08:00:00.000Z",
+      reason: "Earlier merge.",
+    }];
+    mocks.chatJson.mockResolvedValueOnce({
+      jobs: [rawJob({ slug: "buy-a", segments: ["families"] })],
+      retirements: [{ slug: "obsolete", successor: "buy-a", reason: "Merged by the revision." }],
+    });
+    const result = await reviseJobMapForNoJobPages({
+      proposal: proposalInput(),
+      jobMap: current,
+      pages: [{ path: "/p1", title: "P1", h1: "P1 H1", description: "P1 description" }],
+      now: new Date("2026-12-24T10:00:00.000Z"),
+    });
+    expect(result.jobMap?.jobs.map((job) => job.slug).sort()).toEqual(["brand", "buy-a"]);
+    expect(result.jobMap?.retirements).toEqual(expect.arrayContaining([
+      {
+        slug: "ancient",
+        successor: "obsolete",
+        retiredAt: "2026-11-01T08:00:00.000Z",
+        reason: "Earlier merge.",
+      },
+      {
+        slug: "obsolete",
+        successor: "buy-a",
+        retiredAt: "2026-12-24T10:00:00.000Z",
+        reason: "Merged by the revision.",
+      },
+    ]));
+    expect(resolveCurrentJobSlug(result.jobMap, "ancient")).toBe("buy-a");
   });
 
   it("re-proposes a no_job revision once when it still fails the story checks", async () => {
@@ -839,6 +881,12 @@ describe("job-map story checks and no_job revision", () => {
     oldJob.queries = ["carried query"];
     oldJob.reason = "Grounded in the carried demand.";
     const previous = jobMapWith([oldJob]);
+    previous.retirements = [{
+      slug: "ancient-job",
+      successor: "old-job",
+      retiredAt: "2026-11-01T08:00:00.000Z",
+      reason: "Earlier merge.",
+    }];
     previous.verdicts = [{
       query: "carried query",
       verdict: "demand",
@@ -913,6 +961,21 @@ describe("job-map story checks and no_job revision", () => {
       verdicts: ["carried query"],
       reason: "Same need, regrouped.",
     }]);
+    expect(result.jobMap?.retirements).toEqual(expect.arrayContaining([
+      {
+        slug: "ancient-job",
+        successor: "old-job",
+        retiredAt: "2026-11-01T08:00:00.000Z",
+        reason: "Earlier merge.",
+      },
+      expect.objectContaining({
+        slug: "old-job",
+        successor: "successor",
+        retiredAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+        reason: "Same need, regrouped.",
+      }),
+    ]));
+    expect(resolveCurrentJobSlug(result.jobMap, "ancient-job")).toBe("successor");
     expect(evaluateJobMapRefreshGate({
       jobMap: result.jobMap,
       proposal: input,
