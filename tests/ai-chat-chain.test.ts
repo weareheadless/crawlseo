@@ -7,6 +7,7 @@ const commandcode: ChatConfig = {
   apiKey: "cc",
   baseUrl: "https://api.commandcode.ai/provider/v1",
   model: "deepseek/deepseek-v4.1-flash",
+  provider: "COMMANDCODE",
 };
 
 const openrouter: ChatConfig = {
@@ -76,19 +77,46 @@ describe("chatJson account chain", () => {
     ]);
   });
 
-  it("does not spend the next account on a bad request", async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse(400, { error: { message: "bad request" } }));
+  it("does not spend the next account on a bad request and names the provider's text", async () => {
+    vi.resetModules();
+    const fresh = await import("@/lib/ai/chat");
+    const body = JSON.stringify({ error: { message: "session_id_required" } });
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(body, { status: 400 }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(chatJson({
+    const error = await fresh.chatJson({
       config: commandcode,
       chain: [commandcode, openrouter, opencode],
       system: "system",
       user: "user",
       attempts: 1,
-    })).rejects.toBeInstanceOf(ChatError);
+    }).catch((caught: Error) => caught);
 
+    expect(error).toBeInstanceOf(fresh.ChatError);
+    expect((error as Error).message).toBe(
+      `COMMANDCODE (https://api.commandcode.ai/provider/v1) returned HTTP 400: ${body}`
+    );
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("carries at most the first 300 characters of a direct error body", async () => {
+    const body = "y".repeat(450);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 400 })));
+
+    const error = await chatJson({
+      config: commandcode,
+      chain: [commandcode],
+      system: "system",
+      user: "user",
+      attempts: 1,
+    }).catch((caught: Error) => caught);
+
+    expect(error).toBeInstanceOf(ChatError);
+    expect((error as Error).message).toContain(
+      "COMMANDCODE (https://api.commandcode.ai/provider/v1) returned HTTP 400: "
+    );
+    expect((error as Error).message).toContain(body.slice(0, 300));
+    expect((error as Error).message).not.toContain(body.slice(0, 301));
   });
 
   it("retries an in-flight budget reservation instead of failing the account", async () => {

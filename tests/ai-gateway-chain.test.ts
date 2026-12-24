@@ -249,15 +249,32 @@ describe("chatJson through the AI Gateway", () => {
     expect(new Headers(calls[3]!.headers).get("commandcode-session-id")).toBeNull();
   });
 
-  it("fails at once on a plain 400 without spending the next account", async () => {
+  it("fails at once on a plain 400 without spending the next account and names the provider's text", async () => {
     gatewayEnv();
     vi.resetModules();
     const { chatJson } = await import("@/lib/ai/chat");
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: { message: "invalid request schema" } }), { status: 400 }));
+    const body = JSON.stringify({ error: { message: "session_id_required" } });
+    const fetchMock = vi.fn(async () => new Response(body, { status: 400 }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(chatJson({ system: "s", user: "u", attempts: 1 })).rejects.toThrow(/HTTP 400/);
+    await expect(chatJson({ system: "s", user: "u", attempts: 1 })).rejects.toThrow(
+      `OPENCODE returned HTTP 400: ${body}`
+    );
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("carries at most the first 300 characters of a gateway error body", async () => {
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    const body = "x".repeat(450);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 422 })));
+
+    const error = await chatJson({ system: "s", user: "u", attempts: 1 }).catch((caught: Error) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("OPENCODE returned HTTP 422: ");
+    expect((error as Error).message).toContain(body.slice(0, 300));
+    expect((error as Error).message).not.toContain(body.slice(0, 301));
   });
 
   it("stays on the account that last answered across calls (a tool loop)", async () => {

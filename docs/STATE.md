@@ -102,10 +102,18 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   business sells to its heroes never gets `[]` because the segment names a narrower
   form; a research need a supplied page answers for a hero (guide, agenda of makers
   or events, comparison) is that hero's research job served by that page. `[]` needs
-  a reason naming who searches for what no segment wants. Another segment is listed
-  only when its hero makes the search just as much; a specific-risk segment only
-  when the search voices it; brand searches voice every segment. A job is a need,
-  never a site section or content format. A job grounded in a supplied offer or
+  a reason naming who searches for what no segment wants. A job grounded in
+  something the business sells (a supplied offer or a catalog page that sells it)
+  gets `[]` only when its searchers want an outcome no segment's hero wants, never
+  because no segment names that product, piece or form. Buyers who want a segment's
+  outcome in another form (a finished piece instead of having their own made or
+  repaired, a product instead of a service, another type, size, place or price) are
+  that segment's heroes: the job takes the segment whose desire is nearest with a
+  reason naming the outcome they share. Research and content jobs take a segment
+  only when its hero makes the search. Another segment is listed only when its hero
+  makes the search just as much; a specific-risk segment only when the search
+  voices it; brand searches voice every segment. A job is a need, never a site
+  section or content format. A job grounded in a supplied offer or
   catalog page may have `queries: []` when no measured query expresses it, so a new
   site without Search Console still has jobs for its offers. It also proposes
   `pageTypeRules` (including `action` for CTA pages such as contact, quote, booking

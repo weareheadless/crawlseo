@@ -174,6 +174,12 @@ function providerLabel(config: ChatConfig): string {
   return config.baseUrl;
 }
 
+/** Name the provider account and endpoint in a transport refusal. */
+function providerErrorLabel(config: ChatConfig): string {
+  if (config.gateway) return config.provider ?? "gateway";
+  return config.provider ? `${config.provider} (${config.baseUrl})` : config.baseUrl;
+}
+
 function reasoningTokensFromUsage(usage: unknown): number | undefined {
   if (!usage || typeof usage !== "object") return undefined;
   const details = (usage as { completion_tokens_details?: unknown }).completion_tokens_details;
@@ -298,7 +304,10 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
                 true
               );
             }
-            throw new ChatError(`The model returned HTTP ${response.status}`, response.status);
+            throw new ChatError(
+              `${providerErrorLabel(config)} returned HTTP ${response.status}${body ? `: ${body.slice(0, 300)}` : ""}`,
+              response.status
+            );
           }
           let text = "";
           try {
@@ -430,9 +439,12 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
           );
         }
         if (!response.ok) {
-          const text = (await response.text().catch(() => "")).slice(0, 2_000);
-          record({ attempt: attempt + 1, status: "error", error: `HTTP ${response.status}`, responseText: text });
-          throw new ChatError(`The model returned HTTP ${response.status}`, response.status);
+          const body = (await response.text().catch(() => "")).slice(0, 4_000);
+          record({ attempt: attempt + 1, status: "error", error: `HTTP ${response.status}`, responseText: body.slice(0, 500) });
+          throw new ChatError(
+            `${providerErrorLabel(config)} returned HTTP ${response.status}${body ? `: ${body.slice(0, 300)}` : ""}`,
+            response.status
+          );
         }
 
         const body = (await response.json()) as {
