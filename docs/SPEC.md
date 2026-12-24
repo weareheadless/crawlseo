@@ -161,9 +161,10 @@ folder or neighbouring pages; a catalog record does the buy job of what it sells
 page about the business itself (about, team, reviews or testimonials) answers the
 brand job; a job's own page (`jobs[].page`) is that job's page and is not re-judged;
 listing pages are not sent to the page-job call at all.
-The named cap limits pages per cycle; an unchanged page keeps its verdict while its
-path, title and job still exist, and a retitled page or a page whose job was retired
-is re-judged. A job that hands a page to a job new in this map (the page was its own
+The tranche holds every page that needs a verdict and goes to the call in batches,
+so a whole-site crawl is judged in one refresh. An unchanged page keeps its verdict
+while its path, title and job still exist, and a retitled page or a page whose job
+was retired is re-judged. A job that hands a page to a job new in this map (the page was its own
 page or judged to it) is split: every page judged to it is re-judged, so a
 translation or a record of the new job's product, place or type follows the new job.
 Every tranche page must be answered once with a known slug or `null`
@@ -464,7 +465,7 @@ then a check of the live page. See [`wix-delivery.md`](wix-delivery.md).
 
 | When | Runs |
 | --- | --- |
-| Daily | knowledge refresh; one crawl per site, capped at 500 pages |
+| Daily | knowledge refresh; one whole-site crawl per site; the crawl-history prune |
 | Weekly | Search Console and GA4 refresh, opportunity refresh, research sweep, outcome measurement |
 | Monthly | job map and story map refresh, one DataForSEO bundle per site, the monthly review on the 2nd |
 | On events | new-site bootstrap, accepted-work follow-up, AEO re-ask after delivery |
@@ -473,6 +474,20 @@ One DataForSEO bundle per site per month, stored and reused; weekly work never
 calls DataForSEO. Every paid call has a cap and a receipt; a failed or partial run
 is recorded, not retried at full cost. Raw payloads, evidence, costs and receipts
 are stored.
+
+**The crawl covers the whole site**, in every language, the same way for every
+site. It queues the pages Search Console shows traffic for, every sitemap URL, every
+hreflang alternate and every internal link it may follow. It obeys robots.txt and
+never follows a `nofollow` link, a link on a page whose robots meta says `nofollow`,
+or the CDN's reserved `/cdn-cgi/` path. The engine's 2,000-page ceiling only stops an
+endless URL space; a crawl that reaches it counts as capped, and the monthly review
+says so.
+
+**Crawl history** keeps what the monthly review reads, which compares consecutive
+crawls. Every crawl of the current and the previous calendar month keeps its pages,
+links and issues; in an older month only the first and the last crawl keep them. Any
+other crawl keeps its summary row (dates, page and issue counts, health score) and
+loses its page, link and issue rows.
 
 Never: a quota of ideas, an invented opportunity, a keyword-volume gate, a news
 summary with no business action, an article idea that rewords an old
@@ -490,6 +505,7 @@ or lane change is proven on a disposable tenant, never on a customer.
 | 0 Align | This spec; contradicting docs removed; Wix delivery HEAD-only: no code creates a `BODY_END` entry, and `publishDeliveredPages` and `finalizeDeliveredPage` write `seo-tags` before they publish | No other doc sets direction; no writer of a `BODY_END` entry is left in `lib/`; a test asserts writes → `seo-tags` → publish → live check |
 | 1 Story map | `jobs[].segments` under the hero rule (a job takes the segment whose hero makes the search; a research need a supplied page answers is that hero's research job; a job grounded in something the business sells gets `[]` only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the nearest segment with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search; `[]` only with a reason naming who the searchers are), `pageJobs` with the page-job call, its null-job note contract and the no_job revision pass, retirement history saved on the map (`retirements`: slug, successor, retiredAt) and kept across cycles so a chain resolves to the job that exists now, the whole-map story checks including the slug/topic-name format check whose format word must come from a supplied offer naming more than the section and which retires stored format jobs before the refresh (releasing their carried verdict queries back to the tranche, re-judging pages that pointed at them and reporting `retiredJobs`), the save gate (final map checks and successful calls; refused refresh keeps the stored map and completes the run from it), the deterministic story attribution (`lib/research/story-pages.ts`, home and action before utility and no_job) and `scripts/story-map.ts`, which exits 1 on a refusal; no stored `pages[]`; the drafter stops writing `searchStages` | On both sites the save gate would save; every indexable page has segments and a status, or is excluded or utility; every trusted segment is led by a non-brand job and every trusted story has a brand job; every page in an off_story/no_job basis (with its note as reason) has searchers who want what no segment wants; every page selling property carries a segment; no job is a blog, news or resources section without a real supplied offer naming it; Atelier's agenda pages (fr and en), /objets-deco, /, tapisserie posts, products and upholstery/how-to posts carry the same on-story answer in the GSC and no-SC runs; Susi's buying-process, risk, scam and vet posts and /desarrollos-irregulares lead pre-deposit-due-diligence, /about and /testimonials serve every segment, blog category pages are utility, and the hospitals guide, rentals and tourism posts stay off_story with a reason naming who searches; Atelier's lamp product pages lead with luminaires; Susi's city condo pages lead with budget-condo-buyers; every category, service or place page answers a job of its own, and no job is retired to shrink the map (Susi's Akumal, Bacalar and Puerto Aventuras pages each answer their own job); both sites have 0 orphaned verdicts and carry job counts before/after follow-ups and carried return/restore counts. |
 | 2 Plan | `PlanItem`, holes, measure and dated baseline, slot order, accept and dismiss on the board; retired-job items move to their successor's key on any refresh; segment reordering in WAH Settings | Every item has a source, a measure and a dated baseline; reordering segments in WAH reorders the plan; accepting records the decision only; an open retired-job item moves to its successor keeping status, decision and baseline and a collision keeps one row by the stated rule; Susi's hospitals guide (a traffic loss on an entry page) no longer leads, her top segment's offer work does; Atelier's restoration offer page, lamp product pages and seat/decor catalog pages are in the plan under a segment |
+| 2.1 Whole-site crawl | The crawl and crawl history as in Cadence and cost: no 500-page cap, every sitemap URL and hreflang alternate queued, no `nofollow` or `/cdn-cgi/` link followed, the daily prune; the page-job tranche without a cap, in batches | Susi's crawl holds both languages and stops below the ceiling, her first map refresh on it leaves no page unjudged, and her English type pages (`/akumal-house-sale`, `/cozumel-penthouse-sale` and the four others) answer their own jobs; no crawl holds a `/cdn-cgi/` URL or follows a link from a `nofollow` page; every site's daily crawl still finishes the same day; after the first prune only kept crawls have page, link and issue rows, and the previous month's review pack gives the same site-changes section before and after it |
 | 3 Review | The plan in the pack, item status, plan proposals, initiatives named by item, work order in code | A replay on each site reports on every accepted item; every initiative names an item or `outside_plan`; three runs give the same top three |
 | 4 Board | Slots, "Outside the plan", the no-story prompt; WAH shows the same order | The board and WAH list work in the plan's order; a site without a trusted story shows the prompt |
 | 5 Briefs | Segment, role, next page and trusted proof in every brief; the SB7 check on the draft | A brief for one of Susi's offer pages names its segment, role and next page and cites only trusted proof |
@@ -515,6 +531,9 @@ Remove each as the phase that replaces it lands; never keep both.
   `pages.inventory[].segment`) → `pageType`. "Segment" means a customer segment only
   (phase 3).
 - The `BODY_END` mount and publishing before `seo-tags` in Wix delivery (phase 0).
+- The daily crawl's 500-page cap (`lib/jobs/site-cycle.ts`), the crawler's first-100
+  sitemap URLs and the page-job tranche cap (`PAGE_JOB_SAMPLE_LIMIT`) → the whole-site
+  crawl (phase 2.1).
 
 Known gaps outside this plan are listed in [`STATE.md`](STATE.md#known-gaps). Fixing
 one does not change this spec.
