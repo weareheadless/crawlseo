@@ -21,6 +21,7 @@ function makeJob(input: {
   kind?: JobKind;
   page?: string | null;
   segments?: string[];
+  reason?: string;
 }): Job {
   return {
     slug: input.slug,
@@ -44,7 +45,7 @@ function makeJob(input: {
     queries: [],
     page: input.page ?? null,
     segments: input.segments ?? [],
-    reason: "",
+    reason: input.reason ?? "",
   };
 }
 
@@ -176,11 +177,31 @@ describe("story page attribution", () => {
     });
   });
 
-  it("attributes a page with no job from on-story traffic, basis evidence", () => {
+  it("keeps a page left no_job off_story with basis no_job and reason no_job", () => {
     const records = attribute({
       jobs: [makeJob({ slug: "archive-collectors", segments: ["collectors"] })],
       verdicts: [verdict("rare collectible", "archive-collectors")],
       pageJobs: [pageJob("/legacy", null, "no_job")],
+      pages: ["/legacy"],
+      traffic: [traffic("rare collectible", "/legacy", 30)],
+      pageTypeRules: [{ type: "blog", pattern: "/legacy" }],
+    });
+    expect(byPath(records, "/legacy")).toMatchObject({
+      basis: "no_job",
+      status: "off_story",
+      reason: "no_job",
+      segments: [],
+      intentSegments: [],
+      evidenceSegments: ["collectors"],
+      role: "entry",
+      judgedImpressions: 30,
+    });
+  });
+
+  it("attributes a page with no intent job from on-story traffic, basis evidence", () => {
+    const records = attribute({
+      jobs: [makeJob({ slug: "archive-collectors", segments: ["collectors"] })],
+      verdicts: [verdict("rare collectible", "archive-collectors")],
       pages: ["/legacy"],
       traffic: [traffic("rare collectible", "/legacy", 30)],
       pageTypeRules: [{ type: "blog", pattern: "/legacy" }],
@@ -230,12 +251,13 @@ describe("story page attribution", () => {
     });
     const article = byPath(records, "/blog/unrelated");
     expect(article).toMatchObject({
-      basis: "evidence",
+      basis: "no_job",
       status: "off_story",
+      reason: "no_job",
       segments: [],
       evidenceSegments: [],
       impressions: 4080,
-      judgedImpressions: 80,
+      judgedImpressions: 0,
       role: "entry",
     });
   });
@@ -281,31 +303,33 @@ describe("story page attribution", () => {
     expect(brandOnly.share).toEqual({ families: 0, collectors: 0, trade: 0 });
   });
 
-  it("counts noise and job-less verdicts as judged with no segment and applies 10 and 25 percent thresholds", () => {
+  it("counts only job-tied verdicts in the evidence denominator and applies 10 and 25 percent thresholds", () => {
     const jobs = [
       makeJob({ slug: "family-job", segments: ["families"] }),
       makeJob({ slug: "collector-job", segments: ["collectors"] }),
+      makeJob({ slug: "empty-job", segments: [], reason: "No trusted segment applies." }),
     ];
     const records = attribute({
       jobs,
       verdicts: [
         verdict("family query", "family-job"),
         verdict("collector query", "collector-job", "context"),
+        verdict("empty-job query", "empty-job"),
         verdict("noise query", null, "noise"),
         verdict("context query", null, "context"),
         verdict("out of market query", null, "out_of_market"),
       ],
       pageJobs: [
-        pageJob("/evidence", null, "no_job"),
         pageJob("/below-threshold", "collector-job"),
       ],
       pages: ["/evidence", "/below-threshold"],
       traffic: [
         traffic("family query", "/evidence", 3),
         traffic("collector query", "/evidence", 2),
-        traffic("noise query", "/evidence", 3),
-        traffic("context query", "/evidence", 1),
-        traffic("out of market query", "/evidence", 1),
+        traffic("empty-job query", "/evidence", 5),
+        traffic("noise query", "/evidence", 50),
+        traffic("context query", "/evidence", 20),
+        traffic("out of market query", "/evidence", 10),
         traffic("unjudged query", "/evidence", 200),
         traffic("family query", "/below-threshold", 9),
       ],
@@ -316,11 +340,12 @@ describe("story page attribution", () => {
       status: "ranking",
       segments: ["families"],
       evidenceSegments: ["families"],
-      impressions: 210,
+      impressions: 290,
       judgedImpressions: 10,
     });
     // The collector share is 20% here, below the 25% evidence-share floor;
-    // noise, job-less and unjudged impressions do not make a segment.
+    // the job without segments counts as no segment, and noise, job-less
+    // context, out-of-market and unjudged impressions stay out entirely.
     expect(evidence.share).toEqual({
       families: 0.3,
       collectors: 0.2,
@@ -336,9 +361,50 @@ describe("story page attribution", () => {
     });
   });
 
+  it("does not mark a page wrong_audience from noise or job-less context traffic", () => {
+    const jobs = [
+      makeJob({ slug: "restore", segments: ["collectors"] }),
+      makeJob({ slug: "buy-lamp", segments: ["families"] }),
+    ];
+    const records = attribute({
+      jobs,
+      verdicts: [
+        verdict("restore query", "restore"),
+        verdict("lamp query", "buy-lamp"),
+        verdict("coquelicot noise", null, "noise"),
+        verdict("job-less context", null, "context"),
+        verdict("unjudged", null, "noise"),
+      ],
+      pageJobs: [pageJob("/lamp", "buy-lamp"), pageJob("/home", "restore")],
+      pages: ["/lamp", "/home"],
+      traffic: [
+        traffic("lamp query", "/lamp", 4),
+        traffic("coquelicot noise", "/lamp", 77),
+        traffic("job-less context", "/lamp", 20),
+        traffic("restore query", "/home", 16),
+        traffic("coquelicot noise", "/home", 100),
+        traffic("job-less context", "/home", 28),
+      ],
+    });
+    // Fewer than 10 job-tied impressions: no evidence, so not_ranking rather
+    // than wrong_audience, and noise/job-less context stay out of the share.
+    expect(byPath(records, "/lamp")).toMatchObject({
+      status: "not_ranking",
+      segments: ["families"],
+      evidenceSegments: [],
+      judgedImpressions: 4,
+      share: { families: 1, collectors: 0, trade: 0 },
+    });
+    expect(byPath(records, "/home")).toMatchObject({
+      status: "ranking",
+      judgedImpressions: 16,
+      share: { families: 0, collectors: 1, trade: 0 },
+    });
+  });
+
   it("marks utility, excluded and empty-intent records with their own statuses", () => {
     const records = attribute({
-      jobs: [makeJob({ slug: "empty-job", segments: [], page: "/empty" })],
+      jobs: [makeJob({ slug: "empty-job", segments: [], page: "/empty", reason: "No trusted segment applies." })],
       pageJobs: [
         pageJob("/privacy", null, "utility"),
         pageJob("/account", "empty-job"),
@@ -361,6 +427,7 @@ describe("story page attribution", () => {
     expect(byPath(records, "/empty")).toMatchObject({
       basis: "intent",
       status: "off_story",
+      reason: "No trusted segment applies.",
       segments: [],
       intentSegments: [],
     });

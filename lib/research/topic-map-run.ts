@@ -3,8 +3,9 @@ import type { PrismaClient } from "@prisma/client";
 import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
 import { readBrandscriptStory, trustedStorySegments } from "@/lib/brandscript/story";
 import { demandCandidateSince, researchCandidateQueries } from "@/lib/research/demand-candidates";
-import { loadJobMap, proposeJobMap, saveJobMap, type JobMap, type JobMapInput } from "@/lib/research/job-map";
-import { proposePageJobs } from "@/lib/research/page-jobs";
+import { buildQueryLandingPages, loadJobMap, proposeJobMap, saveJobMap, type JobMap, type JobMapInput } from "@/lib/research/job-map";
+import { settleStoryMapJobs } from "@/lib/research/story-map-settle";
+import { loadStoryPageTraffic } from "@/lib/research/story-pages";
 import {
   buildTopicMap,
   loadTopicMapData,
@@ -131,6 +132,30 @@ export async function buildJobMapProposalContext(
   }
   const story = await readBrandscriptStory(db, site.projectId);
   const storySegments = trustedStorySegments(story);
+  const pages = (rawData.indexablePages ?? rawData.pages.map((page) => ({
+    url: page.url,
+    path: page.path,
+    title: page.title,
+    h1: page.h1,
+    wordCount: page.wordCount,
+  }))).map((page) => ({
+    url: page.url,
+    path: page.path,
+    title: page.title,
+    h1: page.h1,
+    wordCount: page.wordCount,
+    ...(page.description ? { description: page.description } : {}),
+  }));
+  const queryLandingPages = options.noSearchConsole
+    ? undefined
+    : buildQueryLandingPages(
+        (rawData.pageQueries ?? []).map((row) => ({
+          query: row.query,
+          page: row.url,
+          impressions: row.impressions,
+        })),
+        pages
+      );
   const input: JobMapInput = {
     domain: site.domain,
     language: rawData.context.language,
@@ -151,20 +176,8 @@ export async function buildJobMapProposalContext(
       concerns: knowledgeFieldList(rawData.fields, "concerns"),
     },
     offers: rawData.marketScope.offers,
-    pages: (rawData.indexablePages ?? rawData.pages.map((page) => ({
-      url: page.url,
-      path: page.path,
-      title: page.title,
-      h1: page.h1,
-      wordCount: page.wordCount,
-    }))).map((page) => ({
-      url: page.url,
-      path: page.path,
-      title: page.title,
-      h1: page.h1,
-      wordCount: page.wordCount,
-      ...(page.description ? { description: page.description } : {}),
-    })),
+    pages,
+    ...(queryLandingPages && Object.keys(queryLandingPages).length > 0 ? { queryLandingPages } : {}),
     story: storySegments ? { segments: storySegments } : null,
     queries: demandQueries,
     // Simulating a new site means there is no stored job map to revise.
@@ -216,13 +229,16 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     if (proposed.unassigned.length > 0) {
       warnings.push(`job map left ${proposed.unassigned.length} tranche queries unassigned: ${proposed.unassigned.slice(0, 10).join(", ")}`);
     }
-    const pageJobsProposal = await proposePageJobs({
+    const settlement = await settleStoryMapJobs({
+      proposalInput: proposalContext.input,
       jobMap,
       pages: proposalContext.rawData.indexablePages ?? proposalContext.input.pages,
-      previous: previousJobMap?.pageJobs ?? [],
+      previousPageJobs: previousJobMap?.pageJobs ?? [],
+      loadTraffic: () => loadStoryPageTraffic(db, site.id),
       now,
     });
-    jobMap = { ...jobMap, pageJobs: pageJobsProposal.pageJobs };
+    const pageJobsProposal = settlement.pageJobsProposal;
+    jobMap = settlement.jobMap;
     if (pageJobsProposal.error) warnings.push(`page-job call failed: ${pageJobsProposal.error}`);
     for (const row of pageJobsProposal.issues) warnings.push(`page-job issue: ${row.title} — ${row.reason}`);
     if (pageJobsProposal.pageJobsCall.reproposed) {
@@ -236,6 +252,15 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     }
     if (pageJobsProposal.pageJobsCall.deferred > 0) {
       warnings.push(`page-job tranche deferred ${pageJobsProposal.pageJobsCall.deferred} indexable page(s) to a later cycle`);
+    }
+    const noJobRevision = settlement.noJobRevision;
+    if (noJobRevision) {
+      if (noJobRevision.error) warnings.push(`job-map revision for no_job pages failed: ${noJobRevision.error}`);
+      for (const row of noJobRevision.issues) warnings.push(`job-map revision issue: ${row.title} — ${row.reason}`);
+      if (noJobRevision.rejudgeError) warnings.push(`page-job re-judge for no_job pages failed: ${noJobRevision.rejudgeError}`);
+      for (const row of noJobRevision.rejudgeIssues) warnings.push(`page-job re-judge issue: ${row.title} — ${row.reason}`);
+      if (noJobRevision.verdictRefresh.error) warnings.push(`verdict refresh for re-judged pages failed: ${noJobRevision.verdictRefresh.error}`);
+      for (const row of noJobRevision.verdictRefresh.rejected) warnings.push(`verdict refresh issue: ${row.title} — ${row.reason}`);
     }
     if (input.mode === "execute") await saveJobMap(db, site.id, jobMap);
   }

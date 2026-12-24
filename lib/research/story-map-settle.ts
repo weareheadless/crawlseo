@@ -1,0 +1,270 @@
+import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
+import {
+  buildQueryLandingPages,
+  refreshVerdictsForJobMap,
+  reviseJobMapForNoJobPages,
+  storyMapPathKey,
+  type JobMap,
+  type JobMapInput,
+  type JobMapIssue,
+  type JobMapNoJobPage,
+  type JobMapRevisionInfo,
+  type PageJobVerdict,
+  type VerdictCallInfo,
+} from "@/lib/research/job-map";
+import {
+  proposePageJobs,
+  type PageJobIssue,
+  type PageJobPage,
+  type PageJobsCallInfo,
+} from "@/lib/research/page-jobs";
+
+export type NoJobVerdictRefresh = {
+  /** Queries on the re-judged pages sent back to the verdict call. */
+  queries: string[];
+  /** Before and after for every query whose verdict changed. */
+  changes: Array<{
+    query: string;
+    before: { verdict: string; job: string | null } | null;
+    after: { verdict: string; job: string | null };
+  }>;
+  rejected: Array<{ title: string; reason: string }>;
+  error: string | null;
+  verdictCall: VerdictCallInfo | null;
+};
+
+export type NoJobRevisionResult = {
+  pages: JobMapNoJobPage[];
+  jobMapCall: JobMapRevisionInfo | null;
+  issuesBefore: JobMapIssue[];
+  issues: JobMapIssue[];
+  error: string | null;
+  rejudgeCall: PageJobsCallInfo | null;
+  rejudgeIssues: PageJobIssue[];
+  rejudgeError: string | null;
+  stillNoJob: number;
+  /** Searches landing on the re-judged pages, judged against the revised jobs. */
+  verdictRefresh: NoJobVerdictRefresh;
+};
+
+const EMPTY_VERDICT_REFRESH: NoJobVerdictRefresh = {
+  queries: [],
+  changes: [],
+  rejected: [],
+  error: null,
+  verdictCall: null,
+};
+
+export type StoryMapSettlement = {
+  jobMap: JobMap;
+  pageJobsProposal: Awaited<ReturnType<typeof proposePageJobs>>;
+  noJobRevision: NoJobRevisionResult | null;
+};
+
+function sortVerdicts(verdicts: Iterable<PageJobVerdict>): PageJobVerdict[] {
+  return [...verdicts].sort((left, right) => left.path.localeCompare(right.path));
+}
+
+/**
+ * Settle the page-job verdicts after a job map. Pages this page-job call leaves
+ * no_job go back once to the job map as pagesWithoutJob; the revision adds the
+ * jobs they answer, then only those pages are re-judged against the revised
+ * jobs. A page that is still no_job remains stored as no_job and attribution
+ * reports it off_story with basis no_job and reason no_job.
+ */
+export async function settleStoryMapJobs(input: {
+  proposalInput: JobMapInput;
+  jobMap: JobMap;
+  pages: readonly PageJobPage[];
+  previousPageJobs: readonly PageJobVerdict[];
+  /** Search Console query × page rows for the revised pages' verdict refresh. */
+  traffic?: readonly { query: string; page: string; impressions: number }[];
+  /** Lazily read traffic only when a no_job revision runs. */
+  loadTraffic?: () => Promise<readonly { query: string; page: string; impressions: number }[]>;
+  now?: Date;
+}): Promise<StoryMapSettlement> {
+  const first = await proposePageJobs({
+    jobMap: input.jobMap,
+    pages: input.pages,
+    previous: input.previousPageJobs,
+    now: input.now,
+  });
+  const sent = new Set(first.sentPaths.map((path) => storyMapPathKey(path)));
+  const noJobVerdicts = first.pageJobs.filter(
+    (verdict) =>
+      sent.has(storyMapPathKey(verdict.path)) &&
+      verdict.job === null &&
+      verdict.reason.toLowerCase() === "no_job"
+  );
+  if (noJobVerdicts.length === 0) {
+    return {
+      jobMap: { ...input.jobMap, pageJobs: sortVerdicts(first.pageJobs) },
+      pageJobsProposal: first,
+      noJobRevision: null,
+    };
+  }
+
+  const pageByPath = new Map<string, PageJobPage>();
+  for (const page of input.pages) {
+    const key = storyMapPathKey(page.url || page.path || "");
+    if (key && !pageByPath.has(key)) pageByPath.set(key, page);
+  }
+  const noJobPages: JobMapNoJobPage[] = noJobVerdicts.map((verdict) => {
+    const page = pageByPath.get(storyMapPathKey(verdict.path));
+    return {
+      path: verdict.path,
+      title: (page?.title ?? verdict.title ?? "").trim(),
+      h1: (page?.h1 ?? "").trim(),
+      description: (page?.description ?? "").trim(),
+    };
+  });
+  const revision = await reviseJobMapForNoJobPages({
+    proposal: input.proposalInput,
+    jobMap: { ...input.jobMap, pageJobs: first.pageJobs },
+    pages: noJobPages,
+    now: input.now,
+  });
+  if (!revision.jobMap) {
+    return {
+      jobMap: { ...input.jobMap, pageJobs: sortVerdicts(first.pageJobs) },
+      pageJobsProposal: first,
+      noJobRevision: {
+        pages: noJobPages,
+        jobMapCall: revision.revisionCall,
+        issuesBefore: revision.issuesBefore,
+        issues: revision.issues,
+        error: revision.error,
+        rejudgeCall: null,
+        rejudgeIssues: [],
+        rejudgeError: null,
+        stillNoJob: noJobPages.length,
+        verdictRefresh: { ...EMPTY_VERDICT_REFRESH, queries: [] },
+      },
+    };
+  }
+
+  const revised = revision.jobMap;
+  const rejudge = await proposePageJobs({
+    jobMap: revised,
+    pages: input.pages,
+    previous: [],
+    now: input.now,
+    onlyPaths: noJobPages.map((page) => page.path),
+  });
+  const noJobKeys = new Set(noJobPages.map((page) => storyMapPathKey(page.path)));
+  const jobOwnedKeys = new Set(
+    revised.jobs.flatMap((job) => (job.page ? [storyMapPathKey(job.page)] : []))
+  );
+
+  // The pages sent back to the revision have just gained their jobs. Judge the
+  // searches landing on those pages against the revised jobs in this run, so a
+  // query judged context or noise before the job existed can become its demand.
+  let verdictRefresh: NoJobVerdictRefresh = { ...EMPTY_VERDICT_REFRESH };
+  let finalVerdicts = revised.verdicts;
+  if (noJobKeys.size > 0) {
+    const traffic = input.traffic ?? (input.loadTraffic ? await input.loadTraffic() : []);
+    const pageQueries = new Map<string, { query: string; impressions: number }>();
+    for (const row of traffic) {
+      if (!row.query || !row.page || !Number.isFinite(row.impressions) || row.impressions <= 0) continue;
+      const key = storyMapPathKey(row.page);
+      if (!noJobKeys.has(key)) continue;
+      const queryKey = normalizeQuery(row.query);
+      if (!queryKey) continue;
+      const existing = pageQueries.get(queryKey);
+      if (existing) {
+        existing.impressions += row.impressions;
+      } else {
+        pageQueries.set(queryKey, { query: row.query, impressions: row.impressions });
+      }
+    }
+    if (pageQueries.size > 0) {
+      const proposalByQuery = new Map(
+        input.proposalInput.queries.map((query) => [normalizeQuery(query.query), query])
+      );
+      const verdictByQuery = new Map(
+        revised.verdicts.map((verdict) => [normalizeQuery(verdict.query), verdict])
+      );
+      const landingPages = buildQueryLandingPages(traffic, input.pages.map((page) => ({
+        url: page.url,
+        path: page.path ?? storyMapPathKey(page.url),
+        title: page.title,
+      })));
+      const queries = [...pageQueries.entries()].map(([queryKey, row]) => {
+        const proposal = proposalByQuery.get(queryKey);
+        return {
+          query: verdictByQuery.get(queryKey)?.query ?? proposal?.query ?? row.query,
+          impressions: proposal?.impressions ?? row.impressions,
+          volume: proposal?.volume ?? null,
+          page: landingPages[queryKey] ?? null,
+        };
+      });
+      const refresh = await refreshVerdictsForJobMap({
+        proposal: input.proposalInput,
+        jobMap: revised,
+        queries,
+        now: input.now,
+      });
+      const updated = new Map(revised.verdicts.map((verdict) => [normalizeQuery(verdict.query), verdict]));
+      const changes: NoJobVerdictRefresh["changes"] = [];
+      for (const verdict of refresh.verdicts) {
+        const key = normalizeQuery(verdict.query);
+        const before = updated.get(key);
+        if (
+          !before ||
+          before.verdict !== verdict.verdict ||
+          before.job !== verdict.job
+        ) {
+          changes.push({
+            query: verdict.query,
+            before: before ? { verdict: before.verdict, job: before.job } : null,
+            after: { verdict: verdict.verdict, job: verdict.job },
+          });
+        }
+        updated.set(key, verdict);
+      }
+      finalVerdicts = [...updated.values()];
+      verdictRefresh = {
+        queries: queries.map((query) => query.query),
+        changes,
+        rejected: refresh.rejected,
+        error: refresh.error,
+        verdictCall: refresh.verdictCall.calls > 0 ? refresh.verdictCall : null,
+      };
+    }
+  }
+  const revisedSlugs = new Set(revised.jobs.map((job) => job.slug));
+  const merged = new Map<string, PageJobVerdict>();
+  for (const verdict of first.pageJobs) {
+    const key = storyMapPathKey(verdict.path);
+    if (!key || noJobKeys.has(key)) continue;
+    if (verdict.job === null || revisedSlugs.has(verdict.job)) merged.set(key, verdict);
+  }
+  for (const verdict of rejudge.pageJobs) {
+    const key = storyMapPathKey(verdict.path);
+    if (!key || jobOwnedKeys.has(key)) continue;
+    merged.set(key, verdict);
+  }
+  const finalPageJobs = sortVerdicts(merged.values());
+  const stillNoJob = noJobPages.filter((page) => {
+    const key = storyMapPathKey(page.path);
+    if (jobOwnedKeys.has(key)) return false;
+    const verdict = merged.get(key);
+    return !verdict || verdict.job === null;
+  }).length;
+  return {
+    jobMap: { ...revised, verdicts: finalVerdicts, pageJobs: finalPageJobs },
+    pageJobsProposal: first,
+    noJobRevision: {
+      pages: noJobPages,
+      jobMapCall: revision.revisionCall,
+      issuesBefore: revision.issuesBefore,
+      issues: revision.issues,
+      error: revision.error,
+      rejudgeCall: rejudge.pageJobsCall,
+      rejudgeIssues: rejudge.issues,
+      rejudgeError: rejudge.error,
+      stillNoJob,
+      verdictRefresh,
+    },
+  };
+}

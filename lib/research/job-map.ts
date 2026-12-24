@@ -1,8 +1,9 @@
 
 import type { PrismaClient } from "@prisma/client";
 
-import { chatJson } from "@/lib/ai/chat";
+import { chatJson, type ChatUsage } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
+import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
 
 /**
  * The job map: what the searcher is trying to do, before any topic is named.
@@ -39,6 +40,9 @@ export type StoryMapExclusion = {
 };
 
 export type JobMapIssue = { title: string; reason: string };
+
+/** Provider usage for one story-map call, beside the documented output ceiling sent. */
+export type StoryMapCallUsage = ChatUsage & { maxOutputTokens: number | null };
 
 /**
  * A page's page-job verdict: the one job whose searches the page is written to
@@ -146,6 +150,8 @@ export type JobMap = {
   };
 };
 
+export type QueryLandingPage = { path: string; title: string };
+
 export type JobMapInput = {
   domain: string;
   language: string;
@@ -168,6 +174,8 @@ export type JobMapInput = {
   offers: Array<{ offer: string; scope: string; markets?: string[] }>;
   pages: Array<{ url?: string; path: string; title: string; h1: string; wordCount: number; description?: string }>;
   queries: Array<{ query: string; impressions: number; volume: number | null }>;
+  /** Search Console's top landing page per normalized query, for the verdict call. */
+  queryLandingPages?: Record<string, QueryLandingPage>;
   /** The trusted owner-accepted story, when one exists. */
   story?: {
     segments: Array<{ key: string; name: string; desire?: string; externalProblem?: string }>;
@@ -293,6 +301,54 @@ export function storyMapPathKey(value: string): string {
   } catch {
     return path.toLowerCase();
   }
+}
+
+/**
+ * The page each query lands on most in Search Console traffic, keyed by
+ * normalized query. A title comes from the site's page inventory; the path is
+ * the fact the verdict batch shows beside the query.
+ */
+export function buildQueryLandingPages(
+  rows: readonly { query: string; page: string; impressions: number }[],
+  pages: readonly { url?: string; path: string; title: string }[]
+): Record<string, QueryLandingPage> {
+  const titleByPath = new Map<string, string>();
+  for (const page of pages) {
+    const key = storyMapPathKey(page.path || page.url || "");
+    if (key && !titleByPath.has(key)) titleByPath.set(key, page.title ?? "");
+  }
+  const byQuery = new Map<string, Map<string, { path: string; title: string; impressions: number }>>();
+  for (const row of rows) {
+    if (!row.query || !row.page || !Number.isFinite(row.impressions) || row.impressions <= 0) continue;
+    const queryKey = normalizeQuery(row.query);
+    const path = storyMapPathKey(row.page);
+    if (!queryKey || !path) continue;
+    const byPath = byQuery.get(queryKey) ?? new Map<string, { path: string; title: string; impressions: number }>();
+    const existing = byPath.get(path);
+    if (existing) existing.impressions += row.impressions;
+    else byPath.set(path, { path, title: titleByPath.get(path) ?? "", impressions: row.impressions });
+    byQuery.set(queryKey, byPath);
+  }
+  const out: Record<string, QueryLandingPage> = {};
+  for (const [queryKey, byPath] of byQuery) {
+    const top = [...byPath.values()].sort(
+      (left, right) => right.impressions - left.impressions || left.path.localeCompare(right.path)
+    )[0];
+    if (top) out[queryKey] = { path: top.path, title: top.title };
+  }
+  return out;
+}
+
+const UNDECIDED_SEGMENTS = Symbol("undecidedSegments");
+
+/**
+ * Whether a stored job has segments this code decided: a non-empty list, or an
+ * explicit [] with its reason. A legacy stored map without a segments array
+ * carries no decision even when its reason is non-empty.
+ */
+export function hasDecidedSegments(job: Job): boolean {
+  if ((job as unknown as Record<symbol, boolean>)[UNDECIDED_SEGMENTS]) return false;
+  return job.segments.length > 0 || job.reason.trim().length > 0;
 }
 
 /**
@@ -459,6 +515,7 @@ export function selectTranche(
 const SYSTEM = [
   "You map search demand to the jobs people are trying to do for this business.",
   "A job is what the searcher is trying to accomplish, in their words: 'I want to buy a condo in Tulum', 'I want to check whether this project is legitimate', 'I want to learn to freedive'. A keyword is not a job.",
+  "A job is a need a searcher has, never a site section or content format such as a blog, news or resources; a content page goes to the need its text answers.",
   "Read the crawled business facts, the services and offers it sells, and the page inventory. Those facts are authoritative: a job is served only when the supplied services or offers include it, or a supplied page sells it. A blog guide is not an offer. If the facts do not say, use unknown; do not invent an offer or a page. Every distinct offer and every catalog group the supplied pages sell is a job the business serves: include a job for it, grouped rather than one per record, even when no measured query in this cycle expresses it.",
   "When a job names a supplied offer or page but no measured query expresses it, set queries to [] and say in its reason that it comes from the supplied offer or page. When a job does have measured queries, list the tranche queries that express it.",
   "A topic is a roll-up of one job. Decide the topic in the same response: topicName (the short label), kind (brand or market), intent (informational, commercial, transactional, local or mixed), relevance (high, medium or low), coverageKind (service, product, content, local, brand, business or mixed), offerKey (the supplied offer, or the topic name when no offer fits), needTerms (the forms buyers search, in their language, including singular/plural and word order), localIntent (phrases that signal local intent without naming a place, in the buyer language), and actionHint (one sentence).",
@@ -480,6 +537,7 @@ const SYSTEM_VERDICTS = [
   "You receive the jobs already decided for this business and one batch of measured queries.",
   "Assign every query in the batch to exactly one verdict: demand (this job, this market, this buyer intent), context (names the market or the business but not the job), noise (shares a word but serves a different job or meaning), or out_of_market (another place or audience).",
   "For a demand verdict, set job to the job slug. For every other verdict, job is null.",
+  "Each query carries the page it lands on most (path and title). Use that page only to see what the site offers under that name; the query's own words still decide the verdict.",
   "A bare place ('tulum') is context, never demand. A bare category noun is context unless the query also carries the specific job. A query that names a different job with the same word is noise.",
   "Do not leave a query unassigned. If it fits no job, mark it context, noise or out_of_market and say why.",
   "Return exactly one JSON object: { verdicts: [{ query, verdict, job, reason }] }. Keep each reason under 160 characters.",
@@ -543,12 +601,61 @@ function parseExcludePaths(record: Record<string, unknown>): StoryMapExclusion[]
   return excludePaths;
 }
 
+export function mergeJobs(current: readonly Job[], updates: readonly Job[]): Job[] {
+  const bySlug = new Map(current.map((job) => [job.slug, job]));
+  for (const job of updates) bySlug.set(job.slug, job);
+  return [...bySlug.values()];
+}
+
+/**
+ * Whole-map checks over a merged job list: every trusted segment must lead a
+ * non-brand job, a trusted story needs a brand job, required carried jobs must
+ * exist, and no verdict may point at a job missing from the map.
+ */
+export function wholeMapJobIssues(
+  jobs: readonly Job[],
+  storySegments: ReadonlyArray<{ key: string }>,
+  options: { verdicts?: readonly JobVerdict[]; requiredJobSlugs?: readonly string[] } = {}
+): JobMapIssue[] {
+  const issues: JobMapIssue[] = [];
+  if (storySegments.length > 0) {
+    for (const segment of storySegments) {
+      const hasLead = jobs.some((job) => job.topic.kind !== "brand" && job.segments[0] === segment.key);
+      if (!hasLead) {
+        issues.push({
+          title: `story segment ${segment.key}`,
+          reason: `no non-brand job has "${segment.key}" as its first story segment`,
+        });
+      }
+    }
+    if (!jobs.some((job) => job.topic.kind === "brand")) {
+      issues.push({ title: "story brand", reason: "a trusted story needs a brand job voicing every segment" });
+    }
+  }
+  const slugs = new Set(jobs.map((job) => job.slug));
+  for (const slug of options.requiredJobSlugs ?? []) {
+    if (!slugs.has(slug)) {
+      issues.push({ title: `job ${slug}`, reason: "a job that still owns carried demand is missing from the job map" });
+    }
+  }
+  for (const verdict of options.verdicts ?? []) {
+    if (verdict.job && !slugs.has(verdict.job)) {
+      issues.push({
+        title: `verdict ${verdict.query}`,
+        reason: `verdict points at job "${verdict.job}" missing from the job map`,
+      });
+    }
+  }
+  return issues;
+}
+
 export function parseJobMap(
   record: Record<string, unknown>,
   input: Pick<JobMapInput, "pages" | "queries" | "offers" | "story">,
   meta: { proposedBy: "ai" | "human"; model: string | null; generatedAt?: string },
   tranche?: Array<{ query: string; impressions: number; volume: number | null }>,
-  citeable?: Array<{ query: string; impressions: number; volume: number | null }>
+  citeable?: Array<{ query: string; impressions: number; volume: number | null }>,
+  options: { wholeMap?: boolean } = {}
 ): { jobMap: JobMap; rejected: Array<{ title: string; reason: string }>; issues: JobMapIssue[] } {
   const rejected: Array<{ title: string; reason: string }> = [];
   const issues: JobMapIssue[] = [];
@@ -700,6 +807,9 @@ export function parseJobMap(
   const parsedVerdicts = parseVerdicts(record, sample, jobs);
   rejected.push(...parsedVerdicts.rejected);
   const verdicts = parsedVerdicts.verdicts;
+  if (options.wholeMap !== false) {
+    issues.push(...wholeMapJobIssues(jobs, storySegments, { verdicts }));
+  }
 
   const pageTypeRules: JobMap["pageTypeRules"] = [];
   for (const raw of Array.isArray(record.pageTypeRules) ? record.pageTypeRules : []) {
@@ -771,7 +881,149 @@ export type JobMapCallInfo = {
   reproposed: boolean;
   /** What failed in the first proposal when a re-proposal ran. */
   reproposalReason: JobMapReproposalReason | null;
+  /** Provider usage for each job-map call response. */
+  usage: StoryMapCallUsage[];
+  /** Job counts before and after each follow-up call (the one re-proposal). */
+  followUps: Array<{
+    kind: string;
+    jobsBefore: number;
+    jobsReturned: number;
+    jobsAfter: number;
+    /** Missing carried slugs the correction returned. */
+    carriedJobsReturned?: string[];
+    /** Missing carried slugs restored from their decided stored definition. */
+    carriedJobsRestored?: string[];
+  }>;
 };
+
+export type VerdictCallInfo = {
+  calls: number;
+  attempts: number;
+  totalDurationMs: number;
+  usage: StoryMapCallUsage[];
+};
+
+type VerdictBatchQuery = {
+  query: string;
+  impressions: number;
+  volume: number | null;
+  page?: QueryLandingPage | null;
+};
+
+type VerdictJobsPayload = {
+  slug: string;
+  statement: string;
+  stage: JobStage;
+  marketScope: JobMarketScope;
+  marketPlaces: string[];
+  businessFit: JobFit;
+  topic: { name: string; needTerms: string[]; intent: JobIntent };
+};
+
+type VerdictPayloadBase = {
+  domain: string;
+  language: string;
+  market: string | null;
+  audienceMarket: string | null;
+  jobs: VerdictJobsPayload[];
+};
+
+async function runVerdictCalls(input: {
+  config: NonNullable<ReturnType<typeof contentWriterConfig>>;
+  payload: VerdictPayloadBase;
+  queries: readonly VerdictBatchQuery[];
+  call: VerdictCallInfo;
+}): Promise<{
+  verdicts: JobVerdict[];
+  rejected: Array<{ title: string; reason: string }>;
+  error: string | null;
+}> {
+  const batchSize = 80;
+  const verdicts: JobVerdict[] = [];
+  const rejected: Array<{ title: string; reason: string }> = [];
+  let error: string | null = null;
+  const jobs: Job[] = [];
+  // parseVerdicts only needs slug, businessFit and existence; the payload jobs
+  // are a projection of these supplied jobs.
+  const jobSlugs = new Set(input.payload.jobs.map((job) => job.slug));
+  for (const job of input.payload.jobs) {
+    jobs.push({
+      slug: job.slug,
+      statement: job.statement,
+      who: "",
+      stage: job.stage,
+      language: input.payload.language,
+      market: { scope: job.marketScope, places: job.marketPlaces },
+      businessFit: job.businessFit,
+      topic: {
+        name: job.topic.name,
+        kind: "market",
+        intent: job.topic.intent,
+        relevance: "high",
+        coverageKind: "product",
+        offerKey: "",
+        needTerms: job.topic.needTerms,
+        localIntent: [],
+        actionHint: "",
+      },
+      queries: [],
+      page: null,
+      segments: [],
+      reason: "",
+    });
+  }
+  if (jobs.length !== jobSlugs.size) return { verdicts, rejected, error: "duplicate job slugs" };
+  for (let index = 0; index < input.queries.length; index += batchSize) {
+    const batch = input.queries.slice(index, index + batchSize).map((query) => ({
+      ...query,
+      page: query.page ?? null,
+    }));
+    const runBatch = async (queries: typeof batch, extra?: Record<string, unknown>) => {
+      const startedAt = Date.now();
+      input.call.calls += 1;
+      try {
+        const parsed = await chatJson({
+          config: input.config,
+          system: SYSTEM_VERDICTS,
+          user: JSON.stringify({ ...input.payload, queries, correction: extra }),
+          temperature: 0.2,
+          attempts: 3,
+          timeoutMs: 300_000,
+          jsonMode: false,
+          onAttempt: () => {
+            input.call.attempts += 1;
+          },
+          onUsage: (usage) => {
+            input.call.usage.push({ ...usage, maxOutputTokens: input.config.maxOutputTokens ?? null });
+          },
+        });
+        return parseVerdicts(asRecord(parsed), queries, jobs);
+      } finally {
+        input.call.totalDurationMs += Date.now() - startedAt;
+      }
+    };
+    try {
+      let parsed = await runBatch(batch);
+      rejected.push(...parsed.rejected);
+      const missing = batch.filter((query) => !parsed.verdicts.some((verdict) => verdict.query === query.query));
+      if (missing.length > 0) {
+        const retry = await runBatch(batch, {
+          reason: "The first pass left queries in this batch unassigned.",
+          unassigned: missing.map((query) => query.query),
+          instruction: "Assign every query in the batch. Return the complete batch, not a diff.",
+        });
+        rejected.push(...retry.rejected);
+        const byQuery = new Map(parsed.verdicts.map((verdict) => [verdict.query, verdict]));
+        for (const verdict of retry.verdicts) byQuery.set(verdict.query, verdict);
+        parsed = { verdicts: [...byQuery.values()], rejected: [] };
+      }
+      verdicts.push(...parsed.verdicts);
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
+    }
+  }
+  return { verdicts, rejected, error };
+}
 
 export async function proposeJobMap(
   input: JobMapInput
@@ -787,6 +1039,8 @@ export async function proposeJobMap(
   jobIssues: JobMapIssue[];
   /** Timing of the job-map proposal call(s). */
   jobMapCall?: JobMapCallInfo;
+  /** Timing and usage of the verdict batches against the settled jobs. */
+  verdictCall?: VerdictCallInfo;
 }> {
   const config = contentWriterConfig();
   if (!config) return { jobMap: null, rejected: [], unassigned: [], error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null, jobIssuesBefore: [], jobIssues: [] };
@@ -852,8 +1106,10 @@ export async function proposeJobMap(
     attempts: 0,
     reproposed: false,
     reproposalReason: null,
+    usage: [],
+    followUps: [],
   };
-  const jobsRun = async (extra?: Record<string, unknown>) => {
+  const jobsRun = async (extra?: Record<string, unknown>, parseOptions: { wholeMap?: boolean } = {}) => {
     const startedAt = Date.now();
     jobMapCall.calls += 1;
     try {
@@ -868,8 +1124,18 @@ export async function proposeJobMap(
         onAttempt: () => {
           jobMapCall.attempts += 1;
         },
+        onUsage: (usage) => {
+          jobMapCall.usage.push({ ...usage, maxOutputTokens: config.maxOutputTokens ?? null });
+        },
       });
-      return parseJobMap({ ...asRecord(parsed), verdicts: [] }, input, { proposedBy: "ai", model: config.model }, sample, citeable);
+      return parseJobMap(
+        { ...asRecord(parsed), verdicts: [] },
+        input,
+        { proposedBy: "ai", model: config.model },
+        sample,
+        citeable,
+        parseOptions
+      );
     } finally {
       const elapsed = Date.now() - startedAt;
       if (jobMapCall.calls === 1) jobMapCall.firstDurationMs = elapsed;
@@ -901,19 +1167,65 @@ export async function proposeJobMap(
         missingCarriedJobs: missingCarried,
         jobIssues: jobsResult.issues.length,
       };
+      const currentJobs = jobsResult.jobMap.jobs;
+      const beforeCount = currentJobs.length;
+      const previousBySlug = new Map((input.previous?.jobs ?? []).map((job) => [job.slug, job]));
       const corrected = await jobsRun({
         reason: "The first job proposal was incomplete or failed the job contract.",
+        currentJobs: currentJobs.map(rawJob),
+        missingCarriedJobs: missingCarried
+          .map((slug) => previousBySlug.get(slug))
+          .filter((job): job is Job => Boolean(job))
+          .map(rawJob),
         rejected: [
           ...jobsResult.rejected,
           ...missingCarried.map((slug) => ({
             title: slug,
-            reason: "this job still owns judged demand carried from a previous cycle; keep it or explain why that demand is no longer served",
+            reason: "this job still owns judged demand carried from a previous cycle; return this job with its segments decided",
           })),
         ],
         jobIssues: jobsResult.issues,
-        instruction: "Return the complete job list. Every job needs the topic contract, a supplied offer key, valid story segments and either a measured query it expresses or a supplied offer/page it is grounded in; decide segments fresh from each job's current searches and fix every listed job issue.",
+        instruction:
+          "Return only the jobs you add or change (including every missing carried job in missingCarriedJobs); an omitted job stays as it is. Every returned job needs the topic contract, a supplied offer key, valid story segments and either a measured query it expresses or a supplied offer/page it is grounded in; decide segments fresh from each job's current searches and fix every listed job issue.",
+      }, { wholeMap: false });
+      const updatedBySlug = new Map(corrected.jobMap.jobs.map((job) => [job.slug, job]));
+      const carriedJobsReturned = missingCarried.filter((slug) => updatedBySlug.has(slug));
+      const carriedJobsRestored = missingCarried.filter((slug) => {
+        if (updatedBySlug.has(slug)) return false;
+        const stored = previousBySlug.get(slug);
+        return stored ? hasDecidedSegments(stored) : false;
       });
-      if (corrected.jobMap.jobs.length > 0) jobsResult = corrected;
+      const restoredCarried = carriedJobsRestored
+        .map((slug) => previousBySlug.get(slug))
+        .filter((job): job is Job => Boolean(job));
+      const mergedJobs = mergeJobs(mergeJobs(currentJobs, corrected.jobMap.jobs), restoredCarried);
+      const updatedSlugs = new Set(corrected.jobMap.jobs.map((job) => job.slug));
+      const carriedJobIssues = jobsResult.issues.filter(
+        (issue) => issue.title.startsWith("job ") && !updatedSlugs.has(issue.title.slice(4))
+      );
+      const mergedIssues = [
+        ...carriedJobIssues,
+        ...corrected.issues,
+        ...wholeMapJobIssues(mergedJobs, input.story?.segments ?? [], {
+          requiredJobSlugs: [...carriedDemandJobs],
+        }),
+      ];
+      jobMapCall.followUps.push({
+        kind: "reproposal",
+        jobsBefore: beforeCount,
+        jobsReturned: corrected.jobMap.jobs.length,
+        jobsAfter: mergedJobs.length,
+        ...(missingCarried.length > 0 ? { carriedJobsReturned, carriedJobsRestored } : {}),
+      });
+      jobsResult = {
+        jobMap: {
+          ...jobsResult.jobMap,
+          jobs: mergedJobs,
+          summary: corrected.jobMap.summary ?? jobsResult.jobMap.summary,
+        },
+        rejected: corrected.rejected,
+        issues: mergedIssues,
+      };
     }
   } catch (cause) {
     error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
@@ -965,43 +1277,21 @@ export async function proposeJobMap(
 
   // Phase 2: verdict batches against the fixed jobs. Every batch is checked
   // for coverage; a missing query is retried once in that batch, never guessed.
-  const batchSize = 80;
-  const verdicts: JobVerdict[] = [];
+  // Each query also carries the page it lands on most, so the model can see
+  // what the site offers under a name its own words may not repeat.
   const rejected = [...jobsResult.rejected];
-  for (let index = 0; index < sample.length; index += batchSize) {
-    const batch = sample.slice(index, index + batchSize);
-    const runBatch = async (queries: typeof batch, extra?: Record<string, unknown>) => {
-      const parsed = await chatJson({
-        config,
-        system: SYSTEM_VERDICTS,
-        user: JSON.stringify({ ...verdictPayload, queries, correction: extra }),
-        temperature: 0.2,
-        attempts: 3,
-        timeoutMs: 300_000,
-        jsonMode: false,
-      });
-      return parseVerdicts(asRecord(parsed), queries, jobs);
-    };
-    try {
-      let parsed = await runBatch(batch);
-      rejected.push(...parsed.rejected);
-      const missing = batch.filter((query) => !parsed.verdicts.some((verdict) => verdict.query === query.query));
-      if (missing.length > 0) {
-        const retry = await runBatch(batch, {
-          reason: "The first pass left queries in this batch unassigned.",
-          unassigned: missing.map((query) => query.query),
-          instruction: "Assign every query in the batch. Return the complete batch, not a diff.",
-        });
-        rejected.push(...retry.rejected);
-        const byQuery = new Map(parsed.verdicts.map((verdict) => [verdict.query, verdict]));
-        for (const verdict of retry.verdicts) byQuery.set(verdict.query, verdict);
-        parsed = { verdicts: [...byQuery.values()], rejected: [] };
-      }
-      verdicts.push(...parsed.verdicts);
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
-    }
-  }
+  const verdictCall: VerdictCallInfo = { calls: 0, attempts: 0, totalDurationMs: 0, usage: [] };
+  const landingPages = input.queryLandingPages ?? {};
+  const verdictQueries: VerdictBatchQuery[] = sample.map((query) => ({
+    query: query.query,
+    impressions: query.impressions,
+    volume: query.volume,
+    page: landingPages[normalizeQuery(query.query)] ?? null,
+  }));
+  const judged = await runVerdictCalls({ config, payload: verdictPayload, queries: verdictQueries, call: verdictCall });
+  const verdicts = judged.verdicts;
+  rejected.push(...judged.rejected);
+  if (judged.error) error = judged.error;
 
   const assignedSet = new Set(verdicts.map((verdict) => verdict.query));
   const assigned = sampleQueries.filter((query) => assignedSet.has(query)).length;
@@ -1027,6 +1317,10 @@ export async function proposeJobMap(
       carried: selection.carried.length,
     },
   };
+  const finalJobIssues = [
+    ...jobsResult.issues,
+    ...wholeMapJobIssues(jobs, [], { verdicts: allVerdicts }),
+  ];
   return {
     jobMap,
     rejected,
@@ -1034,8 +1328,311 @@ export async function proposeJobMap(
     error,
     model: config.model,
     jobIssuesBefore,
-    jobIssues: jobsResult.issues,
+    jobIssues: finalJobIssues,
     jobMapCall,
+    verdictCall,
+  };
+}
+
+/**
+ * Judge a bounded set of Search Console queries against the jobs just settled.
+ * The no_job revision uses this for the searches landing on the pages it
+ * re-judged, so a new job owns its already-measured searches in the same run.
+ * Each query still carries the page it lands on most.
+ */
+export async function refreshVerdictsForJobMap(input: {
+  proposal: JobMapInput;
+  jobMap: JobMap;
+  queries: readonly VerdictBatchQuery[];
+  now?: Date;
+}): Promise<{
+  verdicts: JobVerdict[];
+  rejected: Array<{ title: string; reason: string }>;
+  error: string | null;
+  verdictCall: VerdictCallInfo;
+}> {
+  const verdictCall: VerdictCallInfo = { calls: 0, attempts: 0, totalDurationMs: 0, usage: [] };
+  const config = contentWriterConfig();
+  if (!config || input.queries.length === 0) {
+    return { verdicts: [], rejected: [], error: null, verdictCall };
+  }
+  const payload: VerdictPayloadBase = {
+    domain: input.proposal.domain,
+    language: input.proposal.language,
+    market: input.proposal.market ?? null,
+    audienceMarket: input.proposal.audienceMarket ?? null,
+    jobs: input.jobMap.jobs.map((job) => ({
+      slug: job.slug,
+      statement: job.statement,
+      stage: job.stage,
+      marketScope: job.market.scope,
+      marketPlaces: job.market.places,
+      businessFit: job.businessFit,
+      topic: { name: job.topic.name, needTerms: job.topic.needTerms, intent: job.topic.intent },
+    })),
+  };
+  const judged = await runVerdictCalls({ config, payload, queries: input.queries, call: verdictCall });
+  const now = (input.now ?? new Date()).toISOString();
+  return {
+    verdicts: judged.verdicts.map((verdict) => ({ ...verdict, judgedAt: now })),
+    rejected: judged.rejected,
+    error: judged.error,
+    verdictCall,
+  };
+}
+
+export type JobMapNoJobPage = {
+  path: string;
+  title: string;
+  h1: string;
+  description: string;
+};
+
+export type JobMapRevisionInfo = {
+  firstDurationMs: number;
+  totalDurationMs: number;
+  calls: number;
+  attempts: number;
+  reproposed: boolean;
+  reproposalReason: JobMapReproposalReason | null;
+  pagesSent: number;
+  usage: StoryMapCallUsage[];
+  /** Job counts before and after each follow-up call. */
+  followUps: Array<{
+    kind: string;
+    jobsBefore: number;
+    jobsReturned: number;
+    jobsAfter: number;
+    carriedJobsReturned?: string[];
+    carriedJobsRestored?: string[];
+  }>;
+};
+
+function rawJob(job: Job): Record<string, unknown> {
+  return {
+    slug: job.slug,
+    statement: job.statement,
+    who: job.who,
+    stage: job.stage,
+    language: job.language,
+    marketScope: job.market.scope,
+    marketPlaces: job.market.places,
+    businessFit: job.businessFit,
+    segments: job.segments,
+    topic: {
+      name: job.topic.name,
+      kind: job.topic.kind,
+      intent: job.topic.intent,
+      relevance: job.topic.relevance,
+      coverageKind: job.topic.coverageKind,
+      offerKey: job.topic.offerKey,
+      needTerms: job.topic.needTerms,
+      localIntent: job.topic.localIntent,
+      actionHint: job.topic.actionHint,
+    },
+    queries: job.queries,
+    page: job.page,
+    reason: job.reason,
+  };
+}
+
+/**
+ * Pages the page-job call left no_job go back once to the job map. The
+ * revision keeps the settled jobs and site config, adds any jobs those pages
+ * answer, and is checked by the same job-map contract and one re-proposal.
+ */
+export async function reviseJobMapForNoJobPages(input: {
+  proposal: JobMapInput;
+  jobMap: JobMap;
+  pages: readonly JobMapNoJobPage[];
+  now?: Date;
+}): Promise<{
+  jobMap: JobMap | null;
+  error: string | null;
+  model: string | null;
+  issuesBefore: JobMapIssue[];
+  issues: JobMapIssue[];
+  revisionCall: JobMapRevisionInfo;
+}> {
+  const revisionCall: JobMapRevisionInfo = {
+    firstDurationMs: 0,
+    totalDurationMs: 0,
+    calls: 0,
+    attempts: 0,
+    reproposed: false,
+    reproposalReason: null,
+    pagesSent: input.pages.length,
+    usage: [],
+    followUps: [],
+  };
+  const config = contentWriterConfig();
+  if (!config) {
+    return { jobMap: null, error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)", model: null, issuesBefore: [], issues: [], revisionCall };
+  }
+  const now = (input.now ?? new Date()).toISOString();
+  const selection = selectTranche(input.proposal.queries, input.jobMap.verdicts);
+  const sample = selection.tranche;
+  const windowByQuery = new Map(input.proposal.queries.map((query) => [query.query, query]));
+  const citeable = [...sample];
+  const cited = new Set(sample.map((query) => query.query));
+  for (const job of input.jobMap.jobs) {
+    for (const query of job.queries) {
+      const row = windowByQuery.get(query);
+      if (!row || cited.has(query)) continue;
+      citeable.push(row);
+      cited.add(query);
+    }
+  }
+  const previous = {
+    summary: input.jobMap.summary,
+    jobs: input.jobMap.jobs.map(rawJob),
+  };
+  const payload = {
+    domain: input.proposal.domain,
+    language: input.proposal.language,
+    businessCountry: input.proposal.country,
+    market: input.proposal.market ?? null,
+    audienceMarket: input.proposal.audienceMarket ?? null,
+    audienceCountry: input.proposal.audienceCountry ?? null,
+    audienceCountries: input.proposal.audienceCountries ?? [],
+    audienceLanguages: input.proposal.audienceLanguages ?? [],
+    business: input.proposal.business,
+    offers: input.proposal.offers,
+    pages: input.proposal.pages,
+    pagesWithoutJob: input.pages,
+    story: input.proposal.story ? { segments: input.proposal.story.segments } : null,
+    today: new Date().toISOString().slice(0, 10),
+    queries: sample,
+    previous,
+    queriesNotSent: Math.max(0, input.proposal.queries.length - sample.length),
+    queriesAlreadyJudged: selection.carried.length + selection.revalidated,
+  };
+  let currentJobs = input.jobMap.jobs;
+  type RevisionAttempt = {
+    parsed: ReturnType<typeof parseJobMap>;
+    jobs: Job[];
+    issues: JobMapIssue[];
+    returned: number;
+  };
+  const run = async (extra: Record<string, unknown>): Promise<RevisionAttempt> => {
+    const startedAt = Date.now();
+    revisionCall.calls += 1;
+    try {
+      const parsed = await chatJson({
+        config,
+        system: `${SYSTEM}\nThis call decides the jobs and site config only. Do not return verdicts; a later call assigns the tranche in batches.`,
+        user: JSON.stringify({ ...payload, correction: extra }),
+        temperature: 0.2,
+        attempts: 3,
+        timeoutMs: 600_000,
+        jsonMode: false,
+        onAttempt: () => {
+          revisionCall.attempts += 1;
+        },
+        onUsage: (usage) => {
+          revisionCall.usage.push({ ...usage, maxOutputTokens: config.maxOutputTokens ?? null });
+        },
+      });
+      const record = asRecord(parsed);
+      const parsedResponse = parseJobMap(
+        {
+          ...record,
+          verdicts: [],
+          // The revision adds or changes jobs; the settled site config stays as it is.
+          pageTypeRules: input.jobMap.pageTypeRules,
+          excludePaths: input.jobMap.excludePaths,
+          newsQueries: input.jobMap.newsQueries,
+        },
+        input.proposal,
+        { proposedBy: "ai", model: config.model, generatedAt: now },
+        sample,
+        citeable,
+        { wholeMap: false }
+      );
+      const before = currentJobs.length;
+      const mergedJobs = mergeJobs(currentJobs, parsedResponse.jobMap.jobs);
+      currentJobs = mergedJobs;
+      const issues = [
+        ...parsedResponse.issues,
+        ...wholeMapJobIssues(mergedJobs, input.proposal.story?.segments ?? [], {
+          verdicts: input.jobMap.verdicts,
+        }),
+      ];
+      revisionCall.followUps.push({
+        kind: revisionCall.calls === 1 ? "revision" : "revision-reproposal",
+        jobsBefore: before,
+        jobsReturned: parsedResponse.jobMap.jobs.length,
+        jobsAfter: mergedJobs.length,
+      });
+      return { parsed: parsedResponse, jobs: mergedJobs, issues, returned: parsedResponse.jobMap.jobs.length };
+    } finally {
+      const elapsed = Date.now() - startedAt;
+      if (revisionCall.calls === 1) revisionCall.firstDurationMs = elapsed;
+      revisionCall.totalDurationMs += elapsed;
+    }
+  };
+
+  const baseCorrection: Record<string, unknown> = {
+    reason: "The page-job call left these supplied pages without a job.",
+    pagesWithoutJob: input.pages,
+    currentJobs: currentJobs.map(rawJob),
+    instruction:
+      "Return only the jobs you add or change; an omitted job stays as it is. A job grounded in one of these pages may have queries []. Decide every job's segments as for any job and use [] only with a reason.",
+  };
+  let result: RevisionAttempt | null = null;
+  let issuesBefore: JobMapIssue[] = [];
+  let error: string | null = null;
+  try {
+    result = await run(baseCorrection);
+    issuesBefore = result.issues;
+    if (result.returned === 0 || result.parsed.rejected.length > 0 || result.issues.length > 0) {
+      revisionCall.reproposed = true;
+      revisionCall.reproposalReason = {
+        rejectedJobs: result.parsed.rejected.length,
+        missingCarriedJobs: [],
+        jobIssues: result.issues.length,
+      };
+      const corrected = await run({
+        ...baseCorrection,
+        currentJobs: currentJobs.map(rawJob),
+        rejected: result.parsed.rejected,
+        jobIssues: result.issues,
+        instruction:
+          `${String(baseCorrection.instruction)} Fix every listed rejected job and job issue.`,
+      });
+      result = corrected;
+    }
+  } catch (cause) {
+    error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
+  }
+  if (!result || currentJobs.length === 0) {
+    return {
+      jobMap: null,
+      error: error ?? "no usable revised job map",
+      model: config.model,
+      issuesBefore,
+      issues: result?.issues ?? [],
+      revisionCall,
+    };
+  }
+  return {
+    jobMap: {
+      ...input.jobMap,
+      jobs: currentJobs,
+      verdicts: input.jobMap.verdicts,
+      counts: input.jobMap.counts,
+      summary: result.parsed.jobMap.summary ?? input.jobMap.summary,
+      pageTypeRules: input.jobMap.pageTypeRules,
+      excludePaths: input.jobMap.excludePaths,
+      newsQueries: input.jobMap.newsQueries,
+      pageJobs: input.jobMap.pageJobs,
+      model: result.parsed.jobMap.model ?? input.jobMap.model,
+    },
+    error,
+    model: config.model,
+    issuesBefore,
+    issues: result.issues,
+    revisionCall,
   };
 }
 
@@ -1069,13 +1666,18 @@ export async function loadJobMap(db: JobMapDb, siteId: string): Promise<JobMap |
     jobs: (record.jobs as unknown[]).map((rawJob) => {
       const job = asRecord(rawJob);
       const legacy = text(job.segment);
+      const storedSegments = Array.isArray(job.segments);
       const stored = Array.isArray(job.segments)
         ? [...new Set(job.segments.filter((key): key is string => typeof key === "string" && Boolean(key.trim())).map((key) => key.trim()))]
         : legacy
           ? [legacy]
           : [];
       const { segment: _legacySegment, ...rest } = job;
-      return { ...(rest as unknown as Job), segments: stored };
+      const loaded = { ...(rest as unknown as Job), segments: stored };
+      if (!storedSegments && !legacy) {
+        Object.defineProperty(loaded, UNDECIDED_SEGMENTS, { value: true, enumerable: false });
+      }
+      return loaded;
     }),
     verdicts,
     pageTypeRules: Array.isArray(record.pageTypeRules) ? (record.pageTypeRules as JobMap["pageTypeRules"]) : [],

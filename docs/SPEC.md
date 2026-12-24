@@ -64,25 +64,53 @@ external problem the job's searches put into words, highest priority first. Most
 searches voice one segment; list another only when the queries voice its desire or
 problem too, never because that segment's people might also make the search. Brand
 searches (`topic.kind === "brand"`) voice every segment. Use `[]`, with a reason,
-when the searches voice none. A job is grounded in a supplied offer or a catalog page the site
+when the searches voice none. A job is a need a searcher has, never a site section
+or content format such as a blog, news or resources; a content page goes to the need
+its text answers. A job is grounded in a supplied offer or a catalog page the site
 sells: when no measured query in the cycle expresses it, its `queries` is empty, so
 a new site without Search Console still has jobs for what it sells. The job-map call
 also decides `pageTypeRules` (home, service, category, product, blog, other, and
 `action` for contact, quote, booking and checkout pages where the call to action
 completes) and `excludePaths`. It still receives the page inventory so each job can
-name its own `page`; it no longer proposes `pages[]`.
+name its own `page`; it no longer proposes `pages[]`. Code checks that every trusted
+segment is the first segment of at least one non-brand job and that a trusted story
+has a brand job (topic.kind brand) voicing every segment; a failed check joins the
+existing one-re-proposal contract and is reported if it remains. Every follow-up
+call (the correction re-proposal and the no_job revision) returns only the jobs it
+adds or changes; code merges them into the current list by slug (a returned slug
+replaces that job, a new slug is added, an omitted job stays; a carried job the
+correction still omits is restored only when its stored definition has decided
+segments, a non-empty list or `[]` with its reason, otherwise the run fails and the
+stored map stays) and runs the whole-map checks on the merged list: carried demand
+owned, every segment led by a non-brand job, a brand job, and no verdict pointing at
+a job missing from the map.
 
 After the job map is settled, a separate page-job call (`pageJobsCall`) assigns every
 indexable page in the cycle's tranche to the one job whose searches the page is
 written to answer, or `null` with reason `utility` (legal, account, cart, search,
-thank-you) or `no_job`. Generic rules only: judge each page by its title, h1 and
-meta description, never by its URL folder or neighbouring pages; a catalog record
-does the buy job of what it sells; a job's own page (`jobs[].page`) is that job's
-page and is not re-judged. The named cap limits pages per cycle; an unchanged page
-keeps its verdict while its path, title and job still exist, and a retitled page or
-a page whose job was retired is re-judged. Every tranche page must be answered once
-with a known slug or `null` plus a reason; a failed contract re-proposes once with
-the recorded reason. Verdicts are stored as `pageJobs` on the job map.
+thank-you, or a page that only lists articles such as a blog index, category,
+archive or tag page) or `no_job`. Generic rules only: judge each page by its title,
+h1 and meta description, never by its URL folder or neighbouring pages; a catalog
+record does the buy job of what it sells; a page about the business itself (about,
+team, reviews or testimonials) answers the brand job; a job's own page
+(`jobs[].page`) is that job's page and is not re-judged. The named cap limits pages
+per cycle; an unchanged page keeps its verdict while its path, title and job still
+exist, and a retitled page or a page whose job was retired is re-judged. Every
+tranche page must be answered once with a known slug or `null` plus a reason; a
+failed contract re-proposes once with the recorded reason. Verdicts are stored as
+`pageJobs` on the job map.
+
+Pages the page-job call leaves `no_job` go back once to the job map as
+`pagesWithoutJob` (path, title, h1, description). The revision adds the jobs they
+answer (zero-query allowed when grounded in the supplied offer or page), decides
+their segments as for any job (`[]` only with a reason), and is checked by the same
+job-map contract and one re-proposal. Then only those pages are re-judged against
+the revised jobs, and searches landing on them are judged against the revised jobs
+in the same run (Search Console only). A page still `no_job` stays `off_story` with
+basis `no_job`; every `off_story` attribution reports its job's reason, or `no_job`.
+Every verdict batch shows each query the page it lands on most (path and title) as
+context for what the site offers under that name; the query's own words still
+decide the verdict.
 
 Story attribution is computed, never stored (`lib/research/story-pages.ts`), from
 the job map, the trusted story's segment keys, the latest crawl's indexable pages
@@ -93,20 +121,26 @@ and 90 days of Search Console query × page impressions:
   every segment. Role is `action` for action pages, else the target job's stage,
   else the verdict job's stage, else the page type (`product`/`category`/`service`
   → `offer`, `home`/`blog`/`other` → `entry`).
-- **Evidence:** judged non-brand impressions only. A `demand` or `context` verdict
-  with a job counts to that job; noise, `out_of_market` and job-less queries count
-  as no segment; brand jobs are skipped entirely. Evidence starts at 10 judged
-  impressions; a segment counts at 25% or more. Evidence segments, judged
+- **Evidence:** only impressions from judged non-brand queries whose verdict ties
+  them to a job count (a `demand` verdict, or a `context` verdict with a job).
+  Queries judged noise, `out_of_market`, job-less context or not yet judged do not
+  enter the denominator; brand jobs are skipped entirely. A job without segments
+  still counts in the denominator as no segment. Evidence starts at 10 of those
+  job-tied impressions; a segment counts at 25% or more. Evidence segments, judged
   impressions and shares are reported beside intent, never merged into it. A page
   with no intent job takes its evidence segments (the searchers placed it), basis
   `evidence`.
 - **Status:** `excluded` matches `excludePaths`; `utility` is a null page-job verdict
-  with reason `utility` and no evidence; `off_story` has no segment from intent or
-  evidence while it has a job or evidence (a job that voices no segment, or traffic
-  that voices none); `not_ranking` has segments and no evidence; `ranking` has
-  evidence segments overlapping the page's segments; `wrong_audience` has evidence
-  present that does not overlap the page's segments, including on-story pages whose
-  traffic voices no segment. Nothing with segments is outside the plan.
+  with reason `utility` and no evidence; a null page-job verdict with reason `no_job`
+  stays `off_story` with basis `no_job` (reason `no_job`); `off_story` otherwise has
+  no segment from intent or evidence while it has a job or evidence (a job that
+  voices no segment, or traffic that voices none), reporting that job's reason;
+  `not_ranking` has segments and no evidence; `ranking` has evidence segments
+  overlapping the page's segments; `wrong_audience` has 10+ job-tied evidence
+  impressions and none of their segment shares reaches 25% for the page's segments,
+  so the job-tied searches that reach it voice only other segments. Noise,
+  `out_of_market` and job-less context traffic cannot make a page `wrong_audience`.
+  Nothing with segments is outside the plan.
 
 `next` is no longer stored: an entry or guide page's `next` is its segment's main
 offer page; an offer page's `next` is an action page.
@@ -260,7 +294,7 @@ or lane change is proven on a disposable tenant, never on a customer.
 | Phase | Builds | Done when |
 | --- | --- | --- |
 | 0 Align | This spec; contradicting docs removed; Wix delivery HEAD-only: no code creates a `BODY_END` entry, and `publishDeliveredPages` and `finalizeDeliveredPage` write `seo-tags` before they publish | No other doc sets direction; no writer of a `BODY_END` entry is left in `lib/`; a test asserts writes → `seo-tags` → publish → live check |
-| 1 Story map | `jobs[].segments`, `pageJobs` with the page-job call and its contract, the deterministic story attribution (`lib/research/story-pages.ts`) and `scripts/story-map.ts`; no stored `pages[]`; the drafter stops writing `searchStages` | On both sites every indexable page has segments and a status, or is excluded or utility; Atelier's lamp product pages lead with luminaires, including those with no impressions; Susi's hospitals guide is off_story and her city condo pages lead with budget-condo-buyers; a --no-search-console run gives every non-utility page segments. |
+| 1 Story map | `jobs[].segments`, `pageJobs` with the page-job call and its contract, the no_job revision pass, the two job-map story checks, the deterministic story attribution (`lib/research/story-pages.ts`) and `scripts/story-map.ts`; no stored `pages[]`; the drafter stops writing `searchStages` | On both sites every indexable page has segments and a status, or is excluded or utility; every trusted segment is led by a non-brand job and every trusted story has a brand job; no page still no_job is on-story (it is off_story with basis no_job and reason); no off_story page's text answers a segment's desire or external problem; Atelier's upholstery and how-to posts carry restoration or DIY segments; Susi's buying-process and risk posts, /desarrollos-irregulares and the vet-developers post lead pre-deposit-due-diligence, /about and /testimonials serve every segment, blog category pages are utility, and the hospitals guide, rentals and tourism posts stay off_story with their reason; Atelier's lamp product pages lead with luminaires, including those with no impressions; Susi's city condo pages lead with budget-condo-buyers; Atelier no-SC against GSC leaves no page off_story in one run and on-story in the other. |
 | 2 Plan | `PlanItem`, holes, measure and baseline, slot order, accept and dismiss on the board; segment reordering in WAH Settings | Every item has a source, a measure and a dated baseline; reordering segments in WAH reorders the plan; Susi's hospitals guide (a traffic loss on an entry page) no longer leads, her top segment's offer work does |
 | 3 Review | The plan in the pack, item status, plan proposals, initiatives named by item, work order in code | A replay on each site reports on every accepted item; every initiative names an item or `outside_plan`; three runs give the same top three |
 | 4 Board | Slots, "Outside the plan", the no-story prompt; WAH shows the same order | The board and WAH list work in the plan's order; a site without a trusted story shows the prompt |

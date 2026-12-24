@@ -352,7 +352,7 @@ describe("job segments and site config", () => {
   };
   const storyInput = input({ story });
 
-  it("sorts job segments by story priority, records unknown keys and requires a reason when empty", () => {
+  it("sorts job segments by story priority, rejects unknown keys and requires a reason when empty", () => {
     const { jobMap, issues, rejected } = parseJobMap(
       {
         jobs: [
@@ -396,7 +396,11 @@ describe("job segments and site config", () => {
 
     const complete = parseJobMap(
       {
-        jobs: [job({ slug: "brand-all", segments: ["buyers", "investors"], topic: brandTopic, page: "/properties" })],
+        jobs: [
+          job({ slug: "brand-all", segments: ["buyers", "investors"], topic: brandTopic, page: "/properties" }),
+          job({ slug: "buyers-lead", segments: ["buyers"], page: "/properties" }),
+          job({ slug: "investors-lead", segments: ["investors"], page: "/properties" }),
+        ],
         verdicts: [verdict({ job: "brand-all" })],
       },
       storyInput,
@@ -404,6 +408,45 @@ describe("job segments and site config", () => {
     );
     expect(complete.issues).toEqual([]);
     expect(complete.jobMap.jobs[0]?.segments).toEqual(["buyers", "investors"]);
+  });
+
+  it("requires a brand job and a non-brand job leading every trusted segment", () => {
+    const brandTopic = {
+      name: "Example brand",
+      kind: "brand",
+      intent: "commercial",
+      relevance: "high",
+      coverageKind: "brand",
+      offerKey: "Listings",
+      needTerms: ["example"],
+      actionHint: "",
+    };
+    const noBrand = parseJobMap(
+      {
+        jobs: [
+          job({ slug: "buyers-lead", segments: ["buyers"], page: "/properties" }),
+          job({ slug: "investors-lead", segments: ["investors"], page: "/properties" }),
+        ],
+        verdicts: [verdict({ job: "buyers-lead" })],
+      },
+      storyInput,
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(noBrand.issues.some((issue) => issue.title === "story brand")).toBe(true);
+
+    const notLeading = parseJobMap(
+      {
+        jobs: [
+          job({ slug: "brand-all", segments: ["buyers", "investors"], topic: brandTopic, page: "/properties" }),
+          job({ slug: "buyers-lead", segments: ["buyers"], page: "/properties" }),
+          job({ slug: "buyers-then-investors", segments: ["buyers", "investors"], page: "/properties" }),
+        ],
+        verdicts: [verdict({ job: "brand-all" })],
+      },
+      storyInput,
+      { proposedBy: "ai", model: "test-model" }
+    );
+    expect(notLeading.issues.some((issue) => issue.title === "story segment investors" && /first story segment/.test(issue.reason))).toBe(true);
   });
 
   it("accepts excludePaths and action page type rules while dropping malformed exclusions", () => {

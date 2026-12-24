@@ -8,7 +8,8 @@ import {
   saveJobMap,
   type JobMap,
 } from "@/lib/research/job-map";
-import { proposePageJobs } from "@/lib/research/page-jobs";
+import { settleStoryMapJobs } from "@/lib/research/story-map-settle";
+import { loadStoryPageTraffic } from "@/lib/research/story-pages";
 import {
   buildTopicMap,
   loadTopicMapData,
@@ -135,7 +136,7 @@ export async function runTopicMapStage(
   const story = await readBrandscriptStory(db, site.projectId);
   const storySegments = trustedStorySegments(story);
   if (!jobMap || input.refreshJobMap) {
-    const proposed = await proposeJobMap({
+    const proposalInput = {
       domain: site.domain,
       language: rawData.context.language,
       country: providerCountry(rawData.context),
@@ -169,11 +170,13 @@ export async function runTopicMapStage(
         title: page.title,
         h1: page.h1,
         wordCount: page.wordCount,
+        ...(page.description ? { description: page.description } : {}),
       })),
       story: storySegments ? { segments: storySegments } : null,
       queries: rawData.queries.map((query) => ({ query: query.query, impressions: query.impressions, volume: query.volume })),
       previous: jobMap,
-    });
+    };
+    const proposed = await proposeJobMap(proposalInput);
     if (!proposed.jobMap) {
       return {
         status: "failed",
@@ -192,16 +195,28 @@ export async function runTopicMapStage(
           .join(", ")}${proposed.unassigned.length > 10 ? ", …" : ""}`
       );
     }
-    const pageJobsProposal = await proposePageJobs({
+    const settlement = await settleStoryMapJobs({
+      proposalInput,
       jobMap,
       pages: rawData.indexablePages ?? rawData.pages,
-      previous: previousJobMap?.pageJobs ?? [],
+      previousPageJobs: previousJobMap?.pageJobs ?? [],
+      loadTraffic: () => loadStoryPageTraffic(db, site.id),
     });
-    jobMap = { ...jobMap, pageJobs: pageJobsProposal.pageJobs };
+    const pageJobsProposal = settlement.pageJobsProposal;
+    jobMap = settlement.jobMap;
     if (pageJobsProposal.error) note(`page-job call failed: ${pageJobsProposal.error}`);
     for (const row of pageJobsProposal.issues) note(`page-job issue: ${row.title} — ${row.reason}`);
     if (pageJobsProposal.pageJobsCall.deferred > 0) {
       note(`page-job tranche deferred ${pageJobsProposal.pageJobsCall.deferred} page(s) to a later cycle`);
+    }
+    const noJobRevision = settlement.noJobRevision;
+    if (noJobRevision) {
+      if (noJobRevision.error) note(`job-map revision for no_job pages failed: ${noJobRevision.error}`);
+      for (const row of noJobRevision.issues) note(`job-map revision issue: ${row.title} — ${row.reason}`);
+      if (noJobRevision.rejudgeError) note(`page-job re-judge for no_job pages failed: ${noJobRevision.rejudgeError}`);
+      for (const row of noJobRevision.rejudgeIssues) note(`page-job re-judge issue: ${row.title} — ${row.reason}`);
+      if (noJobRevision.verdictRefresh.error) note(`verdict refresh for re-judged pages failed: ${noJobRevision.verdictRefresh.error}`);
+      for (const row of noJobRevision.verdictRefresh.rejected) note(`verdict refresh issue: ${row.title} — ${row.reason}`);
     }
     if (input.reports) {
       await input.reports.write(`${site.domain}-job-map-${month}.json`, JSON.stringify(jobMap, null, 2));

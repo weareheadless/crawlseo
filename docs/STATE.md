@@ -103,25 +103,51 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   for its offers. It also proposes `pageTypeRules` (including `action` for CTA pages
   such as contact, quote, booking and checkout) and reasoned `excludePaths`; it no
   longer proposes `pages[]`.
-  `jobMapCall` records call duration and, when re-proposed, the rejected-job count,
-  missing carried jobs and job issue count. Every story-map call (job map, verdicts,
-  page jobs) carries the documented output ceiling from `ANALYST_OUTPUT_CEILINGS`
-  for subscription models, so a provider default cannot cut a reasoning answer short;
-  metered providers keep the provider default. Old stored `pages`, `storyMapIssues`
-  and string `excludePaths` load without them / with a fallback reason.
+  Code checks that every trusted segment is the first segment of at least one
+  non-brand job and that a trusted story has a brand job voicing every segment; a
+  failed check triggers the one re-proposal. Follow-up calls (correction re-proposal
+  and no_job revision) return only the jobs they add or change; code merges them into
+  the current list by slug (returned slug replaces, new slug adds, omitted stays; a
+  carried job the correction still omits is restored only when its stored definition
+  has decided segments, a non-empty list or [] with its reason, otherwise the run
+  fails and the stored map stays) and runs the whole-map checks on the merged list:
+  carried demand owned, every segment led by a non-brand job, a brand job, and no
+  verdict pointing at a missing job.
+  `jobMapCall` records call duration, follow-up job counts and, when re-proposed, the
+  rejected-job count, missing carried jobs and job issue count; `verdictCall` records
+  the verdict batch calls. Every story-map call (job map,
+  verdicts, page jobs, no_job revision and re-judge) carries the documented output
+  ceiling from `ANALYST_OUTPUT_CEILINGS` for subscription models, so a provider
+  default cannot cut a reasoning answer short; metered providers keep the provider
+  default. Each call info carries provider usage entries with prompt/completion tokens
+  beside the ceiling sent. Old stored `pages`, `storyMapIssues` and string
+  `excludePaths` load without them / with a fallback reason.
   A separate **page-job call** (`lib/research/page-jobs.ts`, stored as `pageJobs` on
   the job map) assigns every indexable page in its tranche (cap 500) to the one
   settled job whose searches it answers, or null with `utility` / `no_job`. It judges
   by title, h1 and description only, never URL folder or neighbours; a catalog record
   does the buy job of what it sells; a job's own page is not re-judged. Unchanged
   pages carry their verdict while path, title and job still exist; retitled pages and
-  pages whose job was retired are re-judged. Its contract re-proposes once and
-  `pageJobsCall` records timing, tranche/carried/deferred sizes and the reason.
+  pages whose job was retired are re-judged. A blog index/category/archive/tag page
+  is utility; an about/team/reviews/testimonials page answers the brand job. Its
+  contract re-proposes once and `pageJobsCall` records timing, tranche/carried/deferred
+  sizes and the reason. Pages this call leaves `no_job` go back once to the job map
+  as `pagesWithoutJob` (path, title, h1, description); the revision adds the jobs
+  they answer (zero-query allowed), passes the same job-map checks with one
+  re-proposal, and then only those pages are re-judged. Searches landing on those
+  re-judged pages are judged against the revised jobs in the same run (Search
+  Console only). A page still `no_job` stays `off_story` with basis `no_job`; every
+  `off_story` page carries its job's reason or `no_job`. Every verdict batch shows
+  each query the page it lands on most (path and title) as context for what the
+  site offers under that name; the query's own words still decide the verdict.
   **Story attribution** (`lib/research/story-pages.ts`) is computed, never stored:
   intent jobs (page targets plus page-job verdict) give segments, with home and action
-  pages serving every segment; evidence (90-day Search Console query × page
-  impressions, brand skipped, 10+ judged impressions, 25% share) is reported beside
-  intent, never merged. A page with no intent job takes its evidence segments.
+  pages serving every segment; evidence counts only 90-day Search Console impressions
+  from judged non-brand queries tied to a job (demand, or context with a job); noise,
+  out-of-market, job-less context and unjudged traffic stay out of the denominator,
+  brand is skipped, and a job without segments counts as no segment. Evidence starts
+  at 10 job-tied impressions with a 25% segment share and is reported beside intent,
+  never merged. A page with no intent job takes its evidence segments.
   Status is `excluded`, `utility`, `off_story`, `not_ranking`, `ranking` or
   `wrong_audience`; nothing with segments is outside the plan. `scripts/story-map.ts --dry-run` writes attribution records and reports the page-job call;
   `--no-search-console` drops Keyword rows from the job-map input and evidence.

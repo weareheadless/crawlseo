@@ -37,7 +37,7 @@ export const STORY_PAGE_MIN_JUDGED_IMPRESSIONS = 10;
 /** Share of judged non-brand impressions a segment needs to be an evidence segment. */
 export const STORY_PAGE_MIN_SEGMENT_SHARE = 0.25;
 
-export type StoryPageBasis = "intent" | "evidence" | "home" | "action" | "excluded" | "utility";
+export type StoryPageBasis = "intent" | "evidence" | "home" | "action" | "excluded" | "utility" | "no_job";
 
 export type StoryPageStatus =
   | "excluded"
@@ -65,9 +65,11 @@ export type StoryPageAttribution = {
   role: StoryMapRole;
   basis: StoryPageBasis;
   status: StoryPageStatus;
+  /** An off_story page's job reason, or `no_job`; other pages keep their job/verdict reason. */
+  reason: string;
   /** All measured Search Console impressions on this page in the window. */
   impressions: number;
-  /** Impressions from judged, non-brand queries (the evidence denominator). */
+  /** Impressions from judged non-brand queries tied to a job (the evidence denominator). */
   judgedImpressions: number;
   /** Share of judged non-brand impressions per trusted story segment. */
   share: Record<string, number>;
@@ -108,10 +110,12 @@ function uniqueInOrder(values: readonly string[]): string[] {
  * home and action pages serve every trusted segment. A page with no intent job
  * takes its evidence segments, so it still has segments from the searchers.
  *
- * Evidence is judged non-brand impressions: demand/context verdicts map a
- * query to a job, noise/out_of_market/job-less count as no segment, brand jobs
- * are skipped entirely. Evidence counts at 10+ judged impressions; a segment
- * counts at 25% or more of them.
+ * Evidence counts only impressions from judged non-brand queries whose verdict
+ * ties them to a job (a demand verdict, or a context verdict with a job).
+ * Noise, out_of_market, job-less context and unjudged queries are not in the
+ * denominator; brand jobs are skipped entirely. A job without segments still
+ * counts in the denominator as no segment. Evidence counts at 10+ judged
+ * impressions; a segment counts at 25% or more of them.
  */
 export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageAttribution[] {
   const segmentKeys = uniqueInOrder(input.segmentKeys);
@@ -191,15 +195,18 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
         impressions += row.impressions;
         const verdict = verdictByQuery.get(normalizeQuery(row.query));
         if (!verdict) continue;
-        const job =
-          (verdict.verdict === "demand" || verdict.verdict === "context") && verdict.job
-            ? jobBySlug.get(verdict.job)
-            : undefined;
-        // A brand job's traffic is skipped entirely, including from the
-        // judged denominator; it is not evidence for any story segment.
-        if (job && job.topic.kind === "brand") continue;
-        judgedImpressions += row.impressions;
+        // Only a verdict that ties the query to a job enters the evidence
+        // denominator: demand, or context carrying a job. Noise, out_of_market
+        // and job-less context say nothing about the page's audience.
+        if (verdict.verdict !== "demand" && verdict.verdict !== "context") continue;
+        if (!verdict.job) continue;
+        const job = jobBySlug.get(verdict.job);
         if (!job) continue;
+        // A brand job's traffic is skipped entirely, including from the
+        // denominator; it is not evidence for any story segment.
+        if (job.topic.kind === "brand") continue;
+        judgedImpressions += row.impressions;
+        // A job without segments still counts as no segment in the denominator.
         for (const segment of job.segments) {
           if (!segmentOrder.has(segment)) continue;
           segmentImpressions.set(segment, (segmentImpressions.get(segment) ?? 0) + row.impressions);
@@ -236,6 +243,11 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
       pageJob.job === null &&
       pageJob.reason.toLowerCase() === "utility" &&
       !evidencePresent;
+    const stillNoJob =
+      pageJob !== null &&
+      pageJob.job === null &&
+      pageJob.reason.toLowerCase() === "no_job" &&
+      targetJobs.length === 0;
 
     let basis: StoryPageBasis;
     let segments: string[];
@@ -248,6 +260,10 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
       basis = "utility";
       segments = [];
       status = "utility";
+    } else if (stillNoJob) {
+      basis = "no_job";
+      segments = [];
+      status = "off_story";
     } else if (pageType === "action") {
       basis = "action";
       segments = [...segmentKeys];
@@ -264,16 +280,22 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
 
     if (excluded) status = "excluded";
     else if (utility) status = "utility";
+    else if (stillNoJob) status = "off_story";
     else if (segments.length === 0) status = "off_story";
     else if (!evidencePresent) status = "not_ranking";
     else if (evidenceSegments.some((segment) => segments.includes(segment))) status = "ranking";
     else status = "wrong_audience";
 
+    const attributedJob = verdictJob ?? targetJobs[0] ?? null;
+    const reason = status === "off_story"
+      ? attributedJob?.reason || "no_job"
+      : attributedJob?.reason ?? pageJob?.reason ?? "";
+
     records.push({
       path,
       url,
       pageType,
-      job: verdictJob?.slug ?? targetJobs[0]?.slug ?? null,
+      job: attributedJob?.slug ?? null,
       intentJobs,
       segments,
       intentSegments,
@@ -281,6 +303,7 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
       role,
       basis,
       status,
+      reason,
       impressions,
       judgedImpressions,
       share,

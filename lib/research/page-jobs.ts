@@ -5,6 +5,7 @@ import {
   storyMapPathKey,
   type JobMap,
   type PageJobVerdict,
+  type StoryMapCallUsage,
   type StoryMapPageType,
 } from "@/lib/research/job-map";
 
@@ -146,6 +147,8 @@ export type PageJobsCallInfo = {
   deferred: number;
   /** Pages skipped because a settled job names them as its own page. */
   skippedJobPages: number;
+  /** Provider usage for each page-job call response. */
+  usage: StoryMapCallUsage[];
 };
 
 export type PageJobParseResult = {
@@ -269,6 +272,9 @@ const PAGE_JOBS_SYSTEM = [
   "A catalog record (pageType product) does the buy job of what it sells: every product page answers the buy job for that product. Choose the supplied job at stage buy whose statement matches what the product is for; if no supplied buy job matches, choose the closest supplied job that sells that offer and never no_job for a product the business sells.",
   "A category page (pageType category) lists one offer or the catalog as a whole: assign it to the job for the offer it lists; when it covers the whole catalog or business, assign the brand's job if the supplied jobs include one.",
   "Set job to null with reason exactly utility for a utility page: legal, account, cart, search or thank-you.",
+  "A page that only lists articles (a blog index, category, archive or tag page) is utility.",
+  "A page about the business itself (about, team, reviews or testimonials) answers the brand job.",
+  "A page goes to a job with segments whenever its text answers that job's need at any stage (research, guide or offer); a job without segments takes a page only when no job with segments fits.",
   "Set job to null with reason exactly no_job only when the page's topic is not covered by any supplied job or offer, such as an unrelated article or event.",
   "Return every supplied page exactly once. Never invent a job slug or a page path.",
   "Return exactly one JSON object: { pageJobs: [{ path, job, reason }] }.",
@@ -279,15 +285,25 @@ export async function proposePageJobs(input: {
   pages: readonly PageJobPage[];
   previous: readonly PageJobVerdict[];
   now?: Date;
+  /** When supplied, judge only these paths (the no_job pages sent back to the job map). */
+  onlyPaths?: readonly string[];
 }): Promise<{
   pageJobs: PageJobVerdict[];
   issues: PageJobIssue[];
   error: string | null;
   pageJobsCall: PageJobsCallInfo;
+  /** Paths sent to the model in this call. */
+  sentPaths: string[];
 }> {
+  const only = input.onlyPaths
+    ? new Set(input.onlyPaths.map((path) => storyMapPathKey(path)).filter(Boolean))
+    : null;
+  const scopedPages = only
+    ? input.pages.filter((page) => only.has(storyMapPathKey(page.url || page.path || "")))
+    : input.pages;
   const selection = selectPageJobTranche({
     jobMap: input.jobMap,
-    pages: input.pages,
+    pages: scopedPages,
     previous: input.previous,
   });
   const pageJobsCall: PageJobsCallInfo = {
@@ -301,12 +317,13 @@ export async function proposePageJobs(input: {
     carried: selection.carried.length,
     deferred: selection.deferred,
     skippedJobPages: selection.skippedJobPages,
+    usage: [],
   };
   const sortVerdicts = (verdicts: PageJobVerdict[]) =>
     [...verdicts].sort((left, right) => left.path.localeCompare(right.path));
 
   if (selection.tranche.length === 0) {
-    return { pageJobs: sortVerdicts(selection.carried), issues: [], error: null, pageJobsCall };
+    return { pageJobs: sortVerdicts(selection.carried), issues: [], error: null, pageJobsCall, sentPaths: [] };
   }
 
   const config = contentWriterConfig();
@@ -316,6 +333,7 @@ export async function proposePageJobs(input: {
       issues: [],
       error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)",
       pageJobsCall,
+      sentPaths: selection.tranche.map((entry) => entry.path),
     };
   }
 
@@ -346,6 +364,9 @@ export async function proposePageJobs(input: {
         jsonMode: false,
         onAttempt: () => {
           pageJobsCall.attempts += 1;
+        },
+        onUsage: (usage) => {
+          pageJobsCall.usage.push({ ...usage, maxOutputTokens: config.maxOutputTokens ?? null });
         },
       });
       return parsePageJobVerdicts(asRecord(parsed), selection.tranche, jobSlugs, now);
@@ -410,5 +431,6 @@ export async function proposePageJobs(input: {
     issues,
     error,
     pageJobsCall,
+    sentPaths: selection.tranche.map((entry) => entry.path),
   };
 }

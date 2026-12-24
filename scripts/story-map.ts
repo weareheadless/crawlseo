@@ -22,7 +22,7 @@ import { PrismaClient } from "@prisma/client";
 import { writeFile } from "node:fs/promises";
 
 import { loadJobMap, proposeJobMap, type JobMap } from "@/lib/research/job-map";
-import { proposePageJobs } from "@/lib/research/page-jobs";
+import { settleStoryMapJobs } from "@/lib/research/story-map-settle";
 import {
   attributeStoryPages,
   loadStoryPageTraffic,
@@ -123,7 +123,7 @@ function summarizeAttribution(records: readonly StoryPageAttribution[], jobMap: 
 
 function formatPageList(records: readonly StoryPageAttribution[]): string[] {
   return records.map((row) =>
-    `  ${row.path} — ${row.impressions} impressions (${row.judgedImpressions} judged), status ${row.status}, role ${row.role}, segments ${JSON.stringify(row.segments)}`
+    `  ${row.path} — ${row.impressions} impressions (${row.judgedImpressions} judged), status ${row.status}, role ${row.role}, job ${row.job ?? "(none)"}, segments ${JSON.stringify(row.segments)}, reason ${JSON.stringify(row.reason)}`
   );
 }
 
@@ -136,6 +136,7 @@ function compactAttribution(row: StoryPageAttribution) {
     job: row.job,
     segments: row.segments,
     status: row.status,
+    reason: row.reason,
   };
 }
 
@@ -164,19 +165,23 @@ async function main(): Promise<void> {
       });
       const proposed = await proposeJobMap(context.input);
       let jobMap = proposed.jobMap;
-      let pageJobsProposal: Awaited<ReturnType<typeof proposePageJobs>> | null = null;
+      let settlement: Awaited<ReturnType<typeof settleStoryMapJobs>> | null = null;
+      let traffic: Awaited<ReturnType<typeof loadStoryPageTraffic>> = [];
       if (jobMap) {
-        pageJobsProposal = await proposePageJobs({
+        traffic = args.noSearchConsole ? [] : await loadStoryPageTraffic(db, site.id);
+        settlement = await settleStoryMapJobs({
+          proposalInput: context.input,
           jobMap,
           pages: context.rawData.indexablePages ?? context.input.pages,
-          previous: args.noSearchConsole ? [] : previous?.pageJobs ?? [],
+          previousPageJobs: args.noSearchConsole ? [] : previous?.pageJobs ?? [],
+          traffic,
           now,
         });
-        jobMap = { ...jobMap, pageJobs: pageJobsProposal.pageJobs };
+        jobMap = settlement.jobMap;
       }
+      const pageJobsProposal = settlement?.pageJobsProposal ?? null;
+      const noJobRevision = settlement?.noJobRevision ?? null;
       const segmentKeys = (context.input.story?.segments ?? []).map((segment) => segment.key);
-      const traffic =
-        jobMap && !args.noSearchConsole ? await loadStoryPageTraffic(db, site.id) : [];
       const attribution = jobMap
         ? attributeStoryPages({
             jobMap,
@@ -188,13 +193,22 @@ async function main(): Promise<void> {
       const summary = jobMap
         ? summarizeAttribution(attribution, jobMap)
         : { pagesByStatus: {}, pagesByFirstSegment: {}, offStory: [], wrongAudience: [], notRankingByJob: {} };
-      const jobIssues = proposed.jobIssues ?? [];
-      const pageJobsIssues = pageJobsProposal?.issues ?? [];
+      const jobIssues = [
+        ...(proposed.jobIssues ?? []),
+        ...(noJobRevision?.issues ?? []),
+      ];
+      const pageJobsIssues = [
+        ...(pageJobsProposal?.issues ?? []),
+        ...(noJobRevision?.rejudgeIssues ?? []),
+      ];
       const pageJobsCall = pageJobsProposal?.pageJobsCall ?? null;
       failed =
         !jobMap ||
         jobIssues.length > 0 ||
         Boolean(pageJobsProposal?.error) ||
+        Boolean(noJobRevision?.error) ||
+        Boolean(noJobRevision?.rejudgeError) ||
+        Boolean(noJobRevision?.verdictRefresh.error) ||
         pageJobsIssues.length > 0;
       output = {
         dryRun: true,
@@ -215,6 +229,7 @@ async function main(): Promise<void> {
         },
         pageJobsCall,
         pageJobsIssues,
+        noJobRevision,
         proposal: {
           error: proposed.error,
           model: proposed.model,
@@ -223,6 +238,7 @@ async function main(): Promise<void> {
           jobIssuesBefore: proposed.jobIssuesBefore,
           jobIssues,
           jobMapCall: proposed.jobMapCall ?? null,
+          verdictCall: proposed.verdictCall ?? null,
           jobMap,
         },
       };
@@ -238,8 +254,12 @@ async function main(): Promise<void> {
         (pageJobsCall
           ? `page-job call: calls=${pageJobsCall.calls}, first=${pageJobsCall.firstDurationMs}ms, total=${pageJobsCall.totalDurationMs}ms, tranche=${pageJobsCall.trancheSize}, carried=${pageJobsCall.carried}, deferred=${pageJobsCall.deferred}, skippedJobPages=${pageJobsCall.skippedJobPages}, reproposed=${pageJobsCall.reproposed}, reason=${JSON.stringify(pageJobsCall.reproposalReason)}\n`
           : "page-job call: none\n") +
+        (noJobRevision
+          ? `no_job revision: pages=${noJobRevision.pages.length}, stillNoJob=${noJobRevision.stillNoJob}, jobMapCall=${JSON.stringify(noJobRevision.jobMapCall)}, rejudgeCall=${JSON.stringify(noJobRevision.rejudgeCall)}, verdictRefresh=${JSON.stringify(noJobRevision.verdictRefresh)}, jobIssues=${noJobRevision.issues.length}, rejudgeIssues=${noJobRevision.rejudgeIssues.length}, error=${JSON.stringify(noJobRevision.error)}, rejudgeError=${JSON.stringify(noJobRevision.rejudgeError)}\n`
+          : "no_job revision: none\n") +
         (pageJobsProposal?.error ? `page-job error: ${pageJobsProposal.error}\n` : "") +
-        (pageJobsIssues.length > 0 ? `page-job issues remaining: ${pageJobsIssues.length}\n` : "")
+        (pageJobsIssues.length > 0 ? `page-job issues remaining: ${pageJobsIssues.length}\n` : "") +
+        (noJobRevision?.issues.length ? `no-job revision issues remaining: ${noJobRevision.issues.length}\n` : "")
       );
     } else {
       const result = await runTopicMap(db, {

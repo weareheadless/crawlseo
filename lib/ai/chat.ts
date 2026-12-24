@@ -103,6 +103,8 @@ export type ChatUsage = {
   provider?: string;
   promptTokens: number;
   completionTokens: number;
+  /** Reasoning tokens the provider reported inside completionTokens, when reported. */
+  reasoningTokens?: number;
   /** What the provider charged for this answer, when it reports a cost. */
   costMicros?: number;
 };
@@ -170,6 +172,14 @@ function backoffMs(attempt: number, retryAfterMs?: number): number {
 function providerLabel(config: ChatConfig): string {
   if (config.gateway) return config.provider ?? "gateway";
   return config.baseUrl;
+}
+
+function reasoningTokensFromUsage(usage: unknown): number | undefined {
+  if (!usage || typeof usage !== "object") return undefined;
+  const details = (usage as { completion_tokens_details?: unknown }).completion_tokens_details;
+  if (!details || typeof details !== "object") return undefined;
+  const count = (details as { reasoning_tokens?: unknown }).reasoning_tokens;
+  return typeof count === "number" ? count : undefined;
 }
 
 function costMicrosFromUsage(usage: unknown): number | undefined {
@@ -316,11 +326,13 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
           }
           const usage = assembled.usage;
           const costMicros = costMicrosFromUsage(usage);
+          const reasoningTokens = reasoningTokensFromUsage(usage);
           input.onUsage?.({
             model: config.model,
             ...(config.provider ? { provider: config.provider } : {}),
             promptTokens: typeof usage?.prompt_tokens === "number" ? usage.prompt_tokens : 0,
             completionTokens: typeof usage?.completion_tokens === "number" ? usage.completion_tokens : 0,
+            ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
             ...(costMicros !== undefined ? { costMicros } : {}),
           });
           const content = assembled.message.content;
@@ -427,11 +439,13 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
           choices?: Array<{ message?: { content?: unknown }; finish_reason?: string }>;
           usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: { total_cost?: number } };
         };
+        const directReasoning = reasoningTokensFromUsage(body.usage);
         input.onUsage?.({
           model: config.model,
           ...(config.provider ? { provider: config.provider } : {}),
           promptTokens: typeof body.usage?.prompt_tokens === "number" ? body.usage.prompt_tokens : 0,
           completionTokens: typeof body.usage?.completion_tokens === "number" ? body.usage.completion_tokens : 0,
+          ...(directReasoning !== undefined ? { reasoningTokens: directReasoning } : {}),
           ...(typeof body.usage?.cost?.total_cost === "number" ? { costMicros: Math.round(body.usage.cost.total_cost * 1_000_000) } : {}),
         });
         const content = body.choices?.[0]?.message?.content;
