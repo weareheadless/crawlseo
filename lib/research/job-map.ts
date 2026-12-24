@@ -385,6 +385,40 @@ export function pageTypeFromRules(
   return best?.type ?? "other";
 }
 
+function listingPageClaimWarning(slug: string, page: string): JobMapIssue {
+  return {
+    title: `job ${slug}`,
+    reason: `page ${page} is a listing page; a listing page is never a job's page, so the page claim was dropped`,
+  };
+}
+
+/**
+ * Drop every settled job's page claim that resolves to a listing page under
+ * the map's final rules. Parsing handles proposed jobs; this sweep also catches
+ * restored carried jobs and stored jobs that bypassed a parse.
+ */
+export function sweepListingJobPages(
+  map: Pick<JobMap, "jobs" | "pageTypeRules">
+): { jobs: Job[]; warnings: JobMapIssue[] } {
+  const warnings: JobMapIssue[] = [];
+  const jobs = map.jobs.map((job) => {
+    if (!job.page) return job;
+    const path = storyMapPathKey(job.page);
+    if (!path || pageTypeFromRules(path, map.pageTypeRules) !== "listing") return job;
+    warnings.push(listingPageClaimWarning(job.slug, job.page));
+    const updated = { ...job, page: null };
+    const attached = (job as unknown as Record<symbol, JobMapIssue[] | undefined>)[JOB_CONTRACT_ISSUES];
+    if (Array.isArray(attached)) {
+      Object.defineProperty(updated, JOB_CONTRACT_ISSUES, {
+        value: attached,
+        enumerable: false,
+      });
+    }
+    return updated;
+  });
+  return { jobs: warnings.length > 0 ? jobs : map.jobs, warnings };
+}
+
 function urlIdentity(value: string): string {
   const trimmed = value.trim();
   try {
@@ -594,6 +628,10 @@ export function parseVerdicts(
     verdicts.push({ query: matched, verdict, job: verdict === "demand" ? job : null, reason: text(row.reason)?.slice(0, 240) ?? "" });
   }
   return { verdicts, rejected };
+}
+
+function isConfigRejection(row: { title: string; reason: string }): boolean {
+  return row.title.startsWith("pageTypeRule ") || row.title.startsWith("excludePath ");
 }
 
 function rawConfigValue(value: unknown): string {
@@ -1074,10 +1112,7 @@ export function parseJobMap(
     const resolvedPage = suppliedPage ? pageKey(suppliedPage, input.pages) : null;
     let page = resolvedPage;
     if (resolvedPage && pageTypeFromRules(resolvedPage, pageTypeRules) === "listing") {
-      issues.push({
-        title: `job ${slug}`,
-        reason: `page ${resolvedPage} is a listing page; a listing page is never a job's page, so the page claim was dropped`,
-      });
+      issues.push(listingPageClaimWarning(slug, resolvedPage));
       page = null;
     }
     const queries = stringList(row.queries, 60)
@@ -1473,7 +1508,14 @@ export async function proposeJobMap(
     usage: [],
     followUps: [],
   };
-  const jobsRun = async (extra?: Record<string, unknown>, parseOptions: { wholeMap?: boolean } = {}) => {
+  const jobsRun = async (
+    extra?: Record<string, unknown>,
+    parseOptions: {
+      wholeMap?: boolean;
+      /** First-pass site config: the correction returns only jobs, not config. */
+      siteConfig?: Pick<JobMap, "pageTypeRules" | "excludePaths" | "newsQueries">;
+    } = {}
+  ) => {
     const startedAt = Date.now();
     jobMapCall.calls += 1;
     try {
@@ -1492,13 +1534,24 @@ export async function proposeJobMap(
           jobMapCall.usage.push({ ...usage, maxOutputTokens: config.maxOutputTokens ?? null });
         },
       });
+      const siteConfig = parseOptions.siteConfig;
       return parseJobMap(
-        { ...asRecord(parsed), verdicts: [] },
+        {
+          ...asRecord(parsed),
+          verdicts: [],
+          ...(siteConfig
+            ? {
+                pageTypeRules: siteConfig.pageTypeRules,
+                excludePaths: siteConfig.excludePaths,
+                newsQueries: siteConfig.newsQueries,
+              }
+            : {}),
+        },
         input,
         { proposedBy: "ai", model: config.model },
         sample,
         citeable,
-        parseOptions
+        { wholeMap: parseOptions.wholeMap }
       );
     } finally {
       const elapsed = Date.now() - startedAt;
@@ -1519,15 +1572,22 @@ export async function proposeJobMap(
     const missingCarried = [...carriedDemandJobs].filter(
       (slug) => !jobsResult?.jobMap.jobs.some((job) => job.slug === slug)
     );
+    const firstPassConfig = {
+      pageTypeRules: jobsResult.jobMap.pageTypeRules,
+      excludePaths: jobsResult.jobMap.excludePaths,
+      newsQueries: jobsResult.jobMap.newsQueries,
+    };
+    const firstConfigRejected = jobsResult.rejected.filter(isConfigRejection);
+    const firstJobRejected = jobsResult.rejected.filter((row) => !isConfigRejection(row));
     if (
       jobsResult.jobMap.jobs.length === 0 ||
-      jobsResult.rejected.length > 0 ||
+      firstJobRejected.length > 0 ||
       missingCarried.length > 0 ||
       jobsResult.issues.length > 0
     ) {
       jobMapCall.reproposed = true;
       jobMapCall.reproposalReason = {
-        rejectedJobs: jobsResult.rejected.length,
+        rejectedJobs: firstJobRejected.length,
         missingCarriedJobs: missingCarried,
         jobIssues: jobsResult.issues.length,
       };
@@ -1542,7 +1602,7 @@ export async function proposeJobMap(
           .filter((job): job is Job => Boolean(job))
           .map(rawJob),
         rejected: [
-          ...jobsResult.rejected,
+          ...firstJobRejected,
           ...missingCarried.map((slug) => ({
             title: slug,
             reason: "this job still owns judged demand carried from a previous cycle; return this job with its segments decided",
@@ -1551,7 +1611,7 @@ export async function proposeJobMap(
         jobIssues: jobsResult.issues,
         instruction:
           "Return only the jobs you add or change (including every missing carried job in missingCarriedJobs); an omitted job stays as it is. Every returned job needs the topic contract, a supplied offer key, valid story segments and either a measured query it expresses or a supplied offer/page it is grounded in; decide segments fresh from each job's current searches under the story segment rule (a job grounded in something the business sells gets [] only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the nearest segment with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search) and fix every listed job issue.",
-      }, { wholeMap: false });
+      }, { wholeMap: false, siteConfig: firstPassConfig });
       const updatedBySlug = new Map(corrected.jobMap.jobs.map((job) => [job.slug, job]));
       const carriedJobsReturned = missingCarried.filter((slug) => updatedBySlug.has(slug));
       const carriedJobsRestored = missingCarried.filter((slug) => {
@@ -1589,7 +1649,7 @@ export async function proposeJobMap(
           jobs: mergedJobs,
           summary: corrected.jobMap.summary ?? jobsResult.jobMap.summary,
         },
-        rejected: corrected.rejected,
+        rejected: [...firstConfigRejected, ...corrected.rejected],
         issues: mergedIssues,
       };
     }
@@ -1610,8 +1670,9 @@ export async function proposeJobMap(
     };
   }
 
-  const jobs = jobsResult.jobMap.jobs;
-  const stillMissing = [...carriedDemandJobs].filter((slug) => !jobs.some((job) => job.slug === slug));
+  const stillMissing = [...carriedDemandJobs].filter(
+    (slug) => !jobsResult?.jobMap.jobs.some((job) => job.slug === slug)
+  );
   if (stillMissing.length > 0) {
     // Dropping the job would turn judged demand into unowned demand. Failing the
     // run keeps the stored map and the next cycle honest instead of losing it.
@@ -1627,6 +1688,11 @@ export async function proposeJobMap(
       jobMapCall,
     };
   }
+  const sweptJobs = sweepListingJobPages({
+    jobs: jobsResult.jobMap.jobs,
+    pageTypeRules: jobsResult.jobMap.pageTypeRules,
+  });
+  const jobs = sweptJobs.jobs;
   const verdictPayload = {
     domain: input.domain,
     language: input.language,
@@ -1674,6 +1740,7 @@ export async function proposeJobMap(
   const allVerdicts = [...merged.values()].filter((verdict) => window.has(verdict.query));
   const jobMap: JobMap = {
     ...jobsResult.jobMap,
+    jobs,
     verdicts: allVerdicts,
     counts: {
       queries: input.queries.length,
@@ -1687,6 +1754,7 @@ export async function proposeJobMap(
   };
   const finalJobIssues = [
     ...jobsResult.issues,
+    ...sweptJobs.warnings,
     ...wholeMapJobIssues(jobs, [], { verdicts: allVerdicts, offers: input.offers }),
   ];
   return {
@@ -1985,10 +2053,15 @@ export async function reviseJobMapForNoJobPages(input: {
       revisionCall,
     };
   }
+  const sweptJobs = sweepListingJobPages({
+    jobs: currentJobs,
+    pageTypeRules: input.jobMap.pageTypeRules,
+  });
+  const finalIssues = [...result.issues, ...sweptJobs.warnings];
   return {
     jobMap: {
       ...input.jobMap,
-      jobs: currentJobs,
+      jobs: sweptJobs.jobs,
       verdicts: input.jobMap.verdicts,
       counts: input.jobMap.counts,
       summary: result.parsed.jobMap.summary ?? input.jobMap.summary,
@@ -2001,7 +2074,7 @@ export async function reviseJobMapForNoJobPages(input: {
     error,
     model: config.model,
     issuesBefore,
-    issues: result.issues,
+    issues: finalIssues,
     revisionCall,
   };
 }

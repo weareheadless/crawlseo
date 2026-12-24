@@ -206,6 +206,7 @@ export async function runTopicMapStage(
         })
       : null;
     if (settlement) {
+      for (const row of settlement.jobIssues ?? []) note(`job contract issue: ${row.title} — ${row.reason}`);
       const pageJobsProposal = settlement.pageJobsProposal;
       if (pageJobsProposal.error) note(`page-job call failed: ${pageJobsProposal.error}`);
       for (const row of pageJobsProposal.issues) note(`page-job issue: ${row.title} — ${row.reason}`);

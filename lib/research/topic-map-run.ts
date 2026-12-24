@@ -280,6 +280,7 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
       warnings.push(`job map left ${proposed.unassigned.length} tranche queries unassigned: ${proposed.unassigned.slice(0, 10).join(", ")}`);
     }
     if (settlement) {
+      for (const row of settlement.jobIssues ?? []) warnings.push(`job contract issue: ${row.title} — ${row.reason}`);
       const pageJobsProposal = settlement.pageJobsProposal;
       if (pageJobsProposal.error) warnings.push(`page-job call failed: ${pageJobsProposal.error}`);
       for (const row of pageJobsProposal.issues) warnings.push(`page-job issue: ${row.title} — ${row.reason}`);

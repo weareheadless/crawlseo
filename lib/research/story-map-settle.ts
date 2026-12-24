@@ -4,6 +4,7 @@ import {
   refreshVerdictsForJobMap,
   reviseJobMapForNoJobPages,
   storyMapPathKey,
+  sweepListingJobPages,
   type JobMap,
   type JobMapInput,
   type JobMapIssue,
@@ -59,6 +60,8 @@ export type StoryMapSettlement = {
   jobMap: JobMap;
   pageJobsProposal: Awaited<ReturnType<typeof proposePageJobs>>;
   noJobRevision: NoJobRevisionResult | null;
+  /** Warnings from the final listing-page claim sweep over the settled map. */
+  jobIssues: JobMapIssue[];
 };
 
 function sortVerdicts(verdicts: Iterable<PageJobVerdict>): PageJobVerdict[] {
@@ -90,6 +93,15 @@ export async function settleStoryMapJobs(input: {
     now: input.now,
   });
   const sent = new Set(first.sentPaths.map((path) => storyMapPathKey(path)));
+  const finish = (jobMap: JobMap, noJobRevision: NoJobRevisionResult | null): StoryMapSettlement => {
+    const swept = sweepListingJobPages(jobMap);
+    return {
+      jobMap: { ...jobMap, jobs: swept.jobs },
+      pageJobsProposal: first,
+      noJobRevision,
+      jobIssues: swept.warnings,
+    };
+  };
   const noJobVerdicts = first.pageJobs.filter(
     (verdict) =>
       sent.has(storyMapPathKey(verdict.path)) &&
@@ -97,11 +109,7 @@ export async function settleStoryMapJobs(input: {
       verdict.reason.toLowerCase() === "no_job"
   );
   if (noJobVerdicts.length === 0) {
-    return {
-      jobMap: { ...input.jobMap, pageJobs: sortVerdicts(first.pageJobs) },
-      pageJobsProposal: first,
-      noJobRevision: null,
-    };
+    return finish({ ...input.jobMap, pageJobs: sortVerdicts(first.pageJobs) }, null);
   }
 
   const pageByPath = new Map<string, PageJobPage>();
@@ -125,10 +133,9 @@ export async function settleStoryMapJobs(input: {
     now: input.now,
   });
   if (!revision.jobMap) {
-    return {
-      jobMap: { ...input.jobMap, pageJobs: sortVerdicts(first.pageJobs) },
-      pageJobsProposal: first,
-      noJobRevision: {
+    return finish(
+      { ...input.jobMap, pageJobs: sortVerdicts(first.pageJobs) },
+      {
         pages: noJobPages,
         jobMapCall: revision.revisionCall,
         issuesBefore: revision.issuesBefore,
@@ -139,8 +146,8 @@ export async function settleStoryMapJobs(input: {
         rejudgeError: null,
         stillNoJob: noJobPages.length,
         verdictRefresh: { ...EMPTY_VERDICT_REFRESH, queries: [] },
-      },
-    };
+      }
+    );
   }
 
   const revised = revision.jobMap;
@@ -251,10 +258,9 @@ export async function settleStoryMapJobs(input: {
     const verdict = merged.get(key);
     return !verdict || verdict.job === null;
   }).length;
-  return {
-    jobMap: { ...revised, verdicts: finalVerdicts, pageJobs: finalPageJobs },
-    pageJobsProposal: first,
-    noJobRevision: {
+  return finish(
+    { ...revised, verdicts: finalVerdicts, pageJobs: finalPageJobs },
+    {
       pages: noJobPages,
       jobMapCall: revision.revisionCall,
       issuesBefore: revision.issuesBefore,
@@ -265,6 +271,6 @@ export async function settleStoryMapJobs(input: {
       rejudgeError: rejudge.error,
       stillNoJob,
       verdictRefresh,
-    },
-  };
+    }
+  );
 }

@@ -195,7 +195,10 @@ export async function main(): Promise<void> {
         ? summarizeAttribution(attribution, jobMap)
         : { pagesByStatus: {}, pagesByFirstSegment: {}, offStory: [], wrongAudience: [], notRankingByJob: {} };
       const gate = jobMapRefreshGate({ proposal: context.input, proposed, settlement });
-      const jobIssues = gate.issues;
+      const jobIssues = [
+        ...(proposed.jobIssues ?? []),
+        ...(settlement?.jobIssues ?? []),
+      ];
       const pageJobsIssues = [
         ...(pageJobsProposal?.issues ?? []),
         ...(noJobRevision?.rejudgeIssues ?? []),

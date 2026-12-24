@@ -120,8 +120,10 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   and checkout, and `listing` for article/post-only pages whose rule without `*`
   matches the exact path only) and reasoned `excludePaths`; parsing normalizes full
   URLs to paths and adds missing leading `/`, still-malformed rows go to `rejected`
-  warnings, and a listing page claim on a job is dropped with a warning while the
-  job stays; it no longer proposes `pages[]`.
+  warnings (first-pass config rejections stay in `rejected` and alone do not
+  re-propose), and a listing page claim on a job is dropped with a warning while the
+  job stays, with a final sweep over the settled map catching restored or stored
+  jobs; it no longer proposes `pages[]`.
   Code checks that every trusted segment is the first segment of at least one
   non-brand job, that a trusted story has a brand job voicing every segment, and that
   no job's slug or topic name turns a blog, news or resources section into a job: a

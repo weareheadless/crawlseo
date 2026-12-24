@@ -465,6 +465,181 @@ describe("job-map story checks and no_job revision", () => {
     ]);
   });
 
+  it("drops a listing page claim from a re-proposed job and reports the warning", async () => {
+    mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
+      if (call.system.startsWith("You receive the jobs")) {
+        const user = JSON.parse(call.user) as { queries: Array<{ query: string }> };
+        return {
+          verdicts: user.queries.map((query) => ({
+            query: query.query,
+            verdict: "context",
+            job: null,
+            reason: "The query names the market.",
+          })),
+        };
+      }
+      if (call.system.startsWith("You map search demand")) {
+        if (mocks.chatJson.mock.calls.length === 1) {
+          return {
+            jobs: [rawJob({ slug: "buy-a", segments: ["families"], page: "/p2" })],
+            pageTypeRules: [{ type: "listing", pattern: "/p1" }],
+          };
+        }
+        return {
+          jobs: [rawJob({ slug: "brand", kind: "brand", segments: ["families"], page: "/p1" })],
+        };
+      }
+      throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
+    });
+    const input = proposalInput();
+    input.queries = [{ query: "buy a", impressions: 10, volume: null }];
+    const result = await proposeJobMap(input);
+    expect(result.jobMap).not.toBeNull();
+    expect(result.jobMap?.jobs.find((job) => job.slug === "brand")?.page).toBeNull();
+    expect(result.jobMapCall).toMatchObject({ calls: 2, reproposed: true });
+    expect(result.jobIssues).toContainEqual({
+      title: "job brand",
+      reason: "page /p1 is a listing page; a listing page is never a job's page, so the page claim was dropped",
+    });
+  });
+
+  it("drops a restored carried job's listing page claim and reports the warning", async () => {
+    const previous = jobMapWith([parsedJob({ slug: "carried-job", segments: ["families"], page: "/p1" })]);
+    previous.verdicts = [{
+      query: "carried query",
+      verdict: "demand",
+      job: "carried-job",
+      reason: "Still owns carried demand.",
+      judgedAt: "2026-12-20T10:00:00.000Z",
+    }];
+    mocks.chatJson.mockImplementation(async (call: { system: string }) => {
+      if (call.system.startsWith("You receive the jobs")) return { verdicts: [] };
+      if (call.system.startsWith("You map search demand")) {
+        if (mocks.chatJson.mock.calls.length === 1) {
+          return {
+            jobs: [rawJob({ slug: "buy-a", segments: ["families"], page: "/p2" })],
+            pageTypeRules: [{ type: "listing", pattern: "/p1" }],
+          };
+        }
+        return { jobs: [rawJob({ slug: "brand", kind: "brand", segments: ["families"], page: "/p2" })] };
+      }
+      throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
+    });
+    const input = proposalInput();
+    input.queries = [
+      { query: "carried query", impressions: 0, volume: null },
+      ...Array.from({ length: 250 }, (_, index) => ({ query: `query ${index}`, impressions: 0, volume: null })),
+    ];
+    input.previous = previous;
+    const result = await proposeJobMap(input);
+    expect(result.jobMap?.jobs.find((job) => job.slug === "carried-job")?.page).toBeNull();
+    expect(result.jobMapCall?.followUps).toEqual([
+      {
+        kind: "reproposal",
+        jobsBefore: 1,
+        jobsReturned: 1,
+        jobsAfter: 3,
+        carriedJobsReturned: [],
+        carriedJobsRestored: ["carried-job"],
+      },
+    ]);
+    expect(result.jobIssues).toContainEqual({
+      title: "job carried-job",
+      reason: "page /p1 is a listing page; a listing page is never a job's page, so the page claim was dropped",
+    });
+  });
+
+  it("keeps a first-pass dropped config row in rejected after a re-proposal", async () => {
+    mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
+      if (call.system.startsWith("You receive the jobs")) {
+        const user = JSON.parse(call.user) as { queries: Array<{ query: string }> };
+        return {
+          verdicts: user.queries.map((query) => ({
+            query: query.query,
+            verdict: "context",
+            job: null,
+            reason: "The query names the market.",
+          })),
+        };
+      }
+      if (call.system.startsWith("You map search demand")) {
+        if (mocks.chatJson.mock.calls.length === 1) {
+          return {
+            jobs: [rawJob({ slug: "buy-a", segments: ["families"], page: "/p2" })],
+            pageTypeRules: [
+              { type: "product", pattern: "/p2" },
+              { type: "invented", pattern: "/bad" },
+            ],
+          };
+        }
+        return { jobs: [rawJob({ slug: "brand", kind: "brand", segments: ["families"], page: null })] };
+      }
+      throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
+    });
+    const input = proposalInput();
+    input.queries = [{ query: "buy a", impressions: 10, volume: null }];
+    const result = await proposeJobMap(input);
+    expect(result.jobMapCall).toMatchObject({ calls: 2, reproposed: true });
+    expect(result.rejected).toContainEqual({
+      title: 'pageTypeRule type="invented" pattern="/bad"',
+      reason: "page type rule needs a known type and a valid URL path",
+    });
+    expect(result.jobMap?.pageTypeRules).toEqual([{ type: "product", pattern: "/p2" }]);
+  });
+
+  it("does not re-propose when only config rows were rejected", async () => {
+    mocks.chatJson.mockImplementation(async (call: { system: string; user: string }) => {
+      if (call.system.startsWith("You receive the jobs")) {
+        const user = JSON.parse(call.user) as { queries: Array<{ query: string }> };
+        return {
+          verdicts: user.queries.map((query) => ({
+            query: query.query,
+            verdict: "context",
+            job: null,
+            reason: "The query names the market.",
+          })),
+        };
+      }
+      if (call.system.startsWith("You map search demand")) {
+        return {
+          jobs: [
+            rawJob({ slug: "buy-a", segments: ["families"], page: "/p2" }),
+            rawJob({ slug: "brand", kind: "brand", segments: ["families"], page: null }),
+          ],
+          pageTypeRules: [
+            { type: "product", pattern: "/p2" },
+            { type: "invented", pattern: "/bad" },
+          ],
+        };
+      }
+      throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
+    });
+    const input = proposalInput();
+    input.queries = [{ query: "buy a", impressions: 10, volume: null }];
+    const result = await proposeJobMap(input);
+    expect(result.jobMapCall).toMatchObject({ calls: 1, reproposed: false, followUps: [] });
+    expect(result.rejected).toContainEqual({
+      title: 'pageTypeRule type="invented" pattern="/bad"',
+      reason: "page type rule needs a known type and a valid URL path",
+    });
+  });
+
+  it("sweeps a stored job's listing page claim on the settled map", async () => {
+    const stored = jobMapWith([parsedJob({ slug: "stored-job", segments: ["families"], page: "/blog" })]);
+    stored.pageTypeRules = [{ type: "listing", pattern: "/blog" }];
+    const result = await settleStoryMapJobs({
+      proposalInput: proposalInput(),
+      jobMap: stored,
+      pages: [],
+      previousPageJobs: [],
+    });
+    expect(result.jobMap.jobs[0]?.page).toBeNull();
+    expect(result.jobIssues).toContainEqual({
+      title: "job stored-job",
+      reason: "page /blog is a listing page; a listing page is never a job's page, so the page claim was dropped",
+    });
+  });
+
   it("retires a stored format job on a site whose offers include Blog, re-judges its verdicts and keeps /blog utility", async () => {
     const retiredJob: Job = {
       ...parsedJob({ slug: "blog-artisanat", segments: [], page: "/blog" }),

@@ -91,10 +91,13 @@ tag, archive or author page while a product/service category stays category, oth
 and `action` for contact, quote, booking and checkout pages where the call to action
 completes) and `excludePaths`. A `listing` rule without `*` matches only its exact
 path, never a prefix; config parsing normalizes a full URL to its path and adds a
-missing leading `/`, dropping still-malformed rows into `rejected` warnings. It
-still receives the page inventory so each job can name its own `page`; it no longer
-proposes `pages[]`, and a job's page claim on a listing page is dropped with a
-warning while the job stays. Code checks that every trusted segment is
+missing leading `/`, dropping still-malformed rows into `rejected` warnings (a
+config rejection alone does not re-propose, and first-pass config rejections stay in
+`rejected`). It still receives the page inventory so each job can name its own
+`page`; it no longer proposes `pages[]`, and a job's page claim on a listing page is
+dropped with a warning while the job stays, with one final sweep over the settled
+map also dropping any remaining listing claim from restored or stored jobs. Code
+checks that every trusted segment is
 the first segment of at least one non-brand job, that a trusted story has a brand job
 (topic.kind brand) voicing every segment, and that no job is a blog, news or
 resources section. The format check reads only the job's slug and topic name, never
