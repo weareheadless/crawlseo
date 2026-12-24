@@ -137,7 +137,7 @@ async function executeJob(
       });
       if (!site) throw new JobExecutionError("SITE_NOT_FOUND");
       const crawlId = typeof payload.crawlId === "string" ? payload.crawlId : undefined;
-      await runSiteCrawl(job.siteId, site.domain, integer(payload.maxPages, 200), crawlId);
+      await runSiteCrawl(job.siteId, site.domain, { crawlId });
       // Wave 6 cutover: the crawl now feeds the funnel directly. The legacy
       // action producer is retired; its table stays frozen and readable.
       try {

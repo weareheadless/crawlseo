@@ -17,8 +17,12 @@ import { auditSchemaSemantics, schemaAuditProjection, type SchemaAuditProjection
 import type { BusinessKnowledgeFields } from "@/lib/projects/business-knowledge";
 import { readBusinessKnowledgeSplit } from "@/lib/site/context";
 import { persistSchemaSemanticsIssues } from "./schema-semantics-persistence";
+import { CRAWL_PAGE_CEILING } from "./page-ceiling";
 
-const ABSOLUTE_MAX_PAGES = 2000;
+export { CRAWL_PAGE_CEILING };
+
+/** The CDN's reserved path (Cloudflare email protection, challenges, beacons). */
+const CDN_RESERVED_PATH = "/cdn-cgi/";
 // Politeness over speed: a crawl may take an hour and that is acceptable. One
 // request at a time with a pause between them is what keeps a site's bot
 // management from challenging the whole run.
@@ -77,8 +81,15 @@ export type PageSnapshot = {
   robotsMeta: string | null;
   wordCount: number;
   contentScore: number;
+  /** Every internal anchor, nofollow included: link counts and inlinks. */
   internalOutlinks: string[];
   externalOutlinks: string[];
+  /**
+   * What the crawl may follow from this page: internal anchors without
+   * rel=nofollow and same-site hreflang alternates. Empty when the page's
+   * robots meta says nofollow or none.
+   */
+  followLinks: string[];
   links: LinkInfo[];
   hasSchema: boolean;
   hreflangTags: { lang: string; href: string }[];
@@ -149,6 +160,35 @@ function sameHost(a: string, b: string): boolean {
 function originOf(url: string): string {
   const u = new URL(url);
   return `${u.protocol}//${u.host}`;
+}
+
+/** A URL under the CDN's reserved path: never queued, never stored as a page. */
+export function isCdnReservedUrl(url: string): boolean {
+  try {
+    return new URL(url).pathname.startsWith(CDN_RESERVED_PATH);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The normalized URL the crawl may queue, or null when it is not http(s), is
+ * on another site, or is under the CDN's reserved path.
+ */
+export function queueableUrl(raw: string, origin: string, seedUrl: string): string | null {
+  const normalized = normalizeUrl(raw, origin);
+  if (!normalized || !sameHost(normalized, seedUrl) || isCdnReservedUrl(normalized)) return null;
+  return normalized;
+}
+
+/** Robots meta directives as lowercase tokens ("noindex, follow" → noindex, follow). */
+function robotsDirectives(robotsMeta: string | null): Set<string> {
+  return new Set(
+    (robotsMeta ?? "")
+      .toLowerCase()
+      .split(/[\s,]+/)
+      .filter(Boolean)
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -636,6 +676,7 @@ export function parseHtml(
   // Links - extract anchor text, nofollow, internal/external
   const internalOutlinks: string[] = [];
   const externalOutlinks: string[] = [];
+  const followed: string[] = [];
   const links: LinkInfo[] = [];
   const seenLinks = new Set<string>();
 
@@ -674,10 +715,22 @@ export function parseHtml(
 
     if (isInternal) {
       internalOutlinks.push(abs);
+      if (!isNofollow) followed.push(abs);
     } else {
       externalOutlinks.push(abs);
     }
   }
+
+  // A page in another language is reached through its hreflang alternate, so a
+  // translation nobody links to is still crawled. A page whose robots meta says
+  // nofollow (or none) lends none of its links to the crawl.
+  for (const tag of hreflangTags) {
+    const alternate = normalizeUrl(decodeEntities(tag.href), url);
+    if (alternate && sameHost(alternate, seedUrl)) followed.push(alternate);
+  }
+  const directives = robotsDirectives(robotsMeta);
+  const followLinks =
+    directives.has("nofollow") || directives.has("none") ? [] : [...new Set(followed)];
 
   // Indexable: not blocked by robots meta
   const indexable = !(
@@ -714,6 +767,7 @@ export function parseHtml(
     contentScore,
     internalOutlinks: [...new Set(internalOutlinks)],
     externalOutlinks: [...new Set(externalOutlinks)],
+    followLinks,
     links,
     hasSchema,
     hreflangTags,
@@ -1325,16 +1379,17 @@ export type CrawlResult = {
 /* ------------------------------------------------------------------ */
 
 /**
- * Crawl a site starting from domain root (+ sitemap).
- * Supports up to 2000 pages with concurrent batch fetching.
+ * Crawl the whole site from its root, its sitemaps, its traffic pages and the
+ * links and hreflang alternates it lets a crawler follow, up to the page
+ * ceiling. `crawlId` reuses a crawl row created when the job was queued.
  */
 export async function runSiteCrawl(
   siteId: string,
   domain: string,
-  maxPages: number = 200,
-  existingCrawlId?: string
+  options: { crawlId?: string } = {}
 ): Promise<CrawlResult> {
-  const effectiveMax = Math.max(1, Math.min(maxPages, ABSOLUTE_MAX_PAGES));
+  const existingCrawlId = options.crawlId;
+  const effectiveMax = CRAWL_PAGE_CEILING;
   const seed = domain.startsWith("http") ? domain : `https://${domain}`;
   const seedUrl = normalizeUrl(seed, seed) || seed;
   const origin = originOf(seedUrl);
@@ -1353,9 +1408,7 @@ export async function runSiteCrawl(
         },
       });
 
-  // Crawl the pages that earn the traffic first. Sitemap order is not demand
-  // order: on atelier-harmonie the sitemap lists /en/ variants that carry almost
-  // no impressions while /lampes, /shop and the product pages carry most of them.
+  // The pages that earn the traffic are queued first.
   const priorityUrls = await topTrafficUrls(siteId, effectiveMax);
   try {
     return await executeCrawl(crawl.id, siteId, seedUrl, origin, effectiveMax, priorityUrls);
@@ -1432,7 +1485,22 @@ async function executeCrawl(
   const auditPages: Array<{ url: string; projection: SchemaAuditProjection | null }> = [];
   const allLinks: LinkInfo[] = [];
   const visited = new Set<string>();
-  const queue: string[] = [seedUrl];
+  const queue: string[] = [];
+  // Each URL is queued once, in the order it was first found, and only a
+  // same-site URL outside the CDN's reserved path is queued at all.
+  const queued = new Set<string>();
+  const enqueue = (raw: string): void => {
+    const url = queueableUrl(raw, origin, seedUrl);
+    if (!url || queued.has(url) || visited.has(url)) return;
+    queued.add(url);
+    queue.push(url);
+  };
+  // The pages that earn the traffic come first, in demand order: sitemap order
+  // is not demand order (on atelier-harmonie the sitemap lists /en/ variants
+  // with almost no impressions before /lampes, /shop and the product pages).
+  // Then the root, then every sitemap URL, then what the pages let us follow.
+  for (const url of priorityUrls) enqueue(url);
+  enqueue(seedUrl);
 
   /* ---- robots.txt ---- */
   const robotsUrl = `${origin}/robots.txt`;
@@ -1476,29 +1544,9 @@ async function executeCrawl(
         : {},
     });
   } else {
-    // Sitemap order is not demand order: sort the URLs we know earn impressions
-    // to the front, then the rest of the sitemap.
-    const priorityRank = new Map<string, number>();
-    for (const [index, url] of priorityUrls.entries()) {
-      const normalized = normalizeUrl(url, url);
-      if (normalized) priorityRank.set(normalized, index);
-    }
-    sitemapUrls.sort((a, b) => {
-      const ra = priorityRank.get(normalizeUrl(a, origin) ?? a) ?? Number.POSITIVE_INFINITY;
-      const rb = priorityRank.get(normalizeUrl(b, origin) ?? b) ?? Number.POSITIVE_INFINITY;
-      return ra - rb;
-    });
-    for (const u of sitemapUrls.slice(0, 100)) {
-      if (!queue.includes(u)) queue.push(u);
-    }
+    // Every sitemap URL: a page the site declares is a page the crawl covers.
+    for (const u of sitemapUrls) enqueue(u);
   }
-
-  // Traffic pages the sitemap omits (or lists too late) still get crawled, in
-  // demand order.
-  const priorityQueue = priorityUrls
-    .map((url) => normalizeUrl(url, origin))
-    .filter((url): url is string => Boolean(url) && !queue.includes(url!));
-  if (priorityQueue.length > 0) queue.unshift(...priorityQueue);
 
   /* ---- Crawl loop with batch concurrency ---- */
   let rateLimitedResponses = 0;
@@ -1580,6 +1628,8 @@ async function executeCrawl(
       }
 
       const finalNormalized = normalizeUrl(res.finalUrl, origin) || url;
+      // A redirect into the CDN's reserved path lands on no page of the site.
+      if (isCdnReservedUrl(finalNormalized)) continue;
       const redirectUrl =
         finalNormalized !== url ? finalNormalized : null;
 
@@ -1664,12 +1714,10 @@ async function executeCrawl(
       allLinks.push(...page.links);
       issues.push(...issuesFromPage(page));
 
-      // Enqueue discovered internal links
-      for (const link of page.internalOutlinks) {
-        if (!visited.has(link)) {
-          queue.push(link);
-        }
-      }
+      // Follow only what the page lets a crawler follow: links without
+      // rel=nofollow and its hreflang alternates, nothing under a nofollow
+      // robots meta. Every link is still stored and counted.
+      for (const link of page.followLinks) enqueue(link);
     }
 
     // A site that throttles a minority of pages is still worth auditing: throwing

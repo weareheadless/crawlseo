@@ -1,5 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { JobKind, JobStatus } from "@prisma/client";
+import { CRAWL_PAGE_CEILING } from "@/lib/crawler/page-ceiling";
 import { db } from "@/lib/db";
 import { enqueueJob } from "@/lib/jobs/queue";
 
@@ -26,16 +27,8 @@ export async function POST(
     });
     if (!site) return Response.json({ error: "Site not found" }, { status: 404 });
 
-    let maxPages = 200;
-    try {
-      const body = (await req.json()) as { maxPages?: unknown };
-      if (typeof body.maxPages === "number" && Number.isFinite(body.maxPages)) {
-        maxPages = Math.max(1, Math.min(Math.floor(body.maxPages), 2000));
-      }
-    } catch {
-      // Empty request bodies use the default.
-    }
-
+    // Every crawl covers the whole site up to the crawler's ceiling; a page
+    // budget in the request body is ignored.
     const running = await db.crawl.findFirst({
       where: { siteId, status: { in: ["PENDING", "RUNNING"] } },
       orderBy: { startedAt: "desc" },
@@ -72,7 +65,7 @@ export async function POST(
     }
 
     const crawl = await db.crawl.create({
-      data: { siteId, status: "PENDING", maxPages },
+      data: { siteId, status: "PENDING", maxPages: CRAWL_PAGE_CEILING },
       select: { id: true },
     });
     try {
@@ -80,7 +73,7 @@ export async function POST(
         projectId: site.projectId,
         siteId,
         kind: JobKind.CRAWL,
-        payload: { crawlId: crawl.id, maxPages, source: "site-intel" },
+        payload: { crawlId: crawl.id, source: "site-intel" },
         idempotencyKey,
       });
       return Response.json(

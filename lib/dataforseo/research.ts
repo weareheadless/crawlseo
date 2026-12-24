@@ -933,8 +933,7 @@ export async function sourcePrerequisites(
 export async function ensureSourcePrerequisites(
   projectId: string,
   siteId: string,
-  period: string,
-  maxCrawlPages = 200
+  period: string
 ): Promise<ResearchSourcePrerequisites> {
   const prerequisites = await sourcePrerequisites(projectId, siteId, period);
   const jobs: string[] = [];
@@ -963,7 +962,6 @@ export async function ensureSourcePrerequisites(
       projectId,
       siteId,
       kind: JobKind.CRAWL,
-      payload: { maxPages: Math.max(1, Math.min(Math.floor(maxCrawlPages), 2000)) },
       idempotencyKey: `seo-source:${siteId}:${period}:crawl`,
     });
     jobs.push(job.id);

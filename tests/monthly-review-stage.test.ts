@@ -58,7 +58,9 @@ function makeDb(options: {
     },
     job: {
       findUnique: vi.fn(async () => null),
-      findFirst: vi.fn(async (args: { where?: { idempotencyKey?: string } }) => {
+      findFirst: vi.fn(async (args: { where?: { idempotencyKey?: string; kind?: string } }) => {
+        // The open crawl below is one its own crawl job is still running.
+        if (args?.where?.kind === "CRAWL") return { id: "crawl-job-1" };
         const key = args?.where?.idempotencyKey;
         if (!key) return null;
         return jobs[`MONTHLY_REVIEW:${key}`] ?? null;

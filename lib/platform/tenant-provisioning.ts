@@ -491,7 +491,7 @@ export async function upsertPlatformSite(input: {
       projectId: project.id,
       siteId,
       kind: JobKind.CRAWL,
-      payload: { maxPages: 200, source: "platform" },
+      payload: { source: "platform" },
       idempotencyKey: `${keyBase}:crawl`,
     });
     crawlQueued = true;

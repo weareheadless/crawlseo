@@ -21,9 +21,6 @@ import {
  * still in the plan.
  */
 
-/** Pages judged per cycle. A crawl is capped at 500 pages; overflow carries over. */
-export const PAGE_JOB_SAMPLE_LIMIT = 500;
-
 /**
  * Pages per page-job call. One call over a whole tranche (Susi's 388 pages took
  * 62k of a provider's 65k output tokens) can end at the output limit with no
@@ -52,7 +49,7 @@ export type PageJobTrancheSelection = {
   tranche: PageJobTrancheEntry[];
   /** Previous verdicts kept because path, title and job still exist. */
   carried: PageJobVerdict[];
-  /** Eligible pages left for a later cycle by the named cap. */
+  /** Eligible pages left for a later cycle by an explicit `limit`; 0 without one. */
   deferred: number;
   /** Pages skipped because a settled job names them as that job's own page. */
   skippedJobPages: number;
@@ -107,9 +104,10 @@ export function selectPageJobTranche(input: {
   previous: readonly PageJobVerdict[];
   /** The jobs the previous verdicts were judged against; without them no job counts as split. */
   previousJobs?: readonly Pick<Job, "slug" | "page">[];
+  /** Judge at most this many pages now; the rest wait for a later cycle. Default: every page. */
   limit?: number;
 }): PageJobTrancheSelection {
-  const limit = Math.max(0, input.limit ?? PAGE_JOB_SAMPLE_LIMIT);
+  const limit = input.limit === undefined ? Number.POSITIVE_INFINITY : Math.max(0, input.limit);
   const jobSlugs = new Set(input.jobMap.jobs.map((job) => job.slug));
   const jobOwnedPaths = new Set(
     input.jobMap.jobs.flatMap((job) => (job.page ? [storyMapPathKey(job.page)] : []))
@@ -211,7 +209,7 @@ export type PageJobsCallInfo = {
   trancheSize: number;
   /** Previous verdicts carried unchanged. */
   carried: number;
-  /** Eligible indexable pages left for a later cycle by the cap. */
+  /** Eligible indexable pages left for a later cycle by an explicit limit; 0 without one. */
   deferred: number;
   /** Pages skipped because a settled job names them as its own page. */
   skippedJobPages: number;

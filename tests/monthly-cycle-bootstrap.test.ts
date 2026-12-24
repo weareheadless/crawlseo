@@ -52,7 +52,8 @@ function db() {
     // A bundle that was refused before claiming a run leaves only a job row.
     job: {
       findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null),
-      findFirst: vi.fn(async () => null),
+      // The open crawl below is one its own crawl job is still running.
+      findFirst: vi.fn(async (args?: { where?: { kind?: unknown } }) => (args?.where?.kind === "CRAWL" ? { id: "crawl-job-1" } : null)),
     },
     crawl: { create: vi.fn(async () => ({ id: "crawl-1" })), findFirst: vi.fn(async () => ({ id: "crawl-1" })) },
     evidenceRecord: { count: vi.fn(async () => 12) },
@@ -114,7 +115,8 @@ function dbFor(site: Record<string, unknown>, monthResearch: { id: string; statu
     // A bundle that was refused before claiming a run leaves only a job row.
     job: {
       findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null),
-      findFirst: vi.fn(async () => null),
+      // The open crawl below is one its own crawl job is still running.
+      findFirst: vi.fn(async (args?: { where?: { kind?: unknown } }) => (args?.where?.kind === "CRAWL" ? { id: "crawl-job-1" } : null)),
     },
     crawl: { create: vi.fn(async () => ({ id: "crawl-1" })), findFirst: vi.fn(async () => ({ id: "crawl-1" })) },
     evidenceRecord: { count: vi.fn(async () => 12) },
@@ -320,12 +322,73 @@ describe("crawl cadence", () => {
   it("does not queue a second crawl while one is still running", async () => {
     store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
     const database = dbFor(activeSite(), { id: "run-1", status: "COMPLETED" });
-    database.crawl.findFirst = vi.fn(async () => ({ id: "crawl-running" })) as never;
+    database.crawl.findFirst = vi.fn(async () => ({ id: "crawl-running", startedAt: new Date("2026-11-03T09:00:00.000Z") })) as never;
 
     const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T09:00:00.000Z") });
     const crawl = results[0].stages.find((stage) => stage.stage === "crawl");
     expect(crawl?.status).toBe("skipped");
     expect(crawl?.detail).toContain("queued or running");
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "CRAWL" }));
+  });
+
+  /**
+   * A worker run ends at 12 h. A crawl it was running when it stopped stays
+   * RUNNING once its job runs out of attempts, and used to keep the site from
+   * ever being crawled again by the cycle.
+   */
+  it("leaves a crawl started without a job alone while it is younger than a worker run", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const database = dbFor(activeSite(), { id: "run-1", status: "COMPLETED" });
+    database.job.findFirst = vi.fn(async () => null) as never;
+    database.crawl.findFirst = vi.fn(async () => ({ id: "crawl-by-hand", startedAt: new Date("2026-11-04T01:00:00.000Z") })) as never;
+    const updateMany = vi.fn(async () => ({ count: 1 }));
+    Object.assign(database.crawl, { updateMany });
+
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T09:00:00.000Z") });
+    const crawl = results[0].stages.find((stage) => stage.stage === "crawl");
+    expect(crawl?.status).toBe("skipped");
+    expect(updateMany).not.toHaveBeenCalled();
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "CRAWL" }));
+  });
+
+  it("marks an older crawl no job runs failed and queues today's crawl", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const database = dbFor(activeSite(), { id: "run-1", status: "COMPLETED" });
+    database.job.findFirst = vi.fn(async () => null) as never;
+    database.crawl.findFirst = vi.fn(async () => ({ id: "crawl-stuck", startedAt: new Date("2026-11-02T08:32:00.000Z") })) as never;
+    const updateMany = vi.fn(async () => ({ count: 1 }));
+    Object.assign(database.crawl, { updateMany });
+    const now = new Date("2026-11-04T09:00:00.000Z");
+
+    const results = await runSiteCycle(database as never, { now });
+    const crawl = results[0].stages.find((stage) => stage.stage === "crawl");
+    expect(crawl?.status).toBe("queued");
+    expect(crawl?.detail).toContain("1 crawl(s) no job runs marked failed");
+    expect(updateMany).toHaveBeenCalledWith({
+      where: {
+        siteId: "s1",
+        status: { in: ["PENDING", "RUNNING"] },
+        OR: [{ startedAt: null }, { startedAt: { lt: new Date("2026-11-03T21:00:00.000Z") } }],
+      },
+      data: { status: "FAILED", finishedAt: now },
+    });
+    expect(store.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "CRAWL",
+      idempotencyKey: "cycle:daily:2026-11-04:crawl",
+    }));
+  });
+
+  it("only reports a crawl it would mark failed during a dry run", async () => {
+    const database = dbFor(activeSite(), { id: "run-1", status: "COMPLETED" });
+    database.job.findFirst = vi.fn(async () => null) as never;
+    database.crawl.findFirst = vi.fn(async () => ({ id: "crawl-stuck", startedAt: null })) as never;
+    const updateMany = vi.fn(async () => ({ count: 1 }));
+    Object.assign(database.crawl, { updateMany });
+
+    const results = await runSiteCycle(database as never, { dryRun: true, now: new Date("2026-11-04T09:00:00.000Z") });
+    const crawl = results[0].stages.find((stage) => stage.stage === "crawl");
+    expect(crawl?.detail).toContain("would mark crawl crawl-stuck failed");
+    expect(updateMany).not.toHaveBeenCalled();
     expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "CRAWL" }));
   });
 });
@@ -384,5 +447,69 @@ describe("outcome measurement stage", () => {
     expect(results[0].stages.find((entry) => entry.stage === "outcomes")?.status).toBe("completed");
     expect(results[1].stages.find((entry) => entry.stage === "outcomes")?.status).toBe("skipped");
     expect(results[1].stages.find((entry) => entry.stage === "outcomes")?.detail).toContain("already swept");
+  });
+});
+
+describe("crawl history stage", () => {
+  // Three October crawls and one December crawl: on Dec 24 October is an older
+  // month, so its middle crawl keeps only its summary row.
+  const crawls = [
+    { id: "oct-01", siteId: "s1", status: "COMPLETED", startedAt: null, finishedAt: new Date("2026-10-01T06:00:00Z") },
+    { id: "oct-15", siteId: "s1", status: "COMPLETED", startedAt: null, finishedAt: new Date("2026-10-15T06:00:00Z") },
+    { id: "oct-31", siteId: "s1", status: "COMPLETED", startedAt: null, finishedAt: new Date("2026-10-31T06:00:00Z") },
+    { id: "dec-01", siteId: "s1", status: "COMPLETED", startedAt: null, finishedAt: new Date("2026-12-01T06:00:00Z") },
+  ];
+  function withHistory() {
+    const deleted: string[] = [];
+    const table = (name: string) => ({
+      groupBy: vi.fn(async (args: { where: { crawlId: { in: string[] } } }) =>
+        args.where.crawlId.in.map((crawlId) => ({ crawlId, _count: { _all: 2 } }))
+      ),
+      deleteMany: vi.fn(async (args: { where: { crawlId: string } }) => {
+        deleted.push(`${name}:${args.where.crawlId}`);
+        return { count: 2 };
+      }),
+    });
+    const database = dbFor(activeSite());
+    return {
+      deleted,
+      database: {
+        ...database,
+        crawl: { ...database.crawl, findMany: vi.fn(async () => crawls) },
+        auditPage: table("pages"),
+        auditLink: table("links"),
+        crawlIssue: table("issues"),
+      },
+    };
+  }
+
+  it("reports what it would remove in a dry run and removes nothing", async () => {
+    const { database, deleted } = withHistory();
+    const results = await runSiteCycle(database as never, { dryRun: true, now: new Date("2026-12-24T09:00:00.000Z") });
+    const stage = results[0].stages.find((entry) => entry.stage === "crawl-history");
+    expect(stage).toMatchObject({ cadence: "daily", status: "queued" });
+    expect(stage?.detail).toBe("would remove 2 pages, 2 links and 2 issues of 1 older crawls");
+    expect(deleted).toEqual([]);
+  });
+
+  it("removes the rows of the crawls the history no longer keeps, right after the crawl stage", async () => {
+    store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
+    const { database, deleted } = withHistory();
+    const results = await runSiteCycle(database as never, { now: new Date("2026-12-24T09:00:00.000Z") });
+    const names = results[0].stages.map((entry) => entry.stage);
+    expect(names.indexOf("crawl-history")).toBe(names.indexOf("crawl") + 1);
+    const stage = results[0].stages.find((entry) => entry.stage === "crawl-history");
+    expect(stage?.status).toBe("completed");
+    expect(deleted.sort()).toEqual(["issues:oct-15", "links:oct-15", "pages:oct-15"]);
+  });
+
+  it("reports a failure without stopping the cycle", async () => {
+    const database = dbFor(activeSite());
+    const results = await runSiteCycle(
+      { ...database, crawl: { ...database.crawl, findMany: vi.fn(async () => { throw new Error("db down"); }) } } as never,
+      { now: new Date("2026-12-24T09:00:00.000Z") }
+    );
+    expect(results[0].stages.find((entry) => entry.stage === "crawl-history")).toMatchObject({ status: "failed", detail: "db down" });
+    expect(results[0].stages.find((entry) => entry.stage === "search-console")).toBeDefined();
   });
 });

@@ -4,6 +4,7 @@ import {
   buildIssuePriorities,
   computeHealthScore,
 } from "@/lib/crawler/health";
+import { keptCrawlIds } from "@/lib/crawler/retention";
 
 loadEnvConfig(process.cwd());
 
@@ -25,7 +26,21 @@ async function main() {
     },
   });
 
+  // A crawl the history keeps only as a summary row has no issue rows left, so
+  // its score cannot be recomputed and stays the one it was given.
+  const bySite = new Map<string, typeof crawls>();
+  for (const crawl of crawls) bySite.set(crawl.siteId, [...(bySite.get(crawl.siteId) ?? []), crawl]);
+  const kept = new Set<string>();
+  for (const siteCrawls of bySite.values()) {
+    const ids = keptCrawlIds(
+      siteCrawls.map((crawl) => ({ id: crawl.id, status: "COMPLETED", finishedAt: crawl.finishedAt })),
+      new Date()
+    );
+    for (const id of ids) kept.add(id);
+  }
+
   for (const crawl of crawls) {
+    if (!kept.has(crawl.id)) continue;
     const issues = await db.crawlIssue.findMany({
       where: { crawlId: crawl.id },
       select: { url: true, type: true, severity: true, details: true },

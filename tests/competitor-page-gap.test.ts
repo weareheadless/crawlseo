@@ -230,6 +230,7 @@ describe("CMP-006 reading a crawler snapshot", () => {
         contentScore: 70,
         internalOutlinks: ["https://rival.com/a", "https://rival.com/b"],
         externalOutlinks: [],
+        followLinks: ["https://rival.com/a", "https://rival.com/b"],
         links: [],
         hasSchema: true,
         hreflangTags: [],

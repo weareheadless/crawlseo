@@ -184,12 +184,11 @@ server.tool(
 
 server.tool(
   "run_crawl",
-  "Start a new site crawl. Returns the crawl ID immediately; the crawl runs in the background.",
+  "Start a whole-site crawl. Returns the crawl ID immediately; the crawl runs in the background.",
   {
     siteId: z.string().describe("The site ID to crawl"),
-    maxPages: z.number().optional().default(200).describe("Maximum pages to crawl (default 200)"),
   },
-  async ({ siteId, maxPages }) => {
+  async ({ siteId }) => {
     const site = await db.site.findUnique({
       where: { id: siteId },
       select: { id: true, domain: true },
@@ -200,7 +199,7 @@ server.tool(
     }
 
     // Fire and forget — the crawl runs in the background
-    const crawlPromise = runSiteCrawl(siteId, site.domain, maxPages);
+    const crawlPromise = runSiteCrawl(siteId, site.domain);
     crawlPromise.catch((err) => {
       console.error(`Crawl failed for site ${siteId}:`, err);
     });

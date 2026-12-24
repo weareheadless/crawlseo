@@ -125,7 +125,6 @@ export async function prepareMonthlySiteEvidence(input: {
   projectId: string;
   period: string;
   idempotencyKey: string;
-  maxCrawlPages?: number;
 }) {
   validatePeriod(input.period);
   if (!input.idempotencyKey.trim() || input.idempotencyKey.length > 240) {
@@ -137,12 +136,7 @@ export async function prepareMonthlySiteEvidence(input: {
   } catch {
     throw new MonthlyEvidenceValidationError("Project has no site");
   }
-  const prerequisites = await ensureSourcePrerequisites(
-    input.projectId,
-    site.id,
-    input.period,
-    input.maxCrawlPages ?? 200
-  );
+  const prerequisites = await ensureSourcePrerequisites(input.projectId, site.id, input.period);
   if (!prerequisites.ready) {
     return {
       schema_version: MONTHLY_SITE_EVIDENCE_SCHEMA_VERSION,

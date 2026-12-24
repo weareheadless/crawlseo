@@ -994,8 +994,11 @@ export async function expandEvidencePacket(
       statusCode: number;
     } | null = null;
     try {
+      // The newest stored copy of the page: any crawl's copy would do for a row
+      // lookup, but an old crawl's text is not what the page says now.
       stored = await db.auditPage.findFirst({
         where: { url, crawl: { siteId: packet.siteId } } as never,
+        orderBy: { crawl: { finishedAt: "desc" } } as never,
         select: { contentText: true, title: true, contentHash: true, statusCode: true },
       });
     } catch {

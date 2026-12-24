@@ -120,8 +120,8 @@ async function main() {
 
     // 2. Crawl, when asked. The cycle crawls weekly; a fresh crawl is reused.
     if (flag("--crawl")) {
-      const crawl = await db.crawl.create({ data: { siteId: site.id, status: "PENDING", maxPages: 200 }, select: { id: true } });
-      await runSiteCrawl(site.id, site.domain, 200, crawl.id);
+      const crawl = await db.crawl.create({ data: { siteId: site.id, status: "PENDING" }, select: { id: true } });
+      await runSiteCrawl(site.id, site.domain, { crawlId: crawl.id });
       await refreshFunnelForSite(db, site.id, { detectedBy: "smoke-research-loop" });
       process.stdout.write(`crawl: ${crawl.id} completed and projected into the funnel\n`);
     }

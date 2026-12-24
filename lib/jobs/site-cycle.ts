@@ -1,5 +1,7 @@
-import { JobKind, type PrismaClient } from "@prisma/client";
+import { JobKind, JobStatus, type PrismaClient } from "@prisma/client";
 
+import { CRAWL_PAGE_CEILING } from "@/lib/crawler/page-ceiling";
+import { pruneCrawlHistory } from "@/lib/crawler/retention";
 import { enqueueJob } from "@/lib/jobs/queue";
 import { normalizeResearchCadence, type ResearchCadence } from "@/lib/research/policy";
 import { researchCadenceWindow } from "@/lib/research/schedule";
@@ -25,7 +27,8 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
  * nothing, and a stage whose dependency has not finished reports `blocked` with
  * the dependency's name instead of being silently skipped:
  *
- *   daily    knowledge (extract once from the site's own pages when missing), crawl
+ *   daily    knowledge (extract once from the site's own pages when missing), crawl,
+ *            crawl history (keep the rows the retention rule keeps)
  *   weekly   search-console → weekly sweep → outcomes → research (policy cadence)
  *   monthly  bundle, only after the month's research run has finished
  *   monthly  monthly site review, on or after the 2nd, covering the previous month
@@ -35,8 +38,15 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
  * taxonomy a human accepts, and research candidates wait for that decision.
  */
 
+/**
+ * How long one worker run may last (crawlseo-worker.service RuntimeMaxUSec=12h).
+ * A crawl started longer ago than this, with no crawl job left to run it, was
+ * stopped with its worker and will never finish.
+ */
+const CRAWL_WORKER_RUN_MS = 12 * 60 * 60 * 1000;
+
 export type SiteCycleCadence = "daily" | "weekly" | "monthly";
-export type SiteCycleStageName = "knowledge" | "crawl" | "search-console" | "weekly-sweep" | "outcomes" | "research" | "topic-map" | "bundle" | "monthly-review";
+export type SiteCycleStageName = "knowledge" | "crawl" | "crawl-history" | "search-console" | "weekly-sweep" | "outcomes" | "research" | "topic-map" | "bundle" | "monthly-review";
 export type SiteCycleStatus = "queued" | "completed" | "skipped" | "blocked" | "failed";
 
 export type SiteCycleStage = {
@@ -81,6 +91,9 @@ function researchPeriod(cadence: ResearchCadence, now: Date, timeZone: string): 
 
 export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}): Promise<SiteCycleSite[]> {
   const now = opts.now ?? new Date();
+  // Writes that act on how old a stored row is use a clock no later than the real
+  // one: a run with a future clock may preview them, never perform them early.
+  const actNow = new Date(Math.min(now.getTime(), Date.now()));
   const month = monthKey(now);
   const bounds = utcMonthBounds(now);
 
@@ -142,8 +155,8 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
 
     // 1. Crawl. Page-level evidence has to be current before the funnel scores it.
     // A crawl costs nothing at the provider, so it runs daily: a page that changed
-    // today is evidence the board cannot see tomorrow. The cap and the crawler's
-    // own delay are what keep a fleet affordable on one worker, not the cadence.
+    // today is evidence the board cannot see tomorrow. It covers the whole site up
+    // to the crawler's ceiling, one polite request at a time.
     const day = researchCadenceWindow("daily", now, timeZone).key;
     const crawlKey = `cycle:${day}:crawl`;
     const crawlJob = await db.job.findUnique({
@@ -158,28 +171,78 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       : await db.crawl.findFirst({
           where: { siteId: site.id, status: { in: ["PENDING", "RUNNING"] } },
           orderBy: { startedAt: "desc" },
-          select: { id: true },
+          select: { id: true, startedAt: true },
         });
+    // A worker stopped mid-crawl (its run ends at 12 h) leaves the crawl PENDING
+    // or RUNNING forever once its job runs out of attempts, and that row would
+    // keep the site from being crawled again. A crawl is in progress while a
+    // crawl job for the site is queued or running, or while a crawl started
+    // without a job is younger than a worker run; any other open crawl is
+    // marked failed and today's crawl is queued.
+    const crawlOrphaned = crawlRunning
+      ? !(await db.job.findFirst({
+          where: { siteId: site.id, kind: JobKind.CRAWL, status: { in: [JobStatus.PENDING, JobStatus.RUNNING] } },
+          select: { id: true },
+        })) &&
+        !(crawlRunning.startedAt && actNow.getTime() - crawlRunning.startedAt.getTime() < CRAWL_WORKER_RUN_MS)
+      : false;
     if (crawlJob) {
       push("crawl", "daily", "skipped", `already ${crawlJob.status.toLowerCase()} today`);
-    } else if (crawlRunning) {
+    } else if (crawlRunning && !crawlOrphaned) {
       push("crawl", "daily", "skipped", `crawl ${crawlRunning.id} is queued or running`);
     } else if (opts.dryRun) {
-      push("crawl", "daily", "queued", "would queue");
+      push("crawl", "daily", "queued", crawlOrphaned ? `would mark crawl ${crawlRunning!.id} failed (no job runs it) and queue` : "would queue");
     } else {
       try {
-        const crawl = await db.crawl.create({ data: { siteId: site.id, status: "PENDING", maxPages: 500 }, select: { id: true } });
+        const orphaned = crawlOrphaned
+          ? await db.crawl.updateMany({
+              where: {
+                siteId: site.id,
+                status: { in: ["PENDING", "RUNNING"] },
+                OR: [{ startedAt: null }, { startedAt: { lt: new Date(actNow.getTime() - CRAWL_WORKER_RUN_MS) } }],
+              },
+              data: { status: "FAILED", finishedAt: actNow },
+            })
+          : { count: 0 };
+        const crawl = await db.crawl.create({
+          data: { siteId: site.id, status: "PENDING", maxPages: CRAWL_PAGE_CEILING },
+          select: { id: true },
+        });
         await enqueueJob({
           projectId: site.projectId,
           siteId: site.id,
           kind: JobKind.CRAWL,
-          payload: { crawlId: crawl.id, maxPages: 500 },
+          payload: { crawlId: crawl.id },
           idempotencyKey: crawlKey,
         });
-        push("crawl", "daily", "queued", `crawl ${crawl.id}`);
+        push(
+          "crawl",
+          "daily",
+          "queued",
+          orphaned.count > 0 ? `crawl ${crawl.id}; ${orphaned.count} crawl(s) no job runs marked failed` : `crawl ${crawl.id}`
+        );
       } catch (error) {
         push("crawl", "daily", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
       }
+    }
+
+    // 1b. Crawl history. The monthly review compares consecutive crawls, so the
+    // last two calendar months keep every crawl's pages, links and issues and an
+    // older month keeps them for its first and last crawl. Every other crawl keeps
+    // its summary row only (lib/crawler/retention.ts).
+    try {
+      // A cycle run with a future clock may preview a prune, never perform one.
+      const pruneAt = opts.dryRun ? now : actNow;
+      const prune = await pruneCrawlHistory(db, pruneAt, { siteIds: [site.id], dryRun: opts.dryRun });
+      const { crawls, pages, links, issues } = prune.totals;
+      if (crawls === 0) {
+        push("crawl-history", "daily", "skipped", "every stored crawl is one the history keeps");
+      } else {
+        const rows = `${pages} pages, ${links} links and ${issues} issues of ${crawls} older crawls`;
+        push("crawl-history", "daily", opts.dryRun ? "queued" : "completed", opts.dryRun ? `would remove ${rows}` : `removed ${rows}`);
+      }
+    } catch (error) {
+      push("crawl-history", "daily", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
     }
 
     // 2. Search Console: the first-party demand the funnel scores against.

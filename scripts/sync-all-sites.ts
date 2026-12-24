@@ -178,7 +178,7 @@ async function main() {
                   : JobKind.VITALS_SYNC,
           payload:
             source.source === "crawl"
-              ? { maxPages: 200 }
+              ? {}
               : source.source === "vitals"
                 ? { ...(source.userId ? { userId: source.userId } : {}), limit: 5 }
                 : source.userId

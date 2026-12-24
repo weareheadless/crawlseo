@@ -28,6 +28,7 @@ import { getProjectGoogleProvider } from "@/lib/integrations/google/connections"
 import { fetchChannelSources, fetchKeyEventPages } from "@/lib/integrations/google/ga4";
 import { fetchPageAnalytics, fetchSearchAnalytics } from "@/lib/google/gsc-client";
 import { readBrandscriptStory } from "@/lib/brandscript/story";
+import { keptCrawlIds } from "@/lib/crawler/retention";
 
 export const MONTHLY_SITE_REVIEW_PACK_SCHEMA_VERSION = 1;
 
@@ -150,6 +151,8 @@ export type MonthlyReviewPackInput = {
     channelSources?: (range: { startDate: string; endDate: string }) => Promise<Array<{ channel: string; source: string; sessions: number; users: number }>>;
     note?: string;
   };
+  /** The clock the crawl-history rule is applied at. Default: now. */
+  now?: Date;
 };
 
 function dayKey(value: Date): string {
@@ -665,6 +668,7 @@ async function buildSiteChanges(input: {
   siteId: string;
   windowStart: Date;
   cutoff: Date;
+  now: Date;
   truncations: Array<{ what: string; kept: number; dropped: number | null }>;
 }) {
   const { client, siteId, windowStart, cutoff, truncations } = input;
@@ -673,6 +677,19 @@ async function buildSiteChanges(input: {
     orderBy: { finishedAt: "asc" },
     select: { id: true, finishedAt: true, pagesFound: true, maxPages: true },
   })) as CrawlRow[];
+  // Only crawls the history keeps pages for are compared, chosen by the rule and
+  // not by which rows happen to be stored, so the section is the same before and
+  // after a prune. The rule is applied no earlier than the month after the
+  // cutoff: by then every crawl the section compares is one the prune keeps.
+  const asOf = new Date(
+    Math.max(input.now.getTime(), Date.UTC(cutoff.getUTCFullYear(), cutoff.getUTCMonth() + 1, 1))
+  );
+  const keptIds = keptCrawlIds(
+    crawls.map((crawl) => ({ id: crawl.id, status: "COMPLETED", finishedAt: crawl.finishedAt })),
+    asOf
+  );
+  const withPages = crawls.filter((crawl) => keptIds.has(crawl.id));
+  const summaryOnly = crawls.length - withPages.length;
 
   const unavailable = [
     {
@@ -710,7 +727,7 @@ async function buildSiteChanges(input: {
     };
   }
 
-  const { kept, dropped } = selectChangeCrawls(crawls);
+  const { kept, dropped } = selectChangeCrawls(withPages);
   if (dropped > 0) {
     truncations.push({ what: "site_changes.crawls", kept: kept.length, dropped });
   }
@@ -861,11 +878,17 @@ async function buildSiteChanges(input: {
     ],
     unavailable,
     crawls_in_window: crawls.length,
+    crawls_with_pages: withPages.length,
     crawls_compared: kept.length,
     crawl_selection_note:
-      dropped > 0
+      (summaryOnly > 0
+        ? `${summaryOnly} crawls of the period keep only their summary row: crawl history keeps pages for every crawl of the last two calendar months and for the first and last crawl of each older month. `
+        : "") +
+      (dropped > 0
         ? `${dropped} older crawls were not compared one by one; the newest ${SITE_CHANGE_RECENT_CRAWLS} crawls were, and each earlier calendar month is probed by its last crawl.`
-        : "Every completed crawl of the period is compared with the next one.",
+        : summaryOnly > 0
+          ? "Every crawl with stored pages is compared with the next one."
+          : "Every completed crawl of the period is compared with the next one."),
     covers_period_start: coversPeriodStart,
     first_crawl: { crawl_id: firstCrawl.id, date: firstCrawlPrint.date, pages: firstCrawlPrint.pages },
     last_crawl: { crawl_id: lastCrawl.id, date: dayKey(lastCrawl.finishedAt ?? cutoff), pages: (rowsByCrawl.get(lastCrawl.id) ?? []).length },
@@ -1522,6 +1545,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     siteId: input.siteId,
     windowStart,
     cutoff,
+    now: input.now ?? new Date(),
     truncations,
   });
 

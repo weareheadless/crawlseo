@@ -222,10 +222,9 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
       inputSchema: {
         period: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
         idempotency_key: z.string().trim().min(1).max(240),
-        max_crawl_pages: z.number().int().min(1).max(2000).optional().default(200),
       },
     },
-    async ({ period, idempotency_key, max_crawl_pages }) => {
+    async ({ period, idempotency_key }) => {
       try {
         requireProjectScope(principal, "seo:read");
         requireProjectScope(principal, "analytics:read");
@@ -235,7 +234,6 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
           projectId,
           period,
           idempotencyKey: idempotency_key,
-          maxCrawlPages: max_crawl_pages,
         }));
       } catch (error) {
         return failure(error);
@@ -650,13 +648,12 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
   server.registerTool(
     "seo_run_crawl",
     {
-      description: "Queue a technical crawl for the authenticated project.",
+      description: "Queue a whole-site technical crawl for the authenticated project.",
       inputSchema: {
-        max_pages: z.number().int().min(1).max(2000).optional().default(200),
         idempotency_key: z.string().min(1).max(240),
       },
     },
-    async ({ max_pages, idempotency_key }) => {
+    async ({ idempotency_key }) => {
       try {
         requireProjectScope(principal, "crawl:run");
         const site = await projectSite(projectId);
@@ -664,7 +661,6 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
           projectId,
           siteId: site.id,
           kind: JobKind.CRAWL,
-          payload: { maxPages: max_pages },
           idempotencyKey: idempotency_key || `mcp:${randomUUID()}`,
         });
         return success({ job_id: job.id, status: job.status.toLowerCase(), site_id: site.id });

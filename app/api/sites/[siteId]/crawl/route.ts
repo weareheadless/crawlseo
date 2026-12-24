@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { JobKind, JobStatus } from "@prisma/client";
 import { getUserIdFromCookies } from "@/lib/session-helper";
+import { CRAWL_PAGE_CEILING } from "@/lib/crawler/page-ceiling";
 import { db } from "@/lib/db";
 import { enqueueJob } from "@/lib/jobs/queue";
 
@@ -21,16 +22,8 @@ export async function POST(
       return Response.json({ error: "Not found" }, { status: 404 });
     }
 
-    let maxPages = 200;
-    try {
-      const body = (await req.json()) as { maxPages?: unknown };
-      if (typeof body.maxPages === "number" && Number.isFinite(body.maxPages)) {
-        maxPages = Math.max(1, Math.min(Math.floor(body.maxPages), 2000));
-      }
-    } catch {
-      // Empty request bodies use the default.
-    }
-
+    // Every crawl covers the whole site up to the crawler's ceiling; a page
+    // budget in the request body is ignored.
     const idempotencyKey =
       req.headers.get("idempotency-key")?.trim() || `browser:${siteId}:${randomUUID()}`;
     const existingJob = await db.job.findUnique({
@@ -58,7 +51,7 @@ export async function POST(
     }
 
     const crawl = await db.crawl.create({
-      data: { siteId, status: "PENDING", maxPages },
+      data: { siteId, status: "PENDING", maxPages: CRAWL_PAGE_CEILING },
       select: { id: true },
     });
     try {
@@ -66,7 +59,7 @@ export async function POST(
         projectId: site.projectId,
         siteId,
         kind: JobKind.CRAWL,
-        payload: { crawlId: crawl.id, maxPages, userId },
+        payload: { crawlId: crawl.id, userId },
         idempotencyKey,
       });
       return Response.json({ jobId: job.id, crawlId: crawl.id, status: job.status }, { status: 202 });

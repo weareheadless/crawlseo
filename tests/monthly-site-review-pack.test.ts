@@ -673,6 +673,57 @@ describe("buildMonthlyReviewPack", () => {
     expect(changes.pairs[0]!.url_set_note).toContain("page cap");
   });
 
+  it("compares only the crawls the history keeps, so a prune leaves the section unchanged", async () => {
+    const middle = { id: "crawl-dec-08", finishedAt: new Date("2026-12-08T05:00:00Z"), pagesFound: 5, maxPages: 500 };
+    const crawls = [CRAWLS[0]!, CRAWLS[1]!, middle, CRAWLS[2]!];
+    const middlePages = CRAWL_PAGES.filter((page) => page.crawlId === "crawl-dec-01").map((page) => ({
+      ...page,
+      crawlId: middle.id,
+    }));
+    const base = makeDb();
+    const dbWith = (pages: typeof CRAWL_PAGES) => ({
+      ...base,
+      crawl: { ...base.crawl, findMany: async () => crawls },
+      auditPage: {
+        findMany: async (args: unknown) => {
+          const where = (args as { where?: { crawlId?: { in?: string[] } } }).where;
+          if (where?.crawlId?.in) return pages.filter((page) => where.crawlId!.in!.includes(page.crawlId));
+          return base.auditPage.findMany(args as never);
+        },
+      },
+    });
+    type Changes = {
+      crawls_in_window: number;
+      crawls_with_pages: number;
+      crawl_selection_note: string;
+      pairs: Array<{ from: { crawl_id: string }; to: { crawl_id: string } }>;
+    };
+
+    // February: December is an older month, so its middle crawl keeps no pages.
+    const february = new Date("2027-02-10T00:00:00Z");
+    const beforePrune = await buildPack({ db: dbWith([...CRAWL_PAGES, ...middlePages]), now: february });
+    const afterPrune = await buildPack({ db: dbWith(CRAWL_PAGES), now: february });
+    expect(afterPrune.site_changes).toEqual(beforePrune.site_changes);
+    const changes = beforePrune.site_changes as unknown as Changes;
+    expect(changes.crawls_in_window).toBe(4);
+    expect(changes.crawls_with_pages).toBe(3);
+    expect(changes.pairs.map((pair) => pair.to.crawl_id)).toEqual(["crawl-dec-01", "crawl-dec-16"]);
+    expect(changes.crawl_selection_note).toContain("summary row");
+
+    // In the month after the cutoff the reviewed month still keeps every crawl.
+    const january = await buildPack({
+      db: dbWith([...CRAWL_PAGES, ...middlePages]),
+      now: new Date("2027-01-02T12:00:00Z"),
+    });
+    const januaryChanges = january.site_changes as unknown as Changes;
+    expect(januaryChanges.crawls_with_pages).toBe(4);
+    expect(januaryChanges.pairs.map((pair) => pair.to.crawl_id)).toEqual([
+      "crawl-dec-01",
+      "crawl-dec-08",
+      "crawl-dec-16",
+    ]);
+  });
+
   it("leaves last month empty when no earlier review exists", async () => {
     const pack = await buildPack();
     expect(pack.last_month).toMatchObject({ status: "empty", initiatives: [] });

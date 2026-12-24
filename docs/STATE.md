@@ -56,7 +56,7 @@ credentials and mappings.
 | `JobKind` | Runs |
 | --- | --- |
 | `GSC_SYNC`, `GA4_SYNC`, `VITALS_SYNC` | First-party syncs |
-| `CRAWL` | Crawl (500 pages), then evidence backfill |
+| `CRAWL` | Whole-site crawl, then evidence backfill |
 | `SEO_RESEARCH`, `ARTICLE_KEYWORD_RESEARCH` | DataForSEO keyword and SERP research |
 | `RESEARCH_RUN` | One research run (the `pipeline: "monthly"` form is never queued) |
 | `BUNDLE` | Monthly paid bundle (`research/monthly-bundle.ts`) |
@@ -66,10 +66,33 @@ credentials and mappings.
 The **site cycle** (`lib/jobs/site-cycle.ts`) is the only scheduler; the worker runs
 it every `MONTHLY_CYCLE_INTERVAL_MS` (6 h):
 
-- daily: knowledge, crawl;
+- daily: knowledge, crawl, crawl history;
 - weekly: Search Console, weekly sweep, outcomes, research;
 - monthly: topic map, then the bundle (the bundle waits for the map, one retry);
   the monthly review on or after the 2nd, for the previous month.
+
+## Crawl
+
+- `lib/crawler/engine.ts` crawls the whole site the same way for every site:
+  Search Console traffic pages first, then the home page, every sitemap URL and
+  every link it may follow, one request at a time 3 s apart, obeying robots.txt.
+  It never follows a `rel=nofollow` link, any link on a page whose robots meta
+  says `nofollow` or `none`, or a `/cdn-cgi/` URL; a page's same-host hreflang
+  alternates are followed. Every link is still stored. The 2,000-page ceiling
+  (`lib/crawler/page-ceiling.ts`) only stops an endless URL space: every trigger
+  crawls to it, a page budget in a request is ignored, `Crawl.maxPages` records
+  it, and a crawl that reaches it counts as capped.
+- The site cycle queues one crawl per site per day and skips it while a crawl is
+  open. An open crawl no crawl job runs any more and that started over 12 h ago
+  (one worker run) is marked failed, and the day's crawl is queued.
+- Crawl history (`lib/crawler/retention.ts`): every crawl of the current and the
+  previous UTC calendar month keeps its `AuditPage`, `AuditLink` and `CrawlIssue`
+  rows; an older month keeps them for its first and last completed crawl; any
+  other crawl keeps only its `Crawl` row. The site cycle's daily `crawl-history`
+  stage removes the rest; `scripts/prune-crawl-history.ts [--dry-run] [--site <id>]
+  [--export-dir <dir>]` does it by hand and can export the rows first. The review
+  pack's site changes compare only kept crawls, chosen by the rule as of the month
+  after the cutoff, so a prune never changes them.
 
 ## Data flow
 
@@ -185,7 +208,7 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   beside the ceiling sent. Under a trusted story the proposal runs per story unit (`storyUnitsForJobMap`): one call per segment in story order (`SYSTEM_SEGMENT_UNIT`: jobs whose first segment it is, no brand job; `previous` holds only its stored jobs, `otherJobs` the rest by slug, statement, page and segments) and the site unit last (`SYSTEM_SITE_UNIT`: brand job, `[]` jobs, `pageTypeRules`, `excludePaths`, `newsQueries`, summary; sees `segmentJobs`). A stored brand job, `[]` job or job whose first segment left the story belongs to the site unit. Pages go as path and title above 120 (`JOB_MAP_COMPACT_PAGES_THRESHOLD`). The merged units are the first pass for the unchanged correction and checks; a unit whose call fails on every account is sent once more (a `story-unit` follow-up with `resent: true` records the first error) and fails the run if that fails too; `jobMapCall.followUps` carries one `story-unit` entry per unit (`unit`, `part`, `of`). Without a trusted story the map is one call. Old stored `pages`, `storyMapIssues` and string
   `excludePaths` load without them / with a fallback reason.
   A separate **page-job call** (`lib/research/page-jobs.ts`, stored as `pageJobs` on
-  the job map) assigns every indexable page in its tranche (cap 500, sent in batches of 100) to the one
+  the job map) assigns every indexable page in its tranche (no cap, sent in batches of 100) to the one
   settled job whose searches it answers, or null with `utility` / `no_job` and a
   `note`: for `no_job` one sentence naming the page's topic, who searches it and why
   no supplied job or story segment covers it; for `utility` what kind of utility page
