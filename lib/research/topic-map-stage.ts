@@ -202,6 +202,7 @@ export async function runTopicMapStage(
           jobMap: proposed.jobMap,
           pages: rawData.indexablePages ?? rawData.pages,
           previousPageJobs: previousJobMap?.pageJobs ?? [],
+          previousJobs: previousJobMap?.jobs ?? [],
           loadTraffic: () => loadStoryPageTraffic(db, site.id),
         })
       : null;

@@ -140,6 +140,8 @@ beforeEach(() => {
       deferred: 0,
       skippedJobPages: 0,
       skippedListingPages: 0,
+      splitJobs: [],
+      rejudgedSplit: 0,
     },
   });
   mocks.loadTopicMapData.mockResolvedValue({

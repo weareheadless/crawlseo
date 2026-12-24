@@ -6,6 +6,7 @@ import {
   reviseJobMapForNoJobPages,
   storyMapPathKey,
   sweepListingJobPages,
+  type Job,
   type JobMap,
   type JobMapInput,
   type JobMapIssue,
@@ -84,6 +85,8 @@ export async function settleStoryMapJobs(input: {
   jobMap: JobMap;
   pages: readonly PageJobPage[];
   previousPageJobs: readonly PageJobVerdict[];
+  /** The stored map's jobs, so pages of a job split by a new job are judged again. */
+  previousJobs?: readonly Pick<Job, "slug" | "page">[];
   /** Search Console query × page rows for the revised pages' verdict refresh. */
   traffic?: readonly { query: string; page: string; impressions: number }[];
   /** Lazily read traffic only when a no_job revision runs. */
@@ -94,6 +97,7 @@ export async function settleStoryMapJobs(input: {
     jobMap: input.jobMap,
     pages: input.pages,
     previous: input.previousPageJobs,
+    previousJobs: input.previousJobs,
     now: input.now,
   });
   const sent = new Set(first.sentPaths.map((path) => storyMapPathKey(path)));

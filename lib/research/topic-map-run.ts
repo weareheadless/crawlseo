@@ -269,6 +269,7 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
           jobMap: proposed.jobMap,
           pages: proposalContext.rawData.indexablePages ?? proposalContext.input.pages,
           previousPageJobs: previousJobMap?.pageJobs ?? [],
+          previousJobs: previousJobMap?.jobs ?? [],
           loadTraffic: () => loadStoryPageTraffic(db, site.id),
           now,
         })

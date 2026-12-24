@@ -3,6 +3,7 @@ import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import {
   pageTypeFromRules,
   storyMapPathKey,
+  type Job,
   type JobMap,
   type PageJobVerdict,
   type StoryMapCallUsage,
@@ -50,18 +51,55 @@ export type PageJobTrancheSelection = {
   skippedJobPages: number;
   /** Listing pages skipped: a listing page is never judged against a job. */
   skippedListingPages: number;
+  /** Jobs that handed a page to a job new in this map; their pages are judged again. */
+  splitJobs: string[];
+  /** Previous verdicts on a split job sent back to the model instead of carried. */
+  rejudgedSplit: number;
 };
 
 /**
+ * Jobs of the previous map that handed a page to a job new in this map. The
+ * new job's page belonged to the old job, as its own page or by its page-job
+ * verdict, so any other page judged against the old job (a translation, a
+ * record of the new job's product, place or type) may now answer the new job.
+ */
+export function splitPageJobs(input: {
+  jobs: readonly Pick<Job, "slug" | "page">[];
+  previousJobs: readonly Pick<Job, "slug" | "page">[];
+  previous: readonly PageJobVerdict[];
+}): Set<string> {
+  const previousSlugs = new Set(input.previousJobs.map((job) => job.slug));
+  const previousOwner = new Map<string, string>();
+  for (const job of input.previousJobs) {
+    const path = job.page ? storyMapPathKey(job.page) : "";
+    if (path) previousOwner.set(path, job.slug);
+  }
+  for (const verdict of input.previous) {
+    const path = storyMapPathKey(verdict.path);
+    if (path && verdict.job && !previousOwner.has(path)) previousOwner.set(path, verdict.job);
+  }
+  const split = new Set<string>();
+  for (const job of input.jobs) {
+    if (previousSlugs.has(job.slug) || !job.page) continue;
+    const owner = previousOwner.get(storyMapPathKey(job.page));
+    if (owner && owner !== job.slug) split.add(owner);
+  }
+  return split;
+}
+
+/**
  * Choose this cycle's page-job tranche. A page keeps its verdict while its
- * path is still indexable, its title is unchanged and its job still exists;
- * a retitled page or one whose job was retired is re-judged. A job's own page
- * is that job's page and is never judged here.
+ * path is still indexable, its title is unchanged and its job still exists
+ * and was not split; a retitled page, one whose job was retired and one whose
+ * job handed a page to a new job (see `splitPageJobs`) are re-judged. A job's
+ * own page is that job's page and is never judged here.
  */
 export function selectPageJobTranche(input: {
   jobMap: Pick<JobMap, "jobs" | "pageTypeRules">;
   pages: readonly PageJobPage[];
   previous: readonly PageJobVerdict[];
+  /** The jobs the previous verdicts were judged against; without them no job counts as split. */
+  previousJobs?: readonly Pick<Job, "slug" | "page">[];
   limit?: number;
 }): PageJobTrancheSelection {
   const limit = Math.max(0, input.limit ?? PAGE_JOB_SAMPLE_LIMIT);
@@ -74,6 +112,10 @@ export function selectPageJobTranche(input: {
     const path = storyMapPathKey(verdict.path);
     if (path) previousByPath.set(path, verdict);
   }
+  const split = input.previousJobs
+    ? splitPageJobs({ jobs: input.jobMap.jobs, previousJobs: input.previousJobs, previous: input.previous })
+    : new Set<string>();
+  let rejudgedSplit = 0;
 
   const carried: PageJobVerdict[] = [];
   const pending: PageJobTrancheEntry[] = [];
@@ -95,8 +137,10 @@ export function selectPageJobTranche(input: {
     }
     const title = (page.title ?? "").trim();
     const prior = previousByPath.get(path);
+    const priorSplit = Boolean(prior?.job && split.has(prior.job));
     if (
       prior &&
+      !priorSplit &&
       (prior.title ?? "").trim() === title &&
       (prior.job === null || jobSlugs.has(prior.job))
     ) {
@@ -108,6 +152,7 @@ export function selectPageJobTranche(input: {
       });
       continue;
     }
+    if (priorSplit) rejudgedSplit += 1;
     pending.push({
       path,
       title,
@@ -124,6 +169,8 @@ export function selectPageJobTranche(input: {
     deferred: pending.length - tranche.length,
     skippedJobPages,
     skippedListingPages,
+    splitJobs: [...split].sort(),
+    rejudgedSplit,
   };
 }
 
@@ -158,6 +205,10 @@ export type PageJobsCallInfo = {
   skippedJobPages: number;
   /** Listing pages skipped: a listing page is not judged against a job. */
   skippedListingPages: number;
+  /** Jobs that handed a page to a new job; their carried pages were judged again. */
+  splitJobs: string[];
+  /** Pages of split jobs sent to the model instead of carried. */
+  rejudgedSplit: number;
   /** Provider usage for each page-job call response. */
   usage: StoryMapCallUsage[];
 };
@@ -304,6 +355,8 @@ export async function proposePageJobs(input: {
   jobMap: JobMap;
   pages: readonly PageJobPage[];
   previous: readonly PageJobVerdict[];
+  /** The jobs the previous verdicts were judged against (the stored map's jobs). */
+  previousJobs?: readonly Pick<Job, "slug" | "page">[];
   now?: Date;
   /** When supplied, judge only these paths (the no_job pages sent back to the job map). */
   onlyPaths?: readonly string[];
@@ -325,6 +378,7 @@ export async function proposePageJobs(input: {
     jobMap: input.jobMap,
     pages: scopedPages,
     previous: input.previous,
+    previousJobs: input.previousJobs,
   });
   const pageJobsCall: PageJobsCallInfo = {
     firstDurationMs: 0,
@@ -338,6 +392,8 @@ export async function proposePageJobs(input: {
     deferred: selection.deferred,
     skippedJobPages: selection.skippedJobPages,
     skippedListingPages: selection.skippedListingPages,
+    splitJobs: selection.splitJobs,
+    rejudgedSplit: selection.rejudgedSplit,
     usage: [],
   };
   const sortVerdicts = (verdicts: PageJobVerdict[]) =>

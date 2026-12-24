@@ -114,8 +114,9 @@ the same thing wanted, in the same place, at the same stage, where one only narr
 the other by wording, type, size or price and has no page of its own. A product,
 service or place the site gives its own category, service or place page (not a single
 listing, product record or article; another language version of a page is the same
-page) is its own job and is never retired into a broader one. On a retirement, code removes the retired job, moves its queries and every
-verdict that pointed at it to the successor in the same settled map, never restores
+page) is its own job and is never retired into a broader one. On a retirement, code
+removes the retired job, moves its queries and every verdict that pointed at it to
+the successor in the same settled map, never restores
 it, and reports each retirement (slug, successor, queries and verdicts moved, reason)
 as `retirements` next to `retiredJobs`. The saved job map persists retirement
 history as `retirements: [{ slug, successor, retiredAt, reason }]`, kept across
@@ -162,7 +163,10 @@ brand job; a job's own page (`jobs[].page`) is that job's page and is not re-jud
 listing pages are not sent to the page-job call at all.
 The named cap limits pages per cycle; an unchanged page keeps its verdict while its
 path, title and job still exist, and a retitled page or a page whose job was retired
-is re-judged. Every tranche page must be answered once with a known slug or `null`
+is re-judged. A job that hands a page to a job new in this map (the page was its own
+page or judged to it) is split: every page judged to it is re-judged, so a
+translation or a record of the new job's product, place or type follows the new job.
+Every tranche page must be answered once with a known slug or `null`
 plus a reason and, for `null`, a note; a failed contract re-proposes once with the
 recorded reason. Verdicts, with their note, are stored as `pageJobs` on the job map.
 

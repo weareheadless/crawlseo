@@ -193,8 +193,9 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   need for a hero's segment answers that research job when one exists; a job's own
   page is not re-judged and listing pages are not sent to the call. Unchanged pages
   carry their verdict and note while path,
-  title and job still exist; retitled pages and pages whose job was retired are
-  re-judged. A blog index/category/archive/tag page is utility; an
+  title and job still exist; retitled pages, pages whose job was retired and pages
+  of a job that handed a page to a new job (`pageJobsCall.splitJobs`,
+  `rejudgedSplit`) are re-judged. A blog index/category/archive/tag page is utility; an
   about/team/reviews/testimonials page answers the brand job. Its contract
   re-proposes once and `pageJobsCall` records timing, tranche/carried/deferred sizes
   and the reason. Pages this call leaves `no_job` go back once to the job map as

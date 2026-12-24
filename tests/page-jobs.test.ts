@@ -144,6 +144,39 @@ describe("page-job carry-over", () => {
     expect(selection.tranche.map((row) => row.path)).toEqual(["/a", "/b"]);
     expect(selection.deferred).toBe(1);
   });
+
+  it("re-judges the pages of a job that handed a page to a new job and carries the rest", () => {
+    const previousJobs = [makeJob("buy-town", "/town"), makeJob("guide", "/guide")];
+    const jobMap = makeJobMap([...previousJobs, makeJob("buy-town-condo", "/town-condos")]);
+    const sitePages = ["/town", "/guide", "/town-condos", "/es/town-condos", "/listing-1", "/article"].map((path) => ({
+      url: `https://example.test${path}`,
+      path,
+      title: path,
+    }));
+    const previous = [
+      prior("/town-condos", "/town-condos", "buy-town"),
+      prior("/es/town-condos", "/es/town-condos", "buy-town"),
+      prior("/listing-1", "/listing-1", "buy-town"),
+      prior("/article", "/article", "guide"),
+    ];
+
+    const selection = selectPageJobTranche({ jobMap, pages: sitePages, previous, previousJobs });
+    expect(selection.splitJobs).toEqual(["buy-town"]);
+    expect(selection.rejudgedSplit).toBe(2);
+    expect(selection.tranche.map((row) => row.path)).toEqual(["/es/town-condos", "/listing-1"]);
+    expect(selection.carried.map((row) => row.path)).toEqual(["/article"]);
+    expect(selection.skippedJobPages).toBe(3);
+
+    // Without the previous jobs nothing counts as split: every verdict is carried.
+    const unaware = selectPageJobTranche({ jobMap, pages: sitePages, previous });
+    expect(unaware.splitJobs).toEqual([]);
+    expect(unaware.carried.map((row) => row.path)).toEqual(["/es/town-condos", "/listing-1", "/article"]);
+
+    // A job that existed before and keeps its pages splits nothing.
+    const stable = selectPageJobTranche({ jobMap: makeJobMap(previousJobs), pages: sitePages, previous, previousJobs });
+    expect(stable.splitJobs).toEqual([]);
+    expect(stable.tranche).toEqual([]);
+  });
 });
 
 describe("page-job contract", () => {
