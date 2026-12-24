@@ -49,6 +49,7 @@ export async function GET(
     if (latestCrawl) {
       const externalLinks = await db.auditLink.findMany({
         where: { crawlId: latestCrawl.id, isInternal: false },
+        orderBy: { id: "asc" },
         take: limit,
         skip: offset,
         select: {

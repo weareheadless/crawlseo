@@ -83,6 +83,8 @@ type ContextInput = {
   pages: string[];
   traffic?: Array<{ query: string; path: string; impressions: number }>;
   links?: Array<{ sourceUrl: string; targetUrl: string }>;
+  /** Override AuditPage.internalLinks per path; defaults to the stored target count. */
+  internalLinks?: Record<string, number>;
   redirects?: Array<{ from: string; to: string }>;
   clicksCurrent?: Record<string, number>;
   clicksPrevious?: Record<string, number>;
@@ -128,6 +130,22 @@ function makeContext(input: ContextInput): PlanContext {
   for (const [query, impressions] of Object.entries(input.queryImpressions ?? {})) {
     queryImpressions28.set(query.toLowerCase(), impressions);
   }
+  const storedTargetsBySource = new Map<string, Set<string>>();
+  for (const link of input.links ?? []) {
+    const source = pageIdentity(url(link.sourceUrl));
+    const targets = storedTargetsBySource.get(source) ?? new Set<string>();
+    targets.add(url(link.targetUrl));
+    storedTargetsBySource.set(source, targets);
+  }
+  const linkCoverage = new Map<string, { internalLinks: number; storedTargets: number }>();
+  for (const path of input.pages) {
+    const identity = pageIdentity(url(path));
+    const storedTargets = storedTargetsBySource.get(identity)?.size ?? 0;
+    linkCoverage.set(identity, {
+      internalLinks: input.internalLinks?.[path] ?? storedTargets,
+      storedTargets,
+    });
+  }
   return {
     siteId: "site-1",
     projectId: "project-1",
@@ -157,6 +175,7 @@ function makeContext(input: ContextInput): PlanContext {
       sourceUrl: url(link.sourceUrl),
       targetUrl: url(link.targetUrl),
     })),
+    linkCoverage,
     redirects: new Map(
       (input.redirects ?? []).map((entry) => [pageIdentity(url(entry.from)), pageIdentity(url(entry.to))])
     ),
@@ -348,6 +367,50 @@ describe("plan holes", () => {
     expect(analysis.holesByKey.has("no_next_step:https://example.test/")).toBe(false);
     expect(analysis.holesByKey.has("no_next_step:https://example.test/offer-a")).toBe(false);
     expect(analysis.holesByKey.has("no_next_step:https://example.test/contact")).toBe(false);
+  });
+
+  it("needs complete stored links for no_next_step; incomplete pages are unknown and get no item", () => {
+    const jobs = [
+      makeJob({ slug: "entry-alpha", stage: "research", page: "/complete", segments: ["alpha"] }),
+      makeJob({ slug: "partial-job", stage: "research", page: "/partial", segments: ["alpha"] }),
+      makeJob({ slug: "partial-with-step", stage: "research", page: "/partial-step", segments: ["alpha"] }),
+      makeJob({ slug: "zero-links", stage: "research", page: "/zero", segments: ["alpha"] }),
+      makeJob({ slug: "offer-alpha", stage: "buy", page: "/offer-a", segments: ["alpha"] }),
+    ];
+    const ctx = makeContext({
+      jobs,
+      pages: ["/complete", "/partial", "/partial-step", "/zero", "/offer-a"],
+      links: [{ sourceUrl: "/partial-step", targetUrl: "/offer-a" }],
+      internalLinks: {
+        "/complete": 0,
+        "/partial": 7,
+        "/partial-step": 9,
+        "/zero": 0,
+        "/offer-a": 0,
+      },
+    });
+    const analysis = analyzeHoles(ctx);
+    expect(analysis.holesByKey.get("no_next_step:job:entry-alpha")).toMatchObject({
+      pages: ["https://example.test/complete"],
+      value: 1,
+    });
+    // Complete links and no next step, including internalLinks 0, is a hole.
+    expect(analysis.holesByKey.get("no_next_step:job:zero-links")).toMatchObject({
+      pages: ["https://example.test/zero"],
+      value: 1,
+    });
+    // Incomplete stored links and no next step: unknown, so no item.
+    expect(analysis.holesByKey.has("no_next_step:job:partial-job")).toBe(false);
+    expect(
+      analysis.unknownByIdentity.has(pageIdentity("https://example.test/partial"))
+    ).toBe(true);
+    // A stored next step counts even when links are incomplete.
+    expect(analysis.holesByKey.has("no_next_step:job:partial-with-step")).toBe(false);
+    expect(
+      analysis.unknownByIdentity.has(pageIdentity("https://example.test/partial-step"))
+    ).toBe(false);
+    const read = buildPlanReadFromContext(ctx, buildHolePreviewRecords(ctx, { projectId: "project-1", siteId: "site-1" }));
+    expect(read.linkCoverage).toEqual({ pagesWithSegments: 5, complete: 3, unknown: 2 });
   });
 
   it("labels demand measured, estimate or absent and computes urgency as floored click loss", () => {

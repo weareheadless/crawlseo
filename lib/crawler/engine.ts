@@ -55,7 +55,7 @@ type IssueInput = {
   details?: Record<string, unknown>;
 };
 
-type LinkInfo = {
+export type LinkInfo = {
   sourceUrl: string;
   targetUrl: string;
   anchorText: string | null;
@@ -637,6 +637,7 @@ export function parseHtml(
   const internalOutlinks: string[] = [];
   const externalOutlinks: string[] = [];
   const links: LinkInfo[] = [];
+  const seenLinks = new Set<string>();
 
   const anchorMatches = [
     ...documentMarkup(html).matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi),
@@ -654,14 +655,21 @@ export function parseHtml(
     const isNofollow = /\brel=["'][^"']*nofollow[^"']*["']/i.test(attrs);
     const isInternal = sameHost(abs, seedUrl);
 
-    links.push({
-      sourceUrl: url,
-      targetUrl: abs,
-      anchorText,
-      isInternal,
-      isNofollow,
-      statusCode: null, // filled in later for internal links
-    });
+    // One stored row per (targetUrl, isNofollow) within a page, with the first
+    // anchor text. Nav, footer and repeated links then cost one row each, and
+    // the stored graph still covers every link the page has.
+    const linkKey = `${isNofollow ? "nofollow" : "follow"}\u0000${abs}`;
+    if (!seenLinks.has(linkKey)) {
+      seenLinks.add(linkKey);
+      links.push({
+        sourceUrl: url,
+        targetUrl: abs,
+        anchorText,
+        isInternal,
+        isNofollow,
+        statusCode: null, // filled in later for internal links
+      });
+    }
 
     if (isInternal) {
       internalOutlinks.push(abs);
@@ -1382,6 +1390,34 @@ async function topTrafficUrls(siteId: string, limit: number): Promise<string[]> 
   }
 }
 
+/**
+ * Store every crawled page's links in batches. There is no crawl-wide cap and
+ * no per-page cap: the graph is evidence, and a missing link reads as a page
+ * with no next step. Links were deduped per page by (targetUrl, isNofollow)
+ * when parsed, keeping the first anchor text.
+ */
+export async function persistCrawlLinks(
+  client: Pick<typeof db, "auditLink">,
+  crawlId: string,
+  links: readonly LinkInfo[],
+  batchSize = 200
+): Promise<void> {
+  for (let i = 0; i < links.length; i += batchSize) {
+    const chunk = links.slice(i, i + batchSize);
+    await client.auditLink.createMany({
+      data: chunk.map((l) => ({
+        crawlId,
+        sourceUrl: l.sourceUrl,
+        targetUrl: l.targetUrl,
+        anchorText: l.anchorText,
+        isInternal: l.isInternal,
+        isNofollow: l.isNofollow,
+        statusCode: l.statusCode,
+      })),
+    });
+  }
+}
+
 async function executeCrawl(
   crawlId: string,
   siteId: string,
@@ -1802,25 +1838,7 @@ async function executeCrawl(
   }
 
   /* ---- Persist AuditLink records ---- */
-  if (allLinks.length > 0) {
-    const LINK_BATCH = 200;
-    // Cap total links to avoid blowing up storage
-    const linksToStore = allLinks.slice(0, 10000);
-    for (let i = 0; i < linksToStore.length; i += LINK_BATCH) {
-      const chunk = linksToStore.slice(i, i + LINK_BATCH);
-      await db.auditLink.createMany({
-        data: chunk.map((l) => ({
-          crawlId,
-          sourceUrl: l.sourceUrl,
-          targetUrl: l.targetUrl,
-          anchorText: l.anchorText,
-          isInternal: l.isInternal,
-          isNofollow: l.isNofollow,
-          statusCode: l.statusCode,
-        })),
-      });
-    }
-  }
+  await persistCrawlLinks(db, crawlId, allLinks);
 
   /* ---- Compare published pages with the accepted canonical knowledge document ---- */
   const projectId = (await db.site.findUnique({ where: { id: siteId }, select: { projectId: true } }))?.projectId;

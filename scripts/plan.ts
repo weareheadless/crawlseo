@@ -108,6 +108,7 @@ function summarize(read: PlanReadResult) {
     bySegment: countBy(read.plan, (item) => item.segment ?? "(none)"),
     byStatus: countBy(read.items, (item) => item.status),
     slots: read.slots.length,
+    linkCoverage: read.linkCoverage,
   };
 }
 
@@ -142,6 +143,8 @@ function writeSummary(read: PlanReadResult): void {
     `by role: ${JSON.stringify(summary.byRole)}\n` +
     `by segment: ${JSON.stringify(summary.bySegment)}\n` +
     `by status: ${JSON.stringify(summary.byStatus)}\n` +
+    `link coverage: ${summary.linkCoverage.pagesWithSegments} pages with segments, ` +
+    `${summary.linkCoverage.complete} complete, ${summary.linkCoverage.unknown} unknown\n` +
     `first ten\x3a\n` +
     read.items.slice(0, 10).map((item) =>
       `  ${item.key} | seg ${item.segment ?? "(outside)"} | role ${item.role} | pages ${item.pages.length} | ` +
@@ -198,6 +201,7 @@ export async function main(): Promise<void> {
           plan: [],
           outside: [],
           slots: [],
+          linkCoverage: { pagesWithSegments: 0, complete: 0, unknown: 0 },
           storySegments: [],
           meta: { hasSearchConsole: false, current28: null, previous28: null, evidence90: null, crawlId: null, crawlDate: null },
           generatedAt: nowIso,
@@ -218,6 +222,7 @@ export async function main(): Promise<void> {
           summary: summarize(read),
           wouldBeItems: [],
           slots: [],
+          linkCoverage: { pagesWithSegments: 0, complete: 0, unknown: 0 },
           plan: [],
           outside: [],
           items: [],
@@ -262,6 +267,7 @@ export async function main(): Promise<void> {
           summary: summarize(read),
           wouldBeItems,
           slots: read.slots,
+          linkCoverage: read.linkCoverage,
           plan: read.plan,
           outside: read.outside,
           items: read.items,
@@ -288,6 +294,7 @@ export async function main(): Promise<void> {
         meta: read.meta,
         summary: summarize(read),
         slots: read.slots,
+        linkCoverage: read.linkCoverage,
         plan: read.plan,
         outside: read.outside,
         items: read.items,

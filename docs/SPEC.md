@@ -300,9 +300,16 @@ through one redirect hop (`AuditPage.redirectUrl`) and URLs are compared with
 | `no_next_step` | `job:<slug>` for the job's pages with segments and a role before action that link to no page sharing one of their segments with a later role; a page with no job: its url | the job's (page's) segment | the job's (page's) role | those pages (count) | 0 |
 
 Brand jobs (`topic.kind === "brand"`) get no `not_ranking` or `missing_page`
-item: evidence skips brand searches by design. For `no_next_step`, `AuditLink`
-records internal followed links; it does not record whether a link sits in
-navigation, footer or content, so every internal followed link counts. Keys are
+item: evidence skips brand searches by design. For `no_next_step`, a hole needs
+evidence: a page's links are complete when the crawl stored as many distinct
+internal targets for it as `AuditPage.internalLinks`. A page with a next step
+among its stored links has one, even if its links are incomplete. A page with
+complete links and no next step is a `no_next_step` page, including a page with
+`internalLinks` 0. Any other page is unknown: it gets no item, and an unknown
+page never closes an open item. `AuditLink` records internal followed links; it
+does not record whether a link sits in navigation, footer or content, so every
+internal followed link counts. The plan read and the board's Plan section show
+link coverage in one line: pages with segments, complete vs unknown. Keys are
 stable and never contain a priority: `<hole>:<target>`, where target is the url,
 `job:<slug>` or `segment:<key>`. An item stores the pages it covers so the board
 can list them.
@@ -316,8 +323,9 @@ crawl's completion date, source names the crawl id).
 **Refresh** is one function, run at the end of the crawl job, at the end of the
 job-map refresh and by `scripts/plan.ts`: it upserts a proposed item for each
 hole found; a dismissed item stays dismissed and is never re-proposed; any open
-item (proposed or accepted) whose hole is gone becomes done; open items get their
-current segment, role and pages, never a new baseline. `scripts/plan.ts --site
+item (proposed or accepted) whose hole is gone becomes done, except that an open
+`no_next_step` item stays open when its page's link evidence is unknown; open
+items get their current segment, role and pages, never a new baseline. `scripts/plan.ts --site
 <id> [--dry-run] [--segment-order <key,…>] [--story-map-file <json>]
 [--no-search-console]` refreshes and reads the plan for one site; `--dry-run`
 writes the would-be items and ordered plan to JSON and never queries the

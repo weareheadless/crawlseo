@@ -1,5 +1,6 @@
-import { analyzeHoles } from "@/lib/plan/holes";
-import { loadPlanContext, type PlanDb, type LoadPlanContextInput } from "@/lib/plan/context";
+import { analyzeHoles, type HoleAnalysis } from "@/lib/plan/holes";
+import { loadPlanContext, type PlanContext, type PlanDb, type LoadPlanContextInput } from "@/lib/plan/context";
+import { pageIdentity } from "@/lib/opportunities/page-identity";
 import type { PlanReasonCode } from "@/lib/plan/types";
 
 /**
@@ -44,6 +45,49 @@ function blockedResult(
     skippedDismissed: 0,
     skippedDone: 0,
   };
+}
+
+function storedPageUrls(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry === "string" && entry) out.push(entry);
+    else if (entry && typeof entry === "object") {
+      const url = (entry as { url?: unknown }).url;
+      if (typeof url === "string" && url) out.push(url);
+    }
+  }
+  return out;
+}
+
+/**
+ * An open no_next_step item stays open when evidence about one of its pages is
+ * unknown (incomplete stored links), because unknown is not proof the hole is gone.
+ */
+function noNextStepStillUnknown(
+  ctx: PlanContext,
+  analysis: HoleAnalysis,
+  item: { key: string; hole: string | null; targetUrl: string | null; pages: unknown }
+): boolean {
+  if (item.hole !== "no_next_step" && !item.key.startsWith("no_next_step:")) return false;
+  for (const url of storedPageUrls(item.pages)) {
+    const identity = pageIdentity(url);
+    if (identity && analysis.unknownByIdentity.has(identity)) return true;
+  }
+  const rest = item.key.startsWith("no_next_step:") ? item.key.slice("no_next_step:".length) : "";
+  if (rest.startsWith("job:")) {
+    const slug = rest.slice("job:".length);
+    for (const record of ctx.attribution) {
+      if (record.segments.length === 0 || record.role === "action") continue;
+      if (record.job !== slug) continue;
+      const identity = pageIdentity(record.url || record.path);
+      if (identity && analysis.unknownByIdentity.has(identity)) return true;
+    }
+    return false;
+  }
+  const target = item.targetUrl ?? rest;
+  const identity = target ? pageIdentity(target) : null;
+  return Boolean(identity && analysis.unknownByIdentity.has(identity));
 }
 
 export async function refreshPlanForSite(
@@ -132,6 +176,7 @@ export async function refreshPlanForSite(
     if (item.source !== "hole") continue;
     if (item.status !== "proposed" && item.status !== "accepted") continue;
     if (analysis.holesByKey.has(item.key)) continue;
+    if (noNextStepStillUnknown(loaded.context, analysis, item)) continue;
     await db.planItem.update({
       where: { id: item.id },
       data: { status: "done" },

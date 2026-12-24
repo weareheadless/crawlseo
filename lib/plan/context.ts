@@ -17,7 +17,7 @@ import {
   type StoryPageAttribution,
   type StoryPageTrafficRow,
 } from "@/lib/research/story-pages";
-import type { PlanBaselineWindow, PlanReasonCode } from "@/lib/plan/types";
+import type { PlanBaselineWindow, PlanPageLinkEvidence, PlanReasonCode } from "@/lib/plan/types";
 
 /**
  * Everything the plan needs, read once from the tenant's own records.
@@ -58,7 +58,10 @@ export type PlanContext = {
   crawl: { id: string; window: PlanBaselineWindow };
   attribution: StoryPageAttribution[];
   attributionByPageIdentity: Map<string, StoryPageAttribution>;
+  /** Internal followed links, used to find a next step even on incomplete evidence. */
   links: Array<{ sourceUrl: string; targetUrl: string }>;
+  /** By pageIdentity(url): AuditPage.internalLinks vs distinct stored internal targets. */
+  linkCoverage: Map<string, PlanPageLinkEvidence>;
   /** One redirect hop: pageIdentity(source url) -> pageIdentity(redirect target). */
   redirects: Map<string, string>;
   hasSearchConsole: boolean;
@@ -242,16 +245,37 @@ export async function loadPlanContext(
     };
   }
 
-  const [auditPages, links] = await Promise.all([
+  const [auditPages, internalLinks] = await Promise.all([
     db.auditPage.findMany({
       where: { crawlId: crawl.id },
-      select: { url: true, indexable: true, redirectUrl: true },
+      select: { url: true, indexable: true, redirectUrl: true, internalLinks: true },
     }),
     db.auditLink.findMany({
-      where: { crawlId: crawl.id, isInternal: true, isNofollow: false },
-      select: { sourceUrl: true, targetUrl: true },
+      where: { crawlId: crawl.id, isInternal: true },
+      select: { sourceUrl: true, targetUrl: true, isNofollow: true },
     }),
   ]);
+  const storedTargetsBySource = new Map<string, Set<string>>();
+  for (const link of internalLinks) {
+    const source = pageIdentity(link.sourceUrl);
+    if (!source) continue;
+    const targets = storedTargetsBySource.get(source) ?? new Set<string>();
+    targets.add(link.targetUrl);
+    storedTargetsBySource.set(source, targets);
+  }
+  const linkCoverage = new Map<string, PlanPageLinkEvidence>();
+  for (const page of auditPages) {
+    const identity = pageIdentity(page.url);
+    if (!identity) continue;
+    const previous = linkCoverage.get(identity);
+    linkCoverage.set(identity, {
+      internalLinks: Math.max(previous?.internalLinks ?? 0, page.internalLinks),
+      storedTargets: storedTargetsBySource.get(identity)?.size ?? 0,
+    });
+  }
+  const links = internalLinks
+    .filter((link) => !link.isNofollow)
+    .map((link) => ({ sourceUrl: link.sourceUrl, targetUrl: link.targetUrl }));
   const indexablePages = uniqueInOrder(
     auditPages
       .filter((page) => page.indexable && page.url)
@@ -357,7 +381,8 @@ export async function loadPlanContext(
       crawl: { id: crawl.id, window: crawlWindow },
       attribution,
       attributionByPageIdentity,
-      links: links.map((link) => ({ sourceUrl: link.sourceUrl, targetUrl: link.targetUrl })),
+      links,
+      linkCoverage,
       redirects,
       hasSearchConsole,
       window28,

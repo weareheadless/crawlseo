@@ -183,6 +183,10 @@ export function PlanSection({ siteId, plan }: { siteId: string; plan: PlanReadRe
             Holes between a segment and a working path from search to the offer to the action, in plan order.
             Accepting records the decision only; it creates no task.
           </p>
+          <p className="mt-1 break-words text-xs text-muted-foreground">
+            Link coverage: {plan.linkCoverage.pagesWithSegments} pages with segments ·{" "}
+            {plan.linkCoverage.complete} complete · {plan.linkCoverage.unknown} unknown
+          </p>
 
           {plan.plan.length === 0 ? (
             <p className="mt-3 text-sm text-muted-foreground">No holes in the plan for the current story map.</p>

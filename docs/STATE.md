@@ -37,7 +37,7 @@ credentials and mappings.
 | Area | Where | Notes |
 | --- | --- | --- |
 | Auth | `local-auth.ts`, `session-helper.ts`, `auth/` | Local sessions and a Google OAuth handler at `app/api/auth/[...nextauth]` (the name is historical; next-auth is not used). Service principals authenticate platform and connector calls |
-| First-party data | `google/`, `workers/gsc-sync.ts`, `analytics/`, `crawler/`, `integrations/google/` | GSC, GA4, PageSpeed, crawler (internal links in `AuditLink`) |
+| First-party data | `google/`, `workers/gsc-sync.ts`, `analytics/`, `crawler/`, `integrations/google/` | GSC, GA4, PageSpeed, crawler (every page's links in `AuditLink`) |
 | Market data | `dataforseo/` | Paid calls reserve against `ResearchBudgetReservation` |
 | Research | `research/` | Runs, providers, findings, job map and taxonomy, monthly bundle, weekly refresh |
 | Board | `funnel/`, `opportunities/`, `seo-opportunities.ts` | Evidence registry, detectors, scoring, lifecycle, outcomes |
@@ -271,14 +271,25 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   `missing_page` (job and segment), `no_next_step` (job and page). Brand jobs get
   no `not_ranking` or `missing_page` item. Link targets resolve one redirect hop
   and compare with `pageIdentity`; `AuditLink` has no location field, so every
-  internal followed link counts for `no_next_step`. No trusted story or no story
-  map proposes nothing and leaves existing open items alone; the plan reads empty
-  with that reason.
+  internal followed link counts for `no_next_step`. A `no_next_step` page needs
+  complete link evidence: stored distinct internal targets for the page at least
+  `AuditPage.internalLinks`; a stored next step counts even when links are
+  incomplete; incomplete pages without a stored next step are unknown, get no
+  item, and never close an open item. The plan read and board Plan section show
+  link coverage in one line: pages with segments, complete vs unknown. No trusted
+  story or no story map proposes nothing and leaves existing open items alone;
+  the plan reads empty with that reason.
 - `refreshPlanForSite` (`lib/plan/refresh.ts`) upserts proposed items per hole,
-  leaves dismissed items dismissed, marks open items done when the hole is gone,
+  leaves dismissed items dismissed, marks open items done when the hole is gone
+  (never closing an open `no_next_step` item while its link evidence is unknown),
   updates open items' current segment, role and pages, and never changes a
   baseline. It runs at the end of the crawl job (`scripts/job-worker.ts`), at the
   end of `runTopicMap` execute mode, and from `scripts/plan.ts` (non-dry-run).
+- The crawler stores every crawled page's links in `AuditLink`, deduped within a
+  page by `(targetUrl, isNofollow)` keeping the first anchor text, with no
+  crawl-wide or per-page cap. A page whose stored link targets are fewer than its
+  `AuditPage.internalLinks` is unknown evidence for the plan. The backlinks route
+  pages crawl links in a stable `id` order.
 - Slot order (`lib/plan/order.ts`) is computed when read: segment priority in the
   current story order (null last, "Outside the plan"), role (action, offer, guide,
   entry), demand desc (28-day Search Console impressions; without them stored

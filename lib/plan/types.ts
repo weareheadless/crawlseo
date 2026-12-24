@@ -114,6 +114,19 @@ export type PlanReadMeta = {
   crawlDate: string | null;
 };
 
+export type PlanLinkCoverage = {
+  pagesWithSegments: number;
+  complete: number;
+  unknown: number;
+};
+
+export type PlanPageLinkEvidence = {
+  /** AuditPage.internalLinks: distinct internal targets the crawl found on the page. */
+  internalLinks: number;
+  /** Distinct internal target URLs stored in AuditLink for the page. */
+  storedTargets: number;
+};
+
 export type PlanReadResult = {
   reason: string | null;
   reasonCode: PlanReasonCode | null;
@@ -124,6 +137,8 @@ export type PlanReadResult = {
   outside: PlanItemView[];
   /** Every page with segments as a slot, plus the new pages holes call for, in slot order. */
   slots: PlanSlotView[];
+  /** Link evidence for pages with segments: complete vs unknown (incomplete). */
+  linkCoverage: PlanLinkCoverage;
   storySegments: Array<{ key: string; name: string }>;
   meta: PlanReadMeta;
   generatedAt: string;

@@ -12,6 +12,7 @@ import type {
   PlanBaseline,
   PlanDemand,
   PlanHole,
+  PlanLinkCoverage,
   PlanMeasure,
   PlanPageRef,
 } from "@/lib/plan/types";
@@ -45,13 +46,40 @@ export type HoleAnalysis = {
   failingByIdentity: Map<string, StoryPageAttribution>;
   /** The group of a failing page: its job slug, or null for a page with no job. */
   failingGroupByIdentity: Map<string, string | null>;
+  /** Eligible pages whose stored links are incomplete and show no next step: no item. */
+  unknownByIdentity: Map<string, StoryPageAttribution>;
 };
 
-export const PLAN_ROLE_ORDER: readonly StoryMapRole[] = ["entry", "guide", "offer", "action"];
+/** Story flow order (entry to action); not the plan slot order in `order.ts`. */
+export const STORY_ROLE_FLOW_ORDER: readonly StoryMapRole[] = ["entry", "guide", "offer", "action"];
 
 export function roleRank(role: string): number {
-  const index = PLAN_ROLE_ORDER.indexOf(role as StoryMapRole);
-  return index === -1 ? PLAN_ROLE_ORDER.length : index;
+  const index = STORY_ROLE_FLOW_ORDER.indexOf(role as StoryMapRole);
+  return index === -1 ? STORY_ROLE_FLOW_ORDER.length : index;
+}
+
+/**
+ * A page's links are complete when the crawl stored as many distinct internal
+ * targets for it as AuditPage.internalLinks reported. Incomplete links are
+ * unknown evidence, never a no_next_step hole.
+ */
+export function pageLinksComplete(ctx: PlanContext, record: StoryPageAttribution): boolean {
+  const identity = pageIdentity(record.url || record.path);
+  if (!identity) return false;
+  const evidence = ctx.linkCoverage.get(identity);
+  if (!evidence) return false;
+  return evidence.storedTargets >= evidence.internalLinks;
+}
+
+export function linkCoverageForContext(ctx: PlanContext): PlanLinkCoverage {
+  let pagesWithSegments = 0;
+  let complete = 0;
+  for (const record of ctx.attribution) {
+    if (record.segments.length === 0) continue;
+    pagesWithSegments += 1;
+    if (pageLinksComplete(ctx, record)) complete += 1;
+  }
+  return { pagesWithSegments, complete, unknown: pagesWithSegments - complete };
 }
 
 function uniqueStrings(values: readonly string[]): string[] {
@@ -209,7 +237,7 @@ function offStoryClicks(ctx: PlanContext, record: StoryPageAttribution): number 
   return ctx.pageStatsCurrent.get(identity)?.clicks ?? 0;
 }
 
-function analyzeNextStep(ctx: PlanContext): Pick<HoleAnalysis, "failingByIdentity" | "failingGroupByIdentity"> {
+function analyzeNextStep(ctx: PlanContext): Pick<HoleAnalysis, "failingByIdentity" | "failingGroupByIdentity" | "unknownByIdentity"> {
   const linksBySource = new Map<string, Set<string>>();
   for (const link of ctx.links) {
     const source = pageIdentity(link.sourceUrl);
@@ -226,6 +254,7 @@ function analyzeNextStep(ctx: PlanContext): Pick<HoleAnalysis, "failingByIdentit
   const jobBySlug = new Map(ctx.jobMap.jobs.map((job) => [job.slug, job]));
   const failingByIdentity = new Map<string, StoryPageAttribution>();
   const failingGroupByIdentity = new Map<string, string | null>();
+  const unknownByIdentity = new Map<string, StoryPageAttribution>();
   for (const record of ctx.attribution) {
     if (record.segments.length === 0 || record.role === "action") continue;
     const source = pageIdentity(record.url || record.path);
@@ -239,11 +268,16 @@ function analyzeNextStep(ctx: PlanContext): Pick<HoleAnalysis, "failingByIdentit
       hasNext = true;
       break;
     }
+    // A stored next step counts even when the page's links are incomplete.
     if (hasNext) continue;
+    if (!pageLinksComplete(ctx, record)) {
+      unknownByIdentity.set(source, record);
+      continue;
+    }
     failingByIdentity.set(source, record);
     failingGroupByIdentity.set(source, record.job && jobBySlug.has(record.job) ? record.job : null);
   }
-  return { failingByIdentity, failingGroupByIdentity };
+  return { failingByIdentity, failingGroupByIdentity, unknownByIdentity };
 }
 
 export function analyzeHoles(ctx: PlanContext): HoleAnalysis {

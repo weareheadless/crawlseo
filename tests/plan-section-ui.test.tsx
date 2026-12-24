@@ -53,6 +53,7 @@ function plan(overrides: Partial<PlanReadResult> = {}): PlanReadResult {
     plan: [],
     outside: [],
     slots: [],
+    linkCoverage: { pagesWithSegments: 10, complete: 7, unknown: 3 },
     storySegments: [{ key: "budget-condo-buyers", name: "Budget condo buyers" }],
     meta: {
       hasSearchConsole: true,
@@ -113,6 +114,9 @@ describe("plan section UI", () => {
     );
     expect(html).toContain("Plan");
     expect(html).toContain("Accepting records the decision only; it creates no task.");
+    expect(html).toContain("Link coverage: 10 pages with segments");
+    expect(html).toContain("7 complete");
+    expect(html).toContain("3 unknown");
     expect(html).toContain("segment Budget condo buyers");
     expect(html).toContain("new page");
     expect(html).toContain("Not-ranking pages (action pages excluded)");

@@ -82,6 +82,15 @@ function context(): PlanContext {
       sourceUrl: `https://example.test${path}`,
       targetUrl: "https://example.test/contact",
     })),
+    linkCoverage: new Map(
+      pages.map((page) => [
+        pageIdentity(page.url),
+        {
+          internalLinks: page.path === "/contact" ? 0 : 1,
+          storedTargets: page.path === "/contact" ? 0 : 1,
+        },
+      ])
+    ),
     redirects: new Map(),
     hasSearchConsole: true,
     window28: { start: "2026-11-25", end: "2026-12-22" },
@@ -267,6 +276,32 @@ describe("plan refresh", () => {
     expect(fake.rows.find((row) => row.id === "r")!.status).toBe("proposed");
     expect(fake.update).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: "g" }, data: { status: "done" } })
+    );
+  });
+
+  it("never closes an open no_next_step item while its page's link evidence is unknown", async () => {
+    const ctx = context();
+    ctx.links = ctx.links.filter((link) => !link.sourceUrl.endsWith("/a"));
+    ctx.linkCoverage.set(pageIdentity("https://example.test/a"), {
+      internalLinks: 3,
+      storedTargets: 0,
+    });
+    mocks.loadPlanContext.mockResolvedValue({ ok: true, context: ctx });
+    const fake = fakePlanDb([
+      item({
+        id: "n",
+        key: "no_next_step:job:job-a",
+        hole: "no_next_step",
+        jobSlug: "job-a",
+        pages: ["https://example.test/a"],
+      }),
+    ]);
+    const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T00:00:00Z") });
+    expect(result.status).toBe("refreshed");
+    expect(result.completed).toBe(0);
+    expect(fake.rows[0]!.status).toBe("proposed");
+    expect(fake.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: "n" }, data: { status: "done" } })
     );
   });
 

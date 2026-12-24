@@ -1,4 +1,4 @@
-import { analyzeHoles, currentMeasureForItem, demandForItem, pageRefsForUrls, urgencyForItem, type HoleAnalysis } from "@/lib/plan/holes";
+import { analyzeHoles, currentMeasureForItem, demandForItem, linkCoverageForContext, pageRefsForUrls, urgencyForItem, type HoleAnalysis } from "@/lib/plan/holes";
 import { comparePlanEntries, sortPlanItems } from "@/lib/plan/order";
 import type { PlanContext } from "@/lib/plan/context";
 import {
@@ -76,6 +76,7 @@ export function emptyPlanRead(
     plan: [],
     outside: [],
     slots: [],
+    linkCoverage: { pagesWithSegments: 0, complete: 0, unknown: 0 },
     storySegments: [],
     meta: {
       hasSearchConsole: false,
@@ -217,6 +218,7 @@ export function buildPlanReadFromContext(
     plan: items.filter((item) => item.segment !== null),
     outside: items.filter((item) => item.segment === null),
     slots: buildSlots(ctx, analysis),
+    linkCoverage: linkCoverageForContext(ctx),
     storySegments: ctx.storySegments,
     meta: planMeta(ctx),
     generatedAt,
