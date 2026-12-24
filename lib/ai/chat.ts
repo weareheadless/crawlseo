@@ -353,10 +353,16 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
               error: finish ? `empty response (finish_reason: ${finish})` : "empty response",
               responseText: null,
             });
+            // An account's output limit is the account's, not the request's:
+            // another account may allow a longer answer, so the chain moves on.
             throw new ChatError(
               finish === "length"
                 ? "The model returned an empty response at its output limit"
-                : "The model returned an empty response"
+                : "The model returned an empty response",
+              undefined,
+              undefined,
+              false,
+              finish === "length"
             );
           }
           try {
@@ -374,7 +380,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
               error: message,
               responseText: content.slice(0, 4_000),
             });
-            throw new ChatError(message);
+            throw new ChatError(message, undefined, undefined, false, truncated);
           }
         }
 
@@ -469,10 +475,15 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             error: finish ? `empty response (finish_reason: ${finish})` : "empty response",
             responseText: null,
           });
+          // An account's output limit is the account's, not the request's.
           throw new ChatError(
             finish === "length"
               ? "The model returned an empty response at its output limit"
-              : "The model returned an empty response"
+              : "The model returned an empty response",
+            undefined,
+            undefined,
+            false,
+            finish === "length"
           );
         }
         try {
@@ -493,7 +504,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             error: message,
             responseText: content.slice(0, 4_000),
           });
-          throw new ChatError(message);
+          throw new ChatError(message, undefined, undefined, false, truncated);
         }
       }, deadlineAt);
     } catch (error) {

@@ -321,6 +321,29 @@ describe("chatJson through the AI Gateway", () => {
       "custom-open-design/deepseek-v4.1-flash",
     ]);
   });
+
+  it("moves to the next account when an account stops at its output limit", async () => {
+    // CommandCode's provider API ends every answer at 65,536 tokens whatever
+    // max_tokens asks for; an account with a higher limit may still answer.
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init: RequestInit = {}) => {
+      bodies.push(JSON.parse(String(init.body)));
+      if (bodies.length === 1) return new Response(sse(" ", { finish: "length" }), { status: 200 });
+      if (bodies.length === 2) return new Response(sse('{"jobs":[{"slug":"a"', { finish: "length" }), { status: 200 });
+      return new Response(sse('{"ok":true}'), { status: 200 });
+    }));
+
+    await expect(chatJson({ system: "s", user: "u", attempts: 3 })).resolves.toEqual({ ok: true });
+    // Each account is asked once: the same account would stop at the same limit.
+    expect(bodies.map((body) => body.model)).toEqual([
+      "custom-opencode-go/deepseek-v4.1-flash",
+      "custom-open-design/deepseek-v4.1-flash",
+      "custom-commandcode/deepseek/deepseek-v4.1-flash",
+    ]);
+  });
 });
 
 describe("gateway stream timeout", () => {
