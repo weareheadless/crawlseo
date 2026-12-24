@@ -65,7 +65,7 @@ function context(): PlanContext {
     counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
   };
   const segmentKeys = ["alpha", "beta"];
-  const pages = ["/a", "/b", "/d", "/e", "/contact"].map((path) => ({ url: `https://example.test${path}`, path }));
+  const pages = ["/a", "/b", "/d", "/e", "/contact", "/u"].map((path) => ({ url: `https://example.test${path}`, path }));
   const attribution = attributeStoryPages({ jobMap, segmentKeys, pages, traffic: [] });
   return {
     siteId: "site-1",
@@ -87,8 +87,8 @@ function context(): PlanContext {
       pages.map((page) => [
         pageIdentity(page.url),
         {
-          internalLinks: page.path === "/contact" ? 0 : 1,
-          storedTargets: page.path === "/contact" ? 0 : 1,
+          internalLinks: page.path === "/contact" || page.path === "/u" ? 0 : 1,
+          storedTargets: page.path === "/contact" || page.path === "/u" ? 0 : 1,
         },
       ])
     ),
@@ -483,6 +483,37 @@ describe("plan refresh", () => {
     expect(report).toContain("successor key not_ranking:job:job-b");
     expect(report).toContain("kept successor (dismissed)");
     expect(report).toContain("retired (old key not_ranking:job:job-a, status accepted, decidedBy Alice, decidedAt 2026-12-03T10:00:00.000Z)");
+  });
+
+  it("proposes no item for an unjudged page and never closes its open item", async () => {
+    const ctx = context();
+    const unjudged = ctx.attributionByPageIdentity.get(pageIdentity("https://example.test/u"));
+    expect(unjudged).toMatchObject({ status: "unjudged", basis: "unjudged", segments: [] });
+    mocks.loadPlanContext.mockResolvedValue({ ok: true, context: ctx });
+    const fake = fakePlanDb([
+      item({
+        id: "unjudged-open",
+        key: "off_story:https://example.test/u",
+        hole: "off_story",
+        targetUrl: "https://example.test/u",
+        pages: ["https://example.test/u"],
+        status: "accepted",
+        decidedBy: "Alice",
+        decidedAt: new Date("2026-12-03T10:00:00.000Z"),
+        baseline: { value: 4, window: { start: "2026-12-01", end: "2026-12-01" }, source: "crawl:old" },
+      }),
+    ]);
+    const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T12:00:00Z") });
+    expect(result.status).toBe("refreshed");
+    expect(result.holes).toBe(4);
+    expect(result.created).toBe(4);
+    expect(result.completed).toBe(0);
+    expect(fake.rows.some((row) => row.key.includes("https://example.test/u"))).toBe(true);
+    expect(fake.create.mock.calls.some((call) => String(call[0]?.data?.key).includes("/u"))).toBe(false);
+    const kept = fake.rows.find((row) => row.id === "unjudged-open")!;
+    expect(kept.status).toBe("accepted");
+    expect(kept.decidedBy).toBe("Alice");
+    expect(kept.baseline).toEqual({ value: 4, window: { start: "2026-12-01", end: "2026-12-01" }, source: "crawl:old" });
   });
 
   it("leaves existing open items alone when there is no trusted story or story map", async () => {

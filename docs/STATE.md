@@ -293,7 +293,10 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   leaves dismissed items dismissed, marks open items done when the hole is gone
   (never closing an open `no_next_step` item while its link evidence is unknown),
   updates open items' current segment, role and pages, and never changes a
-  baseline. On every refresh, read from the saved job map rather than a
+  baseline. An `unjudged` page gets no plan item and never closes one: an open
+  item whose page is unjudged stays open until the next cycle's page-job tranche
+  judges the page, for every tenant with no config or flag. On every refresh,
+  read from the saved job map rather than a
   same-process hook, an open item keyed `<hole>:job:<retired slug>` follows the
   saved retirement history to the job that exists now and moves to
   `<hole>:job:<successor>`, keeping status, decision and baseline; the refresh

@@ -333,7 +333,10 @@ job-map refresh and by `scripts/plan.ts`: it upserts a proposed item for each
 hole found; a dismissed item stays dismissed and is never re-proposed; any open
 item (proposed or accepted) whose hole is gone becomes done, except that an open
 `no_next_step` item stays open when its page's link evidence is unknown; open
-items get their current segment, role and pages, never a new baseline. On every
+items get their current segment, role and pages, never a new baseline. An
+`unjudged` page gets no plan item and never closes an item: its open items stay
+open until the next cycle's page-job tranche judges the page, for every tenant
+with no config or flag. On every
 refresh, read from the saved job map rather than a same-process hook, an open
 item keyed `<hole>:job:<retired slug>` follows the saved retirement history to
 the job that exists now and moves to `<hole>:job:<successor>`, keeping status,

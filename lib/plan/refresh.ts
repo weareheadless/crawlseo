@@ -165,6 +165,37 @@ function noNextStepStillUnknown(
   return Boolean(identity && analysis.unknownByIdentity.has(identity));
 }
 
+function itemPageUrls(item: {
+  key: string;
+  hole: string | null;
+  targetUrl: string | null;
+  pages: unknown;
+}): string[] {
+  const urls = storedPageUrls(item.pages);
+  if (item.targetUrl) urls.push(item.targetUrl);
+  const hole = item.hole ?? item.key.split(":")[0] ?? "";
+  const rest = item.key.startsWith(`${hole}:`) ? item.key.slice(hole.length + 1) : "";
+  if (rest && !rest.startsWith("job:") && !rest.startsWith("segment:")) urls.push(rest);
+  return urls;
+}
+
+/**
+ * An unjudged page has no job, no page-job verdict and no evidence segment yet.
+ * The plan proposes no item for it and never closes an item because its page is
+ * unjudged; the next cycle's page-job tranche judges it.
+ */
+function itemTouchesUnjudgedPage(
+  ctx: PlanContext,
+  item: { key: string; hole: string | null; targetUrl: string | null; pages: unknown }
+): boolean {
+  for (const url of itemPageUrls(item)) {
+    const identity = pageIdentity(url);
+    if (!identity) continue;
+    if (ctx.attributionByPageIdentity.get(identity)?.status === "unjudged") return true;
+  }
+  return false;
+}
+
 export async function refreshPlanForSite(
   db: PlanDb,
   siteId: string,
@@ -314,6 +345,9 @@ export async function refreshPlanForSite(
     // Moving to a successor keeps status, decision and baseline; this refresh
     // never closes an item because its job retired.
     if (movedIds.has(item.id)) continue;
+    // An unjudged page gets no item and never closes one; the next cycle's
+    // page-job tranche judges it.
+    if (itemTouchesUnjudgedPage(loaded.context, item)) continue;
     if (noNextStepStillUnknown(loaded.context, analysis, item)) continue;
     await db.planItem.update({
       where: { id: item.id },
