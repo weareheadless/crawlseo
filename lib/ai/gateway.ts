@@ -65,9 +65,15 @@ export function gatewayHeaders(token: string, providerName: string): Record<stri
     "cf-aig-collect-log": "false",
     "cf-aig-request-timeout": GATEWAY_REQUEST_TIMEOUT_MS,
   };
-  if (providerName.toUpperCase() === "OPENCODE") {
+  const provider = providerName.toUpperCase();
+  if (provider === "OPENCODE") {
     // opencode-go asks for a per-request trace id; it carries no credential.
     headers["x-opencode-session"] = `crawlseo-${crypto.randomUUID().replace(/-/g, "")}`;
+  }
+  if (provider === "COMMANDCODE") {
+    // CommandCode refuses a request without a session id (HTTP 400
+    // session_id_required); each request is its own conversation here.
+    headers["commandcode-session-id"] = `crawlseo-${crypto.randomUUID().replace(/-/g, "")}`;
   }
   return headers;
 }
