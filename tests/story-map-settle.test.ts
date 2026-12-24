@@ -17,6 +17,8 @@ import {
   reviseJobMapForNoJobPages,
   wholeMapJobIssues,
 } from "@/lib/research/job-map";
+import { proposePageJobs } from "@/lib/research/page-jobs";
+import { attributeStoryPages } from "@/lib/research/story-pages";
 import { settleStoryMapJobs } from "@/lib/research/story-map-settle";
 
 function rawJob(input: {
@@ -463,13 +465,13 @@ describe("job-map story checks and no_job revision", () => {
     ]);
   });
 
-  it("retires a stored format job, re-judges its released query and saves clean", async () => {
+  it("retires a stored format job on a site whose offers include Blog, re-judges its verdicts and keeps /blog utility", async () => {
     const retiredJob: Job = {
-      ...parsedJob({ slug: "blog-section", segments: [], page: "/p1" }),
+      ...parsedJob({ slug: "blog-artisanat", segments: [], page: "/blog" }),
       statement: "I want to read the blog",
       topic: {
-        ...parsedJob({ slug: "blog-section", segments: [], page: "/p1" }).topic,
-        name: "Blog section",
+        ...parsedJob({ slug: "blog-artisanat", segments: [], page: "/blog" }).topic,
+        name: "Blog artisanat",
         offerKey: "Blog",
       },
       reason: "Stored format job.",
@@ -478,11 +480,15 @@ describe("job-map story checks and no_job revision", () => {
     previous.verdicts = [{
       query: "retired query",
       verdict: "demand",
-      job: "blog-section",
+      job: "blog-artisanat",
       reason: "Owned by the retired format job.",
       judgedAt: "2026-12-20T10:00:00.000Z",
     }];
     const input = proposalInput();
+    input.offers = [
+      { offer: "Catalog", scope: "international" },
+      { offer: "Blog", scope: "international" },
+    ];
     input.queries = [
       { query: "retired query", impressions: 0, volume: 0 },
       ...Array.from({ length: 250 }, (_, index) => ({
@@ -516,25 +522,59 @@ describe("job-map story checks and no_job revision", () => {
           })),
         };
       }
+      if (call.system.startsWith("You match each supplied indexable page")) {
+        return {
+          pageJobs: [{ path: "/blog", job: null, reason: "utility", note: "A blog index lists articles." }],
+        };
+      }
       throw new Error(`unexpected prompt: ${call.system.slice(0, 40)}`);
     });
 
     const result = await proposeJobMap(input);
-    expect(result.retiredJobs).toEqual([{ slug: "blog-section", queries: ["retired query"] }]);
-    expect(JSON.parse(jobMapUser ?? "{}").previous.jobs.some((job: { slug: string }) => job.slug === "blog-section")).toBe(false);
+    expect(result.retiredJobs).toEqual([{ slug: "blog-artisanat", queries: ["retired query"] }]);
+    expect(JSON.parse(jobMapUser ?? "{}").previous.jobs.some((job: { slug: string }) => job.slug === "blog-artisanat")).toBe(false);
     expect(verdictQueries.filter((query) => query === "retired query")).toHaveLength(1);
     expect(result.jobMap).not.toBeNull();
     expect(result.jobMap?.verdicts.find((verdict) => verdict.query === "retired query")).toMatchObject({
       verdict: "demand",
       job: "buy-a",
     });
-    expect(result.jobMap?.verdicts.some((verdict) => verdict.job === "blog-section")).toBe(false);
+    expect(result.jobMap?.verdicts.some((verdict) => verdict.job === "blog-artisanat")).toBe(false);
     const jobs = result.jobMap?.jobs ?? [];
     const slugs = new Set(jobs.map((job) => job.slug));
     expect((result.jobMap?.verdicts ?? []).filter((verdict) => verdict.job && !slugs.has(verdict.job))).toEqual([]);
     expect(evaluateJobMapRefreshGate({ jobMap: result.jobMap, proposal: input })).toEqual({
       status: "saved",
       issues: [],
+    });
+
+    const pageJobs = await proposePageJobs({
+      jobMap: result.jobMap!,
+      pages: [{ url: "https://example.test/blog", path: "/blog", title: "Blog", h1: "Blog", description: "Article index." }],
+      previous: [{ path: "/blog", title: "Blog", job: "blog-artisanat", reason: "Stored page job.", judgedAt: "2026-12-20T10:00:00.000Z" }],
+    });
+    expect(pageJobs.pageJobs).toMatchObject([{
+      path: "/blog",
+      job: null,
+      reason: "utility",
+      note: "A blog index lists articles.",
+    }]);
+    const [blog] = attributeStoryPages({
+      jobMap: {
+        ...result.jobMap!,
+        pageTypeRules: [{ type: "blog", pattern: "/blog" }],
+        pageJobs: pageJobs.pageJobs,
+      },
+      segmentKeys: ["families"],
+      pages: [{ url: "https://example.test/blog", path: "/blog" }],
+      traffic: [],
+    });
+    expect(blog).toMatchObject({
+      path: "/blog",
+      pageType: "blog",
+      basis: "utility",
+      status: "utility",
+      segments: [],
     });
   });
 

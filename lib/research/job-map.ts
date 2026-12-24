@@ -638,16 +638,22 @@ function formatSectionWords(value: string): string[] {
 }
 
 /**
- * Whether a job's own name turns a site section into a job. Only the slug and
- * topic name are read, never the statement or who: buyers can name a format as
- * what they want. A job whose offerKey is a supplied offer is allowed because
- * the business actually sells that format.
+ * A job's slug or topic name with a format word fails unless its supplied offer
+ * name includes that word and names something beyond the section.
  */
-export function jobIsContentFormat(job: Job, suppliedOffers: ReadonlySet<string> = new Set()): boolean {
-  const namedAsFormat = [job.slug, job.topic.name].some((value) =>
-    formatSectionWords(value).some((word) => CONTENT_FORMAT_SECTION_WORDS.has(word))
+export function jobIsContentFormat(job: Job, offers: readonly { offer: string }[] = []): boolean {
+  const formatWords = new Set(
+    [job.slug, job.topic.name]
+      .flatMap(formatSectionWords)
+      .filter((word) => CONTENT_FORMAT_SECTION_WORDS.has(word))
   );
-  return namedAsFormat && !suppliedOffers.has(job.topic.offerKey);
+  if (formatWords.size === 0) return false;
+  const offer = offers.find((entry) => entry.offer === job.topic.offerKey);
+  if (!offer) return true;
+  const offerWords = formatSectionWords(offer.offer);
+  const fromOffer = [...formatWords].every((word) => offerWords.includes(word));
+  const beyondSection = offerWords.some((word) => !CONTENT_FORMAT_SECTION_WORDS.has(word));
+  return !(fromOffer && beyondSection);
 }
 
 export type RetiredJob = { slug: string; queries: string[] };
@@ -662,11 +668,10 @@ export function retireStoredFormatJobs(
   offers: readonly { offer: string }[]
 ): { previous: JobMap | null; retiredJobs: RetiredJob[] } {
   if (!previous) return { previous: null, retiredJobs: [] };
-  const suppliedOffers = new Set(offers.map((offer) => offer.offer));
   const retiredSlugs = new Set<string>();
   const retiredJobs: RetiredJob[] = [];
   for (const job of previous.jobs) {
-    if (!jobIsContentFormat(job, suppliedOffers)) continue;
+    if (!jobIsContentFormat(job, offers)) continue;
     retiredSlugs.add(job.slug);
     retiredJobs.push({
       slug: job.slug,
@@ -706,9 +711,8 @@ export function wholeMapJobIssues(
   } = {}
 ): JobMapIssue[] {
   const issues: JobMapIssue[] = [];
-  const suppliedOffers = new Set((options.offers ?? []).map((offer) => offer.offer));
   for (const job of jobs) {
-    if (jobIsContentFormat(job, suppliedOffers)) {
+    if (jobIsContentFormat(job, options.offers ?? [])) {
       issues.push({
         title: `job ${job.slug}`,
         reason: "a job is a need, never a blog, news or resources section",

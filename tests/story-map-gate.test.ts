@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   evaluateJobMapRefreshGate,
+  jobIsContentFormat,
   parseJobMap,
   type Job,
   type JobMap,
@@ -224,67 +225,65 @@ describe("job map save gate", () => {
 
   });
 
-  it("flags only a section slug or topic name whose offerKey is not a supplied offer", () => {
-    const statementWords = gate(cleanJobs().map((entry) =>
-      entry.slug === "buy-a"
-        ? { ...entry, statement: "I want the latest news and blog updates about this need" }
-        : entry
-    ));
+  it("requires a format word to come from a supplied offer that names more than the section", () => {
+    const withOffers = (offers: string[], jobs: Job[]) => gate(jobs, {
+      input: {
+        offers: offers.map((offer) => ({ offer, scope: "international" })),
+      },
+    });
+    const replaceBuyA = (change: Partial<Job>) => cleanJobs().map((entry) =>
+      entry.slug === "buy-a" ? { ...entry, ...change } : entry
+    );
+
+    const statementWords = gate(replaceBuyA({ statement: "I want the latest news and blog updates about this need" }));
     expect(statementWords).toEqual({ status: "saved", issues: [] });
 
-    const suppliedFormatOffer = gate(cleanJobs().map((entry) =>
-      entry.slug === "buy-a"
-        ? {
-            ...entry,
-            slug: "blog-guide",
-            statement: "I want the blog guide",
-            topic: { ...entry.topic, name: "Blog guide", offerKey: "Catalog" },
-          }
-        : entry
-    ));
-    expect(suppliedFormatOffer).toEqual({ status: "saved", issues: [] });
+    const consultingJob = job({
+      slug: "human-resources-consulting",
+      topic: { ...job().topic, name: "Human resources consulting", offerKey: "Human resources consulting" },
+    });
+    expect(jobIsContentFormat(
+      consultingJob,
+      [{ offer: "Human resources consulting" }]
+    )).toBe(false);
+    const consulting = withOffers(["Catalog", "Human resources consulting"], replaceBuyA(consultingJob));
+    expect(consulting).toEqual({ status: "saved", issues: [] });
 
-    const formatSlug = gate(cleanJobs().map((entry) =>
-      entry.slug === "buy-a"
-        ? {
-            ...entry,
-            slug: "blog-section",
-            statement: "I want the section",
-            topic: { ...entry.topic, name: "Editorial", offerKey: "Blog" },
-          }
-        : entry
-    ));
-    expect(formatSlug.issues).toContainEqual({
-      title: "job blog-section",
+    const blogJob = job({
+      slug: "blog-artisanat",
+      topic: { ...job().topic, name: "Blog artisanat", offerKey: "Blog" },
+    });
+    expect(jobIsContentFormat(blogJob, [{ offer: "Blog" }])).toBe(true);
+    const blog = withOffers(["Catalog", "Blog"], replaceBuyA(blogJob));
+    expect(blog.issues).toContainEqual({
+      title: "job blog-artisanat",
       reason: "a job is a need, never a blog, news or resources section",
     });
 
-    const formatTopic = gate(cleanJobs().map((entry) =>
-      entry.slug === "buy-a"
-        ? {
-            ...entry,
-            slug: "section-updates",
-            statement: "I want the updates",
-            topic: { ...entry.topic, name: "News section", offerKey: "News" },
-          }
-        : entry
-    ));
-    expect(formatTopic.issues).toContainEqual({
-      title: "job section-updates",
+    const restaurationJob = job({
+      slug: "blog-restauration",
+      topic: { ...job().topic, name: "Restauration", offerKey: "Restauration" },
+    });
+    expect(jobIsContentFormat(restaurationJob, [{ offer: "Restauration" }])).toBe(true);
+    const restauration = withOffers(["Catalog", "Restauration"], replaceBuyA(restaurationJob));
+    expect(restauration.issues).toContainEqual({
+      title: "job blog-restauration",
       reason: "a job is a need, never a blog, news or resources section",
     });
 
-    const resourcesTopic = gate(cleanJobs().map((entry) =>
-      entry.slug === "buy-a"
-        ? {
-            ...entry,
-            slug: "topic-center",
-            statement: "I want the topic center",
-            topic: { ...entry.topic, name: "Resources center", offerKey: "Other" },
-          }
-        : entry
-    ));
-    expect(resourcesTopic.issues.some((issue) => /never a blog, news or resources section/.test(issue.reason))).toBe(true);
+    const resourcesOnlyOffer = job({
+      slug: "topic-center",
+      topic: { ...job().topic, name: "Resources center", offerKey: "Resources" },
+    });
+    const resources = withOffers(["Catalog", "Resources"], replaceBuyA(resourcesOnlyOffer));
+    expect(resources.issues.some((issue) => /never a blog, news or resources section/.test(issue.reason))).toBe(true);
+
+    const notFromOffer = job({
+      slug: "blog-consulting",
+      topic: { ...job().topic, name: "Blog consulting", offerKey: "Human resources consulting" },
+    });
+    const fromOtherOffer = withOffers(["Catalog", "Human resources consulting"], replaceBuyA(notFromOffer));
+    expect(fromOtherOffer.issues.some((issue) => /never a blog, news or resources section/.test(issue.reason))).toBe(true);
   });
 
   it("refuses a missing carried job and invalid pageTypeRules or excludePaths", () => {
