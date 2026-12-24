@@ -489,7 +489,13 @@ export function projectTopicTaxonomy(jobMap: JobMap): TopicTaxonomy {
     model: jobMap.model,
     generatedAt: jobMap.generatedAt,
     topics: projectTopicsFromJobs(jobMap.jobs),
-    pageTypeRules: jobMap.pageTypeRules,
+    // The taxonomy keeps its own page type list; the job map's `action` type
+    // belongs to story attribution and is not a taxonomy page type.
+    pageTypeRules: jobMap.pageTypeRules.flatMap((rule) =>
+      (PAGE_TYPES as readonly string[]).includes(rule.type)
+        ? [{ type: rule.type as TopicPageType, pattern: rule.pattern }]
+        : []
+    ),
     excludePaths: jobMap.excludePaths.map((entry) => entry.path),
     newsQueries: jobMap.newsQueries,
     summary: jobMap.summary,

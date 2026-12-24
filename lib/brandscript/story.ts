@@ -5,7 +5,7 @@ import { readBusinessKnowledgeSplit } from "@/lib/site/context";
 import {
   jobStageRole,
   loadJobMap,
-  resolveStoryMapPage,
+  storyMapPathKey,
   type JobMap,
   type StoryMapRole,
 } from "@/lib/research/job-map";
@@ -22,10 +22,11 @@ import {
  *   "draft story, unconfirmed" — useful context, never an owner fact.
  * - `none`: no brandscript exists.
  *
- * A card's segment and role come from the story map stored in the job map: the
- * mapped page first, then the job when there is no mapped page. Old stored
- * stories may still carry `searchStages`; they are ignored. Unmatched cards stay
- * valid with a null label; nothing here filters or gates work.
+ * A card's segment and role come from the job map: the job targeting the
+ * card's page first, then the card's own job. The full story attribution
+ * (including demand evidence) is computed in `lib/research/story-pages.ts` at
+ * plan refresh; a page no job targets stays valid with a null label here.
+ * Old stored stories may still carry `searchStages`; they are ignored.
  */
 
 export type BrandscriptValueShape = {
@@ -310,9 +311,10 @@ export type StoryMapTarget = {
 };
 
 /**
- * Resolve a card target against the story map: its page entry first (an exact
- * url entry wins over a pattern), then its job when the card has no mapped page.
- * Only a trusted story map answers; an untrusted draft drives nothing.
+ * Resolve a card target against the job map: the job targeting the card's page
+ * first, then the card's own job. Priority is read from the trusted story's
+ * current segment order, so a reorder in WAH needs no map refresh. Only a
+ * trusted story answers; an untrusted draft drives nothing.
  */
 export function storyMapTargetForCard(input: {
   story: BrandscriptStory | null | undefined;
@@ -326,15 +328,17 @@ export function storyMapTargetForCard(input: {
   if (segments.length === 0) return null;
   const byKey = new Map(segments.map((segment) => [segment.key, segment]));
   if (!input.newPage && input.pageUrl && input.jobMap) {
-    const resolution = resolveStoryMapPage(input.jobMap, input.pageUrl);
-    if (resolution.kind === "mapped") {
-      // Priority is read from the trusted story's current segment order, so a
-      // reorder in WAH needs no map refresh.
-      const key = segments.find((segment) => resolution.entry.segments.includes(segment.key))?.key ?? null;
+    const pageKey = storyMapPathKey(input.pageUrl);
+    const targeting = pageKey
+      ? input.jobMap.jobs.filter((job) => job.page && storyMapPathKey(job.page) === pageKey)
+      : [];
+    if (targeting.length > 0) {
+      const keys = new Set(targeting.flatMap((job) => job.segments ?? []));
+      const key = segments.find((segment) => keys.has(segment.key))?.key ?? null;
       return {
         segmentKey: key,
         segmentName: key ? byKey.get(key)?.name ?? null : null,
-        role: resolution.entry.role,
+        role: jobStageRole(targeting[0]!.stage),
         source: "page-map",
       };
     }

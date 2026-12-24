@@ -1,0 +1,236 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  chatJson: vi.fn(),
+  contentWriterConfig: vi.fn(() => ({ model: "test-model" })),
+}));
+
+vi.mock("@/lib/ai/chat", () => ({ chatJson: mocks.chatJson }));
+vi.mock("@/lib/ai-seo/writer", () => ({ contentWriterConfig: mocks.contentWriterConfig }));
+
+import type { Job, JobMap, PageJobVerdict } from "@/lib/research/job-map";
+import {
+  parsePageJobVerdicts,
+  proposePageJobs,
+  selectPageJobTranche,
+  type PageJobTrancheEntry,
+} from "@/lib/research/page-jobs";
+
+function makeJob(slug: string, page: string | null, segments: string[] = ["families"]): Job {
+  return {
+    slug,
+    statement: `I want ${slug}`,
+    who: "buyer",
+    stage: "buy",
+    language: "en",
+    market: { scope: "international", places: [] },
+    businessFit: "serves",
+    topic: {
+      name: slug,
+      kind: "market",
+      intent: "commercial",
+      relevance: "high",
+      coverageKind: "product",
+      offerKey: "Catalog",
+      needTerms: [slug],
+      localIntent: [],
+      actionHint: "",
+    },
+    queries: [],
+    page,
+    segments,
+    reason: "",
+  };
+}
+
+function makeJobMap(jobs: Job[]): JobMap {
+  return {
+    version: 1,
+    proposedBy: "ai",
+    model: "test-model",
+    generatedAt: "2026-12-23T10:00:00.000Z",
+    jobs,
+    verdicts: [],
+    summary: null,
+    pageTypeRules: [{ type: "action", pattern: "/contact" }],
+    excludePaths: [],
+    pageJobs: [],
+    newsQueries: [],
+    counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
+  };
+}
+
+function prior(path: string, title: string, job: string | null, reason = "matches"): PageJobVerdict {
+  return { path, title, job, reason, judgedAt: "2026-12-01T00:00:00.000Z" };
+}
+
+function pages() {
+  return [
+    { url: "https://example.test/unchanged", path: "/unchanged", title: "Unchanged", h1: "Unchanged H1" },
+    { url: "https://example.test/retitled", path: "/retitled", title: "New title", h1: "New H1" },
+    { url: "https://example.test/retired", path: "/retired", title: "Retired", h1: "Retired H1" },
+    { url: "https://example.test/owned", path: "/owned", title: "Owned by a job", h1: "Owned H1" },
+    { url: "https://example.test/privacy", path: "/privacy", title: "Privacy", h1: "Privacy H1" },
+    { url: "https://example.test/new", path: "/new", title: "New page", h1: "New page H1" },
+    { url: "https://example.test/contact", path: "/contact", title: "Contact", h1: "Contact H1" },
+  ];
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("page-job carry-over", () => {
+  it("keeps unchanged verdicts and re-judges retitled, retired-job and new pages, skipping a job's own page", () => {
+    const jobMap = makeJobMap([makeJob("job-a", "/owned")]);
+    const selection = selectPageJobTranche({
+      jobMap,
+      pages: pages(),
+      previous: [
+        prior("/unchanged", "Unchanged", "job-a"),
+        prior("/retitled", "Old title", "job-a"),
+        prior("/retired", "Retired", "retired-job"),
+        prior("/owned", "Owned by a job", "job-a"),
+        prior("/privacy", "Privacy", null, "utility"),
+      ],
+    });
+    expect(selection.carried.map((row) => row.path)).toEqual(["/unchanged", "/privacy"]);
+    expect(selection.skippedJobPages).toBe(1);
+    expect(selection.deferred).toBe(0);
+    expect(selection.tranche.map((row) => row.path)).toEqual(["/retitled", "/retired", "/new", "/contact"]);
+    expect(selection.tranche.find((row) => row.path === "/contact")?.pageType).toBe("action");
+  });
+
+  it("caps the tranche and reports deferred pages instead of dropping them silently", () => {
+    const jobMap = makeJobMap([makeJob("job-a", null)]);
+    const selection = selectPageJobTranche({
+      jobMap,
+      pages: [
+        { url: "https://example.test/a", path: "/a", title: "A" },
+        { url: "https://example.test/b", path: "/b", title: "B" },
+        { url: "https://example.test/c", path: "/c", title: "C" },
+      ],
+      previous: [],
+      limit: 2,
+    });
+    expect(selection.tranche.map((row) => row.path)).toEqual(["/a", "/b"]);
+    expect(selection.deferred).toBe(1);
+  });
+});
+
+describe("page-job contract", () => {
+  const tranche: PageJobTrancheEntry[] = [
+    { path: "/a", title: "A", h1: "A", description: "", pageType: "product" },
+    { path: "/b", title: "B", h1: "B", description: "", pageType: "other" },
+  ];
+  const jobSlugs = new Set(["job-a"]);
+
+  it("accepts one known slug or null with utility/no_job for every tranche page", () => {
+    const parsed = parsePageJobVerdicts(
+      {
+        pageJobs: [
+          { path: "/a", job: "job-a", reason: "Sells the catalog item." },
+          { path: "/b", job: null, reason: "utility" },
+        ],
+      },
+      tranche,
+      jobSlugs,
+      "2026-12-23T10:00:00.000Z"
+    );
+    expect(parsed.issues).toEqual([]);
+    expect(parsed.verdicts).toEqual([
+      { path: "/a", title: "A", job: "job-a", reason: "Sells the catalog item.", judgedAt: "2026-12-23T10:00:00.000Z" },
+      { path: "/b", title: "B", job: null, reason: "utility", judgedAt: "2026-12-23T10:00:00.000Z" },
+    ]);
+  });
+
+  it("reports missing, duplicate, unexpected, unknown-job and bad-null-reason rows", () => {
+    const parsed = parsePageJobVerdicts(
+      {
+        pageJobs: [
+          { path: "/a", job: "unknown-job", reason: "No such job." },
+          { path: "/a", job: "job-a", reason: "Duplicate." },
+          { path: "/elsewhere", job: "job-a", reason: "Not in tranche." },
+          { path: "/b", job: null, reason: "something else" },
+        ],
+      },
+      tranche,
+      jobSlugs,
+      "2026-12-23T10:00:00.000Z"
+    );
+    expect(parsed.invalidVerdicts).toBe(2);
+    expect(parsed.duplicatePages).toBe(1);
+    expect(parsed.unexpectedPages).toBe(1);
+    expect(parsed.missingPages).toEqual(["/a", "/b"]);
+  });
+});
+
+describe("page-job proposal", () => {
+  it("re-proposes once with the recorded reason and stores the corrected verdicts", async () => {
+    mocks.chatJson
+      .mockResolvedValueOnce({
+        pageJobs: [{ path: "/p1", job: "job-a", reason: "Answers the first job." }],
+      })
+      .mockResolvedValueOnce({
+        pageJobs: [
+          { path: "/p1", job: "job-a", reason: "Answers the first job." },
+          { path: "/p2", job: null, reason: "no_job" },
+        ],
+      });
+    const jobMap = makeJobMap([makeJob("job-a", null)]);
+    const result = await proposePageJobs({
+      jobMap,
+      pages: [
+        { url: "https://example.test/p1", path: "/p1", title: "P1", h1: "P1" },
+        { url: "https://example.test/p2", path: "/p2", title: "P2", h1: "P2" },
+      ],
+      previous: [prior("/carried", "Carried", "job-a")],
+      now: new Date("2026-12-23T10:00:00.000Z"),
+    });
+    expect(mocks.chatJson).toHaveBeenCalledTimes(2);
+    expect(result.pageJobsCall).toMatchObject({
+      calls: 2,
+      reproposed: true,
+      reproposalReason: {
+        missingPages: ["/p2"],
+        unexpectedPages: 0,
+        duplicatePages: 0,
+        invalidVerdicts: 0,
+      },
+      trancheSize: 2,
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.pageJobs.map((row) => row.path).sort()).toEqual(["/p1", "/p2"]);
+  });
+
+  it("keeps a valid first-pass verdict when the correction omits that page", async () => {
+    mocks.chatJson
+      .mockResolvedValueOnce({
+        pageJobs: [
+          { path: "/p1", job: "job-a", reason: "Answers the first job." },
+          { path: "/p2", job: "job-a", reason: "Answers the first job." },
+          { path: "/elsewhere", job: "job-a", reason: "Hallucinated path." },
+        ],
+      })
+      .mockResolvedValueOnce({
+        pageJobs: [{ path: "/p1", job: "job-a", reason: "Answers the first job." }],
+      });
+    const jobMap = makeJobMap([makeJob("job-a", null)]);
+    const result = await proposePageJobs({
+      jobMap,
+      pages: [
+        { url: "https://example.test/p1", path: "/p1", title: "P1", h1: "P1" },
+        { url: "https://example.test/p2", path: "/p2", title: "P2", h1: "P2" },
+      ],
+      previous: [],
+      now: new Date("2026-12-23T10:00:00.000Z"),
+    });
+    expect(result.pageJobsCall).toMatchObject({
+      calls: 2,
+      reproposed: true,
+      reproposalReason: { unexpectedPages: 1, missingPages: [] },
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.pageJobs.map((row) => row.path).sort()).toEqual(["/p1", "/p2"]);
+  });
+});

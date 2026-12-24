@@ -8,6 +8,7 @@ import {
   saveJobMap,
   type JobMap,
 } from "@/lib/research/job-map";
+import { proposePageJobs } from "@/lib/research/page-jobs";
 import {
   buildTopicMap,
   loadTopicMapData,
@@ -129,6 +130,7 @@ export async function runTopicMapStage(
   // The job map is the only semantic pass. The taxonomy is a projection of it:
   // one job, one topic, owner = job page.
   let jobMap: JobMap | null = await loadJobMap(db, site.id);
+  const previousJobMap = jobMap;
   const rawData = await loadTopicMapData(db, site.id, month);
   const story = await readBrandscriptStory(db, site.projectId);
   const storySegments = trustedStorySegments(story);
@@ -182,13 +184,24 @@ export async function runTopicMapStage(
     }
     jobMap = proposed.jobMap;
     for (const row of proposed.rejected) note(`job map row skipped: ${row.title} — ${row.reason}`);
-    for (const row of proposed.storyMapIssues ?? []) note(`story map issue: ${row.title} — ${row.reason}`);
+    for (const row of proposed.jobIssues ?? []) note(`job contract issue: ${row.title} — ${row.reason}`);
     if (proposed.unassigned.length > 0) {
       note(
         `job map left ${proposed.unassigned.length} tranche queries unassigned: ${proposed.unassigned
           .slice(0, 10)
           .join(", ")}${proposed.unassigned.length > 10 ? ", …" : ""}`
       );
+    }
+    const pageJobsProposal = await proposePageJobs({
+      jobMap,
+      pages: rawData.indexablePages ?? rawData.pages,
+      previous: previousJobMap?.pageJobs ?? [],
+    });
+    jobMap = { ...jobMap, pageJobs: pageJobsProposal.pageJobs };
+    if (pageJobsProposal.error) note(`page-job call failed: ${pageJobsProposal.error}`);
+    for (const row of pageJobsProposal.issues) note(`page-job issue: ${row.title} — ${row.reason}`);
+    if (pageJobsProposal.pageJobsCall.deferred > 0) {
+      note(`page-job tranche deferred ${pageJobsProposal.pageJobsCall.deferred} page(s) to a later cycle`);
     }
     if (input.reports) {
       await input.reports.write(`${site.domain}-job-map-${month}.json`, JSON.stringify(jobMap, null, 2));

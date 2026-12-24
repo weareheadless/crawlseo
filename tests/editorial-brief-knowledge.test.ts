@@ -25,24 +25,41 @@ const observedFact = (value: unknown) => ({
 });
 
 function storyMapFor(url: string, role = "guide", segments = ["heritage-owners"]) {
+  const stage = role === "guide" ? "compare" : role === "action" ? "buy" : "buy";
   return {
     version: 1,
     proposedBy: "ai",
     model: "fixture",
     generatedAt: "2026-12-22T10:00:00.000Z",
-    jobs: [],
+    jobs: [{
+      slug: "fixture-job",
+      statement: "I want the page the fixture describes",
+      who: "buyer",
+      stage,
+      language: "fr",
+      market: { scope: "national", places: ["France"] },
+      businessFit: "serves",
+      topic: {
+        name: "Fixture topic",
+        kind: "market",
+        intent: "commercial",
+        relevance: "high",
+        coverageKind: "service",
+        offerKey: "Fixture offer",
+        needTerms: ["fixture"],
+        localIntent: [],
+        actionHint: "",
+      },
+      queries: [],
+      page: url,
+      segments,
+      reason: "fixture job",
+    }],
     verdicts: [],
     summary: null,
     pageTypeRules: [],
-    pages: [{
-      url,
-      segments,
-      role,
-      next: role === "action" ? null : "https://atelier.example/contact",
-      reason: "fixture page",
-    }],
     excludePaths: [],
-    storyMapIssues: [],
+    pageJobs: [],
     newsQueries: [],
     counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
   };

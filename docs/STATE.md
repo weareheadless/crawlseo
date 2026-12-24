@@ -94,15 +94,39 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   `SiteProfile.constraints.jobMap`): the model proposes jobs (who, stage `research` /
   `compare` / `buy` / `after_sale`, market, business fit, one topic per job, the
   owning page, story segments) and a verdict per query (`demand`, `context`, `noise`,
-  `out_of_market`), sent in tranches; unsent queries carry over as deferred. It also
-  carries the story map (`pages[]` and reasoned `excludePaths`) covering every
-  indexable page of the latest crawl; patterns cover only product and category
-  pages, every other page has its own entry; a failed contract re-proposes once
-  and stores what still fails. A job lists every segment it serves, highest
-  priority first; its slot takes the highest-priority segment at read time.
-  The job-map call receives each trusted segment's key, name, desire and external
-  problem; only segment keys are stored. Old stored string `excludePaths` read
-  with a fallback reason.
+  `out_of_market`), sent in tranches; unsent queries carry over as deferred. The call
+  receives the trusted segment's key, name, desire and external problem; a job lists
+  the segments whose desire or external problem its searches voice, highest priority
+  first (brand searches voice every segment; `[]` with a reason when none). A job
+  grounded in a supplied offer or catalog page may have `queries: []` when no
+  measured query expresses it, so a new site without Search Console still has jobs
+  for its offers. It also proposes `pageTypeRules` (including `action` for CTA pages
+  such as contact, quote, booking and checkout) and reasoned `excludePaths`; it no
+  longer proposes `pages[]`.
+  `jobMapCall` records call duration and, when re-proposed, the rejected-job count,
+  missing carried jobs and job issue count. Every story-map call (job map, verdicts,
+  page jobs) carries the documented output ceiling from `ANALYST_OUTPUT_CEILINGS`
+  for subscription models, so a provider default cannot cut a reasoning answer short;
+  metered providers keep the provider default. Old stored `pages`, `storyMapIssues`
+  and string `excludePaths` load without them / with a fallback reason.
+  A separate **page-job call** (`lib/research/page-jobs.ts`, stored as `pageJobs` on
+  the job map) assigns every indexable page in its tranche (cap 500) to the one
+  settled job whose searches it answers, or null with `utility` / `no_job`. It judges
+  by title, h1 and description only, never URL folder or neighbours; a catalog record
+  does the buy job of what it sells; a job's own page is not re-judged. Unchanged
+  pages carry their verdict while path, title and job still exist; retitled pages and
+  pages whose job was retired are re-judged. Its contract re-proposes once and
+  `pageJobsCall` records timing, tranche/carried/deferred sizes and the reason.
+  **Story attribution** (`lib/research/story-pages.ts`) is computed, never stored:
+  intent jobs (page targets plus page-job verdict) give segments, with home and action
+  pages serving every segment; evidence (90-day Search Console query × page
+  impressions, brand skipped, 10+ judged impressions, 25% share) is reported beside
+  intent, never merged. A page with no intent job takes its evidence segments.
+  Status is `excluded`, `utility`, `off_story`, `not_ranking`, `ranking` or
+  `wrong_audience`; nothing with segments is outside the plan. `scripts/story-map.ts --dry-run` writes attribution records and reports the page-job call;
+  `--no-search-console` drops Keyword rows from the job-map input and evidence.
+  Story labels read a card's targeting job page, then its job, until the plan refresh
+  consumes the computed attribution.
   The taxonomy is projected from it, money before content. The brandscript drafter
   classifies money pages from the job map's page types and no longer writes
   `searchStages`; old stored stories carrying it read without them. An automatic

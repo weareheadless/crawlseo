@@ -127,9 +127,8 @@ const jobMap = {
     { type: "category", pattern: "/lampes" },
     { type: "blog", pattern: "/post" },
   ],
-  pages: [],
   excludePaths: [],
-  storyMapIssues: [],
+  pageJobs: [],
   newsQueries: [],
   counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
 };

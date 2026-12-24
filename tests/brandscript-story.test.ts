@@ -298,33 +298,41 @@ describe("story map labels and old stored stories", () => {
         segments: ["design-led-homeowners"],
         reason: "",
       },
+      {
+        slug: "guide-care",
+        statement: "I want to learn how to care for a handmade lamp",
+        who: "buyer",
+        stage: "compare",
+        language: "en",
+        market: { scope: "international", places: [] },
+        businessFit: "serves",
+        topic: {
+          name: "Handmade lamps",
+          kind: "market",
+          intent: "commercial",
+          relevance: "high",
+          coverageKind: "product",
+          offerKey: "Lamps",
+          needTerms: ["handmade lamps"],
+          localIntent: [],
+          actionHint: "",
+        },
+        queries: [],
+        page: "https://example.test/post/care",
+        segments: ["design-led-homeowners"],
+        reason: "",
+      },
     ],
     verdicts: [],
     summary: null,
     pageTypeRules: [],
-    pages: [
-      {
-        url: "https://example.test/contact",
-        segments: ["design-led-homeowners"],
-        role: "offer",
-        next: null,
-        reason: "Contact page closes the sale.",
-      },
-      {
-        pattern: "/post/*",
-        segments: ["design-led-homeowners"],
-        role: "guide",
-        next: "https://example.test/contact",
-        reason: "Guides show the plan.",
-      },
-    ],
     excludePaths: [],
-    storyMapIssues: [],
+    pageJobs: [],
     newsQueries: [],
     counts: { queries: 0, sent: 0, assigned: 0, unassigned: 0, deferred: 0, judged: 0, carried: 0 },
   };
 
-  it("labels a card from its mapped page entry, exact url over pattern", () => {
+  it("labels a card from the job targeting its page, before falling back to the card's job", () => {
     expect(
       matchCardStory({
         story,

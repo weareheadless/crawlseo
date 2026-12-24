@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   loadJobMap: vi.fn(),
   proposeJobMap: vi.fn(),
+  proposePageJobs: vi.fn(),
   saveJobMap: vi.fn(),
   loadTopicMapData: vi.fn(),
   buildTopicMap: vi.fn(),
@@ -17,7 +18,9 @@ vi.mock("@/lib/research/job-map", () => ({
   proposeJobMap: mocks.proposeJobMap,
   saveJobMap: mocks.saveJobMap,
   jobStageRole: () => "entry",
-  resolveStoryMapPage: () => ({ kind: "uncovered" }),
+}));
+vi.mock("@/lib/research/page-jobs", () => ({
+  proposePageJobs: mocks.proposePageJobs,
 }));
 vi.mock("@/lib/research/topic-map", () => ({
   loadTopicMapData: mocks.loadTopicMapData,
@@ -40,7 +43,7 @@ vi.mock("@/lib/site/context", () => ({
   readBusinessKnowledgeSplit: vi.fn(async () => null),
 }));
 
-import { runTopicMap } from "@/lib/research/topic-map-run";
+import { buildJobMapProposalContext, runTopicMap } from "@/lib/research/topic-map-run";
 
 const jobMap = {
   proposedBy: "ai",
@@ -51,6 +54,7 @@ const jobMap = {
   counts: { sent: 0, assigned: 0, judged: 0, queries: 0, carried: 0, deferred: 0 },
   pageTypeRules: [],
   excludePaths: [],
+  pageJobs: [],
   newsQueries: [],
   summary: null,
 };
@@ -86,7 +90,24 @@ function db() {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.loadJobMap.mockResolvedValue(jobMap);
-  mocks.proposeJobMap.mockResolvedValue({ jobMap, rejected: [], unassigned: [], error: null, model: "test-model" });
+  mocks.proposeJobMap.mockResolvedValue({ jobMap, rejected: [], unassigned: [], error: null, model: "test-model", jobIssuesBefore: [], jobIssues: [] });
+  mocks.proposePageJobs.mockResolvedValue({
+    pageJobs: [],
+    issues: [],
+    error: null,
+    pageJobsCall: {
+      firstDurationMs: 0,
+      totalDurationMs: 0,
+      calls: 0,
+      attempts: 0,
+      reproposed: false,
+      reproposalReason: null,
+      trancheSize: 0,
+      carried: 0,
+      deferred: 0,
+      skippedJobPages: 0,
+    },
+  });
   mocks.loadTopicMapData.mockResolvedValue({
     context: { language: "fr", market: "France", audienceMarket: null, audienceCountry: "FR", audienceCountries: [], audienceLanguages: [], audience: null },
     fields: {},
@@ -167,5 +188,32 @@ describe("automatic topic map", () => {
     });
     expect(result.status).toBe("existing");
     expect(mocks.loadJobMap).not.toHaveBeenCalled();
+  });
+
+  it("drops measured queries from the job-map input with noSearchConsole", async () => {
+    mocks.loadTopicMapData.mockResolvedValue({
+      context: { language: "fr", market: "France", audienceMarket: null, audienceCountry: "FR", audienceCountries: [], audienceLanguages: [], audience: null },
+      fields: {},
+      marketScope: { offers: [] },
+      indexablePages: [
+        { url: "https://example.test/guide", path: "/guide", title: "Buyer guide", h1: "Buyer guide H1", wordCount: 900, description: "Guide meta" },
+      ],
+      pages: [],
+      queries: [
+        { query: "measured search console query", impressions: 120, volume: 50 },
+      ],
+    });
+    const context = await buildJobMapProposalContext(
+      db() as never,
+      { id: "s1", domain: "example.test", projectId: "p1" },
+      "2026-11",
+      new Date("2026-11-21T10:00:00.000Z"),
+      null,
+      { noSearchConsole: true }
+    );
+    expect(context.input.queries.some((row) => row.query === "measured search console query")).toBe(false);
+    expect(context.input.queries.map((row) => row.query)).toEqual(["abat jour sur mesure", "lampe artisanale"]);
+    expect(context.input.pages[0]).toMatchObject({ description: "Guide meta", path: "/guide" });
+    expect(context.input.previous).toBeNull();
   });
 });

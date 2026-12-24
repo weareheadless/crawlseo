@@ -1,6 +1,6 @@
 import type { ContentAction } from "@/lib/ai-seo/action-plan";
 import { ChatError, chatJson, type ChatConfig } from "@/lib/ai/chat";
-import { llmChainConfigs } from "@/lib/ai/provider-chain";
+import { llmChainConfigs, withOutputCeiling } from "@/lib/ai/provider-chain";
 
 export type GeneratedContentDraft = {
   title: string;
@@ -28,7 +28,7 @@ export function contentWriterConfig(): WriterConfig | null {
   // With the AI Gateway configured, every model call goes through the gateway
   // over the shared chain. The per-key path below is only the fallback when the
   // gateway env is absent.
-  if (chain[0]?.gateway) return chain[0];
+  if (chain[0]?.gateway) return withOutputCeiling(chain[0]);
   const apiKey = (process.env.CONTENT_LLM_API_KEY || process.env.OPENAI_API_KEY || "").trim();
   if (apiKey) {
     const baseUrl = (process.env.CONTENT_LLM_BASE_URL || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
@@ -37,7 +37,7 @@ export function contentWriterConfig(): WriterConfig | null {
   }
   // No explicit override: the host chain is the router. `chatJson` walks the
   // rest of the chain when this account refuses for billing or an expired key.
-  return chain[0] ?? null;
+  return chain[0] ? withOutputCeiling(chain[0]) : null;
 }
 
 export function contentWriterConfigured(): boolean {

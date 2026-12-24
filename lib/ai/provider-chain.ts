@@ -107,6 +107,18 @@ export const ANALYST_OUTPUT_CEILINGS: Record<string, Record<string, number>> = {
   COMMANDCODE: { "deepseek/deepseek-v4.1-flash": 384_000 },
 };
 
+/** The documented output ceiling for a provider/model, when one is known. */
+export function outputCeilingFor(provider: string | undefined, model: string | undefined): number | undefined {
+  if (!provider || !model) return undefined;
+  return ANALYST_OUTPUT_CEILINGS[provider.toUpperCase()]?.[model];
+}
+
+/** Attach the documented output ceiling to a config without inventing a cap. */
+export function withOutputCeiling<T extends ChatConfig>(config: T): T {
+  const ceiling = outputCeilingFor(config.provider, config.model);
+  return ceiling && config.maxOutputTokens === undefined ? { ...config, maxOutputTokens: ceiling } : config;
+}
+
 export type GatewayConfig = { url: string; token: string };
 
 export function gatewayConfig(
@@ -212,7 +224,7 @@ export function analystLlmChainConfigs(options: {
     const provider = (config.provider ?? "").toUpperCase();
     const perProvider = (env[`ANALYST_LLM_${envName(provider)}_MODEL`] ?? "").trim();
     const model = perProvider || shared || ANALYST_MODELS[provider] || config.model;
-    const ceiling = ANALYST_OUTPUT_CEILINGS[provider]?.[model];
+    const ceiling = outputCeilingFor(provider, model);
     return { ...config, model, ...(ceiling ? { maxOutputTokens: ceiling } : {}) };
   });
 }

@@ -12,7 +12,7 @@
  * `Retry-After`, and serialises calls in-process so a run does not open several
  * requests at once.
  */
-import { llmChainConfigs, gatewayModelName } from "@/lib/ai/provider-chain";
+import { llmChainConfigs, gatewayModelName, withOutputCeiling } from "@/lib/ai/provider-chain";
 import { assembleSse, gatewayHeaders, isGatewayExhausted } from "@/lib/ai/gateway";
 
 export type ChatConfig = {
@@ -535,12 +535,14 @@ let lastGoodAccount: string | null = null;
  */
 export async function chatJson(input: ChatJsonInput): Promise<unknown> {
   const seen = new Set<string>();
-  const candidates = (input.chain ?? (input.config ? [input.config, ...llmChainConfigs()] : llmChainConfigs())).filter((config) => {
-    const key = configKey(config);
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  const candidates = (input.chain ?? (input.config ? [input.config, ...llmChainConfigs()] : llmChainConfigs()))
+    .map((config) => withOutputCeiling(config))
+    .filter((config) => {
+      const key = configKey(config);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   if (candidates.length === 0) {
     throw new ChatError(
       "No model account is configured: set AI_GATEWAY_URL and AI_GATEWAY_TOKEN, or the host LLM chain / CONTENT_LLM_API_KEY"

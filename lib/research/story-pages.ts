@@ -1,0 +1,309 @@
+import type { PrismaClient } from "@prisma/client";
+
+import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
+import { latestKeywordDate, readQueryPagePerformance } from "@/lib/funnel/gsc-performance";
+import { performanceWindowEndingAt } from "@/lib/funnel/performance-window";
+import {
+  jobStageRole,
+  pageTypeFromRules,
+  storyMapPathKey,
+  storyMapRuleMatches,
+  type Job,
+  type JobMap,
+  type JobVerdict,
+  type PageJobVerdict,
+  type StoryMapPageType,
+  type StoryMapRole,
+} from "@/lib/research/job-map";
+
+/**
+ * The story attribution: which story segments each indexable page serves, why
+ * its role and status, and the search evidence reported beside its intent.
+ *
+ * Intent comes from the settled job map: the jobs whose own page this is, plus
+ * the page's page-job verdict. A page with no intent job takes its evidence
+ * segments (the searchers placed it). Search Console is reported next to
+ * intent, never merged into it: a page with no search demand still has the
+ * segments of the job it is written to answer, so nothing with segments falls
+ * outside the plan.
+ *
+ * Same rules every tenant. Constants live here in one place.
+ */
+
+/** The Search Console window for evidence. */
+export const STORY_PAGE_WINDOW_DAYS = 90;
+/** Judged non-brand impressions a page needs before its evidence counts. */
+export const STORY_PAGE_MIN_JUDGED_IMPRESSIONS = 10;
+/** Share of judged non-brand impressions a segment needs to be an evidence segment. */
+export const STORY_PAGE_MIN_SEGMENT_SHARE = 0.25;
+
+export type StoryPageBasis = "intent" | "evidence" | "home" | "action" | "excluded" | "utility";
+
+export type StoryPageStatus =
+  | "excluded"
+  | "utility"
+  | "off_story"
+  | "not_ranking"
+  | "ranking"
+  | "wrong_audience";
+
+export type StoryPageAttribution = {
+  /** Normalized URL path, the record's identity inside one crawl. */
+  path: string;
+  url: string;
+  pageType: StoryMapPageType;
+  /** The one job the page is written to answer: verdict job, else a targeting job. */
+  job: string | null;
+  /** All jobs that give this page intent (page targets and the page-job verdict). */
+  intentJobs: string[];
+  /** Effective segments the page serves, highest-priority story order. */
+  segments: string[];
+  /** Segments from the page's intent jobs (every segment for home/action). */
+  intentSegments: string[];
+  /** Segments from judged non-brand search demand; reported beside intent. */
+  evidenceSegments: string[];
+  role: StoryMapRole;
+  basis: StoryPageBasis;
+  status: StoryPageStatus;
+  /** All measured Search Console impressions on this page in the window. */
+  impressions: number;
+  /** Impressions from judged, non-brand queries (the evidence denominator). */
+  judgedImpressions: number;
+  /** Share of judged non-brand impressions per trusted story segment. */
+  share: Record<string, number>;
+};
+
+export type StoryPageTrafficRow = {
+  query: string;
+  page: string;
+  impressions: number;
+};
+
+export type AttributeStoryPagesInput = {
+  jobMap: Pick<JobMap, "jobs" | "verdicts" | "pageTypeRules" | "excludePaths" | "pageJobs">;
+  /** Trusted story segment keys, in priority order. */
+  segmentKeys: readonly string[];
+  /** Latest crawl's indexable pages. */
+  pages: readonly { url: string; path?: string }[];
+  /** Search Console query × page impressions for the window. */
+  traffic: readonly StoryPageTrafficRow[];
+};
+
+function uniqueInOrder(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const value of values) {
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    out.push(value);
+  }
+  return out;
+}
+
+/**
+ * Attribute every supplied indexable page.
+ *
+ * Intent jobs are the jobs whose `page` is this page plus the page's page-job
+ * verdict. Their segments (in trusted story order) are the page's intent;
+ * home and action pages serve every trusted segment. A page with no intent job
+ * takes its evidence segments, so it still has segments from the searchers.
+ *
+ * Evidence is judged non-brand impressions: demand/context verdicts map a
+ * query to a job, noise/out_of_market/job-less count as no segment, brand jobs
+ * are skipped entirely. Evidence counts at 10+ judged impressions; a segment
+ * counts at 25% or more of them.
+ */
+export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageAttribution[] {
+  const segmentKeys = uniqueInOrder(input.segmentKeys);
+  const segmentOrder = new Map(segmentKeys.map((key, index) => [key, index]));
+  const jobBySlug = new Map<string, Job>(input.jobMap.jobs.map((job) => [job.slug, job]));
+
+  const verdictByQuery = new Map<string, JobVerdict>();
+  for (const verdict of input.jobMap.verdicts) {
+    const key = normalizeQuery(verdict.query);
+    if (key) verdictByQuery.set(key, verdict);
+  }
+  const pageJobByPath = new Map<string, PageJobVerdict>();
+  for (const verdict of input.jobMap.pageJobs ?? []) {
+    const key = storyMapPathKey(verdict.path);
+    if (key) pageJobByPath.set(key, verdict);
+  }
+
+  const targetJobsByPath = new Map<string, Job[]>();
+  for (const job of input.jobMap.jobs) {
+    if (!job.page) continue;
+    const key = storyMapPathKey(job.page);
+    if (!key) continue;
+    const bucket = targetJobsByPath.get(key) ?? [];
+    bucket.push(job);
+    targetJobsByPath.set(key, bucket);
+  }
+
+  // Aggregate Search Console rows by page path and query. A page can be
+  // recorded under more than one URL spelling (trailing slash, http/https).
+  const trafficByPath = new Map<string, Map<string, { query: string; impressions: number }>>();
+  for (const row of input.traffic) {
+    if (!row.page || !row.query || !Number.isFinite(row.impressions) || row.impressions <= 0) continue;
+    const path = storyMapPathKey(row.page);
+    const query = normalizeQuery(row.query);
+    if (!path || !query) continue;
+    const byQuery = trafficByPath.get(path) ?? new Map<string, { query: string; impressions: number }>();
+    const current = byQuery.get(query);
+    if (current) current.impressions += row.impressions;
+    else byQuery.set(query, { query: row.query, impressions: row.impressions });
+    trafficByPath.set(path, byQuery);
+  }
+
+  const records: StoryPageAttribution[] = [];
+  for (const page of input.pages) {
+    const url = page.url || page.path || "";
+    const path = storyMapPathKey(url);
+    if (!path) continue;
+    const pageType = pageTypeFromRules(path, input.jobMap.pageTypeRules);
+    const targetJobs = targetJobsByPath.get(path) ?? [];
+    const pageJob = pageJobByPath.get(path) ?? null;
+    const verdictJob = pageJob?.job ? jobBySlug.get(pageJob.job) ?? null : null;
+    const intentJobs = [
+      ...new Set([
+        ...targetJobs.map((job) => job.slug),
+        ...(verdictJob ? [verdictJob.slug] : []),
+      ]),
+    ];
+    const hasIntentJob = targetJobs.length > 0 || verdictJob !== null;
+
+    const evidenceIntentSet = new Set<string>();
+    for (const job of [...targetJobs, ...(verdictJob ? [verdictJob] : [])]) {
+      for (const segment of job.segments) {
+        if (segmentOrder.has(segment)) evidenceIntentSet.add(segment);
+      }
+    }
+    const intentSegments =
+      pageType === "home" || pageType === "action"
+        ? [...segmentKeys]
+        : segmentKeys.filter((key) => evidenceIntentSet.has(key));
+
+    let impressions = 0;
+    let judgedImpressions = 0;
+    const segmentImpressions = new Map<string, number>();
+    const trafficRows = trafficByPath.get(path);
+    if (trafficRows) {
+      for (const row of trafficRows.values()) {
+        impressions += row.impressions;
+        const verdict = verdictByQuery.get(normalizeQuery(row.query));
+        if (!verdict) continue;
+        const job =
+          (verdict.verdict === "demand" || verdict.verdict === "context") && verdict.job
+            ? jobBySlug.get(verdict.job)
+            : undefined;
+        // A brand job's traffic is skipped entirely, including from the
+        // judged denominator; it is not evidence for any story segment.
+        if (job && job.topic.kind === "brand") continue;
+        judgedImpressions += row.impressions;
+        if (!job) continue;
+        for (const segment of job.segments) {
+          if (!segmentOrder.has(segment)) continue;
+          segmentImpressions.set(segment, (segmentImpressions.get(segment) ?? 0) + row.impressions);
+        }
+      }
+    }
+
+    const share: Record<string, number> = {};
+    for (const key of segmentKeys) {
+      const segmentImpressionsValue = segmentImpressions.get(key) ?? 0;
+      const raw = judgedImpressions > 0 ? segmentImpressionsValue / judgedImpressions : 0;
+      share[key] = Math.round(raw * 10_000) / 10_000;
+    }
+
+    const evidencePresent = judgedImpressions >= STORY_PAGE_MIN_JUDGED_IMPRESSIONS;
+    const evidenceSegments = evidencePresent
+      ? segmentKeys.filter((key) => {
+          const segmentImpressionsValue = segmentImpressions.get(key) ?? 0;
+          return segmentImpressionsValue > 0 && segmentImpressionsValue >= judgedImpressions * STORY_PAGE_MIN_SEGMENT_SHARE;
+        })
+      : [];
+    let role: StoryMapRole;
+    if (pageType === "action") role = "action";
+    else if (targetJobs[0]) role = jobStageRole(targetJobs[0].stage);
+    else if (verdictJob) role = jobStageRole(verdictJob.stage);
+    else if (pageType === "product" || pageType === "category" || pageType === "service") role = "offer";
+    else role = "entry";
+
+    const excluded = (input.jobMap.excludePaths ?? []).some((rule) =>
+      storyMapRuleMatches(rule.path, path)
+    );
+    const utility =
+      pageJob !== null &&
+      pageJob.job === null &&
+      pageJob.reason.toLowerCase() === "utility" &&
+      !evidencePresent;
+
+    let basis: StoryPageBasis;
+    let segments: string[];
+    let status: StoryPageStatus;
+    if (excluded) {
+      basis = "excluded";
+      segments = [];
+      status = "excluded";
+    } else if (utility) {
+      basis = "utility";
+      segments = [];
+      status = "utility";
+    } else if (pageType === "action") {
+      basis = "action";
+      segments = [...segmentKeys];
+    } else if (pageType === "home") {
+      basis = "home";
+      segments = [...segmentKeys];
+    } else if (hasIntentJob) {
+      basis = "intent";
+      segments = intentSegments;
+    } else {
+      basis = "evidence";
+      segments = evidenceSegments;
+    }
+
+    if (excluded) status = "excluded";
+    else if (utility) status = "utility";
+    else if (segments.length === 0) status = "off_story";
+    else if (!evidencePresent) status = "not_ranking";
+    else if (evidenceSegments.some((segment) => segments.includes(segment))) status = "ranking";
+    else status = "wrong_audience";
+
+    records.push({
+      path,
+      url,
+      pageType,
+      job: verdictJob?.slug ?? targetJobs[0]?.slug ?? null,
+      intentJobs,
+      segments,
+      intentSegments,
+      evidenceSegments,
+      role,
+      basis,
+      status,
+      impressions,
+      judgedImpressions,
+      share,
+    });
+  }
+  return records;
+}
+
+/** Load the Search Console query × page impressions for the 90-day window. */
+export type StoryPageTrafficDb = Pick<PrismaClient, "$queryRaw" | "keyword" | "page">;
+
+export async function loadStoryPageTraffic(
+  db: StoryPageTrafficDb,
+  siteId: string,
+  days = STORY_PAGE_WINDOW_DAYS
+): Promise<StoryPageTrafficRow[]> {
+  const latest = await latestKeywordDate(db, siteId);
+  if (!latest) return [];
+  const window = performanceWindowEndingAt(latest, days);
+  const rows = await readQueryPagePerformance(db, siteId, window);
+  return rows.flatMap((row) =>
+    row.query && row.url
+      ? [{ query: row.query, page: row.url, impressions: row.impressions }]
+      : []
+  );
+}

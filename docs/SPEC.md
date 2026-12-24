@@ -59,38 +59,68 @@ plan".
 ### 2. The story map
 
 The job map (`lib/research/job-map.ts`, stored in `SiteProfile.constraints.jobMap`)
-gains two things:
+carries `jobs[].segments`: the keys of the trusted story segments whose desire or
+external problem the job's searches put into words, highest priority first. Most
+searches voice one segment; list another only when the queries voice its desire or
+problem too, never because that segment's people might also make the search. Brand
+searches (`topic.kind === "brand"`) voice every segment. Use `[]`, with a reason,
+when the searches voice none. A job is grounded in a supplied offer or a catalog page the site
+sells: when no measured query in the cycle expresses it, its `queries` is empty, so
+a new site without Search Console still has jobs for what it sells. The job-map call
+also decides `pageTypeRules` (home, service, category, product, blog, other, and
+`action` for contact, quote, booking and checkout pages where the call to action
+completes) and `excludePaths`. It still receives the page inventory so each job can
+name its own `page`; it no longer proposes `pages[]`.
 
-- `jobs[].segments`: the keys of the segments the job serves, highest priority first; empty when it serves none.
-- `pages[]`: `{ url | pattern, segments, role, next, reason }`. Every indexable
-  page of the latest crawl matches one entry or an `excludePaths` entry. A pattern
-  covers catalog records and archives only (page type `product` or `category`,
-  such as listings); every other page, articles included, has its own entry.
+After the job map is settled, a separate page-job call (`pageJobsCall`) assigns every
+indexable page in the cycle's tranche to the one job whose searches the page is
+written to answer, or `null` with reason `utility` (legal, account, cart, search,
+thank-you) or `no_job`. Generic rules only: judge each page by its title, h1 and
+meta description, never by its URL folder or neighbouring pages; a catalog record
+does the buy job of what it sells; a job's own page (`jobs[].page`) is that job's
+page and is not re-judged. The named cap limits pages per cycle; an unchanged page
+keeps its verdict while its path, title and job still exist, and a retitled page or
+a page whose job was retired is re-judged. Every tranche page must be answered once
+with a known slug or `null` plus a reason; a failed contract re-proposes once with
+the recorded reason. Verdicts are stored as `pageJobs` on the job map.
 
-`role` is how close the page sits to the sale. It is the one vocabulary for
-closeness; job stages and the old story stages map onto it.
+Story attribution is computed, never stored (`lib/research/story-pages.ts`), from
+the job map, the trusted story's segment keys, the latest crawl's indexable pages
+and 90 days of Search Console query × page impressions:
 
-| Role | The page | Job stage | Story stage |
-| --- | --- | --- | --- |
-| entry | meets a reader who has the problem | research, after_sale | problem-aware |
-| guide | shows the business as the guide: proof, plan, comparison | compare | guide-plan |
-| offer | sells one offer | buy | direct-CTA |
-| action | completes the CTA: contact, booking, checkout | – | – |
+- **Intent jobs:** the jobs whose `page` is this page plus its page-job verdict.
+  `segments` are those jobs' segments in story order; home and action pages serve
+  every segment. Role is `action` for action pages, else the target job's stage,
+  else the verdict job's stage, else the page type (`product`/`category`/`service`
+  → `offer`, `home`/`blog`/`other` → `entry`).
+- **Evidence:** judged non-brand impressions only. A `demand` or `context` verdict
+  with a job counts to that job; noise, `out_of_market` and job-less queries count
+  as no segment; brand jobs are skipped entirely. Evidence starts at 10 judged
+  impressions; a segment counts at 25% or more. Evidence segments, judged
+  impressions and shares are reported beside intent, never merged into it. A page
+  with no intent job takes its evidence segments (the searchers placed it), basis
+  `evidence`.
+- **Status:** `excluded` matches `excludePaths`; `utility` is a null page-job verdict
+  with reason `utility` and no evidence; `off_story` has no segment from intent or
+  evidence while it has a job or evidence (a job that voices no segment, or traffic
+  that voices none); `not_ranking` has segments and no evidence; `ranking` has
+  evidence segments overlapping the page's segments; `wrong_audience` has evidence
+  present that does not overlap the page's segments, including on-story pages whose
+  traffic voices no segment. Nothing with segments is outside the plan.
 
-`segments` lists every segment the page serves (a home or contact page serves
-several; empty means none, and `reason` says why). A job takes its highest-priority
-segment. `next` is the page this one sends its reader to; an action page has none.
+`next` is no longer stored: an entry or guide page's `next` is its segment's main
+offer page; an offer page's `next` is an action page.
 
-The model proposes the map in the job-map call. Code checks the contract: segment
-keys exist in the trusted story, the role is one of the four, a pattern matches
-only `product` or `category` pages under the call's `pageTypeRules`, `next` is a
-mapped page, every indexable page is covered once. A failed check re-proposes once
-with the reasons; what still fails is reported, never guessed.
+The attribution rules are identical for every tenant and their constants live in
+one place. `scripts/story-map.ts --dry-run` writes every page's attribution and
+reports the page-job call's timing, tranche sizes and re-proposal reason;
+`--no-search-console` drops Keyword rows from both the job-map input and evidence so
+a new site is simulated.
 
 ### 3. The plan
 
-The plan is the story map put in order. Its **slots** are the mapped pages, plus
-the new pages a hole calls for. A slot takes the highest-priority segment its page
+The plan is the story attribution put in order. Its **slots** are the pages with
+segments, plus the new pages a hole calls for. A slot takes the highest-priority segment its page
 serves (a card with no target page takes its job's highest-priority segment), and
 its role. Slot order is computed, never hand-sorted:
 
@@ -230,7 +260,7 @@ or lane change is proven on a disposable tenant, never on a customer.
 | Phase | Builds | Done when |
 | --- | --- | --- |
 | 0 Align | This spec; contradicting docs removed; Wix delivery HEAD-only: no code creates a `BODY_END` entry, and `publishDeliveredPages` and `finalizeDeliveredPage` write `seo-tags` before they publish | No other doc sets direction; no writer of a `BODY_END` entry is left in `lib/`; a test asserts writes → `seo-tags` → publish → live check |
-| 1 Story map | `jobs[].segments`, `pages[]`, the contract check and re-proposal; the drafter stops writing `searchStages` | On both sites every indexable page is mapped or excluded with a reason |
+| 1 Story map | `jobs[].segments`, `pageJobs` with the page-job call and its contract, the deterministic story attribution (`lib/research/story-pages.ts`) and `scripts/story-map.ts`; no stored `pages[]`; the drafter stops writing `searchStages` | On both sites every indexable page has segments and a status, or is excluded or utility; Atelier's lamp product pages lead with luminaires, including those with no impressions; Susi's hospitals guide is off_story and her city condo pages lead with budget-condo-buyers; a --no-search-console run gives every non-utility page segments. |
 | 2 Plan | `PlanItem`, holes, measure and baseline, slot order, accept and dismiss on the board; segment reordering in WAH Settings | Every item has a source, a measure and a dated baseline; reordering segments in WAH reorders the plan; Susi's hospitals guide (a traffic loss on an entry page) no longer leads, her top segment's offer work does |
 | 3 Review | The plan in the pack, item status, plan proposals, initiatives named by item, work order in code | A replay on each site reports on every accepted item; every initiative names an item or `outside_plan`; three runs give the same top three |
 | 4 Board | Slots, "Outside the plan", the no-story prompt; WAH shows the same order | The board and WAH list work in the plan's order; a site without a trusted story shows the prompt |

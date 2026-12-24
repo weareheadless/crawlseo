@@ -4,6 +4,7 @@ import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-
 import { readBrandscriptStory, trustedStorySegments } from "@/lib/brandscript/story";
 import { demandCandidateSince, researchCandidateQueries } from "@/lib/research/demand-candidates";
 import { loadJobMap, proposeJobMap, saveJobMap, type JobMap, type JobMapInput } from "@/lib/research/job-map";
+import { proposePageJobs } from "@/lib/research/page-jobs";
 import {
   buildTopicMap,
   loadTopicMapData,
@@ -97,7 +98,8 @@ export async function buildJobMapProposalContext(
   site: { id: string; domain: string; projectId: string },
   month: string,
   now: Date,
-  previous: JobMap | null
+  previous: JobMap | null,
+  options: { noSearchConsole?: boolean } = {}
 ): Promise<JobMapProposalContext> {
   const rawData = await loadTopicMapData(db, site.id, month, null);
   // A new site has no measured query and still knows what buyers ask: the research
@@ -112,8 +114,11 @@ export async function buildJobMapProposalContext(
     limit: 200,
   });
   const formQueries = [...researchForms.candidates, ...researchForms.unclaimed];
-  const seenQuery = new Set(rawData.queries.map((row) => normalizeQuery(row.query)));
-  const demandQueries = rawData.queries.map((query) => ({
+  // `--no-search-console` simulates a new site: measured GSC queries are dropped
+  // from the job-map input, so jobs come from the research forms only.
+  const measuredQueries = options.noSearchConsole ? [] : rawData.queries;
+  const seenQuery = new Set(measuredQueries.map((row) => normalizeQuery(row.query)));
+  const demandQueries = measuredQueries.map((query) => ({
     query: query.query,
     impressions: query.impressions,
     volume: query.volume,
@@ -158,10 +163,12 @@ export async function buildJobMapProposalContext(
       title: page.title,
       h1: page.h1,
       wordCount: page.wordCount,
+      ...(page.description ? { description: page.description } : {}),
     })),
     story: storySegments ? { segments: storySegments } : null,
     queries: demandQueries,
-    previous,
+    // Simulating a new site means there is no stored job map to revise.
+    previous: options.noSearchConsole ? null : previous,
   };
   return { input, rawData, formQueries };
 }
@@ -191,6 +198,7 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
 
   const warnings: string[] = [];
   let jobMap: JobMap | null = await loadJobMap(db, site.id);
+  const previousJobMap = jobMap;
   const proposalContext = await buildJobMapProposalContext(db, siteRef, month, now, jobMap);
   const rawData: TopicMapData = proposalContext.rawData;
   const formQueries = proposalContext.formQueries;
@@ -201,12 +209,33 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     }
     jobMap = proposed.jobMap;
     for (const row of proposed.rejected) warnings.push(`job map row skipped: ${row.title} — ${row.reason}`);
-    for (const row of proposed.storyMapIssues ?? []) warnings.push(`story map issue: ${row.title} — ${row.reason}`);
-    if (proposed.storyMapIssuesBefore?.length) {
-      warnings.push(`story map first pass had ${proposed.storyMapIssuesBefore.length} contract issue(s); one re-proposal was run`);
+    for (const row of proposed.jobIssues ?? []) warnings.push(`job contract issue: ${row.title} — ${row.reason}`);
+    if (proposed.jobIssuesBefore?.length) {
+      warnings.push(`job map first pass had ${proposed.jobIssuesBefore.length} contract issue(s); one re-proposal was run`);
     }
     if (proposed.unassigned.length > 0) {
       warnings.push(`job map left ${proposed.unassigned.length} tranche queries unassigned: ${proposed.unassigned.slice(0, 10).join(", ")}`);
+    }
+    const pageJobsProposal = await proposePageJobs({
+      jobMap,
+      pages: proposalContext.rawData.indexablePages ?? proposalContext.input.pages,
+      previous: previousJobMap?.pageJobs ?? [],
+      now,
+    });
+    jobMap = { ...jobMap, pageJobs: pageJobsProposal.pageJobs };
+    if (pageJobsProposal.error) warnings.push(`page-job call failed: ${pageJobsProposal.error}`);
+    for (const row of pageJobsProposal.issues) warnings.push(`page-job issue: ${row.title} — ${row.reason}`);
+    if (pageJobsProposal.pageJobsCall.reproposed) {
+      const reason = pageJobsProposal.pageJobsCall.reproposalReason;
+      warnings.push(
+        `page-job first pass was incomplete; one re-proposal ran` +
+        (reason
+          ? ` (missing pages ${reason.missingPages.length}, unexpected ${reason.unexpectedPages}, duplicates ${reason.duplicatePages}, invalid ${reason.invalidVerdicts})`
+          : "")
+      );
+    }
+    if (pageJobsProposal.pageJobsCall.deferred > 0) {
+      warnings.push(`page-job tranche deferred ${pageJobsProposal.pageJobsCall.deferred} indexable page(s) to a later cycle`);
     }
     if (input.mode === "execute") await saveJobMap(db, site.id, jobMap);
   }

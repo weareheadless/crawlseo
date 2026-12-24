@@ -1,28 +1,43 @@
 /**
- * Propose the job map with its story map for one site and report the contract.
+ * Propose the job map for one site and report the computed story attribution.
  *
- *   npx tsx scripts/story-map.ts --site <siteId> --dry-run [--out result.json]
+ *   npx tsx scripts/story-map.ts --site <siteId> --dry-run [--no-search-console] [--out result.json]
  *   npx tsx scripts/story-map.ts --site <siteId> [--out result.json]
  *
- * `--dry-run` runs the same job-map call as a monthly refresh, checks the story
- * map contract and writes only the result JSON (stdout or `--out`); it does not
- * write the database. Without `--dry-run` it runs the monthly refresh path,
- * saving the job map, its projected taxonomy and topic map like the scheduler.
+ * `--dry-run` runs the same job-map call as a monthly refresh, judges pages
+ * against the settled jobs, computes the story attribution from the trusted
+ * story, the latest crawl's indexable pages and 90 days of Search Console
+ * query × page impressions, and writes only the result JSON (stdout or
+ * `--out`); it does not write the database. `--no-search-console` drops
+ * Search Console rows from both the job-map input and the attribution evidence
+ * to simulate a new site: jobs come from the research forms only and every
+ * non-utility page still gets segments from its page-job verdict.
+ *
+ * Without `--dry-run` it runs the monthly refresh path, saving the job map
+ * (including its page-job verdicts), its projected taxonomy and topic map like
+ * the scheduler; attribution is computed at plan refresh and never stored.
  */
 import { loadEnvConfig } from "@next/env";
 import { PrismaClient } from "@prisma/client";
 import { writeFile } from "node:fs/promises";
 
-import { loadJobMap, proposeJobMap, storyMapCoverage } from "@/lib/research/job-map";
+import { loadJobMap, proposeJobMap, type JobMap } from "@/lib/research/job-map";
+import { proposePageJobs } from "@/lib/research/page-jobs";
+import {
+  attributeStoryPages,
+  loadStoryPageTraffic,
+  type StoryPageAttribution,
+  type StoryPageStatus,
+} from "@/lib/research/story-pages";
 import {
   buildJobMapProposalContext,
   runTopicMap,
 } from "@/lib/research/topic-map-run";
-import { loadTopicMapData } from "@/lib/research/topic-map";
 
 type Args = {
   siteId: string;
   dryRun: boolean;
+  noSearchConsole: boolean;
   out: string | null;
 };
 
@@ -48,7 +63,80 @@ function parseArgs(argv: string[]): Args {
   }
   const siteId = (values.get("site") ?? "").trim();
   if (!siteId) throw new Error("--site <siteId> is required");
-  return { siteId, dryRun: flags.has("dry-run"), out: values.get("out")?.trim() || null };
+  return {
+    siteId,
+    dryRun: flags.has("dry-run"),
+    noSearchConsole: flags.has("no-search-console"),
+    out: values.get("out")?.trim() || null,
+  };
+}
+
+const STATUS_ORDER: StoryPageStatus[] = [
+  "ranking",
+  "not_ranking",
+  "wrong_audience",
+  "off_story",
+  "utility",
+  "excluded",
+];
+
+function countBy(
+  records: readonly StoryPageAttribution[],
+  key: (row: StoryPageAttribution) => string
+): Record<string, number> {
+  const counts = new Map<string, number>();
+  for (const record of records) {
+    const value = key(record);
+    counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  return Object.fromEntries(
+    [...counts.entries()].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+  );
+}
+
+function summarizeAttribution(records: readonly StoryPageAttribution[], jobMap: JobMap) {
+  const byStatusCounts = countBy(records, (row) => row.status);
+  const pagesByStatus: Record<string, number> = {};
+  for (const status of STATUS_ORDER) pagesByStatus[status] = byStatusCounts[status] ?? 0;
+  for (const [status, count] of Object.entries(byStatusCounts)) {
+    if (!(status in pagesByStatus)) pagesByStatus[status] = count;
+  }
+  const pagesByFirstSegment = countBy(records, (row) => row.segments[0] ?? "(none)");
+  const byImpressions = (left: StoryPageAttribution, right: StoryPageAttribution) =>
+    right.impressions - left.impressions ||
+    right.judgedImpressions - left.judgedImpressions ||
+    left.path.localeCompare(right.path);
+  const offStory = records.filter((row) => row.status === "off_story").sort(byImpressions);
+  const wrongAudience = records.filter((row) => row.status === "wrong_audience").sort(byImpressions);
+  const notRankingCounts = new Map<string, number>();
+  for (const job of jobMap.jobs) notRankingCounts.set(job.slug, 0);
+  for (const row of records) {
+    if (row.status !== "not_ranking") continue;
+    const key = row.job ?? "(none)";
+    notRankingCounts.set(key, (notRankingCounts.get(key) ?? 0) + 1);
+  }
+  const notRankingByJob = Object.fromEntries(
+    [...notRankingCounts.entries()].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+  );
+  return { pagesByStatus, pagesByFirstSegment, offStory, wrongAudience, notRankingByJob };
+}
+
+function formatPageList(records: readonly StoryPageAttribution[]): string[] {
+  return records.map((row) =>
+    `  ${row.path} — ${row.impressions} impressions (${row.judgedImpressions} judged), status ${row.status}, role ${row.role}, segments ${JSON.stringify(row.segments)}`
+  );
+}
+
+function compactAttribution(row: StoryPageAttribution) {
+  return {
+    path: row.path,
+    impressions: row.impressions,
+    judgedImpressions: row.judgedImpressions,
+    role: row.role,
+    job: row.job,
+    segments: row.segments,
+    status: row.status,
+  };
 }
 
 async function main(): Promise<void> {
@@ -71,39 +159,87 @@ async function main(): Promise<void> {
     let failed = false;
     if (args.dryRun) {
       const previous = await loadJobMap(db, site.id);
-      const context = await buildJobMapProposalContext(db, siteRef, month, now, previous);
+      const context = await buildJobMapProposalContext(db, siteRef, month, now, previous, {
+        noSearchConsole: args.noSearchConsole,
+      });
       const proposed = await proposeJobMap(context.input);
-      const inventory = context.rawData.indexablePages ?? [];
-      const coverage = proposed.jobMap ? storyMapCoverage(proposed.jobMap, inventory) : [];
-      const counts = {
-        indexable: inventory.length,
-        mapped: coverage.filter((row) => row.status === "mapped").length,
-        excluded: coverage.filter((row) => row.status === "excluded").length,
-        uncovered: coverage.filter((row) => row.status === "uncovered").length,
-        ambiguous: coverage.filter((row) => row.status === "ambiguous").length,
-      };
-      failed = !proposed.jobMap || (proposed.jobMap?.storyMapIssues.length ?? 0) > 0;
+      let jobMap = proposed.jobMap;
+      let pageJobsProposal: Awaited<ReturnType<typeof proposePageJobs>> | null = null;
+      if (jobMap) {
+        pageJobsProposal = await proposePageJobs({
+          jobMap,
+          pages: context.rawData.indexablePages ?? context.input.pages,
+          previous: args.noSearchConsole ? [] : previous?.pageJobs ?? [],
+          now,
+        });
+        jobMap = { ...jobMap, pageJobs: pageJobsProposal.pageJobs };
+      }
+      const segmentKeys = (context.input.story?.segments ?? []).map((segment) => segment.key);
+      const traffic =
+        jobMap && !args.noSearchConsole ? await loadStoryPageTraffic(db, site.id) : [];
+      const attribution = jobMap
+        ? attributeStoryPages({
+            jobMap,
+            segmentKeys,
+            pages: context.rawData.indexablePages ?? [],
+            traffic,
+          })
+        : [];
+      const summary = jobMap
+        ? summarizeAttribution(attribution, jobMap)
+        : { pagesByStatus: {}, pagesByFirstSegment: {}, offStory: [], wrongAudience: [], notRankingByJob: {} };
+      const jobIssues = proposed.jobIssues ?? [];
+      const pageJobsIssues = pageJobsProposal?.issues ?? [];
+      const pageJobsCall = pageJobsProposal?.pageJobsCall ?? null;
+      failed =
+        !jobMap ||
+        jobIssues.length > 0 ||
+        Boolean(pageJobsProposal?.error) ||
+        pageJobsIssues.length > 0;
       output = {
         dryRun: true,
+        noSearchConsole: args.noSearchConsole,
         site: siteRef,
         month,
         generatedAt: now.toISOString(),
         story: context.input.story,
-        counts,
-        coverage,
+        attribution,
+        attributionSummary: {
+          pagesByStatus: summary.pagesByStatus,
+          pagesByFirstSegment: summary.pagesByFirstSegment,
+          offStoryCount: summary.offStory.length,
+          offStoryTop10: summary.offStory.slice(0, 10).map(compactAttribution),
+          wrongAudienceCount: summary.wrongAudience.length,
+          wrongAudienceTop10: summary.wrongAudience.slice(0, 10).map(compactAttribution),
+          notRankingByJob: summary.notRankingByJob,
+        },
+        pageJobsCall,
+        pageJobsIssues,
         proposal: {
           error: proposed.error,
           model: proposed.model,
           rejected: proposed.rejected,
           unassigned: proposed.unassigned,
-          storyMapIssuesBefore: proposed.storyMapIssuesBefore,
-          storyMapIssues: proposed.storyMapIssues,
+          jobIssuesBefore: proposed.jobIssuesBefore,
+          jobIssues,
           jobMapCall: proposed.jobMapCall ?? null,
-          jobMap: proposed.jobMap,
+          jobMap,
         },
       };
       process.stderr.write(
-        `${site.domain}: ${counts.mapped} mapped, ${counts.excluded} excluded, ${counts.uncovered} uncovered, ${counts.ambiguous} ambiguous of ${counts.indexable} indexable pages; ${proposed.jobMap?.storyMapIssues.length ?? 0} story-map issue(s) remaining\n`
+        `${site.domain}${args.noSearchConsole ? " (no Search Console)" : ""}: ${attribution.length} indexable pages attributed\n` +
+        `pages by status: ${JSON.stringify(summary.pagesByStatus)}\n` +
+        `pages by first segment: ${JSON.stringify(summary.pagesByFirstSegment)}\n` +
+        `not_ranking by job: ${JSON.stringify(summary.notRankingByJob)}\n` +
+        `off_story (${summary.offStory.length} total, top 10 by impressions):\n` +
+        `${formatPageList(summary.offStory.slice(0, 10)).join("\n") || "  (none)"}\n` +
+        `wrong_audience (${summary.wrongAudience.length} total, top 10 by impressions):\n` +
+        `${formatPageList(summary.wrongAudience.slice(0, 10)).join("\n") || "  (none)"}\n` +
+        (pageJobsCall
+          ? `page-job call: calls=${pageJobsCall.calls}, first=${pageJobsCall.firstDurationMs}ms, total=${pageJobsCall.totalDurationMs}ms, tranche=${pageJobsCall.trancheSize}, carried=${pageJobsCall.carried}, deferred=${pageJobsCall.deferred}, skippedJobPages=${pageJobsCall.skippedJobPages}, reproposed=${pageJobsCall.reproposed}, reason=${JSON.stringify(pageJobsCall.reproposalReason)}\n`
+          : "page-job call: none\n") +
+        (pageJobsProposal?.error ? `page-job error: ${pageJobsProposal.error}\n` : "") +
+        (pageJobsIssues.length > 0 ? `page-job issues remaining: ${pageJobsIssues.length}\n` : "")
       );
     } else {
       const result = await runTopicMap(db, {
@@ -114,17 +250,7 @@ async function main(): Promise<void> {
         refreshJobMap: true,
         refresh: true,
       });
-      const data = await loadTopicMapData(db, site.id, month, null);
-      const inventory = data.indexablePages ?? [];
-      const coverage = result.jobMap ? storyMapCoverage(result.jobMap, inventory) : [];
-      const counts = {
-        indexable: inventory.length,
-        mapped: coverage.filter((row) => row.status === "mapped").length,
-        excluded: coverage.filter((row) => row.status === "excluded").length,
-        uncovered: coverage.filter((row) => row.status === "uncovered").length,
-        ambiguous: coverage.filter((row) => row.status === "ambiguous").length,
-      };
-      failed = result.status !== "completed" || !result.jobMap || (result.jobMap.storyMapIssues.length ?? 0) > 0;
+      failed = result.status !== "completed" || !result.jobMap;
       output = {
         dryRun: false,
         site: siteRef,
@@ -133,12 +259,10 @@ async function main(): Promise<void> {
         status: result.status,
         runId: result.runId,
         warnings: result.warnings,
-        counts,
-        coverage,
         jobMap: result.jobMap,
       };
       process.stderr.write(
-        `${site.domain}: ${counts.mapped} mapped, ${counts.excluded} excluded, ${counts.uncovered} uncovered, ${counts.ambiguous} ambiguous of ${counts.indexable} indexable pages\n`
+        `${site.domain}: ${result.status}; job map ${result.jobMap ? `${result.jobMap.jobs.length} jobs, ${result.jobMap.pageJobs.length} page-job verdicts` : "not written"}\n`
       );
     }
 

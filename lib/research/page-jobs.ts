@@ -1,0 +1,414 @@
+import { chatJson } from "@/lib/ai/chat";
+import { contentWriterConfig } from "@/lib/ai-seo/writer";
+import {
+  pageTypeFromRules,
+  storyMapPathKey,
+  type JobMap,
+  type PageJobVerdict,
+  type StoryMapPageType,
+} from "@/lib/research/job-map";
+
+/**
+ * The page-job judgement: for every indexable page in this cycle's tranche,
+ * the one settled job whose searches the page is written to answer, or null
+ * with `utility` or `no_job`.
+ *
+ * A page's segments come from its intent jobs, never from traffic. Search
+ * Console only reports whether it ranks and for whom; this call gives every
+ * page the job it is meant to answer so a page with no impressions yet is
+ * still in the plan.
+ */
+
+/** Pages judged per cycle. A crawl is capped at 500 pages; overflow carries over. */
+export const PAGE_JOB_SAMPLE_LIMIT = 500;
+
+export type PageJobPage = {
+  url: string;
+  path?: string;
+  title: string;
+  h1?: string;
+  description?: string;
+};
+
+export type PageJobTrancheEntry = {
+  path: string;
+  title: string;
+  h1: string;
+  description: string;
+  pageType: StoryMapPageType;
+};
+
+export type PageJobTrancheSelection = {
+  /** Pages sent to the model this cycle. */
+  tranche: PageJobTrancheEntry[];
+  /** Previous verdicts kept because path, title and job still exist. */
+  carried: PageJobVerdict[];
+  /** Eligible pages left for a later cycle by the named cap. */
+  deferred: number;
+  /** Pages skipped because a settled job names them as that job's own page. */
+  skippedJobPages: number;
+};
+
+/**
+ * Choose this cycle's page-job tranche. A page keeps its verdict while its
+ * path is still indexable, its title is unchanged and its job still exists;
+ * a retitled page or one whose job was retired is re-judged. A job's own page
+ * is that job's page and is never judged here.
+ */
+export function selectPageJobTranche(input: {
+  jobMap: Pick<JobMap, "jobs" | "pageTypeRules">;
+  pages: readonly PageJobPage[];
+  previous: readonly PageJobVerdict[];
+  limit?: number;
+}): PageJobTrancheSelection {
+  const limit = Math.max(0, input.limit ?? PAGE_JOB_SAMPLE_LIMIT);
+  const jobSlugs = new Set(input.jobMap.jobs.map((job) => job.slug));
+  const jobOwnedPaths = new Set(
+    input.jobMap.jobs.flatMap((job) => (job.page ? [storyMapPathKey(job.page)] : []))
+  );
+  const previousByPath = new Map<string, PageJobVerdict>();
+  for (const verdict of input.previous) {
+    const path = storyMapPathKey(verdict.path);
+    if (path) previousByPath.set(path, verdict);
+  }
+
+  const carried: PageJobVerdict[] = [];
+  const pending: PageJobTrancheEntry[] = [];
+  const seen = new Set<string>();
+  let skippedJobPages = 0;
+  for (const page of input.pages) {
+    const path = storyMapPathKey(page.url || page.path || "");
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    if (jobOwnedPaths.has(path)) {
+      skippedJobPages += 1;
+      continue;
+    }
+    const title = (page.title ?? "").trim();
+    const prior = previousByPath.get(path);
+    if (
+      prior &&
+      (prior.title ?? "").trim() === title &&
+      (prior.job === null || jobSlugs.has(prior.job))
+    ) {
+      carried.push({
+        ...prior,
+        path,
+        title,
+        ...(prior.job === null ? { reason: prior.reason.toLowerCase() } : {}),
+      });
+      continue;
+    }
+    pending.push({
+      path,
+      title,
+      h1: (page.h1 ?? "").trim(),
+      description: (page.description ?? "").trim(),
+      pageType: pageTypeFromRules(path, input.jobMap.pageTypeRules),
+    });
+  }
+
+  const tranche = pending.slice(0, limit);
+  return {
+    tranche,
+    carried,
+    deferred: pending.length - tranche.length,
+    skippedJobPages,
+  };
+}
+
+export type PageJobIssue = { title: string; reason: string };
+
+export type PageJobsReproposalReason = {
+  missingPages: string[];
+  unexpectedPages: number;
+  duplicatePages: number;
+  invalidVerdicts: number;
+};
+
+export type PageJobsCallInfo = {
+  /** Duration of the first page-job call (one transport attempt or failure). */
+  firstDurationMs: number;
+  /** Total time spent in page-job calls, including any re-proposal. */
+  totalDurationMs: number;
+  /** How many page-job calls were made: 1, or 2 when re-proposed. */
+  calls: number;
+  /** Transport attempts observed across the page-job calls. */
+  attempts: number;
+  reproposed: boolean;
+  /** What failed in the first proposal when a re-proposal ran. */
+  reproposalReason: PageJobsReproposalReason | null;
+  /** Pages sent to the model this cycle. */
+  trancheSize: number;
+  /** Previous verdicts carried unchanged. */
+  carried: number;
+  /** Eligible indexable pages left for a later cycle by the cap. */
+  deferred: number;
+  /** Pages skipped because a settled job names them as its own page. */
+  skippedJobPages: number;
+};
+
+export type PageJobParseResult = {
+  verdicts: PageJobVerdict[];
+  issues: PageJobIssue[];
+  missingPages: string[];
+  unexpectedPages: number;
+  duplicatePages: number;
+  invalidVerdicts: number;
+};
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function summarizeIssues(result: PageJobParseResult): PageJobsReproposalReason {
+  return {
+    missingPages: result.missingPages,
+    unexpectedPages: result.unexpectedPages,
+    duplicatePages: result.duplicatePages,
+    invalidVerdicts: result.invalidVerdicts,
+  };
+}
+
+/** Check one page-job proposal against the tranche's pages and settled jobs. */
+export function parsePageJobVerdicts(
+  record: Record<string, unknown>,
+  tranche: readonly PageJobTrancheEntry[],
+  jobSlugs: ReadonlySet<string>,
+  judgedAt: string
+): PageJobParseResult {
+  const issues: PageJobIssue[] = [];
+  const verdicts: PageJobVerdict[] = [];
+  const byPath = new Map(tranche.map((entry) => [entry.path, entry]));
+  const seenPaths = new Set<string>();
+  const answered = new Set<string>();
+  let unexpectedPages = 0;
+  let duplicatePages = 0;
+  let invalidVerdicts = 0;
+
+  if (!Array.isArray(record.pageJobs)) {
+    issues.push({ title: "pageJobs", reason: "pageJobs must be an array of page-job verdicts" });
+    invalidVerdicts += 1;
+  }
+  const rows = Array.isArray(record.pageJobs) ? record.pageJobs : [];
+  for (const raw of rows) {
+    const row = asRecord(raw);
+    const rawPath = text(row.path);
+    if (!rawPath) {
+      issues.push({ title: "pageJobs", reason: "page-job verdict is missing its path" });
+      invalidVerdicts += 1;
+      continue;
+    }
+    const path = storyMapPathKey(rawPath);
+    const entry = byPath.get(path);
+    if (!entry) {
+      issues.push({ title: rawPath, reason: "page is not in this page-job tranche" });
+      unexpectedPages += 1;
+      continue;
+    }
+    if (seenPaths.has(path)) {
+      issues.push({ title: rawPath, reason: "page is answered more than once" });
+      duplicatePages += 1;
+      continue;
+    }
+    seenPaths.add(path);
+    const rawJob = row.job;
+    let job: string | null;
+    if (rawJob === null) {
+      job = null;
+    } else if (typeof rawJob === "string" && rawJob.trim()) {
+      job = rawJob.trim();
+      if (!jobSlugs.has(job)) {
+        issues.push({ title: rawPath, reason: `job "${job}" is not one of the settled jobs` });
+        invalidVerdicts += 1;
+        continue;
+      }
+    } else {
+      issues.push({ title: rawPath, reason: "job must be a settled job slug or null" });
+      invalidVerdicts += 1;
+      continue;
+    }
+    const rawReason = text(row.reason);
+    if (!rawReason) {
+      issues.push({ title: rawPath, reason: "page-job verdict is missing a reason" });
+      invalidVerdicts += 1;
+      continue;
+    }
+    let reason = rawReason.slice(0, 400);
+    if (job === null) {
+      const normalized = rawReason.toLowerCase();
+      if (normalized !== "utility" && normalized !== "no_job") {
+        issues.push({ title: rawPath, reason: "a null job needs reason utility or no_job" });
+        invalidVerdicts += 1;
+        continue;
+      }
+      reason = normalized;
+    }
+    answered.add(path);
+    verdicts.push({ path, title: entry.title, job, reason, judgedAt });
+  }
+
+  const missingPages = tranche.map((entry) => entry.path).filter((path) => !answered.has(path));
+  for (const path of missingPages) {
+    issues.push({ title: path, reason: "page is missing its page-job verdict" });
+  }
+  return { verdicts, issues, missingPages, unexpectedPages, duplicatePages, invalidVerdicts };
+}
+
+const PAGE_JOBS_SYSTEM = [
+  "You match each supplied indexable page to the one settled job whose searches the page is written to answer.",
+  "Judge every page by its own title, h1 and meta description only. Never judge it by its URL folder or by its neighbouring pages.",
+  "The path identifies the page: copy each supplied path character for character. Never add, remove, translate, extend or shorten any part of a path from the title or page type.",
+  "Each job has slug, statement, stage, segments and page. A job's own page (its page field) is that job's page and is not in this tranche.",
+  "For every supplied page return one row: path (exactly one of the supplied paths), job (one supplied job slug, or null), and reason.",
+  "When a page is written to answer a job's searches, set job to that single job slug and give a short reason naming those searches.",
+  "A catalog record (pageType product) does the buy job of what it sells: every product page answers the buy job for that product. Choose the supplied job at stage buy whose statement matches what the product is for; if no supplied buy job matches, choose the closest supplied job that sells that offer and never no_job for a product the business sells.",
+  "A category page (pageType category) lists one offer or the catalog as a whole: assign it to the job for the offer it lists; when it covers the whole catalog or business, assign the brand's job if the supplied jobs include one.",
+  "Set job to null with reason exactly utility for a utility page: legal, account, cart, search or thank-you.",
+  "Set job to null with reason exactly no_job only when the page's topic is not covered by any supplied job or offer, such as an unrelated article or event.",
+  "Return every supplied page exactly once. Never invent a job slug or a page path.",
+  "Return exactly one JSON object: { pageJobs: [{ path, job, reason }] }.",
+].join("\n");
+
+export async function proposePageJobs(input: {
+  jobMap: JobMap;
+  pages: readonly PageJobPage[];
+  previous: readonly PageJobVerdict[];
+  now?: Date;
+}): Promise<{
+  pageJobs: PageJobVerdict[];
+  issues: PageJobIssue[];
+  error: string | null;
+  pageJobsCall: PageJobsCallInfo;
+}> {
+  const selection = selectPageJobTranche({
+    jobMap: input.jobMap,
+    pages: input.pages,
+    previous: input.previous,
+  });
+  const pageJobsCall: PageJobsCallInfo = {
+    firstDurationMs: 0,
+    totalDurationMs: 0,
+    calls: 0,
+    attempts: 0,
+    reproposed: false,
+    reproposalReason: null,
+    trancheSize: selection.tranche.length,
+    carried: selection.carried.length,
+    deferred: selection.deferred,
+    skippedJobPages: selection.skippedJobPages,
+  };
+  const sortVerdicts = (verdicts: PageJobVerdict[]) =>
+    [...verdicts].sort((left, right) => left.path.localeCompare(right.path));
+
+  if (selection.tranche.length === 0) {
+    return { pageJobs: sortVerdicts(selection.carried), issues: [], error: null, pageJobsCall };
+  }
+
+  const config = contentWriterConfig();
+  if (!config) {
+    return {
+      pageJobs: sortVerdicts(selection.carried),
+      issues: [],
+      error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)",
+      pageJobsCall,
+    };
+  }
+
+  const now = (input.now ?? new Date()).toISOString();
+  const jobSlugs = new Set(input.jobMap.jobs.map((job) => job.slug));
+  const payload = {
+    jobs: input.jobMap.jobs.map((job) => ({
+      slug: job.slug,
+      statement: job.statement,
+      stage: job.stage,
+      segments: job.segments,
+      page: job.page,
+    })),
+    pages: selection.tranche,
+  };
+
+  const run = async (extra?: Record<string, unknown>) => {
+    const startedAt = Date.now();
+    pageJobsCall.calls += 1;
+    try {
+      const parsed = await chatJson({
+        config,
+        system: PAGE_JOBS_SYSTEM,
+        user: JSON.stringify(extra ? { ...payload, correction: extra } : payload),
+        temperature: 0.2,
+        attempts: 3,
+        timeoutMs: 600_000,
+        jsonMode: false,
+        onAttempt: () => {
+          pageJobsCall.attempts += 1;
+        },
+      });
+      return parsePageJobVerdicts(asRecord(parsed), selection.tranche, jobSlugs, now);
+    } finally {
+      const elapsed = Date.now() - startedAt;
+      if (pageJobsCall.calls === 1) pageJobsCall.firstDurationMs = elapsed;
+      pageJobsCall.totalDurationMs += elapsed;
+    }
+  };
+
+  let result: PageJobParseResult | null = null;
+  let error: string | null = null;
+  try {
+    result = await run();
+    if (result.issues.length > 0) {
+      const first = result;
+      pageJobsCall.reproposed = true;
+      pageJobsCall.reproposalReason = summarizeIssues(first);
+      try {
+        const corrected = await run({
+          reason: "The first page-job verdict list was incomplete or failed its contract.",
+          issues: first.issues,
+          instruction:
+            "Return one page-job verdict for every supplied page exactly once, copying each path character for character from the supplied pages. Set job to a supplied slug or null with reason utility or no_job.",
+        });
+        if (corrected.verdicts.length > 0 || first.verdicts.length === 0) {
+          // A corrected row wins; a page the correction omitted keeps its
+          // valid first-pass verdict so one bad retry never drops a page.
+          const byPath = new Map<string, PageJobVerdict>();
+          for (const row of first.verdicts) byPath.set(row.path, row);
+          for (const row of corrected.verdicts) byPath.set(row.path, row);
+          const verdicts = [...byPath.values()];
+          const answered = new Set(verdicts.map((row) => row.path));
+          const issues = corrected.issues.filter((issue) => {
+            const path = storyMapPathKey(issue.title);
+            if (issue.reason === "page is missing its page-job verdict") {
+              return !answered.has(path);
+            }
+            return true;
+          });
+          result = {
+            verdicts,
+            issues,
+            missingPages: corrected.missingPages.filter((path) => !answered.has(path)),
+            unexpectedPages: corrected.unexpectedPages,
+            duplicatePages: corrected.duplicatePages,
+            invalidVerdicts: corrected.invalidVerdicts,
+          };
+        }
+      } catch (cause) {
+        error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
+      }
+    }
+  } catch (cause) {
+    error = cause instanceof Error ? cause.message.slice(0, 300) : String(cause).slice(0, 300);
+  }
+
+  const verdicts = result?.verdicts ?? [];
+  const issues = result?.issues ?? (error ? [{ title: "pageJobs", reason: error }] : []);
+  return {
+    pageJobs: sortVerdicts([...selection.carried, ...verdicts]),
+    issues,
+    error,
+    pageJobsCall,
+  };
+}

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { assembleSse, isGatewayExhausted } from "@/lib/ai/gateway";
 import { analystLlmChainConfigs, gatewayModelName, llmChainConfigs } from "@/lib/ai/provider-chain";
+import { contentWriterConfig } from "@/lib/ai-seo/writer";
 
 const GATEWAY_URL = "https://gateway.test/v1/acct/weareheadless";
 const GATEWAY_TOKEN = "gw-token-fake-0123456789";
@@ -109,6 +110,18 @@ describe("AI Gateway provider chain configuration", () => {
       OPEN_DESIGN: undefined,
       COMMANDCODE: 384_000,
       OPENROUTER: undefined,
+    });
+  });
+
+  it("applies the documented output ceiling to the writer config used by story-map calls", () => {
+    gatewayEnv();
+    vi.stubEnv("CONTENT_LLM_API_KEY", "");
+    const config = contentWriterConfig();
+    expect(config).toMatchObject({
+      provider: "OPENCODE",
+      model: "deepseek-v4.1-flash",
+      gateway: true,
+      maxOutputTokens: 384_000,
     });
   });
 });

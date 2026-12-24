@@ -8,7 +8,13 @@ import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { storeEvidenceRecord, type MetricValue } from "@/lib/funnel/evidence";
 import { businessKnowledgeFields, providerCountry, resolveSiteContext } from "@/lib/site/context";
 import { distinctVolume } from "@/lib/research/keyword-identity";
-import { isIndexableAuditPage, jobVerdictIndex, pageTypeFromRules, type JobMap } from "@/lib/research/job-map";
+import {
+  isIndexableAuditPage,
+  jobVerdictIndex,
+  pageTypeFromRules,
+  type JobMap,
+  type StoryMapPageTypeRule,
+} from "@/lib/research/job-map";
 import {
   parseMarketScope,
   marketScopeForTopic,
@@ -349,7 +355,7 @@ export type TopicMapData = {
   pageTypeRules: TopicPageTypeRule[];
   excludePaths: string[];
   /** Every indexable page of the latest completed crawl, for the story map. */
-  indexablePages: Array<{ url: string; path: string; title: string; h1: string; wordCount: number }>;
+  indexablePages: Array<{ url: string; path: string; title: string; h1: string; wordCount: number; description?: string }>;
   context: Awaited<ReturnType<typeof resolveSiteContext>>;
   fields: Record<string, unknown>;
   marketScope: MarketScopeConfig;
@@ -444,9 +450,14 @@ export function assignQuery(
   return selected.map(({ topic, score }) => ({ topic, score }));
 }
 
-export function pageType(path: string, rules: TopicPageTypeRule[] = []): TopicPageType {
-  // The story map's contract and the topic map read one classification rule.
-  return pageTypeFromRules(path, rules);
+export function pageType(
+  path: string,
+  rules: readonly (TopicPageTypeRule | StoryMapPageTypeRule)[] = []
+): TopicPageType {
+  // The topic map reads the job map's classification rules but keeps its own
+  // page type vocabulary; an action page is "other" to the topic map.
+  const type = pageTypeFromRules(path, rules);
+  return type === "action" ? "other" : type;
 }
 
 function pageAllowed(page: TopicCoveragePage, kind: TopicDefinition["coverageKind"]): boolean {
@@ -913,6 +924,7 @@ export async function loadTopicMapData(
       title: page.title ?? "",
       h1: h1s.join(" | "),
       wordCount: page.wordCount,
+      description: page.description ?? "",
     }];
   });
 
