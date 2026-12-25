@@ -9,15 +9,6 @@ import type {
 } from "@/lib/reports/monthly-review-board";
 import { MonthlyReviewBoardSection } from "@/components/funnel/monthly-review-board";
 
-vi.mock("@/components/funnel/monthly-initiative-decision-bar", async () => {
-  const React = await import("react");
-  return {
-    MonthlyInitiativeDecisionBar: ({ decision }: { decision: string }) =>
-      decision === "pending"
-        ? React.createElement("button", null, "Accept the initiative")
-        : React.createElement("p", null, `Decision: ${decision}`),
-  };
-});
 
 function cardRow(overrides: Partial<OpportunityRow> = {}): OpportunityRow {
   return {
@@ -177,7 +168,8 @@ describe("monthly review board with validated interventions", () => {
     expect(html).not.toContain('href="/sites/site-1/opportunities/card-support"');
     expect(html).not.toContain('href="/sites/site-1/opportunities/card-support-2"');
     expect(html).toContain("Implementable proposals");
-    expect(html).toContain("Accept the initiative");
+    expect(html).not.toContain("Accept the initiative");
+    expect(html).toContain("This review only selects tasks for This month; approve the task on the board.");
 
     // Supporting signals are named as evidence, not shown as separate actions.
     expect(html).toContain("Supporting signals — evidence only, not separate actions");

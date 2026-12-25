@@ -768,15 +768,60 @@ export function currentMeasureForItem(
   return null;
 }
 
-export function pageRefsForUrls(ctx: PlanContext, urls: readonly string[]): PlanPageRef[] {
+/**
+ * A page's plain name for owner text: the crawl's H1, then its title, then its path.
+ * The page's own data, never a rewritten slug.
+ */
+export function pageLabelForUrl(ctx: PlanContext, url: string | null | undefined): string {
+  if (!url) return "";
+  const identity = planKeyForUrl(ctx, url);
+  const crawled = identity ? ctx.crawledPages?.get(identity) : undefined;
+  if (crawled?.h1) return crawled.h1;
+  if (crawled?.title) return crawled.title;
+  const record = identity ? ctx.attributionByPageIdentity.get(identity) : undefined;
+  return record?.path ?? (identity || url);
+}
+
+/**
+ * Why one page is in a hole, in plain words, from the crawl's facts. For an
+ * unlinked product page this is the distinction the owner needs: linked from
+ * the hub vs not indexable (two different fixes, two different sentences).
+ */
+export function pageReasonForHole(
+  ctx: PlanContext,
+  hole: string | null | undefined,
+  jobSlug: string | null | undefined,
+  url: string
+): string | null {
+  if (hole !== "unlinked_product") return null;
+  const identity = planKeyForUrl(ctx, url);
+  const crawled = identity ? ctx.crawledPages?.get(identity) : undefined;
+  if (crawled && crawled.indexable === false) return "not indexable";
+  const job = jobSlug ? ctx.jobMap.jobs.find((entry) => entry.slug === jobSlug) : undefined;
+  const hub = job?.page ? pageLabelForUrl(ctx, job.page) : null;
+  return hub ? `not linked from your ${hub} page` : "not linked from its job page";
+}
+
+export function pageRefsForUrls(
+  ctx: PlanContext,
+  urls: readonly string[],
+  options: { hole?: string | null; jobSlug?: string | null } = {}
+): PlanPageRef[] {
   return uniqueStrings(urls).map((url) => {
     const identity = planKeyForUrl(ctx, url);
     const record = identity ? ctx.attributionByPageIdentity.get(identity) : undefined;
+    const crawled = identity ? ctx.crawledPages?.get(identity) : undefined;
+    const title = crawled?.h1 ?? crawled?.title ?? null;
+    const reason =
+      record && record.status === "off_story"
+        ? record.reason
+        : pageReasonForHole(ctx, options.hole, options.jobSlug ?? record?.job ?? null, url);
     return {
       url,
       path: record?.path ?? (identity || url),
-      ...(record ? { role: record.role, status: record.status, job: record.job } : {}),
-      ...(record && record.status === "off_story" ? { reason: record.reason } : {}),
+      ...(record ? { role: record.role, status: record.status, job: record.job, pageType: record.pageType } : {}),
+      ...(title ? { title } : {}),
+      ...(reason ? { reason } : {}),
     };
   });
 }

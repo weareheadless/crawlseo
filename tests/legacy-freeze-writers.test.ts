@@ -107,7 +107,7 @@ describe("the legacy freeze is honest about its writers", () => {
       [
         "articleKeywordResearchRun:2",
         "prelaunchResearchRequest:1",
-        "researchAction:9",
+        "researchAction:10",
         "researchDispatchClaim:2",
         "researchFinding:2",
         "researchRun:13",

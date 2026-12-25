@@ -68,9 +68,13 @@ export type PlanPageRef = {
   path: string;
   role?: StoryMapRole;
   status?: string;
+  /** The page's type (entry, guide, offer, action, product...), when known. */
+  pageType?: string;
   /** The job that owns this page, when one does. */
   job?: string | null;
-  /** The attribution reason on an off_story page: page-job note, else job reason. */
+  /** The page's own title/h1 from the latest crawl, when known. */
+  title?: string | null;
+  /** Why the page is in this item (off_story attribution reason, or unlinked_product page reason). */
   reason?: string;
 };
 
@@ -152,6 +156,8 @@ export type PlanCardView = {
   id: string;
   /** Stored card title; null on a dropped hygiene-residue card that is out of the plan. */
   title: string | null;
+  /** The stored summary behind the title, in the producer's own words. */
+  summary: string | null;
   type: string;
   /** The stored Opportunity status, unchanged by code. */
   status: string;
@@ -164,6 +170,10 @@ export type PlanCardView = {
   targetUrl: string | null;
   targetPath: string | null;
   actionKind: string;
+  /** The ladder step this card's evidence belongs to (type -> step table). */
+  step: "findable" | "exists" | "right_audience" | "leads_to_offer" | "ranks" | null;
+  /** The question a business-fact card needs the owner to answer, when it needs one. */
+  question: string | null;
   /** The surviving card this duplicate is collapsed into. */
   duplicateOf: string | null;
   /** Duplicate card ids collapsed into this survivor. */
@@ -186,7 +196,29 @@ export type PlanJobSummary = {
   statement: string;
   stage: string;
   page: string | null;
+  /** The hub page's title/h1 from the latest crawl, when known. */
+  pageTitle?: string | null;
   segments: string[];
+};
+
+export type PlanWorkLane = "site_agent" | "editorial" | "owner_question";
+
+export type PlanWorkView = {
+  lane: PlanWorkLane;
+  kind: string;
+  question: string | null;
+  status: string;
+  taskId: string | null;
+  taskKind: string | null;
+  taskStatus: string | null;
+  editorialState: string | null;
+  briefId: string | null;
+};
+
+export type PlanReviewPick = {
+  planItemId: string | null;
+  planItemKey: string | null;
+  why: string;
 };
 
 export type PlanReadResult = {
@@ -208,6 +240,11 @@ export type PlanReadResult = {
   jobs: PlanJobSummary[];
   meta: PlanReadMeta;
   generatedAt: string;
+  /** Work already dispatched for plan items, keyed by plan item id/key. */
+  work?: Record<string, PlanWorkView>;
+  /** Latest valid review initiatives that named plan items for This month. */
+  thisMonthPicks?: PlanReviewPick[];
+  thisMonthSource?: "review" | "plan_order";
 };
 
 /** The fields the view needs from a stored or proposed PlanItem row. */

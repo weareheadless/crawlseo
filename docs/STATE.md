@@ -41,7 +41,7 @@ credentials and mappings.
 | Market data | `dataforseo/` | Paid calls reserve against `ResearchBudgetReservation` |
 | Research | `research/` | Runs, providers, findings, job map and taxonomy, monthly bundle, weekly refresh |
 | Board | `funnel/`, `opportunities/`, `seo-opportunities.ts` | Evidence registry, detectors, scoring, lifecycle, outcomes |
-| Plan | `plan/` | `PlanItem` holes from the story map, attribution, crawl links and Search Console; slot order is computed on read; accept/dismiss records the decision only |
+| Plan | `plan/` | `PlanItem` holes from the story map, attribution, crawl links and Search Console; slot order is computed on read; approving creates the task (site agent, editorial brief or owner question) and nothing publishes before confirmation |
 | Monthly review | `reports/` | Pack, analyst, store, interventions, work advice, schedule |
 | Story | `brandscript/` | `story.ts` (the one reader, SB7 checklist), `draft.ts` (the drafter) |
 | Business knowledge | `projects/business-knowledge*.ts`, `site/context.ts`, `site/brief.ts` | See below |
@@ -298,20 +298,24 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
 - Owners decide in the UI (`components/funnel/decision-bar.tsx`) or over MCP
   (`seo_decide_opportunity`).
 - The Overview page renders the board (`components/funnel/plan-board.tsx`,
-  `lib/plan/board.ts`): one card per job (plus segment-level items and pages with
-  no job) in the plan read's order, never re-ranked. Each card shows the first
-  unfinished step of the fixed ladder (findable, exists, right audience, leads to
-  the offer, ranks) with a fixed action type and the item's measure/`doneWhen`
-  done check; later steps collapse under the card. Owner-facing text is plain
-  words only; machine strings (plan keys, action type and opportunity type codes,
-  crawl ids, role labels) sit behind one collapsed "Details for agents" per card.
-  Open Opportunity cards sit
-  under their job, duplicates fold under their keeper, flags show, "This month"
-  takes the first 3–5 open jobs in board order (phase 3's monthly review pick
-  plugs in at `selectThisMonthJobs`), and the rest, finished cards, and "Outside
-  the plan" are folded. A site without a trusted story shows the no-story prompt.
-  `seo_get_plan_queue` returns only accepted cards in board order with action
-  type, target and done check.
+  `lib/plan/board.ts`): one list grouped by segment in plan order, one card per
+  job (plus segment-level items and pages with no job), never re-ranked. Each
+  card shows its one next task — the first unfinished ladder step (findable,
+  exists, right audience, leads to the offer, ranks) with a fixed action type and
+  done check — and the other steps as a five-mark progress line (✓ ● ○). Open
+  Opportunity cards fold onto the matching step's task as evidence, duplicates
+  under their keeper, with flags; they are never a separate decision and approve
+  with the task. Parked opportunities leave owner views. Owner text is built
+  from the item's pages, hub, demand and evidence (job, task sentence, who does
+  it, done when with N left, why now, progress); machine strings are API only.
+  Cards whose items are only closed drop off; "Done" keeps done or dismissed
+  cards; "Not for your customers" is folded information with no buttons. "This
+  month" marks the review's selected tasks (or the first 3–5 open tasks in board
+  order with a demand reason); there is no second This month or initiative
+  decision surface. `seo_get_plan_queue` returns only accepted tasks in board
+  order with action type, target and done check. WAH renders the same board and
+  no longer renders the old recommendation list. A site without a trusted story
+  shows the no-story prompt.
 
 ## Plan
 
@@ -431,15 +435,17 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   (`detected`, `accepted`, `in_progress`), cited evidence records, the latest
   crawl's issues and fact-target page copy; fakes without those readers return
   no cards.
-- The opportunities page renders a minimal Plan section (`components/funnel/
-  plan-section.tsx`) in plan order, with off-story items collapsed under
-  "Outside the plan" and their attribution reason, job-attached open cards in a
-  collapsed list with their flags and collapsed duplicate count, and outside
-  cards under "Outside the plan" with their reason. Accept / dismiss records
-  `decidedBy`/`decidedAt`; accepting creates no task. Done is code-only.
-  Phase 3 adds the plan to the review pack and ties initiatives by `planItemId`;
-  phase 4 puts the board on the Overview page (the opportunities page keeps this
-  Plan section as a detail view).
+- The opportunities page is a read-only operator evidence view (`components/
+  funnel/plan-section.tsx`, `monthly-review-board.tsx`), with off-story items
+  under "Outside the plan" and their attribution reason, job-attached cards
+  with flags and duplicate count, and outside cards with their reason. It has no
+  owner decision bars; approving on the board creates the task through
+  `lib/plan/decide.ts`: site-agent task (`prepareInitiativeWithAgent`), editorial
+  brief (`startEditorialArticleTask`) or owner question (`ResearchAction`
+  `owner_question`), keyed `plan-item:<id>` / `plan-item-question:<id>` with lane
+  and question in evidence; attached opportunities are accepted in the same
+  action. Nothing publishes before owner confirmation. Done is code-only. The
+  review pack carries the plan and ties initiatives by `planItemId`.
 
 ## Monthly review
 

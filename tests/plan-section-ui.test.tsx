@@ -3,15 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { PlanItemView, PlanReadResult } from "@/lib/plan/types";
 
-vi.mock("@/components/funnel/plan-item-decision-bar", async () => {
-  const React = await import("react");
-  return {
-    PlanItemDecisionBar: ({ status, keyName }: { status: string; keyName?: string }) =>
-      status === "proposed" || status === "accepted"
-        ? React.createElement("div", { "data-decision-bar": keyName }, `Accept / Dismiss (${status})`)
-        : null,
-  };
-});
 
 import { PlanSection } from "@/components/funnel/plan-section";
 
@@ -115,7 +106,7 @@ describe("plan section UI", () => {
       />
     );
     expect(html).toContain("Plan");
-    expect(html).toContain("Accepting records the decision only; it creates no task.");
+    expect(html).toContain("Read-only evidence view");
     expect(html).toContain("Link coverage: 10 pages with segments");
     expect(html).toContain("4 complete");
     expect(html).toContain("3 links not stored");
@@ -126,7 +117,6 @@ describe("plan section UI", () => {
     expect(html).toContain("2026-12-24");
     expect(html).toContain("80 (estimate)");
     expect(html).toContain("120 (measured)");
-    expect(html).toContain("Accept / Dismiss (proposed)");
     expect(html).toContain("Outside the plan · 1");
     expect(html).toContain("Travellers looking for a hospital, not buyers.");
     // The outside item stays collapsed under its count after the planned items.
@@ -147,6 +137,9 @@ describe("plan section UI", () => {
       targetUrl: "https://example.test/condos",
       targetPath: "/condos",
       actionKind: "update",
+      summary: null,
+      step: "ranks" as const,
+      question: null,
       duplicateOf: null,
       mergedCardIds: ["card-1b"],
       flags: ["no longer reproduced" as const],
@@ -191,6 +184,6 @@ describe("plan section UI", () => {
     );
     expect(html).toContain("No trusted story");
     expect(html).not.toContain("Outside the plan");
-    expect(html).not.toContain("Accept / Dismiss");
+    expect(html).not.toContain("Read-only evidence view");
   });
 });

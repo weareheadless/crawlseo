@@ -193,6 +193,13 @@ export async function prepareInitiativeWithAgent(input: {
     size: string;
   };
   operatorInstructions?: string;
+  /** Plan items reuse this same dispatch with their own action identity. */
+  dedupeKey?: string;
+  source?: string;
+  kind?: string;
+  format?: string | null;
+  lane?: "page" | "article" | "component";
+  evidence?: Record<string, unknown>;
 }): Promise<PreparedOpportunityTask> {
   const site = await db.site.findUnique({
     where: { id: input.siteId },
@@ -206,17 +213,20 @@ export async function prepareInitiativeWithAgent(input: {
   const page = input.initiative.pages.map((entry) => entry.trim()).find(Boolean) ?? null;
   const route = page ? routeFromPage(page) : null;
   const targetUrl = page ? absolutePageUrl(page, site.domain) : null;
-  const lane: "page" | "article" = targetUrl && isWixBlogTarget(targetUrl) ? "article" : "page";
-  const dedupeKey = `monthly-initiative:${input.initiative.id}`;
+  const lane = input.lane ?? (targetUrl && isWixBlogTarget(targetUrl) ? "article" : "page");
+  const dedupeKey = input.dedupeKey ?? `monthly-initiative:${input.initiative.id}`;
+  const source = input.source ?? "monthly_review";
+  const kind = input.kind ?? (lane === "article" ? "create_article" : "improve_page");
+  const format = input.format === undefined ? (lane === "article" ? "article" : "page_update") : input.format;
 
   const action = await db.researchAction.upsert({
     where: { siteId_dedupeKey: { siteId: site.id, dedupeKey } },
     create: {
       siteId: site.id,
       projectId: input.projectId,
-      source: "monthly_review",
-      kind: lane === "article" ? "create_article" : "improve_page",
-      format: lane === "article" ? "article" : "page_update",
+      source,
+      kind,
+      format,
       title: input.initiative.title,
       recommendation: input.initiative.outcome,
       targetUrl,
@@ -230,6 +240,7 @@ export async function prepareInitiativeWithAgent(input: {
         successMeasure: input.initiative.successMeasure,
         reviewDate: new Date(input.initiative.reviewDate).toISOString(),
         size: input.initiative.size,
+        ...(input.evidence ?? {}),
       } as never,
       status: "APPROVED",
       preparationStatus: "QUEUED",

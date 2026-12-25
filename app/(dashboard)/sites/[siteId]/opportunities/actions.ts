@@ -213,13 +213,13 @@ export async function attachAgentPlanAction(siteId: string, opportunityId: strin
 }
 
 /**
- * Accept or dismiss a plan item. Accepting records the decision only: it
- * creates no task. Work reaches the site through the monthly review's
- * initiatives and their cards (phase 3).
+ * Approve or dismiss ("Not this") a plan item. Approving creates the work now
+ * through the existing dispatch; nothing publishes until the owner confirms the
+ * prepared change. Dismissing keeps the item dismissed and never re-proposes it.
  */
-export async function decidePlanItemAction(
+async function runPlanDecision(
   siteId: string,
-  itemId: string,
+  selector: { itemId?: string | null; cardKey?: string | null; opportunityIds?: string[] },
   decision: "accepted" | "dismissed",
 ): Promise<{ ok: true; message: string }> {
   const userId = await getUserIdFromCookies();
@@ -227,14 +227,32 @@ export async function decidePlanItemAction(
   await requireSiteAccess(siteId);
   const user = await db.user.findUnique({ where: { id: userId }, select: { email: true, name: true } });
   const decidedBy = user?.name || user?.email || userId;
-  await decidePlanItem(db, { siteId, itemId, decision, decidedBy });
+  const result = await decidePlanItem(db, { siteId, ...selector, decision, decidedBy });
   revalidatePath(`/sites/${siteId}/opportunities`);
   revalidatePath(`/sites/${siteId}`);
-  return {
-    ok: true,
-    message:
-      decision === "accepted"
-        ? "Accepted. This records the decision only; it creates no task."
-        : "Dismissed. It stays dismissed and will not be proposed again.",
-  };
+  revalidatePath(`/sites/${siteId}/work`);
+  const message =
+    decision === "accepted"
+      ? result.work?.message
+        ? `Approved. ${result.work.message}`
+        : "Approved. The work was created; nothing publishes until you confirm the prepared change."
+      : "Dismissed. It stays dismissed and will not be proposed again.";
+  return { ok: true, message };
+}
+
+export async function decidePlanItemAction(
+  siteId: string,
+  itemId: string,
+  decision: "accepted" | "dismissed",
+): Promise<{ ok: true; message: string }> {
+  return runPlanDecision(siteId, { itemId }, decision);
+}
+
+export async function decideOpportunityTaskAction(
+  siteId: string,
+  cardKey: string,
+  opportunityIds: string[],
+  decision: "accepted" | "dismissed",
+): Promise<{ ok: true; message: string }> {
+  return runPlanDecision(siteId, { cardKey, opportunityIds }, decision);
 }

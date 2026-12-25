@@ -59,7 +59,7 @@ function emptyPlan(overrides: Partial<PlanReadResult> = {}): PlanReadResult {
 beforeEach(() => {
   vi.clearAllMocks();
   process.env.PLATFORM_INTERNAL_TOKEN = TOKEN;
-  mockDb.site.findUnique.mockResolvedValue({ id: "site_1", domain: "example.test", retiredAt: null });
+  mockDb.site.findUnique.mockResolvedValue({ id: "site_1", domain: "example.test", retiredAt: null, projectId: "project_1" });
   vi.mocked(readPlanForSite).mockResolvedValue(emptyPlan());
 });
 
@@ -113,7 +113,25 @@ describe("platform plan decide route", () => {
   });
 
   it("records the decision on the item belonging to the site", async () => {
-    mockDb.planItem.findFirst.mockResolvedValue({ id: "item-1", key: "not_ranking:job:a", status: "proposed" });
+    mockDb.planItem.findFirst.mockResolvedValue({
+      id: "item-1",
+      siteId: "site_1",
+      projectId: "project_1",
+      key: "not_ranking:job:a",
+      hole: "not_ranking",
+      segment: "alpha",
+      role: "offer",
+      targetUrl: null,
+      newPage: false,
+      jobSlug: "a",
+      pages: [],
+      source: "hole",
+      measure: "not_ranking_pages",
+      doneWhen: "0 not-ranking pages",
+      status: "proposed",
+      decidedBy: null,
+      decidedAt: null,
+    });
     mockDb.planItem.update.mockResolvedValue({
       id: "item-1",
       key: "not_ranking:job:a",
@@ -126,10 +144,9 @@ describe("platform plan decide route", () => {
     const result = (await response.json()) as { ok: boolean; item: { status: string; decidedBy: string } };
     expect(result.ok).toBe(true);
     expect(result.item).toMatchObject({ status: "accepted", decidedBy: "Owner Name" });
-    expect(mockDb.planItem.findFirst).toHaveBeenCalledWith({
+    expect(mockDb.planItem.findFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: { id: "item-1", siteId: "site_1" },
-      select: { id: true, key: true, status: true },
-    });
+    }));
     expect(mockDb.planItem.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ status: "accepted", decidedBy: "Owner Name" }) }),
     );
@@ -139,7 +156,25 @@ describe("platform plan decide route", () => {
     mockDb.planItem.findFirst.mockResolvedValue(null);
     expect((await POST(post(body), params)).status).toBe(404);
 
-    mockDb.planItem.findFirst.mockResolvedValue({ id: "item-1", key: "k", status: "done" });
+    mockDb.planItem.findFirst.mockResolvedValue({
+      id: "item-1",
+      siteId: "site_1",
+      projectId: "project_1",
+      key: "k",
+      hole: "not_ranking",
+      segment: "alpha",
+      role: "offer",
+      targetUrl: null,
+      newPage: false,
+      jobSlug: "a",
+      pages: [],
+      source: "hole",
+      measure: "not_ranking_pages",
+      doneWhen: "0 not-ranking pages",
+      status: "done",
+      decidedBy: null,
+      decidedAt: null,
+    });
     const refused = await POST(post(body), params);
     expect(refused.status).toBe(409);
     expect((await refused.json()) as { error: string }).toMatchObject({ error: expect.stringMatching(/cannot accepted/) });
