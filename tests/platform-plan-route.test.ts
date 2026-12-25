@@ -1,0 +1,148 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mockDb = vi.hoisted(() => ({
+  site: { findUnique: vi.fn() },
+  planItem: { findFirst: vi.fn(), update: vi.fn() },
+}));
+vi.mock("@/lib/db", () => ({ db: mockDb }));
+vi.mock("@/lib/plan/read", () => ({ readPlanForSite: vi.fn() }));
+
+import { GET } from "@/app/api/internal/platform/sites/[siteId]/plan/route";
+import { POST } from "@/app/api/internal/platform/sites/[siteId]/plan/decide/route";
+import { readPlanForSite } from "@/lib/plan/read";
+import type { PlanReadResult } from "@/lib/plan/types";
+
+const original = process.env.PLATFORM_INTERNAL_TOKEN;
+const TOKEN = "platform-secret";
+
+function get(token: string | null = TOKEN): Request {
+  return new Request("https://crawlseo.test/api/internal/platform/sites/site_1/plan", {
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+  });
+}
+
+function post(body: unknown, token: string | null = TOKEN): Request {
+  return new Request("https://crawlseo.test/api/internal/platform/sites/site_1/plan/decide", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+  });
+}
+
+const params = { params: Promise.resolve({ siteId: "site_1" }) };
+
+function emptyPlan(overrides: Partial<PlanReadResult> = {}): PlanReadResult {
+  return {
+    reason: null,
+    reasonCode: null,
+    items: [],
+    plan: [],
+    outside: [],
+    cards: [],
+    slots: [],
+    linkCoverage: { pagesWithSegments: 0, complete: 0, linksNotStored: 0, linksOutsideCrawl: 0 },
+    storySegments: [],
+    jobs: [],
+    meta: {
+      hasSearchConsole: false,
+      current28: null,
+      previous28: null,
+      evidence90: null,
+      crawlId: null,
+      crawlDate: null,
+    },
+    generatedAt: "2026-12-24T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  process.env.PLATFORM_INTERNAL_TOKEN = TOKEN;
+  mockDb.site.findUnique.mockResolvedValue({ id: "site_1", domain: "example.test", retiredAt: null });
+  vi.mocked(readPlanForSite).mockResolvedValue(emptyPlan());
+});
+
+afterEach(() => {
+  if (original === undefined) delete process.env.PLATFORM_INTERNAL_TOKEN;
+  else process.env.PLATFORM_INTERNAL_TOKEN = original;
+});
+
+describe("platform plan board route", () => {
+  it("refuses requests without the platform token", async () => {
+    expect((await GET(get(null), params)).status).toBe(401);
+    expect((await POST(post({}, null), params)).status).toBe(401);
+    expect(mockDb.site.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("answers 404 for a site that does not exist", async () => {
+    mockDb.site.findUnique.mockResolvedValue(null);
+    expect((await GET(get(), { params: Promise.resolve({ siteId: "missing" }) })).status).toBe(404);
+    expect(readPlanForSite).not.toHaveBeenCalled();
+  });
+
+  it("returns the board built by CrawlSEO, including the no-story reason", async () => {
+    vi.mocked(readPlanForSite).mockResolvedValue(
+      emptyPlan({ reason: "No trusted story", reasonCode: "no_trusted_story" }),
+    );
+    const response = await GET(get(), params);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      siteId: string;
+      board: { reasonCode: string; reason: string; cards: unknown[]; outside: unknown[] };
+    };
+    expect(body.siteId).toBe("site_1");
+    expect(body.board.reasonCode).toBe("no_trusted_story");
+    expect(body.board.cards).toEqual([]);
+    expect(body.board.outside).toEqual([]);
+  });
+});
+
+describe("platform plan decide route", () => {
+  const body = { itemId: "item-1", decision: "accepted", decidedBy: "Owner Name" };
+
+  it("rejects unknown fields and malformed decisions", async () => {
+    const unknown = await POST(post({ ...body, status: "done" }), params);
+    expect(unknown.status).toBe(400);
+    expect(await unknown.json()).toEqual({ error: "Unsupported field(s): status" });
+
+    expect((await POST(post({ ...body, decision: "done" }), params)).status).toBe(400);
+    expect((await POST(post({ ...body, itemId: "" }), params)).status).toBe(400);
+    expect((await POST(post({ ...body, decidedBy: "" }), params)).status).toBe(400);
+    expect(mockDb.planItem.findFirst).not.toHaveBeenCalled();
+  });
+
+  it("records the decision on the item belonging to the site", async () => {
+    mockDb.planItem.findFirst.mockResolvedValue({ id: "item-1", key: "not_ranking:job:a", status: "proposed" });
+    mockDb.planItem.update.mockResolvedValue({
+      id: "item-1",
+      key: "not_ranking:job:a",
+      status: "accepted",
+      decidedBy: "Owner Name",
+      decidedAt: new Date("2026-12-24T10:00:00.000Z"),
+    });
+    const response = await POST(post(body), params);
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as { ok: boolean; item: { status: string; decidedBy: string } };
+    expect(result.ok).toBe(true);
+    expect(result.item).toMatchObject({ status: "accepted", decidedBy: "Owner Name" });
+    expect(mockDb.planItem.findFirst).toHaveBeenCalledWith({
+      where: { id: "item-1", siteId: "site_1" },
+      select: { id: true, key: true, status: true },
+    });
+    expect(mockDb.planItem.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "accepted", decidedBy: "Owner Name" }) }),
+    );
+  });
+
+  it("refuses a missing item with 404 and an invalid transition with 409", async () => {
+    mockDb.planItem.findFirst.mockResolvedValue(null);
+    expect((await POST(post(body), params)).status).toBe(404);
+
+    mockDb.planItem.findFirst.mockResolvedValue({ id: "item-1", key: "k", status: "done" });
+    const refused = await POST(post(body), params);
+    expect(refused.status).toBe(409);
+    expect((await refused.json()) as { error: string }).toMatchObject({ error: expect.stringMatching(/cannot accepted/) });
+    expect(mockDb.planItem.update).not.toHaveBeenCalled();
+  });
+});

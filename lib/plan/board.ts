@@ -207,6 +207,9 @@ export type PlanBoardItem = {
   step: PlanLadderStepKey;
   actionType: string;
   ownerAction: string;
+  /** Plain words for the owner: the done when rule and the measure label. */
+  ownerDoneWhen: string;
+  ownerMeasureLabel: string;
   /** Plain words for the owner: the done check. */
   doneCheckPlain: string;
   doneCheck: PlanDoneCheck;
@@ -337,6 +340,8 @@ function buildItemBoardEntry(item: PlanItemView): PlanBoardItem | null {
     step,
     actionType: def.actionType,
     ownerAction: def.ownerAction,
+    ownerDoneWhen: ownerDoneWhen(item),
+    ownerMeasureLabel: ownerMeasureLabel(item),
     doneCheckPlain: doneCheckPlain(item),
     doneCheck: planDoneCheck(item),
     open: isOpenStatus(item.status),
