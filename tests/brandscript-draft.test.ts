@@ -447,6 +447,29 @@ describe("brandscript drafter ownership and writes", () => {
     expect(result.written).toBe(false);
     expect(mocks.writeBusinessKnowledge).not.toHaveBeenCalled();
   });
+
+  it("accepts four segments and rejects five in the model answer", async () => {
+    const db = fakeDb();
+    const four = {
+      oneLiner: "Handmade stoneware lamps for calm rooms.",
+      segments: ["s1", "s2", "s3", "s4"].map((key) => segment({ key, name: `Segment ${key}` })),
+    };
+    mocks.chatJson.mockResolvedValueOnce(four);
+    const accepted = await draftBrandscriptForSite({ db, siteId: "site-1", dryRun: true, chain });
+    expect(accepted.status).toBe("dry_run");
+    expect(accepted.brandscript?.segments.map((entry) => entry.key)).toEqual(["s1", "s2", "s3", "s4"]);
+    const call = mocks.chatJson.mock.calls[0]![0] as { system: string };
+    expect(call.system).toContain("Return 1 to 4 segments");
+
+    mocks.chatJson.mockResolvedValueOnce({
+      ...four,
+      segments: [...four.segments, segment({ key: "s5", name: "Segment s5" })],
+    });
+    const rejected = await draftBrandscriptForSite({ db, siteId: "site-1", dryRun: true, chain });
+    expect(rejected.status).toBe("invalid");
+    expect(rejected.issues.join(" ")).toContain("segments must contain 1 to 4 entries (got 5)");
+    expect(rejected.written).toBe(false);
+  });
 });
 
 describe("brandscript drafter evidence inputs", () => {

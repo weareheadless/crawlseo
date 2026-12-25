@@ -44,7 +44,7 @@ const brandscriptSegment = z.object({
 }).strict();
 const brandscriptValue = z.object({
   oneLiner: z.string().min(1).max(500),
-  segments: z.array(brandscriptSegment).min(1).max(3),
+  segments: z.array(brandscriptSegment).min(1).max(4),
 }).strict();
 const brandscriptFact = z.object({ value: brandscriptValue, provenance, publicationUse: z.enum(["approved", "internal_only", "prohibited", "unknown"]), locale: z.string().min(2).max(35).optional(), validFrom: rfc3339DateTime.nullable().optional(), validUntil: rfc3339DateTime.nullable().optional() }).strict();
 export const businessKnowledgeFieldsSchema = z.object({
@@ -90,7 +90,7 @@ export const BUSINESS_KNOWLEDGE_FIELD_MEANINGS: Record<keyof BusinessKnowledgeFi
   audienceMarkets: "Every market the business sells into, primary first.",
   audienceLanguages: "The languages the audience searches in.",
   ownerStatements: "The owner's own statements about the business, kept in their words.",
-  brandscript: "The owner's StoryBrand story: one-liner and 1-3 customer segments with problem, plan, proof, CTAs, stakes and success.",
+  brandscript: "The owner's StoryBrand story: one-liner and 1-4 customer segments with problem, plan, proof, CTAs, stakes and success.",
 };
 
 /** The field meanings formatted for a prompt, optionally limited to a subset. */

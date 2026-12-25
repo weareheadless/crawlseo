@@ -370,8 +370,8 @@ function cleanBrandscript(
   const oneLiner = text(record.oneLiner);
   if (!oneLiner) issues.push("oneLiner is required");
   const rawSegments = Array.isArray(record.segments) ? record.segments : [];
-  if (rawSegments.length < 1 || rawSegments.length > 3) {
-    issues.push(`segments must contain 1 to 3 entries (got ${rawSegments.length})`);
+  if (rawSegments.length < 1 || rawSegments.length > 4) {
+    issues.push(`segments must contain 1 to 4 entries (got ${rawSegments.length})`);
   }
 
   const citable = new Map<string, string[]>();
@@ -497,7 +497,7 @@ function buildPrompt(inputs: BrandscriptDraftInputs): { system: string; user: st
     "Return ONLY one JSON object with this exact shape:",
     '{"oneLiner":"problem + solution + result","segments":[{"key":"stable-id","name":"segment name","desire":"the ONE thing they want","problem":{"external":"...","internal":"...","philosophical":"..."},"villain":"optional","empathy":"we understand ...","proof":["statement [field:index]"],"plan":["step 1","step 2","step 3"],"directCta":"...","transitionalCta":"optional","stakes":"...","success":"..."}]}',
     "Rules:",
-    "- Return 1 to 3 segments. key must match ^[A-Za-z0-9][A-Za-z0-9._:-]*$ and be a short stable id. plan must be exactly 3 steps.",
+    "- Return 1 to 4 segments. key must match ^[A-Za-z0-9][A-Za-z0-9._:-]*$ and be a short stable id. plan must be exactly 3 steps.",
     "- proof is an array of short proof lines. EVERY proof line MUST carry a citation token at the end in the form [field:index], where field is a field name from trustedFacts and index is the 0-based index into that field's values array. Example: \"Every shade is hand-sewn in the studio [ownerStatements:0]\".",
     "- Only values listed under trustedFacts may be cited. Never cite unconfirmedFacts. If no trusted fact supports a proof line, omit that line; an empty proof array is correct when nothing is supported.",
     `- ${goalsInstruction}`,

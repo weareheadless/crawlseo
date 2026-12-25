@@ -94,10 +94,14 @@ describe("ownerStatements and brandscript fields", () => {
     expect(validateContract({ ...document, fields: badPlan })).toBe(false);
   });
 
-  it("rejects more than three segments and extra nested properties", () => {
+  it("accepts four segments and rejects five segments and extra nested properties", () => {
     const fourSegments = { ...allFields, brandscript: fact({ ...brandscript, segments: [segment, { ...segment, key: "s2" }, { ...segment, key: "s3" }, { ...segment, key: "s4" }] }) };
-    expect(businessKnowledgeFieldsSchema.safeParse(fourSegments).success).toBe(false);
-    expect(validateContract({ ...document, fields: fourSegments })).toBe(false);
+    expect(businessKnowledgeFieldsSchema.safeParse(fourSegments).success).toBe(true);
+    expect(validateContract({ ...document, fields: fourSegments })).toBe(true);
+
+    const fiveSegments = { ...allFields, brandscript: fact({ ...brandscript, segments: [segment, { ...segment, key: "s2" }, { ...segment, key: "s3" }, { ...segment, key: "s4" }, { ...segment, key: "s5" }] }) };
+    expect(businessKnowledgeFieldsSchema.safeParse(fiveSegments).success).toBe(false);
+    expect(validateContract({ ...document, fields: fiveSegments })).toBe(false);
 
     const extraKey = { ...allFields, brandscript: fact({ ...brandscript, segments: [{ ...segment, invented: true }] }) };
     expect(businessKnowledgeFieldsSchema.safeParse(extraKey).success).toBe(false);
