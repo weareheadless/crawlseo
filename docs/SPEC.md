@@ -541,7 +541,12 @@ the card. Code maps each hole onto the ladder (`unlinked_product` → findable,
 `missing_page` → exists, `wrong_audience` → right audience, `no_next_step` → leads
 to the offer, `not_ranking` → ranks). Each step names a fixed action type and the
 done check code runs (the item's measure and `doneWhen`), in plain words for the
-owner and as structured fields for an agent.
+owner and as structured fields for an agent. Owner-facing text uses plain words
+only (card title, step, what to do, done when, now vs baseline, pages, an
+opportunity card's title and plain state "new", "accepted", "no longer seen in
+the latest crawl", "expired"); machine strings (plan keys, action type and
+opportunity type codes, crawl ids, role labels) sit behind one collapsed "Details
+for agents" per card.
 
 Open Opportunity cards show under the job card they attach to; duplicates fold
 under their keeper; `no longer reproduced` and `expired` show as such. Outside-

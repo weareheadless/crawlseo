@@ -185,8 +185,8 @@ describe("board ladder and order", () => {
     expect(board.rest.map((entry) => entry.jobSlug)).toEqual(["six"]);
     expect(board.finished.map((entry) => entry.jobSlug)).toEqual(["done-first"]);
     for (const picked of board.thisMonth) {
-      expect(picked.thisMonthWhy).toContain("CrawlSEO's board order");
-      expect(picked.thisMonthWhy).toContain("Phase 3");
+      expect(picked.thisMonthWhy).toContain("first open jobs in plan order");
+      expect(picked.thisMonthWhy).toContain("monthly review");
     }
     // Selection is a pure slice of board order, never a re-rank.
     expect(selectThisMonthJobs(board.cards).map((entry) => entry.jobSlug)).toEqual(
@@ -305,7 +305,8 @@ describe("agent queue", () => {
       currentValue: 2,
       baseline: { value: 2, source: "crawl:c1" },
     });
-    expect(first.doneCheck.plain).toContain("Done when 0 not-ranking pages");
+    expect(first.doneCheck.plain).toContain("Done when none of these pages are left as ranking problems");
+    expect(first.doneCheck.plain).toContain("Now: 2; when added: 2");
     const second = queue.entries[1]!;
     expect(second.step).toBe("findable");
     expect(second.actionType).toBe("make_findable");

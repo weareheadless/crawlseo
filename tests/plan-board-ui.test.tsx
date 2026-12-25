@@ -172,13 +172,16 @@ describe("plan board UI", () => {
     );
     expect(html).toContain("This month");
     expect(html).toContain("Job A");
-    expect(html).toContain("Findable (indexable and linked)");
-    expect(html).toContain("make_findable");
-    expect(html).toContain("Make the page indexable and link it from the job&#x27;s hub page.");
-    expect(html).toContain("Done when every product page is indexable and linked from its job hub.");
+    expect(html).toContain("Can be found and reached");
+    expect(html).toContain("What to do:");
+    expect(html).toContain("Make sure the page can appear in Google and link to it from the job&#x27;s main page.");
+    expect(html).toContain("Done when every product page can be found and is linked from the job&#x27;s main page.");
+    expect(html).toContain("Now: 1 · When added: 2");
+    expect(html).toContain("What is counted: Product pages not reachable from the job&#x27;s main page");
     expect(html).toContain("Why this month:");
-    expect(html).toContain("First open job in CrawlSEO&#x27;s board order");
-    expect(html).toContain("Phase 3 replaces this pick");
+    expect(html).toContain("One of the first open jobs in plan order");
+    expect(html).toContain("monthly review");
+    expect(html).toContain("Details for agents");
     // Later step (ranks) is collapsed under the card, not the active step.
     expect(html).toContain("Other steps · 1");
     expect(html).toContain("Accept / Dismiss (proposed)");
@@ -188,21 +191,37 @@ describe("plan board UI", () => {
     expect(html).toContain("Job B");
     expect(html).toContain("job-h");
     expect(html).toContain("Done, closed or dismissed · 2");
-    expect(html).toContain("Closed — no longer detected");
+    expect(html).toContain("Closed — no longer seen");
     expect(html).toContain("Done");
-    // Opportunity cards sit under their job; duplicates folded with flags.
-    expect(html).toContain("Open Opportunity cards · 1");
+    // Opportunity cards sit under their job; duplicates folded with flags in
+    // plain owner words, machine codes behind Details for agents.
+    expect(html).toContain("Open opportunities for this job · 1");
     expect(html).toContain("Rewrite the product page");
-    expect(html).toContain("no longer reproduced");
-    expect(html).toContain("1 duplicate folded under this card");
+    expect(html).toContain("No longer seen in the latest crawl");
+    expect(html).toContain("1 duplicate folded under this one");
     expect(html).toContain("Duplicate product update");
-    expect(html).toContain("expired");
+    expect(html).toContain("Expired");
+    expect(html).not.toContain("Open Opportunity cards");
+    // Owner-facing part of the first card (up to Details for agents) has no
+    // machine codes; the structured fields stay inside the collapsed details.
+    const firstCard = html.slice(html.indexOf("Job A"), html.indexOf("Details for agents"));
+    for (const machine of ["make_findable", "unlinked_product:job:job-a", "job:job-a", "O3_content_gap", "crawl:c1", "role offer"]) {
+      expect(firstCard).not.toContain(machine);
+    }
+    const detailsStart = html.indexOf("Details for agents");
+    const detailsEnd = html.indexOf("</details>", detailsStart);
+    const details = html.slice(detailsStart, detailsEnd);
+    expect(details).toContain("make_findable");
+    expect(details).toContain("unlinked_product:job:job-a");
+    expect(details).toContain("O3_content_gap");
+    expect(details).toContain("crawl:c1");
+    expect(details).toContain("&quot;role&quot;: &quot;offer&quot;");
     // Outside the plan is folded with off-story reasons and outside cards.
     expect(html).toContain("Outside the plan · 2");
     expect(html).toContain("Travellers looking for a hospital.");
     expect(html).toContain("Update the rental page");
     expect(html).toContain("rental searches serve no segment");
-    expect(html).toContain("Link coverage: 10 pages with segments");
+    expect(html).toContain("Link check: 10 pages in the plan");
   });
 
   it("shows the no-story prompt", () => {

@@ -60,35 +60,116 @@ export type PlanLadderStepDef = {
 export const PLAN_LADDER: Record<PlanLadderStepKey, PlanLadderStepDef> = {
   findable: {
     key: "findable",
-    title: "Findable (indexable and linked)",
+    title: "Can be found and reached",
     actionType: "make_findable",
-    ownerAction: "Make the page indexable and link it from the job's hub page.",
+    ownerAction: "Make sure the page can appear in Google and link to it from the job's main page.",
   },
   exists: {
     key: "exists",
-    title: "Exists (a page for the job)",
+    title: "A page exists",
     actionType: "create_page",
     ownerAction: "Create a page that answers this job.",
   },
   right_audience: {
     key: "right_audience",
-    title: "Right audience",
+    title: "Speaks to the right audience",
     actionType: "fix_audience",
-    ownerAction: "Rewrite the page so it speaks to the audience its searches come from.",
+    ownerAction: "Rewrite the page so it speaks to the people searching for it.",
   },
   leads_to_offer: {
     key: "leads_to_offer",
     title: "Leads to the offer or next step",
     actionType: "add_next_step",
-    ownerAction: "Add a link from the page to the next step toward the offer or contact.",
+    ownerAction: "Add a link from this page to the next step toward the offer or contact.",
   },
   ranks: {
     key: "ranks",
-    title: "Ranks",
+    title: "Ranks in search",
     actionType: "improve_ranking",
-    ownerAction: "Improve the page so it ranks for the job's searches.",
+    ownerAction: "Improve the page so it ranks for the searches this job is about.",
   },
 };
+
+/** Plain owner-facing words for plan item states. */
+export const OWNER_PLAN_STATUS: Record<string, string> = {
+  proposed: "New",
+  accepted: "Accepted",
+  dismissed: "Dismissed",
+  done: "Done",
+  closed: "Closed — no longer seen",
+};
+
+export function ownerPlanStatus(status: string): string {
+  return OWNER_PLAN_STATUS[status] ?? status;
+}
+
+/** Plain owner-facing words for open opportunity card states. */
+export const OWNER_OPPORTUNITY_STATUS: Record<string, string> = {
+  detected: "New",
+  accepted: "Accepted",
+  in_progress: "In progress",
+  delivered: "Delivered",
+  parked: "Parked",
+  rejected: "Rejected",
+  closed: "Closed",
+};
+
+export function ownerOpportunityStatus(status: string): string {
+  return OWNER_OPPORTUNITY_STATUS[status] ?? status;
+}
+
+export function ownerOpportunityFlag(flag: string): string {
+  if (flag === "no longer reproduced") return "No longer seen in the latest crawl";
+  if (flag === "expired") return "Expired";
+  return flag;
+}
+
+export const OWNER_MEASURE_LABELS: Record<string, string> = {
+  not_ranking_pages: "Pages not ranking yet",
+  unlinked_product_pages: "Product pages not reachable from the job's main page",
+  wrong_audience_share: "Share of searches that match the page's audience",
+  off_story_clicks_28d: "Clicks on pages outside the plan",
+  demand_query_impressions_28d: "Searches for this job (impressions)",
+  segment_offer_pages: "Pages offering this to this audience",
+  no_next_step_pages: "Pages with no next step",
+};
+
+export function ownerMeasureLabel(item: Pick<PlanItemView, "measure" | "measureLabel">): string {
+  return OWNER_MEASURE_LABELS[item.measure] ?? item.measureLabel;
+}
+
+export function ownerDoneWhen(item: Pick<PlanItemView, "hole" | "key" | "measure" | "doneWhen">): string {
+  const hole = item.hole ?? item.key.split(":")[0] ?? "";
+  if (hole === "missing_page" && item.key.startsWith("missing_page:segment:")) {
+    return "At least one page offers this to this audience";
+  }
+  switch (hole) {
+    case "unlinked_product":
+      return "Every product page can be found and is linked from the job's main page";
+    case "missing_page":
+      return "A page on the site answers this job";
+    case "wrong_audience":
+      return "The page ranks for the audience it is written for";
+    case "no_next_step":
+      return "Every page links to a next step";
+    case "not_ranking":
+      return "None of these pages are left as ranking problems";
+    case "off_story":
+      return "The page is no longer outside the plan, or it has been removed from the site";
+    default:
+      return item.doneWhen;
+  }
+}
+
+export function ownerMeasureValue(measure: string, value: number | null): string {
+  if (value === null) return "not measured yet";
+  if (measure === "wrong_audience_share") return `${(value * 100).toFixed(1)}%`;
+  return String(value);
+}
+
+export function ownerDoneCheckPlain(item: PlanItemView): string {
+  return `Done when ${ownerDoneWhen(item).toLowerCase()}. Now: ${ownerMeasureValue(item.measure, item.currentValue)}; when added: ${ownerMeasureValue(item.measure, item.baseline.value)}.`;
+}
 
 /** Code maps every existing hole onto the fixed ladder. */
 export const PLAN_HOLE_STEP: Record<string, PlanLadderStepKey> = {
@@ -205,12 +286,6 @@ function isOpenStatus(status: string): boolean {
   return status === "proposed" || status === "accepted";
 }
 
-function formatMeasureValue(measure: string, value: number | null): string {
-  if (value === null) return "—";
-  if (measure === "wrong_audience_share") return `${(value * 100).toFixed(1)}%`;
-  return String(value);
-}
-
 export function planDoneCheck(item: PlanItemView): PlanDoneCheck {
   return {
     measure: item.measure,
@@ -223,8 +298,7 @@ export function planDoneCheck(item: PlanItemView): PlanDoneCheck {
 }
 
 export function doneCheckPlain(item: PlanItemView): string {
-  const now = formatMeasureValue(item.measure, item.currentValue);
-  return `Done when ${item.doneWhen}. Now: ${now} (${item.measureLabel}).`;
+  return ownerDoneCheckPlain(item);
 }
 
 function itemHole(item: PlanItemView): string | null {
@@ -358,13 +432,13 @@ export function buildPlanBoard(plan: PlanReadResult): PlanBoard {
     const title = jobSlug
       ? job?.name || cleanTitleFromSlug(jobSlug)
       : segmentItem
-        ? segment ? `${segmentNames.get(segment) ?? segment} — offer page` : "Segment offer page"
-        : item.targetUrl ?? item.key;
+        ? segment ? `${segmentNames.get(segment) ?? segment} — a new page to offer this` : "A new page for this audience"
+        : item.pages[0]?.path ?? item.targetUrl ?? item.key;
     const card: PlanBoardCard = {
       key: cardKey,
       kind,
       title,
-      subtitle: job?.statement ?? (jobSlug ? jobSlug : item.targetUrl ?? null),
+      subtitle: job?.statement ?? null,
       jobSlug,
       jobStatement: job?.statement ?? null,
       segment,
@@ -420,7 +494,7 @@ export function buildPlanBoard(plan: PlanReadResult): PlanBoard {
       key: jobSlug,
       kind: "job",
       title: job.name || cleanTitleFromSlug(slug),
-      subtitle: job.statement ?? slug,
+      subtitle: job.statement ?? null,
       jobSlug: slug,
       jobStatement: job.statement ?? null,
       segment,
@@ -485,7 +559,7 @@ export function buildPlanBoard(plan: PlanReadResult): PlanBoard {
   const selected = cards.map((card) => {
     const chosen = thisMonthKeys.has(card.key);
     const why = chosen
-      ? `First open job in CrawlSEO's board order (${card.segmentName ?? card.segment ?? "no segment"}, step ${card.activeStep?.key ?? "open"}). Phase 3 replaces this pick with the monthly review's initiatives.`
+      ? `One of the first open jobs in plan order${card.segmentName ? ` for ${card.segmentName}` : ""}. The monthly review will pick this month's jobs later.`
       : null;
     return { ...card, thisMonth: chosen, thisMonthWhy: why };
   });

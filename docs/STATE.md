@@ -302,7 +302,10 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   no job) in the plan read's order, never re-ranked. Each card shows the first
   unfinished step of the fixed ladder (findable, exists, right audience, leads to
   the offer, ranks) with a fixed action type and the item's measure/`doneWhen`
-  done check; later steps collapse under the card. Open Opportunity cards sit
+  done check; later steps collapse under the card. Owner-facing text is plain
+  words only; machine strings (plan keys, action type and opportunity type codes,
+  crawl ids, role labels) sit behind one collapsed "Details for agents" per card.
+  Open Opportunity cards sit
   under their job, duplicates fold under their keeper, flags show, "This month"
   takes the first 3–5 open jobs in board order (phase 3's monthly review pick
   plugs in at `selectThisMonthJobs`), and the rest, finished cards, and "Outside
