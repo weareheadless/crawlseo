@@ -218,7 +218,7 @@ beforeEach(() => {
 });
 
 describe("plan refresh", () => {
-  it("creates new hole items, updates open items without changing the baseline, and completes open items whose hole is gone", async () => {
+  it("creates new hole items, updates open items without changing the baseline, completes accepted items whose hole is gone and reopens a recurring hole", async () => {
     const existing = [
       item({
         id: "a",
@@ -249,8 +249,10 @@ describe("plan refresh", () => {
       created: 1,
       updated: 1,
       completed: 1,
+      closed: 0,
+      reopened: 1,
       skippedDismissed: 1,
-      skippedDone: 1,
+      skippedDone: 0,
       collisions: [],
     });
     expect(fake.create).toHaveBeenCalledTimes(1);
@@ -282,11 +284,102 @@ describe("plan refresh", () => {
     expect(dismissed.baseline).toEqual(existing[1]!.baseline);
 
     expect(fake.rows.find((row) => row.id === "g")!.status).toBe("done");
-    expect(fake.rows.find((row) => row.id === "z")!.status).toBe("done");
+    // The legacy done row without an accepted decision reopens as proposed
+    // when its hole recurs.
+    expect(fake.rows.find((row) => row.id === "z")!.status).toBe("proposed");
     expect(fake.rows.find((row) => row.id === "r")!.status).toBe("proposed");
     expect(fake.update).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: "g" }, data: { status: "done" } })
     );
+    expect(fake.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "z" },
+        data: expect.objectContaining({ status: "proposed", decidedBy: null, decidedAt: null }),
+      })
+    );
+  });
+
+  it("closes a proposed item whose hole is gone as no longer detected, never done; accepted items whose hole is gone become done", async () => {
+    const fake = fakePlanDb([
+      item({
+        id: "proposed-gone",
+        key: "not_ranking:job:gone",
+        status: "proposed",
+        jobSlug: "gone",
+      }),
+      item({
+        id: "accepted-gone",
+        key: "missing_page:job:gone-review",
+        hole: "missing_page",
+        status: "accepted",
+        decidedBy: "Alice",
+        decidedAt: new Date("2026-12-03T10:00:00Z"),
+        jobSlug: "gone-review",
+      }),
+      item({
+        id: "legacy-done-gone",
+        key: "not_ranking:job:gone-legacy",
+        status: "done",
+        decidedBy: null,
+        jobSlug: "gone-legacy",
+      }),
+      item({
+        id: "accepted-done-gone",
+        key: "not_ranking:job:gone-done",
+        status: "done",
+        decidedBy: "Bob",
+        decidedAt: new Date("2026-11-20T10:00:00Z"),
+        jobSlug: "gone-done",
+      }),
+      item({
+        id: "proposed-gone-review",
+        key: "missing_page:job:gone-review-two",
+        hole: "missing_page",
+        status: "proposed",
+        jobSlug: "gone-review-two",
+      }),
+    ]);
+    const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T00:00:00Z") });
+    expect(result.status).toBe("refreshed");
+    expect(fake.rows.find((row) => row.id === "proposed-gone")!.status).toBe("closed");
+    expect(fake.rows.find((row) => row.id === "proposed-gone-review")!.status).toBe("closed");
+    expect(fake.rows.find((row) => row.id === "accepted-gone")!.status).toBe("done");
+    // A legacy done row nobody accepted is closed as no longer detected.
+    expect(fake.rows.find((row) => row.id === "legacy-done-gone")!.status).toBe("closed");
+    // An accepted item whose check still passes stays done.
+    expect(fake.rows.find((row) => row.id === "accepted-done-gone")!.status).toBe("done");
+    expect(result.closed).toBe(3);
+    expect(result.completed).toBe(1);
+    expect(result.skippedDone).toBe(1);
+  });
+
+  it("reopens a done accepted item as accepted and a closed item as proposed when the hole recurs", async () => {
+    const fake = fakePlanDb([
+      item({
+        id: "done-accepted-recurring",
+        key: "not_ranking:job:job-a",
+        status: "done",
+        decidedBy: "Alice",
+        decidedAt: new Date("2026-12-03T10:00:00Z"),
+        jobSlug: "job-a",
+      }),
+      item({
+        id: "closed-recurring",
+        key: "not_ranking:job:job-b",
+        status: "closed",
+        decidedBy: null,
+        jobSlug: "job-b",
+      }),
+    ]);
+    const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T00:00:00Z") });
+    expect(result.status).toBe("refreshed");
+    const done = fake.rows.find((row) => row.id === "done-accepted-recurring")!;
+    expect(done.status).toBe("accepted");
+    expect(done.decidedBy).toBe("Alice");
+    const closed = fake.rows.find((row) => row.id === "closed-recurring")!;
+    expect(closed.status).toBe("proposed");
+    expect(result.reopened).toBe(2);
+    expect(result.completed).toBe(0);
   });
 
   it("never closes an open no_next_step item while its page's link evidence is unknown", async () => {

@@ -11,6 +11,14 @@ import type { PlanReasonCode } from "@/lib/plan/types";
  * job-map refresh: upsert a proposed item per hole, leave dismissed items
  * dismissed forever, mark an open item done when its hole is gone, and update
  * an open item's current segment, role and pages without touching its baseline.
+ *
+ * Done semantics: an item is `done` only when it was accepted by a person and
+ * its check now passes (the hole is gone). A proposed item whose hole is gone
+ * is `closed` ("no longer detected"), never done. An item already done or
+ * closed whose hole recurs reopens: a done item that carries an acceptance
+ * returns to `accepted`, otherwise to `proposed`. Legacy `done` rows written
+ * before this rule without an accepted decision become `closed` on the next
+ * refresh when their hole is gone.
  */
 
 export type PlanRefreshOptions = {
@@ -42,6 +50,8 @@ export type RefreshPlanResult = {
   created: number;
   updated: number;
   completed: number;
+  closed: number;
+  reopened: number;
   skippedDismissed: number;
   skippedDone: number;
   collisions: PlanCollisionReport[];
@@ -69,6 +79,8 @@ function blockedResult(
     created: 0,
     updated: 0,
     completed: 0,
+    closed: 0,
+    reopened: 0,
     skippedDismissed: 0,
     skippedDone: 0,
     collisions: [],
@@ -88,7 +100,7 @@ function storedPageUrls(raw: unknown): string[] {
   return out;
 }
 
-type ExistingPlanRow = {
+export type ExistingPlanRow = {
   id: string;
   key: string;
   jobSlug: string | null;
@@ -118,7 +130,7 @@ function rowTime(row: ExistingPlanRow): number {
 /** Existing target rows and open retired rows compete for one successor key. */
 function planRowPriority(row: ExistingPlanRow): number {
   if (row.source !== "hole") return 6;
-  if (row.status === "dismissed" || row.status === "done") return 4;
+  if (row.status === "dismissed" || row.status === "done" || row.status === "closed") return 4;
   if (row.status === "accepted") return 3;
   if (row.status === "proposed") return 2;
   return 1;
@@ -194,6 +206,176 @@ function itemTouchesUnjudgedPage(
     if (ctx.attributionByPageIdentity.get(identity)?.status === "unjudged") return true;
   }
   return false;
+}
+
+export type PlanRefreshOperation =
+  | { kind: "create"; data: Record<string, unknown> }
+  | { kind: "update"; id: string; data: Record<string, unknown> };
+
+export type PlanRefreshCounts = {
+  created: number;
+  updated: number;
+  completed: number;
+  closed: number;
+  reopened: number;
+  skippedDismissed: number;
+  skippedDone: number;
+};
+
+export type PlanRefreshOperationsInput = {
+  ctx: PlanContext;
+  analysis: HoleAnalysis;
+  rows: readonly ExistingPlanRow[];
+  movedIds?: ReadonlySet<string>;
+  projectId: string;
+  siteId: string;
+};
+
+/**
+ * The pure decision half of refresh: what creates and status updates this
+ * refresh would make, without touching the database. Used by
+ * refreshPlanForSite and by the read-only replay proof.
+ */
+export function planRefreshOperations(input: PlanRefreshOperationsInput): {
+  operations: PlanRefreshOperation[];
+  counts: PlanRefreshCounts;
+} {
+  const { ctx, analysis, rows, projectId, siteId } = input;
+  const movedIds = input.movedIds ?? new Set<string>();
+  const existingByKey = new Map(rows.map((item) => [item.key, item]));
+  const operations: PlanRefreshOperation[] = [];
+  const counts: PlanRefreshCounts = {
+    created: 0,
+    updated: 0,
+    completed: 0,
+    closed: 0,
+    reopened: 0,
+    skippedDismissed: 0,
+    skippedDone: 0,
+  };
+
+  for (const hole of analysis.holes) {
+    const current = existingByKey.get(hole.key);
+    if (!current) {
+      operations.push({
+        kind: "create",
+        data: {
+          projectId,
+          siteId,
+          reviewId: null,
+          key: hole.key,
+          segment: hole.segment,
+          role: hole.role,
+          targetUrl: hole.targetUrl,
+          newPage: hole.newPage,
+          jobSlug: hole.jobSlug,
+          pages: hole.pages as never,
+          source: "hole",
+          hole: hole.hole,
+          measure: hole.measure,
+          baseline: hole.baseline as never,
+          doneWhen: hole.doneWhen,
+          status: "proposed",
+        },
+      });
+      counts.created += 1;
+      continue;
+    }
+    if (current.status === "dismissed") {
+      counts.skippedDismissed += 1;
+      continue;
+    }
+    if (current.status === "done" || current.status === "closed") {
+      // A hole that recurs reopens the item. A done item that carries an
+      // accepted decision returns to accepted; anything else to proposed.
+      const reopenStatus =
+        current.status === "done" && current.decidedBy ? "accepted" : "proposed";
+      operations.push({
+        kind: "update",
+        id: current.id,
+        data: {
+          status: reopenStatus,
+          segment: hole.segment,
+          role: hole.role,
+          pages: hole.pages as never,
+          ...(current.status === "closed" || (current.status === "done" && !current.decidedBy)
+            ? { decidedBy: null, decidedAt: null }
+            : {}),
+        },
+      });
+      counts.reopened += 1;
+      continue;
+    }
+    operations.push({
+      kind: "update",
+      id: current.id,
+      data: {
+        segment: hole.segment,
+        role: hole.role,
+        pages: hole.pages as never,
+      },
+    });
+    counts.updated += 1;
+  }
+
+  for (const item of rows) {
+    if (item.source !== "hole") continue;
+    if (analysis.holesByKey.has(item.key)) continue;
+    if (item.status === "dismissed") continue;
+
+    if (item.status === "done") {
+      if (item.decidedBy) {
+        // An accepted item whose check still passes stays done.
+        counts.skippedDone += 1;
+        continue;
+      }
+      // Legacy done from a proposed item: nobody accepted it, so it is closed
+      // as no longer detected, not done. Unjudged/unknown evidence keeps it
+      // open as proposed instead of closing it.
+      if (itemTouchesUnjudgedPage(ctx, item) || noNextStepStillUnknown(ctx, analysis, item)) {
+        operations.push({
+          kind: "update",
+          id: item.id,
+          data: { status: "proposed", decidedBy: null, decidedAt: null },
+        });
+        counts.reopened += 1;
+        continue;
+      }
+      operations.push({
+        kind: "update",
+        id: item.id,
+        data: { status: "closed" },
+      });
+      counts.closed += 1;
+      continue;
+    }
+    if (item.status === "closed") continue;
+    if (item.status !== "proposed" && item.status !== "accepted") continue;
+    // Moving to a successor keeps status, decision and baseline; this refresh
+    // never closes an item because its job retired.
+    if (movedIds.has(item.id)) continue;
+    // An unjudged page gets no item and never closes one; the next cycle's
+    // page-job tranche judges it.
+    if (itemTouchesUnjudgedPage(ctx, item)) continue;
+    if (noNextStepStillUnknown(ctx, analysis, item)) continue;
+    if (item.status === "accepted") {
+      operations.push({
+        kind: "update",
+        id: item.id,
+        data: { status: "done" },
+      });
+      counts.completed += 1;
+    } else {
+      operations.push({
+        kind: "update",
+        id: item.id,
+        data: { status: "closed" },
+      });
+      counts.closed += 1;
+    }
+  }
+
+  return { operations, counts };
 }
 
 export async function refreshPlanForSite(
@@ -285,86 +467,33 @@ export async function refreshPlanForSite(
     }
   }
   const currentRows = (existing as ExistingPlanRow[]).filter((row) => !deletedIds.has(row.id));
-  const existingByKey = new Map(currentRows.map((item) => [item.key, item]));
-
-  let created = 0;
-  let updated = 0;
-  let completed = 0;
-  let skippedDismissed = 0;
-  let skippedDone = 0;
-
-  for (const hole of analysis.holes) {
-    const current = existingByKey.get(hole.key);
-    if (!current) {
-      await db.planItem.create({
-        data: {
-          projectId: site.projectId,
-          siteId,
-          reviewId: null,
-          key: hole.key,
-          segment: hole.segment,
-          role: hole.role,
-          targetUrl: hole.targetUrl,
-          newPage: hole.newPage,
-          jobSlug: hole.jobSlug,
-          pages: hole.pages as never,
-          source: "hole",
-          hole: hole.hole,
-          measure: hole.measure,
-          baseline: hole.baseline as never,
-          doneWhen: hole.doneWhen,
-          status: "proposed",
-        },
-      });
-      created += 1;
-      continue;
+  const { operations, counts } = planRefreshOperations({
+    ctx: loaded.context,
+    analysis,
+    rows: currentRows,
+    movedIds,
+    projectId: site.projectId,
+    siteId,
+  });
+  for (const operation of operations) {
+    if (operation.kind === "create") {
+      await db.planItem.create({ data: operation.data as never });
+    } else {
+      await db.planItem.update({ where: { id: operation.id }, data: operation.data as never });
     }
-    if (current.status === "dismissed") {
-      skippedDismissed += 1;
-      continue;
-    }
-    if (current.status === "done") {
-      skippedDone += 1;
-      continue;
-    }
-    await db.planItem.update({
-      where: { id: current.id },
-      data: {
-        segment: hole.segment,
-        role: hole.role,
-        pages: hole.pages as never,
-      },
-    });
-    updated += 1;
-  }
-
-  for (const item of currentRows) {
-    if (item.source !== "hole") continue;
-    if (item.status !== "proposed" && item.status !== "accepted") continue;
-    if (analysis.holesByKey.has(item.key)) continue;
-    // Moving to a successor keeps status, decision and baseline; this refresh
-    // never closes an item because its job retired.
-    if (movedIds.has(item.id)) continue;
-    // An unjudged page gets no item and never closes one; the next cycle's
-    // page-job tranche judges it.
-    if (itemTouchesUnjudgedPage(loaded.context, item)) continue;
-    if (noNextStepStillUnknown(loaded.context, analysis, item)) continue;
-    await db.planItem.update({
-      where: { id: item.id },
-      data: { status: "done" },
-    });
-    completed += 1;
   }
 
   return {
     status: "refreshed",
     reason: null,
     holes: analysis.holes.length,
-    created,
-    updated,
-    completed,
-    skippedDismissed,
-    skippedDone,
+    created: counts.created,
+    updated: counts.updated,
+    completed: counts.completed,
+    closed: counts.closed,
+    reopened: counts.reopened,
+    skippedDismissed: counts.skippedDismissed,
+    skippedDone: counts.skippedDone,
     collisions,
   };
 }

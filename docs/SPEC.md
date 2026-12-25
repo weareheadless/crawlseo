@@ -413,10 +413,14 @@ crawl's completion date, source names the crawl id).
 
 **Refresh** is one function, run at the end of the crawl job, at the end of the
 job-map refresh and by `scripts/plan.ts`: it upserts a proposed item for each
-hole found; a dismissed item stays dismissed and is never re-proposed; any open
-item (proposed or accepted) whose hole is gone becomes done, except that an open
-`no_next_step` item stays open when its page's link evidence is unknown; open
-items get their current segment, role and pages, never a new baseline. An
+hole found; a dismissed item stays dismissed and is never re-proposed; an
+accepted open item whose hole is gone becomes done, while a proposed item whose
+hole is gone becomes `closed` (no longer detected), never done; a done or closed
+item whose hole recurs reopens (a done item carrying its acceptance returns to
+accepted, otherwise proposed); an open `no_next_step` item stays open when its
+page's link evidence is unknown; open items get their current segment, role and
+pages, never a new baseline. A legacy done row with no accepted decision whose
+hole is gone becomes closed on the next refresh. An
 `unjudged` page gets no plan item and never closes an item: its open items stay
 open until the next cycle's page-job tranche judges the page, for every tenant
 with no config or flag. On every
@@ -476,9 +480,10 @@ page, or a new page for demand no page serves.
 `PlanItem` (Prisma model, per site) holds `key`, `segment` (nullable only for
 `off_story`), `role`, `targetUrl` or `newPage`, `jobSlug`, `pages`, `source`
 (`hole` or `review`), `hole`, `measure`, `baseline`, `doneWhen`, `status`
-(`proposed`, `accepted`, `dismissed` or `done`), `decidedBy`, `decidedAt`,
+(`proposed`, `accepted`, `dismissed`, `done` or `closed`), `decidedBy`, `decidedAt`,
 `projectId`, `siteId`, `reviewId` (null for holes), `createdAt` and `updatedAt`,
-unique on `(siteId, key)`. On the board a person accepts or dismisses an item:
+unique on `(siteId, key)`. `done` means an accepted item whose check now passes;
+`closed` means a proposed item whose hole is no longer detected. On the board a person accepts or dismisses an item:
 `proposed → accepted` or `dismissed`, `accepted → dismissed`; done is set by code
 only, and `decidedBy` is the signed-in user with `decidedAt` now. Accepting
 records the decision only: it creates no task. Work reaches the site through the
@@ -526,13 +531,27 @@ analyst:
 
 ### 5. The board
 
-Work shows in work order: blockers, then each slot with its plan items and then its
-cards, then "Outside the plan". A card sits in the slot of the page it targets; a
-card with no target page takes its job's slot. This is computed when the board is
-read and not stored. Inside a slot `opportunityOrder()` applies (evidence class,
-score, age), and research's `comparePriority` applies only there. The four lanes
-(Timely, Content & business, AEO/GEO, Technical) stay as filters. WAH shows the same
-order.
+The site's board is CrawlSEO's plan in order: one card per job (plus segment-level
+items such as `missing_page:segment` and a page with no job), in the plan's order
+(story segment priority, then the plan's own item order). The board shows
+CrawlSEO's order and never re-ranks. Each card shows only the first unfinished step
+of the fixed ladder — findable (indexable/linked), exists (page for the job), right
+audience, leads to the offer/next step, ranks — with later steps collapsed under
+the card. Code maps each hole onto the ladder (`unlinked_product` → findable,
+`missing_page` → exists, `wrong_audience` → right audience, `no_next_step` → leads
+to the offer, `not_ranking` → ranks). Each step names a fixed action type and the
+done check code runs (the item's measure and `doneWhen`), in plain words for the
+owner and as structured fields for an agent.
+
+Open Opportunity cards show under the job card they attach to; duplicates fold
+under their keeper; `no longer reproduced` and `expired` show as such. Outside-
+placement cards and `off_story` items sit in "Outside the plan", folded. "This
+month" shows the 3–5 jobs to work now: until the monthly review's pick (phase 3)
+lands, the first 3–5 jobs in board order that have an open step, and the code marks
+where phase 3 plugs in. Everything else is folded. The agent queue exposes only
+accepted cards, in board order, with action type, target and done check (the MCP
+tool `seo_get_plan_queue`). A site without a trusted story shows the no-story
+prompt asking the owner to accept the story in WAH Settings.
 
 A card names its target page or new asset, the action, its evidence with dates, the
 expected outcome, effort and confidence, and for timely work `whyNow` and an expiry.
@@ -614,7 +633,7 @@ or lane change is proven on a disposable tenant, never on a customer.
 | 2 Plan | `PlanItem`, holes, measure and dated baseline, slot order, accept and dismiss on the board; retired-job items move to their successor's key on any refresh; segment reordering in WAH Settings | Every item has a source, a measure and a dated baseline; reordering segments in WAH reorders the plan; accepting records the decision only; an open retired-job item moves to its successor keeping status, decision and baseline and a collision keeps one row by the stated rule; Susi's hospitals guide (a traffic loss on an entry page) no longer leads, her top segment's offer work does; Atelier's restoration offer page, lamp product pages and seat/decor catalog pages are in the plan under a segment |
 | 2.1 Whole-site crawl | The crawl and crawl history as in Cadence and cost: no 500-page cap, every sitemap URL and hreflang alternate queued, no `nofollow` or `/cdn-cgi/` link followed, the daily prune; the page-job tranche without a cap | Susi's crawl holds both languages and stops below the ceiling, her first map refresh on it leaves no page unjudged, and her English type pages (`/akumal-house-sale`, `/cozumel-penthouse-sale` and the four others) answer their own jobs; no crawl holds a `/cdn-cgi/` URL or follows a link from a `nofollow` page; every site's daily crawl still finishes the same day; after the first prune only kept crawls have page, link and issue rows, and the previous month's review pack gives the same site-changes section before and after it |
 | 3 Review | The plan in the pack, item status, plan proposals, initiatives named by item, work order in code | A replay on each site reports on every accepted item; every initiative names an item or `outside_plan`; three runs give the same top three |
-| 4 Board | Slots, "Outside the plan", the no-story prompt; WAH shows the same order | The board and WAH list work in the plan's order; a site without a trusted story shows the prompt |
+| 4 Board | Job cards in plan order with the first unfinished ladder step, the fixed action type and done check, Open Opportunity cards under their job, duplicate folding and flags, "This month" (3–5 jobs, phase 3 plug-in marked), "Outside the plan", the no-story prompt, accepted-only agent queue (`seo_get_plan_queue`), done/closed semantics in the refresh; WAH shows the same order | The board and WAH list work in the plan's order; a test proves board order equals plan order; a site without a trusted story shows the prompt; the refresh closes an unaccepted gone hole as no longer detected and reopens a recurring one |
 | 5 Briefs | Segment, role, next page and trusted proof in every brief; the SB7 check on the draft | A brief for one of Susi's offer pages names its segment, role and next page and cites only trusted proof |
 
 Every phase also leaves `npx tsc --noEmit` clean, the full suite green, and no

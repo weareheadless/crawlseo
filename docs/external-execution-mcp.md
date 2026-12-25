@@ -30,6 +30,7 @@ All five are project-scoped: one credential is one tenant. See §6.
 | --- | --- | --- |
 | `seo_list_opportunities` | `connector:read` | The board, in product order, with page/queries and delivery history; a monthly initiative is one row |
 | `seo_get_opportunity` | `connector:read` | One row (or monthly initiative) as a work brief: action, success measure, target pages, executions |
+| `seo_get_plan_queue` | `connector:read` | Accepted plan cards in board order: action type, target and done check |
 | `seo_get_execution_config` | `connector:read` | Repository, branch, deploy doc, adapters — and what is missing |
 | `seo_decide_opportunity` | `connector:write` | Accept, park or reject — with the person who decided |
 | `seo_report_work` | `connector:write` | Records a delivery and moves the opportunity, or accepts a monthly initiative and moves every attached card |

@@ -16,6 +16,7 @@ const STATUS_LABELS: Record<string, string> = {
   accepted: "Accepted",
   dismissed: "Dismissed",
   done: "Done",
+  closed: "Closed — no longer detected",
 };
 
 function formatMeasureValue(measure: string, value: number | null): string {
@@ -47,7 +48,7 @@ function demandText(item: PlanItemView): string {
 
 function statusChipClass(status: string): string {
   if (status === "accepted") return "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
-  if (status === "done") return "border-border bg-background/60 text-muted-foreground";
+  if (status === "done" || status === "closed") return "border-border bg-background/60 text-muted-foreground";
   if (status === "dismissed") return "border-border bg-background/60 text-muted-foreground";
   return "border-primary/30 bg-primary/10 text-primary";
 }

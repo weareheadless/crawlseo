@@ -51,7 +51,14 @@ export type PlanDemand = {
   source: "search_console" | "keyword_volume" | "none";
 };
 
-export type PlanItemStatus = "proposed" | "accepted" | "dismissed" | "done";
+/**
+ * Statuses: `proposed` and `accepted` are open (accepted is the owner's
+ * decision); `dismissed` stays dismissed forever; `done` is an accepted item
+ * whose check now passes; `closed` is a proposed item whose hole is no longer
+ * detected (nobody accepted it). A hole that recurs reopens a done or closed
+ * item. No schema migration is needed: PlanItem.status is a text column.
+ */
+export type PlanItemStatus = "proposed" | "accepted" | "dismissed" | "done" | "closed";
 export type PlanItemSource = "hole" | "review";
 
 export type PlanReasonCode = "no_trusted_story" | "no_story_map" | "no_completed_crawl";
@@ -61,6 +68,8 @@ export type PlanPageRef = {
   path: string;
   role?: StoryMapRole;
   status?: string;
+  /** The job that owns this page, when one does. */
+  job?: string | null;
   /** The attribution reason on an off_story page: page-job note, else job reason. */
   reason?: string;
 };
@@ -171,6 +180,15 @@ export type PlanPageLinkEvidence = {
   storedTargets: number;
 };
 
+export type PlanJobSummary = {
+  slug: string;
+  name: string;
+  statement: string;
+  stage: string;
+  page: string | null;
+  segments: string[];
+};
+
 export type PlanReadResult = {
   reason: string | null;
   reasonCode: PlanReasonCode | null;
@@ -186,6 +204,8 @@ export type PlanReadResult = {
   /** Link evidence for pages with segments: complete vs the two unknown kinds. */
   linkCoverage: PlanLinkCoverage;
   storySegments: Array<{ key: string; name: string }>;
+  /** Jobs in the stored story map, so the board can name them in the owner's words. */
+  jobs: PlanJobSummary[];
   meta: PlanReadMeta;
   generatedAt: string;
 };

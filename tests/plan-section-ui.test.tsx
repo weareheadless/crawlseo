@@ -56,6 +56,7 @@ function plan(overrides: Partial<PlanReadResult> = {}): PlanReadResult {
     slots: [],
     linkCoverage: { pagesWithSegments: 10, complete: 4, linksNotStored: 3, linksOutsideCrawl: 3 },
     storySegments: [{ key: "budget-condo-buyers", name: "Budget condo buyers" }],
+    jobs: [],
     meta: {
       hasSearchConsole: true,
       current28: { start: "2026-11-25", end: "2026-12-22" },

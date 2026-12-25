@@ -80,6 +80,7 @@ export function emptyPlanRead(
     slots: [],
     linkCoverage: { pagesWithSegments: 0, complete: 0, linksNotStored: 0, linksOutsideCrawl: 0 },
     storySegments: [],
+    jobs: [],
     meta: {
       hasSearchConsole: false,
       current28: null,
@@ -226,6 +227,14 @@ export function buildPlanReadFromContext(
     slots: buildSlots(ctx, analysis),
     linkCoverage: linkCoverageForContext(ctx),
     storySegments: ctx.storySegments,
+    jobs: ctx.jobMap.jobs.map((job) => ({
+      slug: job.slug,
+      name: job.topic.name,
+      statement: job.statement,
+      stage: job.stage,
+      page: job.page,
+      segments: [...job.segments],
+    })),
     meta: planMeta(ctx),
     generatedAt,
   };

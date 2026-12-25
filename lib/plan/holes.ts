@@ -775,7 +775,7 @@ export function pageRefsForUrls(ctx: PlanContext, urls: readonly string[]): Plan
     return {
       url,
       path: record?.path ?? (identity || url),
-      ...(record ? { role: record.role, status: record.status } : {}),
+      ...(record ? { role: record.role, status: record.status, job: record.job } : {}),
       ...(record && record.status === "off_story" ? { reason: record.reason } : {}),
     };
   });

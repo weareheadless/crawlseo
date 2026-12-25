@@ -38,6 +38,7 @@ import { readInitiativeWorkBrief, readReviewCardOrder } from "@/lib/opportunitie
 import { readOutcomeRecord } from "@/lib/opportunities/outcomes";
 import { decideOpportunityAsExecutor } from "@/lib/opportunities/decide";
 import { projectSite } from "@/lib/projects/project-site";
+import { readAcceptedPlanQueue } from "@/lib/plan/queue";
 
 type ToolData = Record<string, unknown>;
 
@@ -717,6 +718,26 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
             cardOrder: reviewOrder,
           })
         );
+      } catch (error) {
+        return failure(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    "seo_get_plan_queue",
+    {
+      description:
+        "Read the accepted plan queue for this site in CrawlSEO's board order. Only accepted cards are listed; "
+        + "each entry has its fixed ladder step and action type, target, and done check (measure, doneWhen, "
+        + "current value and baseline). Proposed cards are waiting for a person to accept them and are not in the queue.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        requireProjectScope(principal, "connector:read");
+        const site = await projectSite(projectId);
+        return success({ ...(await readAcceptedPlanQueue(db as never, site.id)), domain: site.domain });
       } catch (error) {
         return failure(error);
       }

@@ -510,6 +510,8 @@ model PlanItem {
   /// { value, window: { start, end } | null, source }, set when created and never changed.
   baseline   Json
   doneWhen   String
+  /// proposed, accepted, dismissed, done (accepted item whose check passes) or
+  /// closed (proposed item whose hole is no longer detected). Text column: no migration.
   status     String    @default("proposed")
   decidedBy  String?
   decidedAt  DateTime?

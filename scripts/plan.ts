@@ -207,6 +207,7 @@ export async function main(): Promise<void> {
           slots: [],
           linkCoverage: { pagesWithSegments: 0, complete: 0, linksNotStored: 0, linksOutsideCrawl: 0 },
           storySegments: [],
+          jobs: [],
           meta: { hasSearchConsole: false, current28: null, previous28: null, evidence90: null, crawlId: null, crawlDate: null },
           generatedAt: nowIso,
         } satisfies PlanReadResult;

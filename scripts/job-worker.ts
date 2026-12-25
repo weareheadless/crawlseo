@@ -164,7 +164,7 @@ async function executeJob(
         const plan = await refreshPlanForSite(db, job.siteId);
         if (plan.status === "refreshed") {
           console.log(
-            `[CrawlSEO worker] plan refreshed for ${job.siteId}: ${plan.created} created, ${plan.updated} updated, ${plan.completed} done`
+            `[CrawlSEO worker] plan refreshed for ${job.siteId}: ${plan.created} created, ${plan.updated} updated, ${plan.completed} done, ${plan.closed} closed, ${plan.reopened} reopened`
           );
           for (const collision of plan.collisions) {
             console.log(`[CrawlSEO worker] plan collision ${formatPlanCollision(collision)}`);

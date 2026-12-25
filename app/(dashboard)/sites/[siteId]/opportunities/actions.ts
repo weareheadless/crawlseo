@@ -229,6 +229,7 @@ export async function decidePlanItemAction(
   const decidedBy = user?.name || user?.email || userId;
   await decidePlanItem(db, { siteId, itemId, decision, decidedBy });
   revalidatePath(`/sites/${siteId}/opportunities`);
+  revalidatePath(`/sites/${siteId}`);
   return {
     ok: true,
     message:

@@ -297,6 +297,18 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   [`architecture/opportunity-capability-ownership.md`](architecture/opportunity-capability-ownership.md).
 - Owners decide in the UI (`components/funnel/decision-bar.tsx`) or over MCP
   (`seo_decide_opportunity`).
+- The Overview page renders the board (`components/funnel/plan-board.tsx`,
+  `lib/plan/board.ts`): one card per job (plus segment-level items and pages with
+  no job) in the plan read's order, never re-ranked. Each card shows the first
+  unfinished step of the fixed ladder (findable, exists, right audience, leads to
+  the offer, ranks) with a fixed action type and the item's measure/`doneWhen`
+  done check; later steps collapse under the card. Open Opportunity cards sit
+  under their job, duplicates fold under their keeper, flags show, "This month"
+  takes the first 3–5 open jobs in board order (phase 3's monthly review pick
+  plugs in at `selectThisMonthJobs`), and the rest, finished cards, and "Outside
+  the plan" are folded. A site without a trusted story shows the no-story prompt.
+  `seo_get_plan_queue` returns only accepted cards in board order with action
+  type, target and done check.
 
 ## Plan
 
@@ -354,10 +366,15 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   nothing and leaves existing open items alone; the plan reads empty with that
   reason.
 - `refreshPlanForSite` (`lib/plan/refresh.ts`) upserts proposed items per hole,
-  leaves dismissed items dismissed, marks open items done when the hole is gone
-  (never closing an open `no_next_step` item while its link evidence is unknown),
-  updates open items' current segment, role and pages, and never changes a
-  baseline. An `unjudged` page gets no plan item and never closes one: an open
+  leaves dismissed items dismissed, and marks an accepted open item `done` only
+  when the hole is gone; a proposed item whose hole is gone becomes `closed` (no
+  longer detected), never done. A done or closed item whose hole recurs reopens
+  (done with an acceptance returns to accepted, otherwise proposed); a legacy
+  done row without an acceptance whose hole is gone becomes closed. It never
+  closes an open `no_next_step` item while its link evidence is unknown, updates
+  open items' current segment, role and pages, never changes a baseline, and
+  returns `completed`, `closed` and `reopened` counts plus collisions. The pure
+  `planRefreshOperations` is the same decision used by the read-only replay. An `unjudged` page gets no plan item and never closes one: an open
   item whose page is unjudged stays open until the next cycle's page-job tranche
   judges the page, for every tenant with no config or flag. On every refresh,
   read from the saved job map rather than a
@@ -418,7 +435,8 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   cards under "Outside the plan" with their reason. Accept / dismiss records
   `decidedBy`/`decidedAt`; accepting creates no task. Done is code-only.
   Phase 3 adds the plan to the review pack and ties initiatives by `planItemId`;
-  phase 4 folds the section into the slot board.
+  phase 4 puts the board on the Overview page (the opportunities page keeps this
+  Plan section as a detail view).
 
 ## Monthly review
 

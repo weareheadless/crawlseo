@@ -16,6 +16,8 @@ import { CsvExportButton } from "@/components/ui/csv-export-button";
 import { TimeframeSelect } from "@/components/sites/timeframe-select";
 import { parseSeoTimeframe } from "@/lib/seo-timeframes";
 import { getFunnelOverview } from "@/lib/funnel/views";
+import { readPlanForSite } from "@/lib/plan/read";
+import { PlanBoard } from "@/components/funnel/plan-board";
 import { TaxonomyReviewNotice } from "@/components/research/taxonomy-review-notice";
 import { loadGa4ForSites } from "@/lib/analytics/ga4-dashboard";
 import { AnalyticsDetail } from "@/components/dashboard/analytics-detail";
@@ -47,7 +49,7 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
     redirect("/sites");
   }
 
-  const [latestCrawl, latestVital, funnel, analytics] = await Promise.all([
+  const [latestCrawl, latestVital, funnel, analytics, plan] = await Promise.all([
     db.crawl.findFirst({
       where: { siteId, status: "COMPLETED" },
       orderBy: { finishedAt: "desc" },
@@ -60,6 +62,7 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
     }),
     site.projectId ? getFunnelOverview(db, site.projectId, site.id) : Promise.resolve(null),
     loadGa4ForSites([site.id], days),
+    readPlanForSite(db as never, siteId),
   ]);
   const analyticsMetrics = analytics.get(site.id);
 
@@ -81,6 +84,10 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
       />
 
       <TaxonomyReviewNotice siteId={siteId} />
+
+      {/* The board (SPEC §5): the plan in CrawlSEO's order, replacing the old
+          overview's loss-first "what to play next" panels. */}
+      <PlanBoard siteId={siteId} plan={plan} />
 
       {/* The funnel, in order. Each stage links to its surface. */}
       <ol className="mb-6 grid grid-cols-1 gap-2 sm:grid-cols-5">
@@ -104,107 +111,6 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
           </li>
         ))}
       </ol>
-
-      {/* The funnel decides; legacy decision panels are gone from this page. */}
-      {funnel && (
-        <div className="mb-6 grid gap-4 lg:grid-cols-2">
-          <section className="panel p-4 sm:p-5" aria-labelledby="overview-next">
-            <div className="flex items-baseline justify-between gap-2">
-              <h2 id="overview-next" className="font-heading text-lg font-semibold">What to play next</h2>
-              <Link className="text-xs text-primary hover:underline" href={`/sites/${siteId}/opportunities`}>
-                All opportunities →
-              </Link>
-            </div>
-            {funnel.topOpportunities.length === 0 ? (
-              <p className="mt-3 text-sm text-muted-foreground">
-                Nothing detected yet. Refresh from stored evidence on the Opportunities board to detect work.
-              </p>
-            ) : (
-              <ul className="mt-3 space-y-2">
-                {funnel.topOpportunities.map((row) => (
-                  <li key={row.id}>
-                    <Link
-                      href={`/sites/${siteId}/opportunities/${row.id}`}
-                      className="block rounded-lg border border-border px-3 py-2 transition hover:border-primary/40"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="min-w-0 flex-1 truncate text-sm text-foreground">{row.title}</span>
-                        <span className="font-mono text-xs text-muted-foreground">{row.score ?? "—"}</span>
-                      </div>
-                      {row.reason && <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{row.reason}</p>}
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-
-          <section className="panel p-4 sm:p-5" aria-labelledby="overview-running">
-            <div className="flex items-baseline justify-between gap-2">
-              <h2 id="overview-running" className="font-heading text-lg font-semibold">In flight</h2>
-              <Link className="text-xs text-primary hover:underline" href={`/sites/${siteId}/work`}>
-                Open Work →
-              </Link>
-            </div>
-            {funnel.tasks.length === 0 ? (
-              <p className="mt-3 text-sm text-muted-foreground">
-                No task yet. Accepting an opportunity is the only way work enters the queue.
-              </p>
-            ) : (
-              <ul className="mt-3 space-y-2">
-                {funnel.tasks.map((task) => (
-                  <li key={task.id}>
-                    <Link
-                      href={`/sites/${siteId}/opportunities/${task.opportunityId}`}
-                      className="block rounded-lg border border-border px-3 py-2 transition hover:border-primary/40"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="min-w-0 flex-1 truncate text-sm text-foreground">{task.title}</span>
-                        <span className="text-[11px] text-muted-foreground">{task.status.replaceAll("_", " ")}</span>
-                      </div>
-                      <p className="mt-0.5 text-[11px] text-muted-foreground">
-                        executor {task.assignedTo}
-                        {task.agentPreparedById ? " · prepared by agent" : ""}
-                      </p>
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {funnel.recentVerdicts.length > 0 && (
-              <p className="mt-3 text-[11px] text-muted-foreground">
-                Outcomes: {funnel.recentVerdicts.map((v) => `${v.count} ${v.verdict.replaceAll("_", " ")}`).join(" · ")}
-              </p>
-            )}
-            {/* The measured track record: what this account's delivered work actually did,
-                by lane. Until something is measured the line says so rather than showing a
-                zero win rate that would read as a failed record. */}
-            {funnel.trackRecord.measured > 0 ? (
-              <p className="mt-1 text-[11px] text-muted-foreground">
-                {`Track record: ${funnel.trackRecord.improved} of ${funnel.trackRecord.measured} measured changes improved. `}
-                {funnel.trackRecord.lanes
-                  .filter((lane) => lane.lane != null)
-                  .map((lane) => `${lane.lane!.replaceAll("_", " ")} ${lane.improved}/${lane.measured}`)
-                  .join(" · ")}
-              </p>
-            ) : (
-              <p className="mt-1 text-[11px] text-muted-foreground">
-                No delivered change has been measured yet, so there is no track record to show.
-              </p>
-            )}
-            {/* CMP-009: delivered work is not measured work. The product's definition of
-                done requires a check, so the gap is stated here rather than left to a
-                verdict count that reads like a result. */}
-            {funnel.outcomeCoverage.delivered > 0 && (
-              <p className="mt-1 text-[11px] text-muted-foreground">
-                {`Measured ${funnel.outcomeCoverage.measured} of ${funnel.outcomeCoverage.delivered} delivered · ${
-                  funnel.outcomeCoverage.pending
-                } waiting for the 28-day window · ${funnel.outcomeCoverage.unbaselined} with no baseline to measure against`}
-              </p>
-            )}
-          </section>
-        </div>
-      )}
 
       {site._count.keywords === 0 && site._count.pages === 0 ? (
         <div className="mb-4 rounded-lg border border-dashed border-border/70 bg-muted/20 px-4 py-3 text-sm text-muted-foreground">
