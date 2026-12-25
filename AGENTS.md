@@ -8,6 +8,12 @@
   page's title and description with `seo-tags`, then `publish-site --apply` after
   every write, then a check of the live page. Read `docs/wix-delivery.md` and the
   bridge's `docs/PAGE_DELIVERY.md` before changing delivery code.
+- **AI is always available**: every model call goes through the Cloudflare AI
+  Gateway chain opencode → open-design → commandcode → openrouter
+  (`lib/ai/provider-chain.ts`, `lib/ai/chat.ts`), which moves to the next account
+  on a refusal, a quota or an output limit by itself. One account's quota or
+  wallet is never a reason to wait, postpone or call AI work blocked: run it and
+  read the result. Only a refusal from every account is a failure.
 - This project uses Next.js (App Router), TypeScript, Prisma, and Tailwind CSS v4.
   Follow the patterns in `lib/`, `app/` and `components/` before adding new ones.
 
