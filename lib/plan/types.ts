@@ -10,6 +10,7 @@ import type { StoryMapRole } from "@/lib/research/job-map";
 
 export type PlanHole =
   | "not_ranking"
+  | "unlinked_product"
   | "wrong_audience"
   | "off_story"
   | "missing_page"
@@ -17,6 +18,7 @@ export type PlanHole =
 
 export type PlanMeasure =
   | "not_ranking_pages"
+  | "unlinked_product_pages"
   | "wrong_audience_share"
   | "off_story_clicks_28d"
   | "demand_query_impressions_28d"
@@ -24,7 +26,8 @@ export type PlanMeasure =
   | "no_next_step_pages";
 
 export const PLAN_MEASURE_LABELS: Record<PlanMeasure, string> = {
-  not_ranking_pages: "Not-ranking pages (action pages excluded)",
+  not_ranking_pages: "Not-ranking pages (action pages excluded; product pages measured by hub link)",
+  unlinked_product_pages: "Product pages not indexable or not linked from their job hub",
   wrong_audience_share: "Highest own-segment share of judged non-brand impressions (90d)",
   off_story_clicks_28d: "Page clicks (28d)",
   demand_query_impressions_28d: "Demand query impressions (28d)",
@@ -89,6 +92,11 @@ export type PlanItemView = {
   updatedAt: string | null;
 };
 
+export type PlanSlotVariant = {
+  url: string;
+  path: string;
+};
+
 export type PlanSlotView = {
   key: string;
   url: string | null;
@@ -103,6 +111,8 @@ export type PlanSlotView = {
   newPage: boolean;
   demand: PlanDemand;
   urgency: number;
+  /** Locale translations folded under this source page. */
+  variants?: PlanSlotVariant[];
 };
 
 export type PlanReadMeta = {

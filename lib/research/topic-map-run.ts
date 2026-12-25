@@ -30,6 +30,7 @@ import { projectTopicTaxonomy, saveTopicTaxonomy, type TopicTaxonomy } from "@/l
 import { recordTaxonomyApproval } from "@/lib/research/taxonomy-review";
 import { providerCountry } from "@/lib/site/context";
 import { formatPlanCollision, refreshPlanForSite } from "@/lib/plan/refresh";
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 
 /**
  * One semantic pass over a site's demand: the job map decides the jobs and their
@@ -131,8 +132,12 @@ export async function buildJobMapProposalContext(
   // `--no-search-console` simulates a new site: measured GSC queries are dropped
   // from the job-map input, so jobs come from the research forms only.
   const measuredQueries = options.noSearchConsole ? [] : rawData.queries;
-  const seenQuery = new Set(measuredQueries.map((row) => normalizeQuery(row.query)));
-  const demandQueries = measuredQueries.map((query) => ({
+  const cleanedMeasured = measuredQueries.flatMap((row) => {
+    const query = cleanQuery(row.query);
+    return query ? [{ ...row, query }] : [];
+  });
+  const seenQuery = new Set(cleanedMeasured.map((row) => normalizeQuery(row.query)));
+  const demandQueries = cleanedMeasured.map((query) => ({
     query: query.query,
     impressions: query.impressions,
     volume: query.volume,

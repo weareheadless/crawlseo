@@ -5,6 +5,7 @@ import {
   type PerformanceWindow,
   type QueryPagePerformance,
 } from "@/lib/funnel/performance-window";
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 
 /**
  * SQL readers for the windowed performance projection (plan P1).
@@ -60,6 +61,37 @@ export async function latestKeywordDate(db: PerformanceDb, siteId: string): Prom
   return row?.date ?? null;
 }
 
+/**
+ * Clean funnel-label annotations from stored query rows and merge rows that
+ * become the same query, so a legacy poisoned row adds its impressions to the
+ * real query instead of appearing as a second query.
+ */
+export function cleanQueryPageRows(rows: readonly QueryPageRow[]): QueryPageRow[] {
+  const merged = new Map<string, QueryPageRow>();
+  for (const row of rows) {
+    const query = cleanQuery(row.query);
+    if (!query) continue;
+    const key = `${query}\u0000${row.page}`;
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, { ...row, query, clicks: Number(row.clicks), impressions: Number(row.impressions) });
+      continue;
+    }
+    existing.clicks += Number(row.clicks);
+    existing.impressions += Number(row.impressions);
+    if (existing.weighted_position != null && row.weighted_position != null) {
+      existing.weighted_position += Number(row.weighted_position);
+    } else if (existing.weighted_position == null && row.weighted_position != null) {
+      existing.weighted_position = Number(row.weighted_position);
+    }
+    existing.observations += Number(row.observations);
+    existing.segments = Math.max(existing.segments, Number(row.segments));
+    if (row.first_date < existing.first_date) existing.first_date = row.first_date;
+    if (row.last_date > existing.last_date) existing.last_date = row.last_date;
+  }
+  return [...merged.values()];
+}
+
 export async function readQueryPagePerformance(
   db: PerformanceDb,
   siteId: string,
@@ -84,7 +116,7 @@ export async function readQueryPagePerformance(
       AND "page" <> ''
     GROUP BY "query", "page"
   `;
-  return rows.map(toPerformance);
+  return cleanQueryPageRows(rows).map(toPerformance);
 }
 
 export async function readPagePerformance(

@@ -18,6 +18,7 @@ import type { BusinessKnowledgeFields } from "@/lib/projects/business-knowledge"
 import { readBusinessKnowledgeSplit } from "@/lib/site/context";
 import { persistSchemaSemanticsIssues } from "./schema-semantics-persistence";
 import { CRAWL_PAGE_CEILING } from "./page-ceiling";
+import { normalizeContactHref } from "@/lib/contact-links";
 
 export { CRAWL_PAGE_CEILING };
 
@@ -690,12 +691,21 @@ export function parseHtml(
     if (!hrefMatch) continue;
 
     // Browsers decode HTML entities in an href before requesting the URL.
-    const abs = normalizeUrl(decodeEntities(hrefMatch[1]), url);
-    if (!abs) continue;
+    const rawHref = decodeEntities(hrefMatch[1]);
+    let abs = normalizeUrl(rawHref, url);
+    let isContact = false;
+    if (!abs) {
+      // tel:, mailto:, sms: and similar are conversion steps, not crawlable
+      // pages. Store them so the plan can see a page's direct contact link.
+      const contact = normalizeContactHref(rawHref, url);
+      if (!contact) continue;
+      abs = contact;
+      isContact = true;
+    }
 
     const anchorText = decodeEntities(stripTags(anchorContent)).slice(0, 200) || null;
     const isNofollow = /\brel=["'][^"']*nofollow[^"']*["']/i.test(attrs);
-    const isInternal = sameHost(abs, seedUrl);
+    const isInternal = !isContact && sameHost(abs, seedUrl);
 
     // One stored row per (targetUrl, isNofollow) within a page, with the first
     // anchor text. Nav, footer and repeated links then cost one row each, and
@@ -716,7 +726,7 @@ export function parseHtml(
     if (isInternal) {
       internalOutlinks.push(abs);
       if (!isNofollow) followed.push(abs);
-    } else {
+    } else if (!isContact) {
       externalOutlinks.push(abs);
     }
   }

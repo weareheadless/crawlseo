@@ -1,3 +1,4 @@
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 import { getUserIdFromCookies } from "@/lib/session-helper";
 import { db } from "@/lib/db";
 
@@ -29,7 +30,7 @@ export async function GET(
     const withRankData = await Promise.all(
       savedKeywords.map(async (sk) => {
         const latestKeyword = await db.keyword.findFirst({
-          where: { siteId, query: sk.query },
+          where: { siteId, query: { in: [sk.query, cleanQuery(sk.query || "")].filter(Boolean) } },
           orderBy: { date: "desc" },
           select: {
             clicks: true,
@@ -88,16 +89,20 @@ export async function POST(
       );
     }
 
+    const query = cleanQuery(body.query);
+    if (!query) {
+      return Response.json({ error: "Query has no search terms" }, { status: 400 });
+    }
     const saved = await db.savedKeyword.upsert({
       where: {
         siteId_query: {
           siteId,
-          query: body.query,
+          query,
         },
       },
       create: {
         siteId,
-        query: body.query,
+        query,
         notes: body.notes ?? null,
       },
       update: {

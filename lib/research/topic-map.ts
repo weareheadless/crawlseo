@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import type { PrismaClient } from "@prisma/client";
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 
 import { chatJson } from "@/lib/ai/chat";
 import { looksUnmeasuredText } from "@/lib/crawler/engine";
@@ -801,11 +802,13 @@ export async function loadTopicMapData(
     const dims = asRecord(row.dimensions);
     const metrics = asRecord(row.metrics);
     if (typeof dims.query !== "string" || dims.windowRole === "previous") continue;
+    const query = cleanQuery(dims.query);
+    if (!query) continue;
     const impressions = numberValue(asRecord(metrics["first_party:impressions"]).value);
     const clicks = numberValue(asRecord(metrics["first_party:clicks"]).value);
     const position = numberValue(asRecord(metrics["first_party:position"]).value);
     if (typeof dims.url === "string" && dims.url) {
-      const key = `${normalizeTopicText(dims.query)}\u0000${dims.url}`;
+      const key = `${normalizeTopicText(query)}\u0000${dims.url}`;
       const existing = pageQueryRows.get(key);
       if (existing) {
         existing.impressions += impressions;
@@ -819,7 +822,7 @@ export async function loadTopicMapData(
         }
       } else {
         pageQueryRows.set(key, {
-          query: dims.query,
+          query,
           url: dims.url,
           impressions,
           clicks,
@@ -829,15 +832,15 @@ export async function loadTopicMapData(
         });
       }
     }
-    const existing = byQuery.get(dims.query);
+    const existing = byQuery.get(query);
     if (existing) {
       existing.impressions += impressions;
       existing.clicks += clicks;
       if (position != null) existing.position = existing.position == null ? position : (existing.position + position) / 2;
       if (row.observedAt > existing.observedAt) existing.observedAt = row.observedAt;
     } else {
-      byQuery.set(dims.query, {
-        query: dims.query,
+      byQuery.set(query, {
+        query,
         impressions,
         clicks,
         position,
@@ -855,8 +858,10 @@ export async function loadTopicMapData(
     const dims = asRecord(row.dimensions);
     const metrics = asRecord(row.metrics);
     if (typeof dims.query !== "string") continue;
-    if (!metricsByQuery.has(dims.query)) {
-      metricsByQuery.set(dims.query, {
+    const query = cleanQuery(dims.query);
+    if (!query) continue;
+    if (!metricsByQuery.has(query)) {
+      metricsByQuery.set(query, {
         volume: nullableNumber(asRecord(metrics["provider:volume"]).value),
         difficulty: nullableNumber(asRecord(metrics["provider:difficulty"]).value),
       });
@@ -1561,6 +1566,8 @@ export async function storeTopicMap(
     void clusterId;
 
     for (const query of cluster.queries) {
+      const cleanedQuery = cleanQuery(query.query);
+      if (!cleanedQuery) continue;
       const metrics: Record<string, MetricValue> = {
         "derived:impressions": { value: query.impressions, unit: "count", source: "derived" },
         "derived:clicks": { value: query.clicks, unit: "count", source: "derived" },
@@ -1569,7 +1576,7 @@ export async function storeTopicMap(
       if (query.volume != null) metrics["derived:volume"] = { value: query.volume, unit: "searches/month", source: "derived" };
       const dimensions: Record<string, unknown> = {
         cluster: cluster.slug,
-        query: query.query,
+        query: cleanedQuery,
         source: "topic-map-v1",
         topic: cluster.name,
       };
@@ -1584,13 +1591,13 @@ export async function storeTopicMap(
         dimensions: dimensions as never,
         metrics,
       });
-      await supersedeMembership(db, map.projectId, cluster.slug, query.query, stored.id);
+      await supersedeMembership(db, map.projectId, cluster.slug, cleanedQuery, stored.id);
       memberships += 1;
     }
   }
 
   let superseded = 0;
-  const newMembersBySlug = new Map(map.clusters.map((cluster) => [cluster.slug, cluster.queries.map((query) => query.query)]));
+  const newMembersBySlug = new Map(map.clusters.map((cluster) => [cluster.slug, cluster.queries.flatMap((query) => { const cleaned = cleanQuery(query.query); return cleaned ? [cleaned] : []; })]));
   for (const row of existing) {
     if (newSlugs.has(row.slug) || row.tracked) continue;
     const oldMembers = await membershipQueries(db, map.projectId, row.slug);

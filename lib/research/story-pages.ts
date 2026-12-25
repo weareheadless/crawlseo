@@ -1,6 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 import { latestKeywordDate, readQueryPagePerformance } from "@/lib/funnel/gsc-performance";
 import { performanceWindowEndingAt } from "@/lib/funnel/performance-window";
 import {
@@ -97,11 +98,34 @@ export type AttributeStoryPagesInput = {
   jobMap: Pick<JobMap, "jobs" | "verdicts" | "pageTypeRules" | "excludePaths" | "pageJobs">;
   /** Trusted story segment keys, in priority order. */
   segmentKeys: readonly string[];
-  /** Latest crawl's indexable pages. */
-  pages: readonly { url: string; path?: string }[];
+  /** Latest crawl's indexable pages. `canonical` folds a page to its declared canonical. */
+  pages: readonly { url: string; path?: string; canonical?: string | null }[];
   /** Search Console query × page impressions for the window. */
   traffic: readonly StoryPageTrafficRow[];
+  /** Locale codes whose leading path segment is a translation of the source page. */
+  localeCodes?: readonly string[];
 };
+
+/** A leading locale segment such as /en, /es or /pt-br, for any supplied locale code. */
+export function localeCodePrefixes(codes: readonly string[] | undefined): string[] {
+  const out = new Set<string>();
+  for (const raw of codes ?? []) {
+    const code = raw.trim().toLowerCase();
+    if (/^[a-z]{2}(?:-[a-z]{2})?$/.test(code)) out.add(code);
+  }
+  return [...out];
+}
+
+/** Strip a leading locale segment from a normalized path key, returning `/` for the locale home. */
+export function foldLocalePath(path: string, localeCodes: readonly string[] | undefined): string {
+  const prefixes = localeCodePrefixes(localeCodes);
+  if (prefixes.length === 0 || !path || path === "/") return path;
+  const match = /^\/([^/]+)(\/.*)?$/.exec(path);
+  if (!match) return path;
+  if (!prefixes.includes(match[1]!.toLowerCase())) return path;
+  const rest = match[2] ?? "";
+  return rest ? rest.replace(/\/+$/, "") || "/" : "/";
+}
 
 function uniqueInOrder(values: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -131,29 +155,94 @@ function uniqueInOrder(values: readonly string[]): string[] {
  * impressions; a segment counts at 25% or more of them.
  */
 export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageAttribution[] {
+  // Without an explicit locale list, a leading two-letter segment folds when the
+  // source path exists in the same inventory (`/en/sieges` + `/sieges`). This is
+  // the same fact the stored map records, derived only when no config exists.
+  let effectiveLocaleCodes = localeCodePrefixes(input.localeCodes);
+  if (effectiveLocaleCodes.length === 0) {
+    const rawPaths = new Set(input.pages.map((page) => storyMapPathKey(page.url || page.path || "")));
+    const auto = new Set<string>();
+    for (const raw of rawPaths) {
+      const match = /^\/([a-z]{2}(?:-[a-z]{2})?)(\/.*)?$/i.exec(raw);
+      if (!match) continue;
+      const prefix = match[1]!.toLowerCase();
+      const rest = match[2] || "/";
+      if (rawPaths.has(rest)) auto.add(prefix);
+    }
+    effectiveLocaleCodes = [...auto];
+  }
+  input = { ...input, localeCodes: effectiveLocaleCodes };
   const segmentKeys = uniqueInOrder(input.segmentKeys);
   const segmentOrder = new Map(segmentKeys.map((key, index) => [key, index]));
   const jobBySlug = new Map<string, Job>(input.jobMap.jobs.map((job) => [job.slug, job]));
 
   const verdictByQuery = new Map<string, JobVerdict>();
   for (const verdict of input.jobMap.verdicts) {
-    const key = normalizeQuery(verdict.query);
+    const key = normalizeQuery(cleanQuery(verdict.query));
     if (key) verdictByQuery.set(key, verdict);
   }
   const pageJobByPath = new Map<string, PageJobVerdict>();
   for (const verdict of input.jobMap.pageJobs ?? []) {
-    const key = storyMapPathKey(verdict.path);
+    const key = foldLocalePath(storyMapPathKey(verdict.path), input.localeCodes);
     if (key) pageJobByPath.set(key, verdict);
   }
 
   const targetJobsByPath = new Map<string, Job[]>();
   for (const job of input.jobMap.jobs) {
     if (!job.page) continue;
-    const key = storyMapPathKey(job.page);
+    const key = foldLocalePath(storyMapPathKey(job.page), input.localeCodes);
     if (!key) continue;
     const bucket = targetJobsByPath.get(key) ?? [];
     bucket.push(job);
     targetJobsByPath.set(key, bucket);
+  }
+
+  // Fold query variants, canonical targets and locale translations to one page
+  // path before anything is counted. The source path is the preferred spelling.
+  const canonicalByRawPath = new Map<string, string>();
+  for (const page of input.pages) {
+    const raw = storyMapPathKey(page.url || page.path || "");
+    if (!raw || !page.canonical) continue;
+    const target = storyMapPathKey(page.canonical);
+    if (target && target !== raw) canonicalByRawPath.set(raw, target);
+  }
+  const resolvePath = (raw: string): string => {
+    let current = raw;
+    const seen = new Set<string>();
+    for (let hop = 0; hop < 10; hop += 1) {
+      if (seen.has(current)) break;
+      seen.add(current);
+      const next = canonicalByRawPath.get(current);
+      if (!next) break;
+      current = next;
+    }
+    return foldLocalePath(current, input.localeCodes);
+  };
+  const pathRemap = new Map<string, string>();
+  const pageByPath = new Map<string, { url: string; rawPath: string; path: string; hasQuery: boolean }>();
+  for (const page of input.pages) {
+    const rawUrl = page.url || page.path || "";
+    const rawPath = storyMapPathKey(rawUrl);
+    if (!rawPath) continue;
+    const path = resolvePath(rawPath);
+    pathRemap.set(rawPath, path);
+    const existing = pageByPath.get(path);
+    const candidate = {
+      url: rawUrl,
+      rawPath,
+      path,
+      hasQuery: /[?#]/.test(rawUrl),
+    };
+    if (!existing) {
+      pageByPath.set(path, candidate);
+      continue;
+    }
+    const candidateIsSource = candidate.rawPath === path;
+    const existingIsSource = existing.rawPath === path;
+    if (candidateIsSource && !existingIsSource) pageByPath.set(path, candidate);
+    else if (candidateIsSource === existingIsSource && existing.hasQuery && !candidate.hasQuery) {
+      pageByPath.set(path, candidate);
+    }
   }
 
   // Aggregate Search Console rows by page path and query. A page can be
@@ -161,8 +250,10 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
   const trafficByPath = new Map<string, Map<string, { query: string; impressions: number }>>();
   for (const row of input.traffic) {
     if (!row.page || !row.query || !Number.isFinite(row.impressions) || row.impressions <= 0) continue;
-    const path = storyMapPathKey(row.page);
-    const query = normalizeQuery(row.query);
+    const rawPath = storyMapPathKey(row.page);
+    if (!rawPath) continue;
+    const path = pathRemap.get(rawPath) ?? resolvePath(rawPath);
+    const query = normalizeQuery(cleanQuery(row.query));
     if (!path || !query) continue;
     const byQuery = trafficByPath.get(path) ?? new Map<string, { query: string; impressions: number }>();
     const current = byQuery.get(query);
@@ -172,9 +263,9 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
   }
 
   const records: StoryPageAttribution[] = [];
-  for (const page of input.pages) {
-    const url = page.url || page.path || "";
-    const path = storyMapPathKey(url);
+  for (const page of pageByPath.values()) {
+    const url = page.url;
+    const path = page.path;
     if (!path) continue;
     const pageType = pageTypeFromRules(path, input.jobMap.pageTypeRules);
     // A listing page is never a job's page or a page-job verdict target; it is
@@ -208,7 +299,7 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
     if (trafficRows) {
       for (const row of trafficRows.values()) {
         impressions += row.impressions;
-        const verdict = verdictByQuery.get(normalizeQuery(row.query));
+        const verdict = verdictByQuery.get(normalizeQuery(cleanQuery(row.query)));
         if (!verdict) continue;
         // Only a verdict that ties the query to a job enters the evidence
         // denominator: demand, or context carrying a job. Noise, out_of_market
@@ -273,14 +364,14 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
     let basis: StoryPageBasis;
     let segments: string[];
     let status: StoryPageStatus;
-    if (excluded) {
-      basis = "excluded";
-      segments = [];
-    } else if (pageType === "action") {
+    if (pageType === "action") {
       // The conversion step serves every segment even when the page-job call
-      // judged the page utility or no_job.
+      // judged the page utility or no_job, or an exclusion matched it.
       basis = "action";
       segments = [...segmentKeys];
+    } else if (excluded) {
+      basis = "excluded";
+      segments = [];
     } else if (pageType === "home") {
       basis = "home";
       segments = [...segmentKeys];

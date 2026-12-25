@@ -1,3 +1,4 @@
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 import { getUserIdFromCookies } from "@/lib/session-helper";
 import { db } from "@/lib/db";
 import { refreshFunnelForSite } from "@/lib/funnel/backfill";
@@ -41,6 +42,8 @@ export async function POST(
 
   try {
     const input = schema.parse(await req.json());
+    const keyword = cleanQuery(input.keyword);
+    if (!keyword) return Response.json({ error: "Keyword has no search terms" }, { status: 400 });
     const observedAt = new Date();
     await storeEvidenceRecord(db, {
       projectId: site.projectId,
@@ -48,7 +51,7 @@ export async function POST(
       kind: "keyword_universe_membership",
       observedAt,
       producer: "owner_selection",
-      dimensions: { cluster: "owner-selected", query: input.keyword, source: "owner_selection" },
+      dimensions: { cluster: "owner-selected", query: keyword, source: "owner_selection" },
       metrics: {
         ...(typeof input.volume === "number" ? { "provider:volume": { value: input.volume, unit: "searches/month" as const, source: "provider" as const } } : {}),
         ...(typeof input.difficulty === "number" ? { "provider:difficulty": { value: input.difficulty, unit: "score" as const, source: "provider" as const } } : {}),

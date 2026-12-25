@@ -12,6 +12,7 @@ import {
   markGrantSuccess,
 } from "@/lib/integrations/google/connections";
 import type { GoogleCredentialProvider } from "@/lib/integrations/google/credential-provider";
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 
 export interface SyncResult {
   success: boolean;
@@ -47,8 +48,12 @@ async function upsertRows(
   let keywordsInserted = 0;
   let pagesInserted = 0;
 
-  for (let offset = 0; offset < keywords.length; offset += 100) {
-    const batch = keywords.slice(offset, offset + 100);
+  const cleanedKeywords = keywords.flatMap((keyword) => {
+    const query = cleanQuery(keyword.query);
+    return query ? [{ ...keyword, query }] : [];
+  });
+  for (let offset = 0; offset < cleanedKeywords.length; offset += 100) {
+    const batch = cleanedKeywords.slice(offset, offset + 100);
     await db.$transaction(
       batch.map((keyword) => {
         const page = keyword.page ?? "";

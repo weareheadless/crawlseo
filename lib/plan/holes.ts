@@ -1,5 +1,7 @@
 import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
-import { pageIdentity } from "@/lib/opportunities/page-identity";
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
+import { isContactLinkTarget } from "@/lib/contact-links";
+import { planKeyForUrl } from "@/lib/plan/identity";
 import {
   jobStageRole,
   type Job,
@@ -64,7 +66,7 @@ export function roleRank(role: string): number {
  * unknown evidence, never a no_next_step hole.
  */
 export function pageLinksComplete(ctx: PlanContext, record: StoryPageAttribution): boolean {
-  const identity = pageIdentity(record.url || record.path);
+  const identity = record.path || planKeyForUrl(ctx, record.url || record.path);
   if (!identity) return false;
   const evidence = ctx.linkCoverage.get(identity);
   if (!evidence) return false;
@@ -73,12 +75,25 @@ export function pageLinksComplete(ctx: PlanContext, record: StoryPageAttribution
 
 type LinkEvidenceStatus = "complete" | "links_not_stored" | "links_outside_crawl";
 
-function resolvedLinksBySource(ctx: PlanContext): Map<string, Set<string>> {
+type ResolvedLinkGraph = {
+  /** Plan key -> distinct page targets after one redirect hop. Contact links are not page targets. */
+  linksBySource: Map<string, Set<string>>;
+  /** Plan key -> the page links to a tel/mail/SMS/messaging destination. */
+  contactSources: Set<string>;
+};
+
+function resolvedLinkGraph(ctx: PlanContext): ResolvedLinkGraph {
   const linksBySource = new Map<string, Set<string>>();
+  const contactSources = new Set<string>();
   for (const link of ctx.links) {
-    const source = pageIdentity(link.sourceUrl);
-    let target = pageIdentity(link.targetUrl);
-    if (!source || !target) continue;
+    const source = planKeyForUrl(ctx, link.sourceUrl);
+    if (!source) continue;
+    if (isContactLinkTarget(link.targetUrl)) {
+      contactSources.add(source);
+      continue;
+    }
+    let target = planKeyForUrl(ctx, link.targetUrl);
+    if (!target) continue;
     const hop = ctx.redirects.get(target);
     if (hop) target = hop;
     if (!target) continue;
@@ -86,24 +101,24 @@ function resolvedLinksBySource(ctx: PlanContext): Map<string, Set<string>> {
     bucket.add(target);
     linksBySource.set(source, bucket);
   }
-  return linksBySource;
+  return { linksBySource, contactSources };
 }
 
 function linkEvidenceStatus(
   ctx: PlanContext,
   record: StoryPageAttribution,
-  linksBySource: ReadonlyMap<string, Set<string>>
+  graph: ResolvedLinkGraph
 ): LinkEvidenceStatus {
   if (!pageLinksComplete(ctx, record)) return "links_not_stored";
-  const identity = pageIdentity(record.url || record.path);
-  for (const target of linksBySource.get(identity) ?? []) {
+  const identity = record.path || planKeyForUrl(ctx, record.url || record.path);
+  for (const target of graph.linksBySource.get(identity) ?? []) {
     if (!ctx.crawledPageIdentities.has(target)) return "links_outside_crawl";
   }
   return "complete";
 }
 
 export function linkCoverageForContext(ctx: PlanContext): PlanLinkCoverage {
-  const linksBySource = resolvedLinksBySource(ctx);
+  const graph = resolvedLinkGraph(ctx);
   let pagesWithSegments = 0;
   let complete = 0;
   let linksNotStored = 0;
@@ -111,7 +126,7 @@ export function linkCoverageForContext(ctx: PlanContext): PlanLinkCoverage {
   for (const record of ctx.attribution) {
     if (record.segments.length === 0) continue;
     pagesWithSegments += 1;
-    const status = linkEvidenceStatus(ctx, record, linksBySource);
+    const status = linkEvidenceStatus(ctx, record, graph);
     if (status === "complete") complete += 1;
     else if (status === "links_not_stored") linksNotStored += 1;
     else linksOutsideCrawl += 1;
@@ -144,12 +159,41 @@ export function pageSegmentKey(record: StoryPageAttribution): string | null {
   return record.segments[0] ?? null;
 }
 
+/**
+ * Every measured query that expresses a job: its demand verdicts, its mapped
+ * queries, and the Search Console queries that land on pages the job answers
+ * (its own page and its attributed pages). Deduped by normalized query, so the
+ * two sources never double-count. Mapped queries alone miss a grounded job whose
+ * hub page earns searches before the job map has a verdict for them.
+ */
 export function jobDemandQueries(ctx: PlanContext, jobSlug: string): string[] {
   const queries = new Set<string>();
+  const add = (raw: string | null | undefined) => {
+    if (!raw) return;
+    const key = normalizeQuery(cleanQuery(raw));
+    if (key) queries.add(key);
+  };
+  const job = ctx.jobMap.jobs.find((entry) => entry.slug === jobSlug) ?? null;
+  for (const query of job?.queries ?? []) add(query);
   for (const verdict of ctx.jobMap.verdicts) {
     if (verdict.verdict !== "demand" || verdict.job !== jobSlug) continue;
-    const key = normalizeQuery(verdict.query);
-    if (key) queries.add(key);
+    add(verdict.query);
+  }
+  const pageKeys = new Set<string>();
+  if (job?.page) {
+    const key = planKeyForUrl(ctx, job.page);
+    if (key) pageKeys.add(key);
+  }
+  for (const record of ctx.attribution) {
+    if (record.job === jobSlug || record.intentJobs.includes(jobSlug)) pageKeys.add(record.path);
+  }
+  for (const verdict of ctx.jobMap.pageJobs ?? []) {
+    if (verdict.job !== jobSlug) continue;
+    const key = planKeyForUrl(ctx, verdict.path);
+    if (key) pageKeys.add(key);
+  }
+  for (const pageKey of pageKeys) {
+    for (const query of ctx.pageQueries28?.get(pageKey)?.keys() ?? []) add(query);
   }
   return [...queries];
 }
@@ -190,7 +234,7 @@ function demandFromQueries(ctx: PlanContext, queries: readonly string[]): PlanDe
 }
 
 function pageDemand(ctx: PlanContext, targetUrl: string, jobSlug: string | null): PlanDemand {
-  const identity = pageIdentity(targetUrl);
+  const identity = planKeyForUrl(ctx, targetUrl);
   if (ctx.hasSearchConsole) {
     const stats = identity ? ctx.pageStatsCurrent.get(identity) : undefined;
     return { value: stats?.impressions ?? 0, label: "measured", source: "search_console" };
@@ -226,7 +270,7 @@ export function urgencyForItem(ctx: PlanContext, pages: readonly string[]): numb
   let previous = 0;
   let current = 0;
   for (const url of uniqueStrings(pages)) {
-    const identity = pageIdentity(url);
+    const identity = planKeyForUrl(ctx, url);
     if (!identity) continue;
     previous += ctx.pageStatsPrevious.get(identity)?.clicks ?? 0;
     current += ctx.pageStatsCurrent.get(identity)?.clicks ?? 0;
@@ -236,7 +280,7 @@ export function urgencyForItem(ctx: PlanContext, pages: readonly string[]): numb
 
 function findAttributionByUrl(ctx: PlanContext, url: string | null): StoryPageAttribution | undefined {
   if (!url) return undefined;
-  const identity = pageIdentity(url);
+  const identity = planKeyForUrl(ctx, url);
   if (!identity) return undefined;
   return ctx.attributionByPageIdentity.get(identity);
 }
@@ -270,33 +314,39 @@ function wrongAudienceShare(record: StoryPageAttribution): number {
 
 function offStoryClicks(ctx: PlanContext, record: StoryPageAttribution): number | null {
   if (!ctx.hasSearchConsole) return null;
-  const identity = pageIdentity(record.url || record.path);
+  const identity = record.path || planKeyForUrl(ctx, record.url || record.path);
   return ctx.pageStatsCurrent.get(identity)?.clicks ?? 0;
 }
 
-function analyzeNextStep(ctx: PlanContext): Pick<HoleAnalysis, "failingByIdentity" | "failingGroupByIdentity" | "unknownByIdentity"> {
-  const linksBySource = resolvedLinksBySource(ctx);
+function analyzeNextStep(
+  ctx: PlanContext,
+  graph: ResolvedLinkGraph
+): Pick<HoleAnalysis, "failingByIdentity" | "failingGroupByIdentity" | "unknownByIdentity"> {
   const jobBySlug = new Map(ctx.jobMap.jobs.map((job) => [job.slug, job]));
   const failingByIdentity = new Map<string, StoryPageAttribution>();
   const failingGroupByIdentity = new Map<string, string | null>();
   const unknownByIdentity = new Map<string, StoryPageAttribution>();
   for (const record of ctx.attribution) {
     if (record.segments.length === 0 || record.role === "action") continue;
-    const source = pageIdentity(record.url || record.path);
+    const source = record.path || planKeyForUrl(ctx, record.url || record.path);
     if (!source) continue;
-    let hasNext = false;
-    for (const target of linksBySource.get(source) ?? []) {
-      const targetRecord = ctx.attributionByPageIdentity.get(target);
-      if (!targetRecord) continue;
-      if (roleRank(targetRecord.role) <= roleRank(record.role)) continue;
-      if (!targetRecord.segments.some((segment) => record.segments.includes(segment))) continue;
-      hasNext = true;
-      break;
+    // A direct contact link is the action step even though its destination is
+    // not a crawled page.
+    let hasNext = graph.contactSources.has(source);
+    if (!hasNext) {
+      for (const target of graph.linksBySource.get(source) ?? []) {
+        const targetRecord = ctx.attributionByPageIdentity.get(target);
+        if (!targetRecord) continue;
+        if (roleRank(targetRecord.role) <= roleRank(record.role)) continue;
+        if (!targetRecord.segments.some((segment) => record.segments.includes(segment))) continue;
+        hasNext = true;
+        break;
+      }
     }
     // A stored next step counts even when the page's links are incomplete or
     // another target is outside the crawl.
     if (hasNext) continue;
-    const status = linkEvidenceStatus(ctx, record, linksBySource);
+    const status = linkEvidenceStatus(ctx, record, graph);
     if (status !== "complete") {
       unknownByIdentity.set(source, record);
       continue;
@@ -309,6 +359,7 @@ function analyzeNextStep(ctx: PlanContext): Pick<HoleAnalysis, "failingByIdentit
 
 export function analyzeHoles(ctx: PlanContext): HoleAnalysis {
   const jobBySlug = new Map(ctx.jobMap.jobs.map((job) => [job.slug, job]));
+  const graph = resolvedLinkGraph(ctx);
   const holes: HoleProposal[] = [];
   const crawlBaseline = (value: number | null): PlanBaseline => ({
     value,
@@ -329,6 +380,10 @@ export function analyzeHoles(ctx: PlanContext): HoleAnalysis {
   >();
   for (const record of ctx.attribution) {
     if (record.status !== "not_ranking" || record.role === "action") continue;
+    // A product/item detail page is measured by indexed + linked from its job
+    // hub, not by whether it ranks; hubs, categories, services and content keep
+    // the ranking measure below.
+    if (record.pageType === "product") continue;
     if (record.job) {
       const job = jobBySlug.get(record.job);
       if (!job || job.topic.kind === "brand") continue;
@@ -388,6 +443,93 @@ export function analyzeHoles(ctx: PlanContext): HoleAnalysis {
     }
   }
 
+  // unlinked_product: a product/item detail page is healthy when it is
+  // indexable (the attribution only contains indexable pages) and linked from
+  // its job's own hub page. A product page the hub does not link to — or a
+  // crawled product page that is not indexable — needs a path from the hub.
+  const unlinkedProductGroups = new Map<string, { job: Job | null; url: string; pages: string[]; record?: StoryPageAttribution }>();
+  const addUnlinkedProduct = (
+    job: Job | null,
+    url: string,
+    pageKey: string,
+    record?: StoryPageAttribution
+  ) => {
+    const key = job ? `job:${job.slug}` : `page:${pageKey || url}`;
+    const group = unlinkedProductGroups.get(key) ?? { job, url, pages: [], record };
+    if (!group.pages.includes(url)) group.pages.push(url);
+    if (record && !group.record) group.record = record;
+    unlinkedProductGroups.set(key, group);
+  };
+  for (const record of ctx.attribution) {
+    if (record.pageType !== "product") continue;
+    const jobSlug = record.job ?? record.intentJobs[0] ?? null;
+    const job = jobSlug ? jobBySlug.get(jobSlug) ?? null : null;
+    if (!job?.page) continue;
+    const hubKey = planKeyForUrl(ctx, job.page);
+    if (!hubKey || hubKey === record.path) continue;
+    if (graph.linksBySource.get(hubKey)?.has(record.path)) continue;
+    addUnlinkedProduct(job, record.url, record.path, record);
+  }
+  for (const [pageKey, meta] of ctx.crawledPages ?? []) {
+    if (meta.pageType !== "product" || meta.indexable) continue;
+    let owner: Job | null = null;
+    for (const job of ctx.jobMap.jobs) {
+      if (job.page && planKeyForUrl(ctx, job.page) === pageKey) {
+        owner = job;
+        break;
+      }
+    }
+    if (!owner) {
+      for (const verdict of ctx.jobMap.pageJobs ?? []) {
+        if (!verdict.job || planKeyForUrl(ctx, verdict.path) !== pageKey) continue;
+        owner = jobBySlug.get(verdict.job) ?? null;
+        if (owner) break;
+      }
+    }
+    if (owner) addUnlinkedProduct(owner, meta.url, pageKey);
+  }
+  for (const group of unlinkedProductGroups.values()) {
+    const pages = uniqueStrings(group.pages);
+    if (pages.length === 0) continue;
+    if (group.job) {
+      const segment = jobSegmentKey(ctx, group.job) ?? (group.record ? pageSegmentKey(group.record) : null);
+      if (!segment) continue;
+      const value = pages.length;
+      holes.push({
+        key: `unlinked_product:job:${group.job.slug}`,
+        hole: "unlinked_product",
+        segment,
+        role: jobStageRole(group.job.stage),
+        targetUrl: null,
+        newPage: false,
+        jobSlug: group.job.slug,
+        pages,
+        measure: "unlinked_product_pages",
+        value,
+        baseline: crawlBaseline(value),
+        doneWhen: "every product page is indexable and linked from its job hub",
+      });
+    } else if (group.record) {
+      const segment = pageSegmentKey(group.record);
+      if (!segment) continue;
+      const value = pages.length;
+      holes.push({
+        key: `unlinked_product:${group.url}`,
+        hole: "unlinked_product",
+        segment,
+        role: group.record.role,
+        targetUrl: group.url,
+        newPage: false,
+        jobSlug: null,
+        pages,
+        measure: "unlinked_product_pages",
+        value,
+        baseline: crawlBaseline(value),
+        doneWhen: "every product page is indexable and linked from its job hub",
+      });
+    }
+  }
+
   // wrong_audience: one item per page, measured by its highest own-segment share.
   for (const record of ctx.attribution) {
     if (record.status !== "wrong_audience") continue;
@@ -437,7 +579,8 @@ export function analyzeHoles(ctx: PlanContext): HoleAnalysis {
     if (job.businessFit !== "serves") continue;
     const segment = jobSegmentKey(ctx, job);
     if (!segment) continue;
-    if (jobDemandQueries(ctx, job.slug).length === 0) continue;
+    const demandQueries = jobDemandQueries(ctx, job.slug);
+    if (demandQueries.length === 0) continue;
     if (ctx.attribution.some((record) => record.intentJobs.includes(job.slug))) continue;
     const { value, baseline } = jobDemandMeasureValue(ctx, job.slug);
     holes.push({
@@ -481,11 +624,11 @@ export function analyzeHoles(ctx: PlanContext): HoleAnalysis {
 
   // no_next_step: job groups (a page with no job is its own item) of pages with
   // segments and a role before action that link to no later-role page sharing a segment.
-  const next = analyzeNextStep(ctx);
+  const next = analyzeNextStep(ctx, graph);
   const nextJobGroups = new Map<string, StoryPageAttribution[]>();
   const nextPageGroups = new Map<string, StoryPageAttribution>();
   for (const record of next.failingByIdentity.values()) {
-    const identity = pageIdentity(record.url || record.path);
+    const identity = record.path || planKeyForUrl(ctx, record.url || record.path);
     const group = next.failingGroupByIdentity.get(identity) ?? null;
     if (group) {
       const bucket = nextJobGroups.get(group) ?? [];
@@ -561,11 +704,17 @@ export function currentMeasureForItem(
       const job = jobBySlug.get(jobSlug);
       if (!job || job.topic.kind === "brand") return 0;
       return ctx.attribution.filter(
-        (record) => record.status === "not_ranking" && record.role !== "action" && record.job === jobSlug
+        (record) =>
+          record.status === "not_ranking" &&
+          record.role !== "action" &&
+          record.pageType !== "product" &&
+          record.job === jobSlug
       ).length;
     }
     const record = findAttributionByUrl(ctx, targetUrl);
-    return record && record.status === "not_ranking" && record.role !== "action" && !record.job ? 1 : 0;
+    return record && record.status === "not_ranking" && record.role !== "action" && record.pageType !== "product" && !record.job
+      ? 1
+      : 0;
   }
   if (hole === "wrong_audience") {
     const record = findAttributionByUrl(ctx, targetUrl);
@@ -575,6 +724,9 @@ export function currentMeasureForItem(
     const record = findAttributionByUrl(ctx, targetUrl);
     if (!record) return ctx.hasSearchConsole ? 0 : null;
     return offStoryClicks(ctx, record);
+  }
+  if (hole === "unlinked_product") {
+    return analysis.holesByKey.get(item.key)?.pages.length ?? 0;
   }
   if (hole === "missing_page") {
     if (segmentKey) {
@@ -597,7 +749,7 @@ export function currentMeasureForItem(
       }
       return count;
     }
-    const identity = targetUrl ? pageIdentity(targetUrl) : "";
+    const identity = targetUrl ? planKeyForUrl(ctx, targetUrl) : "";
     if (!identity) return 0;
     return analysis.failingByIdentity.has(identity) &&
       analysis.failingGroupByIdentity.get(identity) === null
@@ -609,7 +761,7 @@ export function currentMeasureForItem(
 
 export function pageRefsForUrls(ctx: PlanContext, urls: readonly string[]): PlanPageRef[] {
   return uniqueStrings(urls).map((url) => {
-    const identity = pageIdentity(url);
+    const identity = planKeyForUrl(ctx, url);
     const record = identity ? ctx.attributionByPageIdentity.get(identity) : undefined;
     return {
       url,

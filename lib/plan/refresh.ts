@@ -1,6 +1,6 @@
 import { analyzeHoles, type HoleAnalysis } from "@/lib/plan/holes";
 import { loadPlanContext, type PlanContext, type PlanDb, type LoadPlanContextInput } from "@/lib/plan/context";
-import { pageIdentity } from "@/lib/opportunities/page-identity";
+import { planKeyForUrl } from "@/lib/plan/identity";
 import { resolveCurrentJobSlug } from "@/lib/research/job-map";
 import type { PlanReasonCode } from "@/lib/plan/types";
 
@@ -146,7 +146,7 @@ function noNextStepStillUnknown(
 ): boolean {
   if (item.hole !== "no_next_step" && !item.key.startsWith("no_next_step:")) return false;
   for (const url of storedPageUrls(item.pages)) {
-    const identity = pageIdentity(url);
+    const identity = planKeyForUrl(ctx, url);
     if (identity && analysis.unknownByIdentity.has(identity)) return true;
   }
   const rest = item.key.startsWith("no_next_step:") ? item.key.slice("no_next_step:".length) : "";
@@ -155,13 +155,13 @@ function noNextStepStillUnknown(
     for (const record of ctx.attribution) {
       if (record.segments.length === 0 || record.role === "action") continue;
       if (record.job !== slug) continue;
-      const identity = pageIdentity(record.url || record.path);
+      const identity = record.path || planKeyForUrl(ctx, record.url || record.path);
       if (identity && analysis.unknownByIdentity.has(identity)) return true;
     }
     return false;
   }
   const target = item.targetUrl ?? rest;
-  const identity = target ? pageIdentity(target) : null;
+  const identity = target ? planKeyForUrl(ctx, target) : null;
   return Boolean(identity && analysis.unknownByIdentity.has(identity));
 }
 
@@ -189,7 +189,7 @@ function itemTouchesUnjudgedPage(
   item: { key: string; hole: string | null; targetUrl: string | null; pages: unknown }
 ): boolean {
   for (const url of itemPageUrls(item)) {
-    const identity = pageIdentity(url);
+    const identity = planKeyForUrl(ctx, url);
     if (!identity) continue;
     if (ctx.attributionByPageIdentity.get(identity)?.status === "unjudged") return true;
   }

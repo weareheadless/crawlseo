@@ -1,3 +1,4 @@
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 import type { PrismaClient } from "@prisma/client";
 
 import { queryMatchesTaxonomy, type TopicTaxonomy } from "@/lib/research/topic-taxonomy";
@@ -80,12 +81,14 @@ export async function researchCandidateQueries(
       ...(Array.isArray(dimensions.demandQueries) ? dimensions.demandQueries : []),
     ];
     for (const form of forms) {
-      if (!usable(form)) continue;
-      const key = normalize(form);
+      if (typeof form !== "string" || !usable(form)) continue;
+      const cleaned = cleanQuery(form);
+      if (!cleaned || !usable(cleaned)) continue;
+      const key = normalize(cleaned);
       if (seen.has(key)) continue;
       seen.add(key);
-      if (queryMatchesTaxonomy(input.taxonomy, form)) claimed.push(form.trim());
-      else unclaimed.push(form.trim());
+      if (queryMatchesTaxonomy(input.taxonomy, cleaned)) claimed.push(cleaned.trim());
+      else unclaimed.push(cleaned.trim());
     }
   }
 

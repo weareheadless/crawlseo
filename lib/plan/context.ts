@@ -2,21 +2,25 @@ import type { PrismaClient } from "@prisma/client";
 
 import { readBrandscriptStory } from "@/lib/brandscript/story";
 import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 import {
   latestKeywordDate,
   readPagePerformance,
   readQueryPagePerformance,
 } from "@/lib/funnel/gsc-performance";
 import { previousWindow, performanceWindowEndingAt } from "@/lib/funnel/performance-window";
-import { pageIdentity } from "@/lib/opportunities/page-identity";
 import { BOARD_EVIDENCE_WINDOW_DAYS } from "@/lib/opportunities/board";
-import { loadJobMap, type JobMap } from "@/lib/research/job-map";
+import { contactLinkWhere } from "@/lib/contact-links";
+import { loadJobMap, pageTypeFromRules, storyMapPathKey, type JobMap, type StoryMapPageType } from "@/lib/research/job-map";
 import {
   attributeStoryPages,
+  foldLocalePath,
   STORY_PAGE_WINDOW_DAYS,
   type StoryPageAttribution,
   type StoryPageTrafficRow,
 } from "@/lib/research/story-pages";
+import { parseSiteLocales } from "@/lib/site-locales";
+import { planKeyForUrl } from "@/lib/plan/identity";
 import type { PlanBaselineWindow, PlanPageLinkEvidence, PlanReasonCode } from "@/lib/plan/types";
 
 /**
@@ -48,6 +52,16 @@ export type PlanStorySegment = { key: string; name: string };
 
 export type PlanPageStats = { clicks: number; impressions: number };
 
+export type PlanCrawledPage = {
+  url: string;
+  path: string;
+  rawPath: string;
+  pageType: StoryMapPageType;
+  indexable: boolean;
+};
+
+export type PlanLocaleVariant = { url: string; path: string };
+
 export type PlanContext = {
   siteId: string;
   projectId: string;
@@ -58,13 +72,13 @@ export type PlanContext = {
   crawl: { id: string; window: PlanBaselineWindow };
   attribution: StoryPageAttribution[];
   attributionByPageIdentity: Map<string, StoryPageAttribution>;
-  /** Internal followed links, used to find a next step even on incomplete evidence. */
+  /** Internal followed links and stored contact links, used to find a next step. */
   links: Array<{ sourceUrl: string; targetUrl: string }>;
-  /** By pageIdentity(url): AuditPage.internalLinks vs distinct stored internal targets. */
+  /** By plan page key: AuditPage.internalLinks vs distinct stored internal targets. */
   linkCoverage: Map<string, PlanPageLinkEvidence>;
-  /** pageIdentity(url) of every page in the crawl. */
+  /** Plan page key of every page in the crawl. */
   crawledPageIdentities: Set<string>;
-  /** One redirect hop: pageIdentity(source url) -> pageIdentity(redirect target). */
+  /** One redirect hop: plan page key -> plan page key. */
   redirects: Map<string, string>;
   hasSearchConsole: boolean;
   window28: PlanBaselineWindow | null;
@@ -74,9 +88,19 @@ export type PlanContext = {
   pageStatsPrevious: Map<string, PlanPageStats>;
   /** 28-day Search Console impressions by normalized query, on any page. */
   queryImpressions28: Map<string, number>;
+  /** 28-day Search Console impressions landed on each plan page, by normalized query. */
+  pageQueries28?: Map<string, Map<string, number>>;
   /** Stored bundle keyword volume by normalized query; used only without Search Console. */
   volumes: Map<string, number>;
   volumeWindow: PlanBaselineWindow | null;
+  /** Locale codes whose leading path segment folds a translation to its source page. */
+  localeCodes?: string[];
+  /** Raw normalized path -> plan page key (canonical target and locale fold). */
+  canonicalPaths?: Map<string, string>;
+  /** Every crawled page folded to its plan key, including non-indexable pages. */
+  crawledPages?: Map<string, PlanCrawledPage>;
+  /** Translation pages folded under a source page, for slot sub-rows. */
+  localeVariants?: Map<string, PlanLocaleVariant[]>;
 };
 
 export type LoadPlanContextInput = {
@@ -139,10 +163,15 @@ export function reorderStorySegments(
   return ordered;
 }
 
-function aggregatePageStats(rows: readonly { url: string; clicks: number; impressions: number }[]): Map<string, PlanPageStats> {
+type PageStatsRow = { url: string; clicks: number; impressions: number };
+
+function aggregatePageStats(
+  rows: readonly PageStatsRow[],
+  resolveKey: (url: string) => string
+): Map<string, PlanPageStats> {
   const stats = new Map<string, PlanPageStats>();
   for (const row of rows) {
-    const identity = pageIdentity(row.url);
+    const identity = resolveKey(row.url);
     if (!identity) continue;
     const current = stats.get(identity) ?? { clicks: 0, impressions: 0 };
     current.clicks += row.clicks;
@@ -170,7 +199,8 @@ async function loadKeywordVolumes(
     const metrics = row.metrics && typeof row.metrics === "object"
       ? (row.metrics as Record<string, unknown>)
       : {};
-    const query = typeof dimensions.query === "string" ? dimensions.query.trim() : "";
+    const rawQuery = typeof dimensions.query === "string" ? dimensions.query.trim() : "";
+    const query = rawQuery ? cleanQuery(rawQuery) : "";
     if (!query) continue;
     const volumeEntry = metrics["provider:volume"];
     const volume = volumeEntry && typeof volumeEntry === "object"
@@ -186,6 +216,40 @@ async function loadKeywordVolumes(
     volumes,
     window: latest ? { start: formatDay(latest), end: formatDay(latest) } : null,
   };
+}
+
+type AuditPageRow = {
+  url: string;
+  indexable: boolean;
+  redirectUrl: string | null;
+  internalLinks: number;
+  canonical: string | null;
+};
+
+function canonicalUrlForPage(page: AuditPageRow, planKey: string, resolve: (value: string) => string): string {
+  if (page.canonical && /^https?:\/\//i.test(page.canonical) && resolve(page.canonical) === planKey) {
+    return page.canonical;
+  }
+  return page.url;
+}
+
+function choosePrimaryPage(
+  pages: readonly AuditPageRow[],
+  planKey: string,
+  resolve: (value: string) => string
+): { page: AuditPageRow; url: string; rawPath: string } | null {
+  const ranked = pages
+    .map((page) => {
+      const rawPath = storyMapPathKey(page.url);
+      const canonicalUrl = canonicalUrlForPage(page, planKey, resolve);
+      const candidatePath = storyMapPathKey(canonicalUrl);
+      const isSource = candidatePath === planKey;
+      const hasQuery = /[?#]/.test(page.url);
+      const score = (isSource ? 0 : 4) + (hasQuery ? 2 : 0) + (page.indexable ? 0 : 1);
+      return { page, url: canonicalUrl, rawPath, score };
+    })
+    .sort((left, right) => left.score - right.score || left.url.localeCompare(right.url));
+  return ranked[0] ?? null;
 }
 
 export async function loadPlanContext(
@@ -234,11 +298,17 @@ export async function loadPlanContext(
     };
   }
 
-  const crawl = await db.crawl.findFirst({
-    where: { siteId: input.siteId, status: "COMPLETED" },
-    orderBy: { finishedAt: "desc" },
-    select: { id: true, finishedAt: true, startedAt: true },
-  });
+  const [crawl, profileRow] = await Promise.all([
+    db.crawl.findFirst({
+      where: { siteId: input.siteId, status: "COMPLETED" },
+      orderBy: { finishedAt: "desc" },
+      select: { id: true, finishedAt: true, startedAt: true },
+    }),
+    db.siteProfile.findUnique({
+      where: { siteId: input.siteId },
+      select: { locales: true },
+    }),
+  ]);
   if (!crawl) {
     return {
       ok: false,
@@ -247,19 +317,118 @@ export async function loadPlanContext(
     };
   }
 
-  const [auditPages, internalLinks] = await Promise.all([
+  const locales = parseSiteLocales(profileRow?.locales);
+  const configuredLocaleCodes = locales?.variants.map((variant) => variant.code) ?? [];
+
+  const [auditPages, storedLinks] = await Promise.all([
     db.auditPage.findMany({
       where: { crawlId: crawl.id },
-      select: { url: true, indexable: true, redirectUrl: true, internalLinks: true },
-    }),
+      select: { url: true, indexable: true, redirectUrl: true, internalLinks: true, canonical: true },
+    }) as Promise<AuditPageRow[]>,
     db.auditLink.findMany({
-      where: { crawlId: crawl.id, isInternal: true },
-      select: { sourceUrl: true, targetUrl: true, isNofollow: true },
+      where: {
+        crawlId: crawl.id,
+        OR: [{ isInternal: true }, ...contactLinkWhere()] as never,
+      },
+      select: { sourceUrl: true, targetUrl: true, isInternal: true, isNofollow: true },
     }),
   ]);
+
+  // Resolve canonical targets first, then fold locale translations. One map
+  // gives every spelling of a page one plan key.
+  let localeCodes = configuredLocaleCodes;
+  if (localeCodes.length === 0) {
+    const rawPaths = new Set(auditPages.map((page) => storyMapPathKey(page.url)));
+    const auto = new Set<string>();
+    for (const raw of rawPaths) {
+      const match = /^\/([a-z]{2}(?:-[a-z]{2})?)(\/.*)?$/i.exec(raw);
+      if (!match) continue;
+      const prefix = match[1]!.toLowerCase();
+      const rest = match[2] || "/";
+      if (rawPaths.has(rest)) auto.add(prefix);
+    }
+    localeCodes = [...auto];
+  }
+  const canonicalTargetByRaw = new Map<string, string>();
+  for (const page of auditPages) {
+    const raw = storyMapPathKey(page.url);
+    if (!raw || !page.canonical) continue;
+    const target = storyMapPathKey(page.canonical);
+    if (target && target !== raw) canonicalTargetByRaw.set(raw, target);
+  }
+  const resolveCanonicalRaw = (raw: string): string => {
+    let current = raw;
+    const seen = new Set<string>();
+    for (let hop = 0; hop < 10; hop += 1) {
+      if (seen.has(current)) break;
+      seen.add(current);
+      const next = canonicalTargetByRaw.get(current);
+      if (!next) break;
+      current = next;
+    }
+    return foldLocalePath(current, localeCodes);
+  };
+  const canonicalPaths = new Map<string, string>();
+  const rememberPath = (value: string | null | undefined) => {
+    if (!value) return;
+    const raw = storyMapPathKey(value);
+    if (!raw) return;
+    canonicalPaths.set(raw, resolveCanonicalRaw(raw));
+  };
+  for (const page of auditPages) {
+    rememberPath(page.url);
+    rememberPath(page.canonical);
+    rememberPath(page.redirectUrl);
+  }
+  for (const [from, to] of canonicalTargetByRaw) {
+    rememberPath(from);
+    rememberPath(to);
+  }
+  const resolveKey = (value: string): string =>
+    planKeyForUrl({ canonicalPaths, localeCodes }, value);
+
+  const pagesByPlanKey = new Map<string, AuditPageRow[]>();
+  for (const page of auditPages) {
+    const planKey = resolveKey(page.url);
+    if (!planKey) continue;
+    const bucket = pagesByPlanKey.get(planKey) ?? [];
+    bucket.push(page);
+    pagesByPlanKey.set(planKey, bucket);
+  }
+
+  const crawledPages = new Map<string, PlanCrawledPage>();
+  const primaryUrlByPlanKey = new Map<string, string>();
+  const indexablePages: Array<{ url: string; path: string }> = [];
+  const localeVariants = new Map<string, PlanLocaleVariant[]>();
+  for (const [planKey, pages] of pagesByPlanKey) {
+    const best = choosePrimaryPage(pages, planKey, resolveKey);
+    if (!best) continue;
+    const indexable = pages.some((page) => page.indexable);
+    crawledPages.set(planKey, {
+      url: best.url,
+      path: planKey,
+      rawPath: best.rawPath,
+      pageType: pageTypeFromRules(planKey, jobMap.pageTypeRules),
+      indexable,
+    });
+    if (!indexable) continue;
+    primaryUrlByPlanKey.set(planKey, best.url);
+    indexablePages.push({ url: best.url, path: planKey });
+    const variants = new Map<string, PlanLocaleVariant>();
+    for (const page of pages) {
+      if (!page.indexable) continue;
+      const raw = storyMapPathKey(page.url);
+      if (!raw || raw === planKey) continue;
+      const url = canonicalUrlForPage(page, planKey, resolveKey);
+      if (!variants.has(raw)) variants.set(raw, { url, path: raw });
+    }
+    if (variants.size > 0) localeVariants.set(planKey, [...variants.values()]);
+  }
+
   const storedTargetsBySource = new Map<string, Set<string>>();
-  for (const link of internalLinks) {
-    const source = pageIdentity(link.sourceUrl);
+  for (const link of storedLinks) {
+    if (!link.isInternal) continue;
+    const source = resolveKey(link.sourceUrl);
     if (!source) continue;
     const targets = storedTargetsBySource.get(source) ?? new Set<string>();
     targets.add(link.targetUrl);
@@ -268,29 +437,25 @@ export async function loadPlanContext(
   const linkCoverage = new Map<string, PlanPageLinkEvidence>();
   const crawledPageIdentities = new Set<string>();
   for (const page of auditPages) {
-    const identity = pageIdentity(page.url);
+    const identity = resolveKey(page.url);
     if (!identity) continue;
     crawledPageIdentities.add(identity);
+    if (!page.indexable) continue;
     const previous = linkCoverage.get(identity);
     linkCoverage.set(identity, {
       internalLinks: Math.max(previous?.internalLinks ?? 0, page.internalLinks),
-      storedTargets: storedTargetsBySource.get(identity)?.size ?? 0,
+      storedTargets: Math.max(previous?.storedTargets ?? 0, storedTargetsBySource.get(identity)?.size ?? 0),
     });
   }
-  const links = internalLinks
+  const links = storedLinks
     .filter((link) => !link.isNofollow)
     .map((link) => ({ sourceUrl: link.sourceUrl, targetUrl: link.targetUrl }));
-  const indexablePages = uniqueInOrder(
-    auditPages
-      .filter((page) => page.indexable && page.url)
-      .map((page) => ({ url: page.url })),
-    (page) => pageIdentity(page.url)
-  );
+
   const redirects = new Map<string, string>();
   for (const page of auditPages) {
     if (!page.redirectUrl) continue;
-    const source = pageIdentity(page.url);
-    const target = pageIdentity(page.redirectUrl);
+    const source = resolveKey(page.url);
+    const target = resolveKey(page.redirectUrl);
     if (source && target) redirects.set(source, target);
   }
 
@@ -311,6 +476,7 @@ export async function loadPlanContext(
   let pageStatsCurrent = new Map<string, PlanPageStats>();
   let pageStatsPrevious = new Map<string, PlanPageStats>();
   const queryImpressions28 = new Map<string, number>();
+  const pageQueries28 = new Map<string, Map<string, number>>();
 
   if (!input.noSearchConsole) {
     const latestKeyword = await latestKeywordDate(db as never, input.siteId);
@@ -338,18 +504,27 @@ export async function loadPlanContext(
         readPagePerformance(db as never, input.siteId, currentWindow),
         readPagePerformance(db as never, input.siteId, previous),
       ]);
-      traffic90 = query90Rows.flatMap((row) =>
-        row.query && row.url
-          ? [{ query: row.query, page: row.url, impressions: row.impressions } satisfies StoryPageTrafficRow]
-          : []
-      );
+      traffic90 = query90Rows.flatMap((row) => {
+        if (!row.query || !row.url) return [];
+        const planKey = resolveKey(row.url);
+        return [{
+          query: row.query,
+          page: primaryUrlByPlanKey.get(planKey) ?? row.url,
+          impressions: row.impressions,
+        } satisfies StoryPageTrafficRow];
+      });
       for (const row of query28Rows) {
-        const key = normalizeQuery(row.query);
+        const key = normalizeQuery(cleanQuery(row.query));
         if (!key) continue;
         queryImpressions28.set(key, (queryImpressions28.get(key) ?? 0) + row.impressions);
+        const pageKey = row.url ? resolveKey(row.url) : "";
+        if (!pageKey) continue;
+        const byQuery = pageQueries28.get(pageKey) ?? new Map<string, number>();
+        byQuery.set(key, (byQuery.get(key) ?? 0) + row.impressions);
+        pageQueries28.set(pageKey, byQuery);
       }
-      pageStatsCurrent = aggregatePageStats(page28Rows);
-      pageStatsPrevious = aggregatePageStats(pagePreviousRows);
+      pageStatsCurrent = aggregatePageStats(page28Rows, resolveKey);
+      pageStatsPrevious = aggregatePageStats(pagePreviousRows, resolveKey);
     }
   }
 
@@ -366,11 +541,11 @@ export async function loadPlanContext(
     segmentKeys,
     pages: indexablePages,
     traffic: traffic90,
+    localeCodes,
   });
   const attributionByPageIdentity = new Map<string, StoryPageAttribution>();
   for (const record of attribution) {
-    const identity = pageIdentity(record.url || record.path);
-    if (identity) attributionByPageIdentity.set(identity, record);
+    attributionByPageIdentity.set(record.path, record);
   }
 
   return {
@@ -396,8 +571,13 @@ export async function loadPlanContext(
       pageStatsCurrent,
       pageStatsPrevious,
       queryImpressions28,
+      pageQueries28,
       volumes,
       volumeWindow,
+      localeCodes,
+      canonicalPaths,
+      crawledPages,
+      localeVariants,
     },
   };
 }

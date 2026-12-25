@@ -4,6 +4,7 @@ import type { PrismaClient } from "@prisma/client";
 import { chatJson, type ChatUsage } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 
 /**
  * The job map: what the searcher is trying to do, before any topic is named.
@@ -355,7 +356,7 @@ export function buildQueryLandingPages(
   const byQuery = new Map<string, Map<string, { path: string; title: string; impressions: number }>>();
   for (const row of rows) {
     if (!row.query || !row.page || !Number.isFinite(row.impressions) || row.impressions <= 0) continue;
-    const queryKey = normalizeQuery(row.query);
+    const queryKey = normalizeQuery(cleanQuery(row.query));
     const path = storyMapPathKey(row.page);
     if (!queryKey || !path) continue;
     const byPath = byQuery.get(queryKey) ?? new Map<string, { path: string; title: string; impressions: number }>();
@@ -963,14 +964,18 @@ export function parseVerdicts(
   jobs: Job[]
 ): { verdicts: JobVerdict[]; rejected: Array<{ title: string; reason: string }> } {
   const rejected: Array<{ title: string; reason: string }> = [];
-  const byKey = new Map(queries.map((query) => [query.query.toLowerCase(), query.query]));
+  const byKey = new Map<string, string>();
+  for (const query of queries) {
+    const cleaned = cleanQuery(query.query);
+    if (cleaned) byKey.set(cleaned.toLowerCase(), cleaned);
+  }
   const jobSlugs = new Set(jobs.map((job) => job.slug));
   const fitBySlug = new Map(jobs.map((job) => [job.slug, job.businessFit]));
   const verdicts: JobVerdict[] = [];
   const seen = new Set<string>();
   for (const raw of Array.isArray(record.verdicts) ? record.verdicts : []) {
     const row = asRecord(raw);
-    const query = text(row.query);
+    const query = cleanQuery(text(row.query) ?? "");
     const verdict = text(row.verdict) as QueryVerdict | null;
     if (!query || !verdict || !VERDICTS.includes(verdict)) continue;
     const matched = byKey.get(query.toLowerCase());
@@ -1421,7 +1426,7 @@ export function parseJobMap(
   // a query it already owned in a previous cycle, so carried jobs survive a
   // cycle whose tranche is full of newer demand.
   const sample = tranche ?? sampleForJobs(input.queries);
-  const citeableByKey = new Map([...(citeable ?? sample)].map((query) => [query.query.toLowerCase(), query.query]));
+  const citeableByKey = new Map([...(citeable ?? sample)].flatMap((query) => { const cleaned = cleanQuery(query.query); return cleaned ? [[cleaned.toLowerCase(), cleaned] as [string, string]] : []; }));
   const pageReferenceKeys = new Set(
     input.pages.flatMap((page) => [
       pageReferenceKey(page.path),
@@ -1501,9 +1506,10 @@ export function parseJobMap(
       issues.push(listingPageClaimWarning(slug, resolvedPage));
       page = null;
     }
-    const queries = stringList(row.queries, 60)
+    const queries = [...new Set(stringList(row.queries, 60)
+      .map((query) => cleanQuery(query))
       .map((query) => citeableByKey.get(query.toLowerCase()))
-      .filter((query): query is string => Boolean(query));
+      .filter((query): query is string => Boolean(query)))];
     const jobReason = text(row.reason)?.slice(0, 400) ?? "";
     const segments: string[] = [];
     const contractIssues: JobMapIssue[] = [];
@@ -2869,7 +2875,12 @@ export async function reviseJobMapForNoJobPages(input: {
 
 /** Verdicts keyed by query, for the topic map's demand arithmetic. */
 export function jobVerdictIndex(jobMap: JobMap | null | undefined): Map<string, JobVerdict> {
-  return new Map((jobMap?.verdicts ?? []).map((verdict) => [verdict.query, verdict]));
+  const map = new Map<string, JobVerdict>();
+  for (const verdict of jobMap?.verdicts ?? []) {
+    const query = cleanQuery(verdict.query);
+    if (query) map.set(query, { ...verdict, query });
+  }
+  return map;
 }
 
 export async function loadJobMap(db: JobMapDb, siteId: string): Promise<JobMap | null> {
@@ -2885,12 +2896,19 @@ export async function loadJobMap(db: JobMapDb, siteId: string): Promise<JobMap |
   if (typeof counts.sent !== "number") return null;
   if (record.jobs.some((job) => !asRecord(asRecord(job).topic).name)) return null;
   const generatedAt = typeof record.generatedAt === "string" ? record.generatedAt : new Date().toISOString();
-  const verdicts = (record.verdicts as JobVerdict[]).map((verdict) => ({
-    ...verdict,
-    // A map stored before this field was added has no age; treat it as the
-    // map's own date so the oldest verdicts are re-validated first.
-    judgedAt: verdict.judgedAt ?? generatedAt,
-  }));
+  const verdictByCleanQuery = new Map<string, JobVerdict>();
+  for (const rawVerdict of record.verdicts as JobVerdict[]) {
+    const query = cleanQuery(rawVerdict.query);
+    if (!query) continue;
+    verdictByCleanQuery.set(normalizeQuery(query), {
+      ...rawVerdict,
+      query,
+      // A map stored before this field was added has no age; treat it as the
+      // map's own date so the oldest verdicts are re-validated first.
+      judgedAt: rawVerdict.judgedAt ?? generatedAt,
+    });
+  }
+  const verdicts = [...verdictByCleanQuery.values()];
   const { pages: _legacyPages, storyMapIssues: _legacyStoryMapIssues, ...stored } = record;
   return {
     ...(stored as unknown as JobMap),
@@ -2904,7 +2922,14 @@ export async function loadJobMap(db: JobMapDb, siteId: string): Promise<JobMap |
           ? [legacy]
           : [];
       const { segment: _legacySegment, ...rest } = job;
-      const loaded = { ...(rest as unknown as Job), segments: stored };
+      const cleanedQueries = Array.isArray(job.queries)
+        ? [...new Set((job.queries as unknown[]).flatMap((entry) => {
+            if (typeof entry !== "string") return [];
+            const cleaned = cleanQuery(entry);
+            return cleaned ? [cleaned] : [];
+          }))]
+        : [];
+      const loaded = { ...(rest as unknown as Job), queries: cleanedQueries, segments: stored };
       if (!storedSegments && !legacy) {
         Object.defineProperty(loaded, UNDECIDED_SEGMENTS, { value: true, enumerable: false });
       }

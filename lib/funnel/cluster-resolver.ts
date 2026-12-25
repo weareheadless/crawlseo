@@ -1,3 +1,4 @@
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 import type { PrismaClient } from "@prisma/client";
 
 /**
@@ -57,9 +58,10 @@ export async function clusterByQuery(
   const map = new Map<string, ClusterResolution>();
   for (const row of memberships) {
     const dimensions = (row.dimensions ?? {}) as { query?: unknown; cluster?: unknown };
-    const query = typeof dimensions.query === "string" ? dimensions.query : "";
+    const rawQuery = typeof dimensions.query === "string" ? dimensions.query : "";
+    const query = cleanQuery(rawQuery);
     const slug = typeof dimensions.cluster === "string" ? dimensions.cluster : "";
-    if (query.trim() === "" || slug === "") continue;
+    if (query === "" || slug === "") continue;
     const clusterId = slugToId.get(slug);
     // A membership pointing at a superseded or deleted cluster resolves to
     // nothing: the documented topic is gone, so the query is unclustered.

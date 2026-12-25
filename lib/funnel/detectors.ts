@@ -1,3 +1,4 @@
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 import { type DemandMapCluster, type EvidenceRecord, type EvidenceRecordKind, type OpportunityDimension, type OpportunityType, type PrismaClient } from "@prisma/client";
 
 import { capabilitiesOwnedBy, ALL_CAPABILITIES } from "@/lib/funnel/capabilities";
@@ -1478,9 +1479,21 @@ export async function runDetectors(
   const now = opts.now ?? new Date();
   const ownedTypes = opts.topicMapOwnsBoard ? capabilitiesOwnedBy("detectors") : ALL_CAPABILITIES;
   const owned = new Set<OpportunityType>(ownedTypes);
-  const allEvidence = (await db.evidenceRecord.findMany({
+  const loadedEvidence = (await db.evidenceRecord.findMany({
     where: { projectId, supersededById: null },
   })) as Evidence[];
+  // Stored rows written before query hygiene carry funnel labels. Clean the
+  // query dimension here so every detector reads the buyer query, and drop a
+  // row whose query is only a label.
+  const allEvidence = loadedEvidence.flatMap((row) => {
+    const dimensions = row.dimensions;
+    if (!dimensions || typeof dimensions !== "object" || Array.isArray(dimensions)) return [row];
+    const record = dimensions as Record<string, unknown>;
+    if (typeof record.query !== "string") return [row];
+    const query = cleanQuery(record.query);
+    if (!query) return [];
+    return [{ ...row, dimensions: { ...record, query } as Evidence["dimensions"] }];
+  });
   const evidence = selectCurrentEvidence(allEvidence);
   const comparison = rankWindowComparison(allEvidence);
   const previousRank = comparison.previous as Evidence[];

@@ -247,13 +247,21 @@ the job map, the trusted story's segment keys, the latest crawl's indexable page
 and 90 days of Search Console query × page impressions:
 
 - **Intent jobs:** the jobs whose `page` is this page plus its page-job verdict.
-  `segments` are those jobs' segments in story order. Home and action pages come
-  right after excluded and before utility and no_job: home gets basis `home` and
-  action gets basis `action`, both serving every trusted segment, so a contact or
-  booking page judged utility or no_job is still the conversion step for every
-  segment. Role is `action` for action pages, else the target job's stage, else the
+  `segments` are those jobs' segments in story order. Action pages come before
+  excluded, utility and no_job: they get basis `action` and serve every trusted
+  segment, so a contact or booking page judged utility or no_job, or matched by
+  `excludePaths`, is still the conversion step for every segment. Home gets basis
+  `home` and serves every trusted segment ahead of utility and no_job. Role is `action` for action pages, else the target job's stage, else the
   verdict job's stage, else the page type (`product`/`category`/`service` → `offer`,
   `home`/`blog`/`other` → `entry`).
+- **One page identity:** a page's path is its declared canonical target when the
+  crawl recorded one, then has query and fragment dropped, the path normalized,
+  and a leading locale segment (any published locale code, `/es`, `/en`, `/pt-br`)
+  folded to its source page. Query variants, canonical targets and translations
+  therefore collapse to one attribution record and one plan slot; a translation
+  is listed as a variant sub-row under the source slot. Locale folding is applied
+  to job pages, page-job verdicts and traffic too, so a translation's impressions
+  belong to its source page.
 - **Evidence:** only impressions from judged non-brand queries whose verdict ties
   them to a job count (a `demand` verdict, or a `context` verdict with a job).
   Queries judged noise, `out_of_market`, job-less context or not yet judged do not
@@ -306,10 +314,14 @@ when the plan is read, never stored or hand-sorted:
    plan", so `off_story` never leads);
 2. role: action, offer, guide, entry;
 3. demand, highest first: a job item takes its job's demand queries' 28-day
-   Search Console impressions on any page; a segment item takes the sum over the
-   segment's buy-stage jobs; a page item takes the page's 28-day impressions;
-   without Search Console data, the stored bundle's keyword volume for those
-   queries, labelled an estimate; no number at all sorts last;
+   Search Console impressions on any page. A job's demand queries are the union,
+   deduplicated by normalized query, of its demand verdicts, its mapped `queries`,
+   and every Search Console query landing on a page the job answers (its own
+   `page` and its attributed pages, canonical and locale variants folded); a
+   segment item takes the sum over the segment's buy-stage jobs; a page item takes
+   the page's 28-day impressions; without Search Console data, the stored bundle's
+   keyword volume for those mapped queries, labelled an estimate; no number at all
+   sorts last;
 4. urgency: click loss on the item's pages, previous 28 days minus current,
    floored at 0;
 5. key.
@@ -322,25 +334,51 @@ No trusted story (`readBrandscriptStory` not trusted) or no stored story map
 proposes no hole items and leaves existing open hole items alone; the plan read
 returns an empty plan with that reason.
 
+Stored queries are cleaned before they are measured or saved: a trailing
+funnel-stage annotation such as `informacional - tofu`, `transaccional - bofu`,
+`comercial - mofu`, `navegacional - mofu` or `(TOFU)` is removed at GSC
+ingestion, evidence projection and job-map/topic-map read time, and a query that
+is only a label is dropped. The buyer query, its words and their order are never
+altered; only the pipeline annotation is stripped. This rule is generic for every
+language and tenant (`lib/funnel/query-hygiene.ts`).
+
 A **plan item** is work the owner accepted in a slot, kept across months and
 measured by every review. Items come from two sources. Code finds holes in the
 map, using the latest completed crawl's indexable pages, its internal followed
 `AuditLink` rows and Search Console (Page and Keyword tables); it calls
 `attributeStoryPages` and never recomputes attribution. A link target is resolved
-through one redirect hop (`AuditPage.redirectUrl`) and URLs are compared with
-`pageIdentity` (`lib/opportunities/page-identity.ts`):
+through one redirect hop (`AuditPage.redirectUrl`). Plan comparison uses
+`resolvePlanPathKey` (`lib/plan/identity.ts`): the page's crawl canonical target
+when present, query and fragment dropped, path normalized, and a leading locale
+segment folded to its source page, so query variants, canonical aliases and
+translations are one plan page. Slots show the folded source page and carry its
+translations as variant sub-rows. `pageIdentity` (`lib/opportunities/page-identity.ts`)
+stays the monthly-evidence identity and keeps its query semantics.
 
 | Hole | Target (one item each) | Segment | Role | Measure | Done when |
 | --- | --- | --- | --- | --- | --- |
-| `not_ranking` | `job:<slug>` for the job's `not_ranking` pages (a page's job is its `job`); a `not_ranking` page with no job: its url | the job's (page's) segment | the job's (page's) role | the group's `not_ranking` pages, action pages left out (count) | 0 |
+| `not_ranking` | `job:<slug>` for the job's `not_ranking` pages with the ranking measure (a page's job is its `job`; action and `product` pages are left out); a `not_ranking` page with no job: its url | the job's (page's) segment | the job's (page's) role | the group's `not_ranking` pages, action pages left out (count) | 0 |
+| `unlinked_product` | `job:<slug>` for `product` pages that are not indexable or not linked from the job's own hub page (`jobs[].page`, through one redirect hop); a page with no job: its url | the job's (page's) segment | the job's (page's) role | those product pages (count) | every product page is indexable and linked from its job hub |
 | `wrong_audience` | the page url | the page's segment | the page's role | the highest share of the page's judged non-brand impressions among its own segments (90 days, as phase 1) | the page's status is `ranking` |
 | `off_story` | the page url | null | the page's role | the page's 28-day Search Console clicks | the page's status is anything but `off_story`, or it is gone from the crawl |
-| `missing_page` | `job:<slug>` for a `serves` job with at least one demand verdict and one segment that no indexable page answers (no attribution has it in `intentJobs`) | the job's segment | the job's role | 28-day Search Console impressions of the job's demand queries, any page | an indexable page has the job in `intentJobs` |
+| `missing_page` | `job:<slug>` for a `serves` job with at least one demand query in the job-demand union above (demand verdict, mapped query, or a query landing on its page) and one segment that no indexable page answers (no attribution has it in `intentJobs`) | the job's segment | the job's role | 28-day Search Console impressions of the job's demand queries, any page | an indexable page has the job in `intentJobs` |
 | `missing_page` | `segment:<key>` when no indexable page with role `offer` serves the segment | the segment | offer | indexable offer pages serving the segment (count) | at least 1 |
 | `no_next_step` | `job:<slug>` for the job's pages with segments and a role before action that link to no page sharing one of their segments with a later role; a page with no job: its url | the job's (page's) segment | the job's (page's) role | those pages (count) | 0 |
 
-Brand jobs (`topic.kind === "brand"`) get no `not_ranking` or `missing_page`
-item: evidence skips brand searches by design. For `no_next_step`, a hole needs
+Product/item detail pages (`pageType === "product"`) are not measured on ranking:
+they need to be indexable and linked from their job's own hub page, so they
+produce no `not_ranking` hole even with no impressions; an indexable product page
+its job hub does not link (or a crawled non-indexable product page owned by the
+job) is an `unlinked_product` item. Hubs, categories, services and content pages
+keep the ranking measure; a service-only site with no product pages has no
+`unlinked_product` item. Brand jobs (`topic.kind === "brand"`) get no
+`not_ranking` or `missing_page` item: evidence skips brand searches by design.
+Direct contact links — `tel:`, `mailto:`, `sms:`, `whatsapp:` and messaging
+destinations such as `wa.me`, `t.me`, WhatsApp or Telegram hosts — are conversion
+steps: the crawler stores them in `AuditLink` even when they are not http(s)
+pages, the plan counts a page with one as having a next step for its segments,
+and they are never page targets for the outside-crawl unknown check or for
+`AuditPage.internalLinks` coverage. For `no_next_step`, a hole needs
 evidence: a page's links are complete when the crawl stored as many distinct
 internal targets for it as `AuditPage.internalLinks`. A page with a next step
 among its stored links has one, even if its links are incomplete. Evidence
@@ -350,8 +388,9 @@ redirect hop first. A page with complete links and no next step is a
 one of those targets is in the crawl; a next step found among crawled targets
 still counts. If any target is outside the crawl, or its links are not stored,
 the page is unknown: no item, and it never closes an item.
-`AuditLink` records internal followed links; it does not record whether a link
-sits in navigation, footer or content, so every internal followed link counts.
+`AuditLink` records internal followed links and stored contact links; it does
+not record whether a link sits in navigation, footer or content, so every
+internal followed link counts and any direct contact link is a next step.
 The plan read, the CLI and the board's Plan section show link coverage in one
 line: pages with segments, complete, links not stored, links to pages outside
 the crawl. Keys are stable and never contain a priority: `<hole>:<target>`,

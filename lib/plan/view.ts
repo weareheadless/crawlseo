@@ -157,6 +157,7 @@ export function buildSlots(ctx: PlanContext, analysis: HoleAnalysis): PlanSlotVi
   for (const record of ctx.attribution) {
     if (record.segments.length === 0) continue;
     const segment = record.segments[0]!;
+    const variants = ctx.localeVariants?.get(record.path) ?? [];
     slots.push({
       key: record.url || record.path,
       url: record.url || null,
@@ -176,6 +177,7 @@ export function buildSlots(ctx: PlanContext, analysis: HoleAnalysis): PlanSlotVi
         newPage: false,
       }),
       urgency: urgencyForItem(ctx, [record.url]),
+      ...(variants.length > 0 ? { variants } : {}),
     });
   }
   for (const hole of analysis.holes) {

@@ -246,9 +246,9 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   shows each query the page it lands on most (path and title) as context for what the
   site offers under that name; the query's own words still decide the verdict.
   **Story attribution** (`lib/research/story-pages.ts`) is computed, never stored:
-  intent jobs (page targets plus page-job verdict) give segments; home and action
-  pages come right after excluded and before utility and no_job, serving every
-  segment; evidence counts only 90-day Search Console impressions
+  intent jobs (page targets plus page-job verdict) give segments; action pages
+  come before excluded, utility and no_job and home after excluded, both serving
+  every segment; evidence counts only 90-day Search Console impressions
   from judged non-brand queries tied to a job (demand, or context with a job); noise,
   out-of-market, job-less context and unjudged traffic stay out of the denominator,
   brand is skipped, and a job without segments counts as no segment. Evidence starts
@@ -303,11 +303,39 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   followed `AuditLink` rows, `attributeStoryPages` over 90 days of Search Console
   and 28-day Page/Keyword data; `--no-search-console` reads no Search Console
   data and falls back to stored `keyword_metrics` volume, labelled an estimate.
-- Holes (`lib/plan/holes.ts`): `not_ranking`, `wrong_audience`, `off_story`,
-  `missing_page` (job and segment), `no_next_step` (job and page). Brand jobs get
-  no `not_ranking` or `missing_page` item. Link targets resolve one redirect hop
-  and compare with `pageIdentity`; `AuditLink` has no location field, so every
-  internal followed link counts for `no_next_step`. A `no_next_step` page needs
+- Plan page identity (`lib/plan/identity.ts`): the crawl's canonical target when
+  recorded, query/fragment dropped, path normalized, and a leading locale segment
+  folded to its source page; query variants, canonical aliases and translations
+  collapse to one attribution record and slot, and translations appear as
+  `variants` sub-rows. Search Console page stats, query-landing demand, links,
+  redirects and stored plan pages resolve through this key. `pageIdentity` keeps
+  its query semantics for monthly evidence.
+- Query hygiene (`lib/funnel/query-hygiene.ts`): trailing funnel-stage labels
+  (`informacional - tofu`, `transaccional - bofu`, `comercial - mofu`,
+  `navegacional - mofu`, `(TOFU)`) are stripped at GSC ingestion, query
+  performance read (merging the cleaned rows), evidence detection, job-map
+  load/parse and topic-map/bundle reads and writes; label-only queries are
+  dropped. `parseVerdicts`, `buildQueryLandingPages` and owner saved/tracked
+  keyword routes clean before storing.
+- Holes (`lib/plan/holes.ts`): `not_ranking`, `unlinked_product`,
+  `wrong_audience`, `off_story`, `missing_page` (job and segment),
+  `no_next_step` (job and page). Brand jobs get no `not_ranking` or
+  `missing_page` item. `product` pages are measured by indexable + linked from
+  their job hub (`jobs[].page`), not ranking: they produce no `not_ranking` hole;
+  an unlinked or non-indexable product page owned by a job is
+  `unlinked_product` (`unlinked_product_pages`). Hubs, categories, services and
+  content keep the ranking measure, and a site with no product pages emits no
+  `unlinked_product`. A job's demand queries are the deduped union of its demand
+  verdicts, mapped `queries`, and 28-day Search Console queries landing on pages
+  the job answers (`pageQueries28`); `missing_page` uses that union, so a serves
+  job with landing demand and empty mapped queries still gets an item. Direct
+  contact links (`tel:`, `mailto:`, `sms:`, `whatsapp:`, WhatsApp/Telegram
+  messaging hosts) are stored by the crawler in `AuditLink` (`lib/contact-links.ts`)
+  and counted as a next step; they are excluded from internal-link coverage and
+  outside-crawl unknown checks. Action pages serve every segment ahead of
+  excluded/utility/no_job. Link targets resolve one redirect hop and compare
+  with the plan key; `AuditLink` has no location field, so every internal
+  followed link counts for `no_next_step`. A `no_next_step` page needs
   complete link evidence: stored distinct internal targets for the page at least
   `AuditPage.internalLinks`; a stored next step counts even when links are
   incomplete. Evidence covers the targets too: each internal followed target

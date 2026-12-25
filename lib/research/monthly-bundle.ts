@@ -1,3 +1,4 @@
+import { cleanQuery } from "@/lib/funnel/query-hygiene";
 import { randomUUID } from "node:crypto";
 
 import type { PrismaClient } from "@prisma/client";
@@ -481,7 +482,9 @@ export function rankQueriesWithStats(
   let droppedTooLong = 0;
   for (const row of rows) {
     const dimensions = asRecord(row.dimensions);
-    const query = stringValue(dimensions.query);
+    const rawQuery = stringValue(dimensions.query);
+    if (!rawQuery) continue;
+    const query = cleanQuery(rawQuery);
     if (!query) continue;
     if (query.length > MAX_KEYWORD_QUERY_LENGTH) {
       droppedTooLong += 1;
@@ -988,13 +991,13 @@ export async function buildBundlePlan(input: {
   const { queries: rankedQueries, droppedTooLong } = rankQueriesWithStats(ranks);
   const measuredKeywordSet = new Set(
     measuredKeywords
-      .map((row) => stringValue(asRecord(row.dimensions).query))
+      .map((row) => cleanQuery(stringValue(asRecord(row.dimensions).query) ?? ""))
       .filter((query): query is string => Boolean(query))
       .map((query) => normalizePhrase(query))
   );
   const measuredSerpSet = new Set(
     measuredSerps
-      .map((row) => stringValue(asRecord(row.dimensions).query))
+      .map((row) => cleanQuery(stringValue(asRecord(row.dimensions).query) ?? ""))
       .filter((query): query is string => Boolean(query))
       .map((query) => normalizePhrase(query))
   );
@@ -1027,7 +1030,7 @@ export async function buildBundlePlan(input: {
   // market keywords, and a SERP snapshot on "freediving course" teaches more
   // than a second snapshot on its own brand name.
   const measuredKeywordQueries = measuredKeywords
-    .map((row) => stringValue(asRecord(row.dimensions).query))
+    .map((row) => cleanQuery(stringValue(asRecord(row.dimensions).query) ?? ""))
     .filter((query): query is string => Boolean(query));
   const candidateQueries = [...new Set([...rankedQueries, ...measuredKeywordQueries])];
   // The bundle must see the same taxonomy the map shows: merged owners and the
