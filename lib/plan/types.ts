@@ -131,6 +131,39 @@ export type PlanLinkCoverage = {
   linksOutsideCrawl: number;
 };
 
+export type PlanCardPlacement = "job" | "outside" | "dropped";
+
+/** Active card state; `duplicate` cards are folded into their survivor. */
+export type PlanCardState = "attached" | "outside" | "dropped" | "duplicate";
+
+/** Code-owned facts about a card that never change its stored status. */
+export type PlanCardFlag = "no longer reproduced" | "expired";
+
+export type PlanCardView = {
+  id: string;
+  /** Stored card title; null on a dropped hygiene-residue card that is out of the plan. */
+  title: string | null;
+  type: string;
+  /** The stored Opportunity status, unchanged by code. */
+  status: string;
+  placement: PlanCardPlacement;
+  state: PlanCardState;
+  /** The job owning the target page, or the job named by a no-target card. */
+  jobSlug: string | null;
+  /** The job's highest-priority story segment, when it has one. */
+  segment: string | null;
+  targetUrl: string | null;
+  targetPath: string | null;
+  actionKind: string;
+  /** The surviving card this duplicate is collapsed into. */
+  duplicateOf: string | null;
+  /** Duplicate card ids collapsed into this survivor. */
+  mergedCardIds: string[];
+  flags: PlanCardFlag[];
+  expiresAt: string | null;
+  reasons: string[];
+};
+
 export type PlanPageLinkEvidence = {
   /** AuditPage.internalLinks: distinct internal targets the crawl found on the page. */
   internalLinks: number;
@@ -146,6 +179,8 @@ export type PlanReadResult = {
   plan: PlanItemView[];
   /** Off-story items with segment null, in plan order, shown under "Outside the plan". */
   outside: PlanItemView[];
+  /** Open Opportunity cards assessed for this plan; `outside` are cards no job owns. */
+  cards: PlanCardView[];
   /** Every page with segments as a slot, plus the new pages holes call for, in slot order. */
   slots: PlanSlotView[];
   /** Link evidence for pages with segments: complete vs the two unknown kinds. */

@@ -67,6 +67,32 @@ describe("Opportunity anchor", () => {
     });
   });
 
+  it("reads the page and query from a ranking detector's composed identity", () => {
+    expect(opportunityAnchor({
+      type: "O1_winnable_rank",
+      dedupKey: "O1:beachfront homes for sale:https://oceanicvibes.com/villas-sale",
+      scoreInputs: {},
+      recommendationDecision: null,
+    })).toEqual({
+      pageUrl: "https://oceanicvibes.com/villas-sale",
+      newPage: null,
+      queries: ["beachfront homes for sale"],
+    });
+  });
+
+  it("reads the query from a query-overlap detector's identity", () => {
+    expect(opportunityAnchor({
+      type: "O10_cannibalization",
+      dedupKey: "O10:puerto morelos real estate",
+      scoreInputs: {},
+      recommendationDecision: null,
+    })).toEqual({
+      pageUrl: null,
+      newPage: null,
+      queries: ["puerto morelos real estate"],
+    });
+  });
+
   it("falls back to the scored page list when no proposal is stored", () => {
     const anchor = opportunityAnchor({
       type: "O4_aeo_citation_gap",

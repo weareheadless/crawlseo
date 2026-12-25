@@ -1,3 +1,4 @@
+import { loadPlanCards } from "@/lib/plan/cards";
 import { loadPlanContext, type PlanDb } from "@/lib/plan/context";
 import { buildPlanReadFromContext, emptyPlanRead } from "@/lib/plan/view";
 import type { PlanRefreshOptions } from "@/lib/plan/refresh";
@@ -43,5 +44,6 @@ export async function readPlanForSite(
     where: { siteId },
     orderBy: { createdAt: "asc" },
   });
-  return buildPlanReadFromContext(loaded.context, records, generatedAt);
+  const cards = await loadPlanCards(db, loaded.context, site.projectId, options.now ?? new Date());
+  return buildPlanReadFromContext(loaded.context, records, generatedAt, cards);
 }

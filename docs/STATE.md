@@ -246,7 +246,10 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   shows each query the page it lands on most (path and title) as context for what the
   site offers under that name; the query's own words still decide the verdict.
   **Story attribution** (`lib/research/story-pages.ts`) is computed, never stored:
-  intent jobs (page targets plus page-job verdict) give segments; action pages
+  intent jobs (page targets plus page-job verdict) give segments; conflicting
+  page-job verdicts across locale variants of one folded page choose a
+  no-segment verdict first, then the source path's verdict, then the
+  lexicographically first path; action pages
   come before excluded, utility and no_job and home after excluded, both serving
   every segment; evidence counts only 90-day Search Console impressions
   from judged non-brand queries tied to a job (demand, or context with a job); noise,
@@ -323,9 +326,10 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   `missing_page` item. `product` pages are measured by indexable + linked from
   their job hub (`jobs[].page`), not ranking: they produce no `not_ranking` hole;
   an unlinked or non-indexable product page owned by a job is
-  `unlinked_product` (`unlinked_product_pages`). Hubs, categories, services and
-  content keep the ranking measure, and a site with no product pages emits no
-  `unlinked_product`. A job's demand queries are the deduped union of its demand
+  `unlinked_product` (`unlinked_product_pages`); a product page serving no
+  segment (off_story, utility, excluded or unjudged) is left out of it. Hubs,
+  categories, services and content keep the ranking measure, and a site with no
+  product pages emits no `unlinked_product`. A job's demand queries are the deduped union of its demand
   verdicts, mapped `queries`, and 28-day Search Console queries landing on pages
   the job answers (`pageQueries28`); `missing_page` uses that union, so a serves
   job with landing demand and empty mapped queries still gets an item. Direct
@@ -390,9 +394,28 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   [--story-map-file ...] [--no-search-console]` refreshes and reads one site;
   `--dry-run` writes the would-be items and ordered plan to JSON and never
   queries `PlanItem`.
+- Open Opportunity cards (`lib/plan/cards.ts`, returned as `cards` by
+  `readPlanForSite`, the CLI and the dry run): target page from stored structured
+  fields resolved through the plan key; a card is attached to the job owning its
+  target page when that attribution serves a segment, and off_story/utility/
+  excluded/unjudged targets or no-target cards with no job serving a segment go
+  outside. Labeled-query cards are dropped by query hygiene. Duplicates on job
+  (or both outside), target page and action kind collapse; technical cards with
+  an overlapping cited crawl defect type and the same action kind also collapse,
+  with an accepted card surviving a detected one and the collapsed ids listed.
+  Technical/fact cards whose cited evidence (latest-crawl issue type at an
+  indexable target, or latest-crawl copy containing the `targetCheck.quote`) is
+  absent are flagged `no longer reproduced`; cards past `expiresAt` are flagged
+  `expired`; no flag changes the stored Opportunity status and code never
+  accepts or dismisses a card. `loadPlanCards` reads open opportunities
+  (`detected`, `accepted`, `in_progress`), cited evidence records, the latest
+  crawl's issues and fact-target page copy; fakes without those readers return
+  no cards.
 - The opportunities page renders a minimal Plan section (`components/funnel/
   plan-section.tsx`) in plan order, with off-story items collapsed under
-  "Outside the plan" and their attribution reason. Accept / dismiss records
+  "Outside the plan" and their attribution reason, job-attached open cards in a
+  collapsed list with their flags and collapsed duplicate count, and outside
+  cards under "Outside the plan" with their reason. Accept / dismiss records
   `decidedBy`/`decidedAt`; accepting creates no task. Done is code-only.
   Phase 3 adds the plan to the review pack and ties initiatives by `planItemId`;
   phase 4 folds the section into the slot board.

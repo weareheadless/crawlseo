@@ -15,8 +15,9 @@
  *      (`phase3-v1`), which names the page and whether the work creates it.
  *   2. `scoreInputs.worth.targetPages` — the page list the score was computed
  *      against.
- *   3. The dedup key's suffix, for the crawl and answer-engine detectors, whose
- *      identity *is* the anchor: `<type>:<url>:<CODE>` and `<type>:<query>`.
+ *   3. The dedup key's suffix, for the crawl, ranking and answer-engine
+ *      detectors, whose identity *is* the anchor: `<type>:<url>:<CODE>`,
+ *      `<type>:<query>:<url>` and `<type>:<query>`.
  *
  * Anything that cannot be proven from those fields is reported as `null` or
  * omitted, never inferred. `newPage` is `null` unless the proposal says so,
@@ -89,6 +90,23 @@ function dedupAnchor(type: unknown, dedupKey: unknown): { pageUrl: string | null
   const suffix = dedupKey.slice(separator + 1).trim();
   if (!suffix) return { pageUrl: null, queries: [] };
 
+  // Ranking detectors compose `<type>:<query>:<url>`; the URL starts at the
+  // first colon immediately followed by http(s)://, so query colons or URL
+  // colons do not split it.
+  const inlineUrl = suffix.search(/:(?:https?:\/\/)/i);
+  if (inlineUrl > 0) {
+    const query = suffix.slice(0, inlineUrl).trim();
+    const url = absoluteUrl(suffix.slice(inlineUrl + 1));
+    if (url) {
+      return {
+        pageUrl: url,
+        queries: type === "O1_winnable_rank" || type === "O2_striking_distance"
+          ? stringList([query])
+          : [],
+      };
+    }
+  }
+
   if (/^https?:\/\//i.test(suffix)) {
     // The trailing `:<CODE>` is the only colon after the URL itself.
     const split = suffix.lastIndexOf(":");
@@ -97,8 +115,11 @@ function dedupAnchor(type: unknown, dedupKey: unknown): { pageUrl: string | null
     return url && ANCHOR_CODE.test(suffix.slice(split + 1)) ? { pageUrl: url, queries: [] } : { pageUrl: null, queries: [] };
   }
 
-  // O5 observations are keyed by the exact query an answer engine was asked.
-  if (type === "O5_aeo_presence_gap") return { pageUrl: null, queries: stringList([suffix]) };
+  // Answer-engine observations and query-overlap findings are keyed by the
+  // exact query they asked or measured.
+  if (type === "O5_aeo_presence_gap" || type === "O10_cannibalization") {
+    return { pageUrl: null, queries: stringList([suffix]) };
+  }
   return { pageUrl: null, queries: [] };
 }
 

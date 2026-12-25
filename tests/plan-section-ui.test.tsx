@@ -52,6 +52,7 @@ function plan(overrides: Partial<PlanReadResult> = {}): PlanReadResult {
     items: [],
     plan: [],
     outside: [],
+    cards: [],
     slots: [],
     linkCoverage: { pagesWithSegments: 10, complete: 4, linksNotStored: 3, linksOutsideCrawl: 3 },
     storySegments: [{ key: "budget-condo-buyers", name: "Budget condo buyers" }],
@@ -130,6 +131,51 @@ describe("plan section UI", () => {
     // The outside item stays collapsed under its count after the planned items.
     expect(html.indexOf("missing_page:segment")).toBeLessThan(html.indexOf("Outside the plan · 1"));
     expect(html.indexOf("Outside the plan · 1")).toBeLessThan(html.indexOf("off_story:https://example.test/hospitals"));
+  });
+
+  it("shows open cards attached to jobs and cards outside the plan, with flags", () => {
+    const attached = {
+      id: "card-1",
+      title: "Rewrite the condos page",
+      type: "O3_content_gap",
+      status: "detected",
+      placement: "job" as const,
+      state: "attached" as const,
+      jobSlug: "buy-condo",
+      segment: "budget-condo-buyers",
+      targetUrl: "https://example.test/condos",
+      targetPath: "/condos",
+      actionKind: "update",
+      duplicateOf: null,
+      mergedCardIds: ["card-1b"],
+      flags: ["no longer reproduced" as const],
+      expiresAt: null,
+      reasons: ["target page is owned by job buy-condo"],
+    };
+    const outside = {
+      ...attached,
+      id: "card-2",
+      title: "Update the rental page",
+      placement: "outside" as const,
+      state: "outside" as const,
+      jobSlug: null,
+      segment: null,
+      targetPath: "/rentals",
+      mergedCardIds: [],
+      flags: [],
+      reasons: ["target page is off story: rental searches serve no segment"],
+    };
+    const html = renderToStaticMarkup(
+      <PlanSection siteId="site-1" plan={plan({ cards: [attached, outside] })} />
+    );
+    expect(html).toContain("Open cards attached to jobs · 1");
+    expect(html).toContain("Rewrite the condos page");
+    expect(html).toContain("job buy-condo");
+    expect(html).toContain("1 duplicate collapsed");
+    expect(html).toContain("no longer reproduced");
+    expect(html).toContain("Outside the plan · 1");
+    expect(html).toContain("Update the rental page");
+    expect(html).toContain("rental searches serve no segment");
   });
 
   it("shows the reason and no plan items when there is no trusted story", () => {

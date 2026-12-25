@@ -4,6 +4,7 @@ import type { PlanContext } from "@/lib/plan/context";
 import {
   PLAN_MEASURE_LABELS,
   type PlanBaseline,
+  type PlanCardView,
   type PlanItemRecordInput,
   type PlanItemView,
   type PlanMeasure,
@@ -75,6 +76,7 @@ export function emptyPlanRead(
     items: [],
     plan: [],
     outside: [],
+    cards: [],
     slots: [],
     linkCoverage: { pagesWithSegments: 0, complete: 0, linksNotStored: 0, linksOutsideCrawl: 0 },
     storySegments: [],
@@ -209,7 +211,8 @@ export function buildSlots(ctx: PlanContext, analysis: HoleAnalysis): PlanSlotVi
 export function buildPlanReadFromContext(
   ctx: PlanContext,
   records: readonly PlanItemRecordInput[],
-  generatedAt = new Date().toISOString()
+  generatedAt = new Date().toISOString(),
+  cards: readonly PlanCardView[] = []
 ): PlanReadResult {
   const analysis = analyzeHoles(ctx);
   const items = buildPlanView(ctx, records, analysis);
@@ -219,6 +222,7 @@ export function buildPlanReadFromContext(
     items,
     plan: items.filter((item) => item.segment !== null),
     outside: items.filter((item) => item.segment === null),
+    cards: [...cards],
     slots: buildSlots(ctx, analysis),
     linkCoverage: linkCoverageForContext(ctx),
     storySegments: ctx.storySegments,

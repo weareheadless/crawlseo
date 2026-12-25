@@ -127,6 +127,52 @@ export function foldLocalePath(path: string, localeCodes: readonly string[] | un
   return rest ? rest.replace(/\/+$/, "") || "/" : "/";
 }
 
+/**
+ * One page-job verdict per folded plan path.
+ *
+ * A translation is the same page as its source, so two locale variants can
+ * carry conflicting stored verdicts. A verdict that answers no story segment
+ * (a null job, or a job with no story segment) is decisive: if any spelling of
+ * the page was judged to serve no segment, the folded page serves none. That
+ * keeps a no-segment verdict on a translation from becoming a plan page.
+ * Otherwise the source path's verdict wins, then the lexicographically
+ * first path; nothing depends on the order rows were written.
+ */
+export function foldPageJobVerdicts(input: {
+  pageJobs: readonly PageJobVerdict[];
+  jobs: readonly Job[];
+  localeCodes: readonly string[] | undefined;
+}): Map<string, PageJobVerdict> {
+  const jobSegments = new Map(input.jobs.map((job) => [job.slug, job.segments ?? []]));
+  const candidates = new Map<string, Array<{ rawPath: string; verdict: PageJobVerdict; serves: boolean }>>();
+  for (const verdict of input.pageJobs) {
+    const rawPath = storyMapPathKey(verdict.path);
+    if (!rawPath) continue;
+    const key = foldLocalePath(rawPath, input.localeCodes);
+    if (!key) continue;
+    const serves = Boolean(verdict.job && (jobSegments.get(verdict.job)?.length ?? 0) > 0);
+    const bucket = candidates.get(key) ?? [];
+    bucket.push({ rawPath, verdict, serves });
+    candidates.set(key, bucket);
+  }
+  const chosen = new Map<string, PageJobVerdict>();
+  for (const [key, list] of candidates) {
+    const sorted = [...list].sort((left, right) => {
+      const serves = Number(left.serves) - Number(right.serves);
+      if (serves !== 0) return serves;
+      const source = Number(right.rawPath === key) - Number(left.rawPath === key);
+      if (source !== 0) return source;
+      const path = left.rawPath.localeCompare(right.rawPath);
+      if (path !== 0) return path;
+      const job = (left.verdict.job ?? "").localeCompare(right.verdict.job ?? "");
+      if (job !== 0) return job;
+      return left.verdict.reason.localeCompare(right.verdict.reason);
+    });
+    if (sorted[0]) chosen.set(key, sorted[0].verdict);
+  }
+  return chosen;
+}
+
 function uniqueInOrder(values: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -156,7 +202,7 @@ function uniqueInOrder(values: readonly string[]): string[] {
  */
 export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageAttribution[] {
   // Without an explicit locale list, a leading two-letter segment folds when the
-  // source path exists in the same inventory (`/en/sieges` + `/sieges`). This is
+  // source path exists in the same inventory (`/en/guide` + `/guide`). This is
   // the same fact the stored map records, derived only when no config exists.
   let effectiveLocaleCodes = localeCodePrefixes(input.localeCodes);
   if (effectiveLocaleCodes.length === 0) {
@@ -181,11 +227,11 @@ export function attributeStoryPages(input: AttributeStoryPagesInput): StoryPageA
     const key = normalizeQuery(cleanQuery(verdict.query));
     if (key) verdictByQuery.set(key, verdict);
   }
-  const pageJobByPath = new Map<string, PageJobVerdict>();
-  for (const verdict of input.jobMap.pageJobs ?? []) {
-    const key = foldLocalePath(storyMapPathKey(verdict.path), input.localeCodes);
-    if (key) pageJobByPath.set(key, verdict);
-  }
+  const pageJobByPath = foldPageJobVerdicts({
+    pageJobs: input.jobMap.pageJobs ?? [],
+    jobs: input.jobMap.jobs,
+    localeCodes: input.localeCodes,
+  });
 
   const targetJobsByPath = new Map<string, Job[]>();
   for (const job of input.jobMap.jobs) {

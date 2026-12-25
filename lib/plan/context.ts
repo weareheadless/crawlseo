@@ -44,6 +44,8 @@ export type PlanDb = Pick<
   | "keyword"
   | "page"
   | "evidenceRecord"
+  | "opportunity"
+  | "crawlIssue"
   | "planItem"
   | "$queryRaw"
 >;

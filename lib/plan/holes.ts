@@ -8,7 +8,10 @@ import {
   type JobMap,
   type StoryMapRole,
 } from "@/lib/research/job-map";
-import type { StoryPageAttribution } from "@/lib/research/story-pages";
+import {
+  foldPageJobVerdicts,
+  type StoryPageAttribution,
+} from "@/lib/research/story-pages";
 import type { PlanContext } from "@/lib/plan/context";
 import type {
   PlanBaseline,
@@ -460,7 +463,15 @@ export function analyzeHoles(ctx: PlanContext): HoleAnalysis {
     if (record && !group.record) group.record = record;
     unlinkedProductGroups.set(key, group);
   };
+  const foldedPageJobs = foldPageJobVerdicts({
+    pageJobs: ctx.jobMap.pageJobs ?? [],
+    jobs: ctx.jobMap.jobs,
+    localeCodes: ctx.localeCodes,
+  });
   for (const record of ctx.attribution) {
+    // An off_story, utility, excluded or unjudged page serves no segment; it is
+    // never a product-to-hub path item, and its off_story item is the only one.
+    if (record.segments.length === 0 || record.status === "off_story") continue;
     if (record.pageType !== "product") continue;
     const jobSlug = record.job ?? record.intentJobs[0] ?? null;
     const job = jobSlug ? jobBySlug.get(jobSlug) ?? null : null;
@@ -480,13 +491,11 @@ export function analyzeHoles(ctx: PlanContext): HoleAnalysis {
       }
     }
     if (!owner) {
-      for (const verdict of ctx.jobMap.pageJobs ?? []) {
-        if (!verdict.job || planKeyForUrl(ctx, verdict.path) !== pageKey) continue;
-        owner = jobBySlug.get(verdict.job) ?? null;
-        if (owner) break;
-      }
+      const verdict = foldedPageJobs.get(pageKey);
+      if (verdict?.job) owner = jobBySlug.get(verdict.job) ?? null;
     }
-    if (owner) addUnlinkedProduct(owner, meta.url, pageKey);
+    if (!owner || owner.segments.length === 0) continue;
+    addUnlinkedProduct(owner, meta.url, pageKey);
   }
   for (const group of unlinkedProductGroups.values()) {
     const pages = uniqueStrings(group.pages);

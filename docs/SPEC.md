@@ -261,7 +261,11 @@ and 90 days of Search Console query × page impressions:
   therefore collapse to one attribution record and one plan slot; a translation
   is listed as a variant sub-row under the source slot. Locale folding is applied
   to job pages, page-job verdicts and traffic too, so a translation's impressions
-  belong to its source page.
+  belong to its source page. Conflicting page-job verdicts for translations of
+  one page fold conservatively: a verdict answering no story segment (a null job,
+  or a job with no story segment) is decisive, so a rental verdict on a
+  translation cannot become a sale page in the plan; otherwise the source path's
+  verdict wins, then the lexicographically first path.
 - **Evidence:** only impressions from judged non-brand queries whose verdict ties
   them to a job count (a `demand` verdict, or a `context` verdict with a job).
   Queries judged noise, `out_of_market`, job-less context or not yet judged do not
@@ -358,7 +362,7 @@ stays the monthly-evidence identity and keeps its query semantics.
 | Hole | Target (one item each) | Segment | Role | Measure | Done when |
 | --- | --- | --- | --- | --- | --- |
 | `not_ranking` | `job:<slug>` for the job's `not_ranking` pages with the ranking measure (a page's job is its `job`; action and `product` pages are left out); a `not_ranking` page with no job: its url | the job's (page's) segment | the job's (page's) role | the group's `not_ranking` pages, action pages left out (count) | 0 |
-| `unlinked_product` | `job:<slug>` for `product` pages that are not indexable or not linked from the job's own hub page (`jobs[].page`, through one redirect hop); a page with no job: its url | the job's (page's) segment | the job's (page's) role | those product pages (count) | every product page is indexable and linked from its job hub |
+| `unlinked_product` | `job:<slug>` for `product` pages with segments that are not indexable or not linked from the job's own hub page (`jobs[].page`, through one redirect hop); a page with no job: its url | the job's (page's) segment | the job's (page's) role | those product pages (count) | every product page is indexable and linked from its job hub |
 | `wrong_audience` | the page url | the page's segment | the page's role | the highest share of the page's judged non-brand impressions among its own segments (90 days, as phase 1) | the page's status is `ranking` |
 | `off_story` | the page url | null | the page's role | the page's 28-day Search Console clicks | the page's status is anything but `off_story`, or it is gone from the crawl |
 | `missing_page` | `job:<slug>` for a `serves` job with at least one demand query in the job-demand union above (demand verdict, mapped query, or a query landing on its page) and one segment that no indexable page answers (no attribution has it in `intentJobs`) | the job's segment | the job's role | 28-day Search Console impressions of the job's demand queries, any page | an indexable page has the job in `intentJobs` |
@@ -369,7 +373,11 @@ Product/item detail pages (`pageType === "product"`) are not measured on ranking
 they need to be indexable and linked from their job's own hub page, so they
 produce no `not_ranking` hole even with no impressions; an indexable product page
 its job hub does not link (or a crawled non-indexable product page owned by the
-job) is an `unlinked_product` item. Hubs, categories, services and content pages
+job) is an `unlinked_product` item. A product page whose attribution serves no
+segment (off_story, utility, excluded or unjudged) is left out of
+`unlinked_product`: its `off_story` item is the only plan item, and its folded
+locale verdict follows the conflict rule above, so an off-story listing is never
+also a planned product-to-hub item. Hubs, categories, services and content pages
 keep the ranking measure; a service-only site with no product pages has no
 `unlinked_product` item. Brand jobs (`topic.kind === "brand"`) get no
 `not_ranking` or `missing_page` item: evidence skips brand searches by design.
@@ -429,6 +437,38 @@ decidedAt), and the CLI and worker log print it. `scripts/plan.ts --site
 [--no-search-console]` refreshes and reads the plan for one site; `--dry-run`
 writes the would-be items and ordered plan to JSON and never queries the
 `PlanItem` table.
+
+**Open Opportunity cards** are assessed on every plan read (`lib/plan/cards.ts`)
+and returned as `cards` by the plan read and CLI dry run; the stored card status
+is never changed by code:
+- a card's target page and query come from its stored structured fields
+  (`recommendationDecision.target`, canonical `targets`, a single
+  `scoreInputs.worth.targetPages`, the `O1`/`O2`/`O10`/`O5` dedup identity, never
+  its title or summary), resolved through the plan key; a card with several
+  scored target pages has no single target page;
+- a card whose stored query carries an old funnel-stage label is stale
+  query-hygiene residue and is dropped from the plan (`state: dropped`);
+- a card is attached to the job owning its target page when that page's
+  attribution serves a segment (`state: attached`, `jobSlug`, `segment`); a
+  target that is `off_story`, `utility`, `excluded` or `unjudged`, a no-segment
+  job, or a card with no single target page and no job (decision `topicSlug`,
+  then query verdict job) serving a segment is outside the plan
+  (`placement: outside`);
+- duplicates on the same job (or both outside), target page and action kind
+  collapse to one survivor (`state: duplicate`, `duplicateOf`); action kind is
+  the decision's `kind` or scored `intervention`, then the detector's own type
+  (update-like rank, striking-distance, content-gap and fact cards share
+  `update`); technical cards with the same action kind and an overlapping cited
+  crawl defect type are one sitewide fix and collapse even across exemplar pages.
+  A survivor prefers `in_progress`, then `accepted`, then `detected`, then the
+  oldest card and id, and lists its collapsed ids;
+- a technical card (`O7`/technical kind) whose cited `onpage_crawl` issue type is
+  absent at its target in the latest crawl, or whose target page is not indexable
+  in the latest crawl, is flagged `no longer reproduced`; a business-fact card
+  (`O6`) whose `targetCheck.quote` is absent from the latest crawl copy at its
+  target (or whose target page is absent/not indexable) is flagged the same way;
+- a date-bound card whose `expiresAt` is past the read time is flagged
+  `expired`. Flags never accept, dismiss or otherwise change a card.
 
 The monthly review turns opportunities into proposals: an improvement to a slot's
 page, or a new page for demand no page serves.
@@ -496,6 +536,9 @@ order.
 
 A card names its target page or new asset, the action, its evidence with dates, the
 expected outcome, effort and confidence, and for timely work `whyNow` and an expiry.
+The plan read carries the same open-card placement and flags (`cards`), and the
+Plan section lists job-attached cards and puts unowned or off-story cards under
+"Outside the plan".
 An article idea also names its target query, the measured volume or "unmeasured",
 what existing pages already cover, the angle, and whether it is a new article, an
 update or a hub. An investigation is a card state for a question only the owner or

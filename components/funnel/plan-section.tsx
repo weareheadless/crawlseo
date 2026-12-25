@@ -1,4 +1,4 @@
-import type { PlanItemView, PlanReadResult } from "@/lib/plan/types";
+import type { PlanCardView, PlanItemView, PlanReadResult } from "@/lib/plan/types";
 import { PlanItemDecisionBar } from "@/components/funnel/plan-item-decision-bar";
 import { cn } from "@/lib/utils";
 
@@ -159,7 +159,55 @@ function ItemCard({ item, siteId, outside }: { item: PlanItemView; siteId: strin
   );
 }
 
+function CardRow({ card, outside }: { card: PlanCardView; outside?: boolean }) {
+  const activeDuplicates = card.mergedCardIds.length;
+  return (
+    <li className="rounded-lg border border-border bg-background/50 px-3 py-2 text-xs">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <span className="font-mono text-[11px] font-semibold text-primary break-all">{card.type}</span>
+        <span className={cn("rounded-full border px-2 py-0.5 text-[11px]", statusChipClass(card.status))}>
+          {STATUS_LABELS[card.status] ?? card.status}
+        </span>
+        <span className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground">
+          {outside ? "Outside the plan" : `job ${card.jobSlug ?? "(none)"}`}
+        </span>
+        {card.segment ? (
+          <span className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-[11px] text-foreground/85">
+            segment {card.segment}
+          </span>
+        ) : null}
+        {card.flags.map((flag) => (
+          <span key={flag} className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-300">
+            {flag}
+          </span>
+        ))}
+        {activeDuplicates > 0 ? (
+          <span className="rounded-full border border-border bg-background/60 px-2 py-0.5 text-[11px] text-muted-foreground">
+            {activeDuplicates} duplicate{activeDuplicates === 1 ? "" : "s"} collapsed
+          </span>
+        ) : null}
+      </div>
+      <p className="mt-1 break-words text-foreground/90">{card.title}</p>
+      {card.targetPath ? (
+        <p className="mt-0.5 break-all font-mono text-[10px] text-muted-foreground">{card.targetPath}</p>
+      ) : null}
+      {outside && card.reasons.length > 0 ? (
+        <p className="mt-1 break-words text-foreground/85">
+          <span className="text-muted-foreground">Reason: </span>
+          {card.reasons[0]}
+        </p>
+      ) : null}
+    </li>
+  );
+}
+
 export function PlanSection({ siteId, plan }: { siteId: string; plan: PlanReadResult }) {
+  const attachedCards = plan.cards.filter(
+    (card) => card.state !== "duplicate" && card.state !== "dropped" && card.placement === "job"
+  );
+  const outsideCards = plan.cards.filter(
+    (card) => card.state !== "duplicate" && card.state !== "dropped" && card.placement === "outside"
+  );
   return (
     <section aria-labelledby="plan-heading" className="panel mb-6 px-4 py-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -199,16 +247,38 @@ export function PlanSection({ siteId, plan }: { siteId: string; plan: PlanReadRe
             </ul>
           )}
 
-          {plan.outside.length > 0 ? (
+          {attachedCards.length > 0 ? (
             <details className="mt-4">
               <summary className="cursor-pointer text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60">
-                Outside the plan · {plan.outside.length}
+                Open cards attached to jobs · {attachedCards.length}
               </summary>
               <ul className="mt-2 space-y-2">
-                {plan.outside.map((item) => (
-                  <ItemCard key={item.key} item={item} siteId={siteId} outside />
+                {attachedCards.map((card) => (
+                  <CardRow key={card.id} card={card} />
                 ))}
               </ul>
+            </details>
+          ) : null}
+
+          {plan.outside.length > 0 || outsideCards.length > 0 ? (
+            <details className="mt-4">
+              <summary className="cursor-pointer text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60">
+                Outside the plan · {plan.outside.length + outsideCards.length}
+              </summary>
+              {plan.outside.length > 0 ? (
+                <ul className="mt-2 space-y-2">
+                  {plan.outside.map((item) => (
+                    <ItemCard key={item.key} item={item} siteId={siteId} outside />
+                  ))}
+                </ul>
+              ) : null}
+              {outsideCards.length > 0 ? (
+                <ul className="mt-2 space-y-2">
+                  {outsideCards.map((card) => (
+                    <CardRow key={card.id} card={card} outside />
+                  ))}
+                </ul>
+              ) : null}
             </details>
           ) : null}
         </>

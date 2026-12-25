@@ -137,15 +137,14 @@ describe("monthly action audit", () => {
     );
 
     expect(report.summary.openCards).toBe(3);
-    expect(report.summary.identityFallbackCards).toBe(1);
+    expect(report.summary.identityFallbackCards).toBe(0);
     const page = report.initiatives[0]!.pages[0]!;
     expect(page.pageKey).toBe("/guides/route");
     expect(page.matchingSignals.cards).toBe(3);
     expect(page.matchingSignals.attachedToInitiative).toBe(3);
     expect(page.matchingSignals.placedToInitiative).toBe(3);
     expect(page.matchingSignals.targetSources).toEqual({
-      "canonical-helper": 2,
-      "dedup-identity": 1,
+      "canonical-helper": 3,
     });
     expect(page.uniqueQueries).toEqual(["other query", "playa route"]);
     expect(page.matchingSignals.uniqueQueries).toBe(2);
@@ -291,7 +290,7 @@ describe("monthly action audit", () => {
       hasAction: false,
       hasSuccessMeasure: true,
       actionReady: false,
-      targetSource: "dedup-identity",
+      targetSource: "canonical-helper",
     });
     expect(signals.get("ready-assessment")).toMatchObject({
       hasAction: true,

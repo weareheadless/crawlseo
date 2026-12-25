@@ -22,6 +22,7 @@ import { loadEnvConfig } from "@next/env";
 import { PrismaClient } from "@prisma/client";
 import { readFile, writeFile } from "node:fs/promises";
 
+import { loadPlanCards } from "@/lib/plan/cards";
 import { loadPlanContext } from "@/lib/plan/context";
 import { formatPlanCollision, refreshPlanForSite, type PlanRefreshOptions } from "@/lib/plan/refresh";
 import { readPlanForSite } from "@/lib/plan/read";
@@ -202,6 +203,7 @@ export async function main(): Promise<void> {
           items: [],
           plan: [],
           outside: [],
+          cards: [],
           slots: [],
           linkCoverage: { pagesWithSegments: 0, complete: 0, linksNotStored: 0, linksOutsideCrawl: 0 },
           storySegments: [],
@@ -227,6 +229,7 @@ export async function main(): Promise<void> {
           linkCoverage: { pagesWithSegments: 0, complete: 0, linksNotStored: 0, linksOutsideCrawl: 0 },
           plan: [],
           outside: [],
+          cards: [],
           items: [],
         };
         writeSummary(read);
@@ -237,7 +240,13 @@ export async function main(): Promise<void> {
           siteId: site.id,
           now,
         });
-        const read = buildPlanReadFromContext(ctx, records, nowIso);
+        const cards = await loadPlanCards(
+          db as never,
+          ctx,
+          site.projectId,
+          now
+        );
+        const read = buildPlanReadFromContext(ctx, records, nowIso, cards);
         const wouldBeItems = records.map((record) => ({
           key: record.key,
           hole: record.hole,
@@ -272,6 +281,7 @@ export async function main(): Promise<void> {
           linkCoverage: read.linkCoverage,
           plan: read.plan,
           outside: read.outside,
+          cards: read.cards,
           items: read.items,
           topTen: read.items.slice(0, 10).map(compactItem),
         };
@@ -299,6 +309,7 @@ export async function main(): Promise<void> {
         linkCoverage: read.linkCoverage,
         plan: read.plan,
         outside: read.outside,
+        cards: read.cards,
         items: read.items,
         topTen: read.items.slice(0, 10).map(compactItem),
       };
