@@ -588,7 +588,11 @@ const byQuestion = (row: Evidence) => `${dim(row, "question") ?? ""}`;
  * A legacy finding without a decision stays visible as explicitly unassessed
  * backlog. It is never made actionable from its prose or from a knowledge record.
  */
-function canonicalDecisionCandidates(evidence: Evidence[], type: "O13_user_pain_point" | "O14_offer_positioning_gap"): DetectorCandidate[] {
+function canonicalDecisionCandidates(
+  evidence: Evidence[],
+  type: "O13_user_pain_point" | "O14_offer_positioning_gap",
+  now: Date
+): DetectorCandidate[] {
   const rows = byKind(evidence, "research_finding").filter((row) =>
     type === "O13_user_pain_point" ? dim(row, "painPoint") === "true" : dim(row, "positioningGap") === "true"
   );
@@ -620,7 +624,7 @@ function canonicalDecisionCandidates(evidence: Evidence[], type: "O13_user_pain_
           },
           winProbability: { playTypeFactor: 0.5 },
           effort: { playTypeBase: 10, sizeFactor: 1 },
-          freshness: freshnessFactor(row.observedAt, new Date()),
+          freshness: freshnessFactor(row.observedAt, now),
         }),
       });
       continue;
@@ -707,7 +711,7 @@ const DETECTORS: Detector[] = [
             },
             winProbability: { rankDistance: rankDistanceFactor(position) },
             effort: { playTypeBase: 6, sizeFactor: 1 },
-            freshness: freshnessFactor(row.observedAt, new Date()),
+            freshness: freshnessFactor(row.observedAt, ctx.now),
           }),
         });
       }
@@ -794,7 +798,7 @@ const DETECTORS: Detector[] = [
               },
               winProbability: { rankDistance: rankDistanceFactor(position), playTypeFactor: 0.8 },
               effort: { playTypeBase: 2, sizeFactor: 1 },
-              freshness: freshnessFactor(row.observedAt, new Date()),
+              freshness: freshnessFactor(row.observedAt, ctx.now),
             }),
           };
         });
@@ -802,7 +806,7 @@ const DETECTORS: Detector[] = [
   },
   {
     type: "O3_content_gap",
-    detect: (evidence) => {
+    detect: (evidence, ctx) => {
       const ourRanks = new Set(byKind(evidence, "keyword_rank").map(byQuery));
       return byKind(evidence, "serp_snapshot")
         .filter((row) => {
@@ -821,14 +825,14 @@ const DETECTORS: Detector[] = [
             worth: { volume: num(row, "provider:volume") ?? 0, ctrAtPosition: ctrAtPosition(5), businessValue: 0.6 },
             winProbability: { rankDistance: rankDistanceFactor(11), serpCompetition: 0.4 },
             effort: { playTypeBase: 16, sizeFactor: 1 },
-            freshness: freshnessFactor(row.observedAt, new Date()),
+            freshness: freshnessFactor(row.observedAt, ctx.now),
           }),
         }));
     },
   },
   {
     type: "O4_aeo_citation_gap",
-    detect: (evidence) => {
+    detect: (evidence, ctx) => {
       const knowledgeByQuestion = group(
         byKind(evidence, "knowledge_fact").filter((row) => byQuestion(row) !== ""),
         byQuestion
@@ -866,7 +870,7 @@ const DETECTORS: Detector[] = [
             },
               winProbability: { playTypeFactor: 0.7 },
               effort: { playTypeBase: 8, sizeFactor: 1 },
-              freshness: freshnessFactor(row.observedAt, new Date()),
+              freshness: freshnessFactor(row.observedAt, ctx.now),
             }),
           };
         });
@@ -874,7 +878,7 @@ const DETECTORS: Detector[] = [
   },
   {
     type: "O5_aeo_presence_gap",
-    detect: (evidence) =>
+    detect: (evidence, ctx) =>
       byKind(evidence, "question_coverage")
         .filter((row) => dim(row, "observed") === "false")
         .map((row) => {
@@ -893,14 +897,14 @@ const DETECTORS: Detector[] = [
               worth: { volume: null, ctrAtPosition: null, businessValue: 0.5, unmeasured: true },
               winProbability: { playTypeFactor: 0.5 },
               effort: { playTypeBase: 1, sizeFactor: 1 },
-              freshness: freshnessFactor(row.observedAt, new Date()),
+              freshness: freshnessFactor(row.observedAt, ctx.now),
             }),
           };
         }),
   },
   {
     type: "O6_business_fact_mismatch",
-    detect: (evidence) => {
+    detect: (evidence, ctx) => {
       const knowledgeByQuestion = group(
         byKind(evidence, "knowledge_fact").filter((row) => byQuestion(row) !== ""),
         byQuestion
@@ -922,7 +926,7 @@ const DETECTORS: Detector[] = [
               worth: { volume: null, ctrAtPosition: null, businessValue: 0.9 },
               winProbability: { playTypeFactor: 1.0 },
               effort: { playTypeBase: 1, sizeFactor: 1 },
-              freshness: freshnessFactor(row.observedAt, new Date()),
+              freshness: freshnessFactor(row.observedAt, ctx.now),
             }),
           };
         });
@@ -974,7 +978,7 @@ const DETECTORS: Detector[] = [
               },
               winProbability: { playTypeFactor: 0.9 },
               effort: { playTypeBase: 3, sizeFactor: 1 },
-              freshness: freshnessFactor(row.observedAt, new Date()),
+              freshness: freshnessFactor(row.observedAt, ctx.now),
             }),
           },
         });
@@ -1024,7 +1028,7 @@ const DETECTORS: Detector[] = [
                 },
                 winProbability: { playTypeFactor: 1.0 },
                 effort: { playTypeBase: 2, sizeFactor: 1 },
-                freshness: freshnessFactor(row.observedAt, new Date()),
+                freshness: freshnessFactor(row.observedAt, ctx.now),
               }),
             },
           };
@@ -1042,7 +1046,7 @@ const DETECTORS: Detector[] = [
     // CMP-007: O9 fires on a measured set difference, and its summary names the
     // domains. "Competitors have more links" is not a brief; a list of domains that
     // link to the page above us and not to us is one a person can act on.
-    detect: (evidence) =>
+    detect: (evidence, ctx) =>
       byKind(evidence, "backlink_profile")
         .filter((row) => {
           // A referring *set* is one side of the subtraction, so it never carries a
@@ -1106,7 +1110,7 @@ const DETECTORS: Detector[] = [
               // there are, the more of them a campaign can reach.
               winProbability: { authorityGap: Math.min(0.7, 0.2 + gap / 50), playTypeFactor: 0.4 },
               effort: { playTypeBase: 24, sizeFactor: 1 },
-              freshness: freshnessFactor(row.observedAt, new Date()),
+              freshness: freshnessFactor(row.observedAt, ctx.now),
             }),
           };
         }),
@@ -1116,7 +1120,7 @@ const DETECTORS: Detector[] = [
     // Two URLs appearing for one query is not proof of harm. Search engines
     // routinely rank several pages of one site for related intent, and telling the
     // owner to consolidate on that basis destroys pages that were never competing.
-    detect: (evidence) => {
+    detect: (evidence, ctx) => {
       const urlsByQuery = group(byKind(evidence, "keyword_rank"), byQuery);
       const candidates: DetectorCandidate[] = [];
       for (const [query, rows] of urlsByQuery) {
@@ -1183,7 +1187,7 @@ const DETECTORS: Detector[] = [
             },
             winProbability: { playTypeFactor: 0.5 },
             effort: { playTypeBase: 4, sizeFactor: 1 },
-            freshness: freshnessFactor(first.observedAt, new Date()),
+            freshness: freshnessFactor(first.observedAt, ctx.now),
           }),
         });
       }
@@ -1288,7 +1292,7 @@ const DETECTORS: Detector[] = [
             },
             winProbability: { rankDistance: rankDistanceFactor(currentPosition) },
             effort: { playTypeBase: 5, sizeFactor: 1 },
-            freshness: freshnessFactor(row.observedAt, new Date()),
+            freshness: freshnessFactor(row.observedAt, ctx.now),
           }),
         });
       }
@@ -1297,7 +1301,7 @@ const DETECTORS: Detector[] = [
   },
   {
     type: "O12_page_experience",
-    detect: (evidence) =>
+    detect: (evidence, ctx) =>
       byKind(evidence, "vitals")
         .filter((row) => (num(row, "first_party:lcpSeconds") ?? 0) > DETECTOR_THRESHOLDS.maxLcpSeconds)
         .map((row) => ({
@@ -1312,7 +1316,7 @@ const DETECTORS: Detector[] = [
             worth: { volume: null, ctrAtPosition: null, businessValue: 0.5 },
             winProbability: { playTypeFactor: 0.7 },
             effort: { playTypeBase: 12, sizeFactor: 1 },
-            freshness: freshnessFactor(row.observedAt, new Date()),
+            freshness: freshnessFactor(row.observedAt, ctx.now),
           }),
         })),
   },
@@ -1320,11 +1324,11 @@ const DETECTORS: Detector[] = [
     type: "O13_user_pain_point",
     // A customer need becomes work only through the canonical decision. Legacy
     // findings without one are visible as unassessed backlog, never actionable.
-    detect: (evidence) => canonicalDecisionCandidates(evidence, "O13_user_pain_point"),
+    detect: (evidence, ctx) => canonicalDecisionCandidates(evidence, "O13_user_pain_point", ctx.now),
   },
   {
     type: "O14_offer_positioning_gap",
-    detect: (evidence) => canonicalDecisionCandidates(evidence, "O14_offer_positioning_gap"),
+    detect: (evidence, ctx) => canonicalDecisionCandidates(evidence, "O14_offer_positioning_gap", ctx.now),
   },
 ];
 
