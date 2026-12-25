@@ -1,5 +1,4 @@
 import { analyzeHoles, currentMeasureForItem, demandForItem, linkCoverageForContext, pageRefsForUrls, urgencyForItem, type HoleAnalysis } from "@/lib/plan/holes";
-import { planKeyForUrl } from "@/lib/plan/identity";
 import { comparePlanEntries, sortPlanItems } from "@/lib/plan/order";
 import type { PlanContext } from "@/lib/plan/context";
 import {
@@ -124,7 +123,7 @@ export function buildPlanView(
       targetUrl,
       newPage,
       jobSlug,
-      pages: pageRefsForUrls(ctx, pageUrls, { hole, jobSlug }),
+      pages: pageRefsForUrls(ctx, pageUrls),
       measure: record.measure,
       measureLabel: PLAN_MEASURE_LABELS[record.measure as PlanMeasure] ?? record.measure,
       baseline: parseBaseline(record.baseline),
@@ -228,19 +227,14 @@ export function buildPlanReadFromContext(
     slots: buildSlots(ctx, analysis),
     linkCoverage: linkCoverageForContext(ctx),
     storySegments: ctx.storySegments,
-    jobs: ctx.jobMap.jobs.map((job) => {
-      const pageKey = job.page ? planKeyForUrl(ctx, job.page) : null;
-      const crawled = pageKey ? ctx.crawledPages?.get(pageKey) : undefined;
-      return {
-        slug: job.slug,
-        name: job.topic.name,
-        statement: job.statement,
-        stage: job.stage,
-        page: job.page,
-        pageTitle: crawled?.h1 ?? crawled?.title ?? null,
-        segments: [...job.segments],
-      };
-    }),
+    jobs: ctx.jobMap.jobs.map((job) => ({
+      slug: job.slug,
+      name: job.topic.name,
+      statement: job.statement,
+      stage: job.stage,
+      page: job.page,
+      segments: [...job.segments],
+    })),
     meta: planMeta(ctx),
     generatedAt,
   };

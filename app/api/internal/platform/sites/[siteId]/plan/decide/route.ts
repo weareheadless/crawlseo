@@ -6,13 +6,11 @@ import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform
 /**
  * The owner's decision on one plan item, sent by the platform.
  *
- * Approving records the decision and creates the work now (site agent task,
- * editorial brief or owner question by action type), accepting the folded
- * opportunities as evidence; nothing publishes before a person confirms the
- * prepared change. Dismissing keeps the item dismissed ("Not this"). CrawlSEO
- * owns the decision record and the item must belong to the site named in the path.
+ * Accepting records the decision only and creates no task; dismissing keeps
+ * the item dismissed. CrawlSEO owns the decision record (status, who and when)
+ * and the item must belong to the site named in the path.
  */
-const FIELDS = ["itemId", "cardKey", "opportunityIds", "decision", "decidedBy"] as const;
+const FIELDS = ["itemId", "decision", "decidedBy"] as const;
 
 export async function POST(
   req: Request,
@@ -37,18 +35,9 @@ export async function POST(
   if (unknown.length) return noStore({ error: `Unsupported field(s): ${unknown.join(", ")}` }, 400);
 
   const itemId = typeof input.itemId === "string" ? input.itemId.trim() : "";
-  const cardKey = typeof input.cardKey === "string" ? input.cardKey.trim() : "";
-  const opportunityIds = Array.isArray(input.opportunityIds)
-    ? input.opportunityIds.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
-    : [];
-  if (input.opportunityIds !== undefined && !Array.isArray(input.opportunityIds)) {
-    return noStore({ error: "opportunityIds must be an array" }, 400);
-  }
   const decision = input.decision;
   const decidedBy = typeof input.decidedBy === "string" ? input.decidedBy.trim() : "";
-  if (!itemId && (!cardKey || opportunityIds.length === 0)) {
-    return noStore({ error: "itemId (or cardKey with opportunityIds) is required" }, 400);
-  }
+  if (!itemId) return noStore({ error: "itemId is required" }, 400);
   if (decision !== "accepted" && decision !== "dismissed") {
     return noStore({ error: "decision must be accepted or dismissed" }, 400);
   }
@@ -58,16 +47,13 @@ export async function POST(
   if (!site) return noStore({ error: "Site not found" }, 404);
 
   try {
-    const result = await decidePlanItem(db as never, {
+    const item = await decidePlanItem(db as never, {
       siteId: site.id,
-      itemId: itemId || null,
-      cardKey: cardKey || null,
-      opportunityIds,
+      itemId,
       decision: decision as PlanDecision,
       decidedBy,
     });
-    const { work, ...item } = result;
-    return noStore({ ok: true, item, work });
+    return noStore({ ok: true, item });
   } catch (error) {
     const message = error instanceof Error ? error.message : "unknown";
     if (message === "Plan item not found") return noStore({ error: message }, 404);

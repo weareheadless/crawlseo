@@ -48,8 +48,7 @@ export type PlanDb = Pick<
   | "crawlIssue"
   | "planItem"
   | "$queryRaw"
-> &
-  Partial<Pick<PrismaClient, "monthlySiteReview" | "researchAction">>;
+>;
 
 export type PlanStorySegment = { key: string; name: string };
 
@@ -61,9 +60,6 @@ export type PlanCrawledPage = {
   rawPath: string;
   pageType: StoryMapPageType;
   indexable: boolean;
-  /** Crawl title and first H1, used to name pages in owner text. */
-  title?: string | null;
-  h1?: string | null;
 };
 
 export type PlanLocaleVariant = { url: string; path: string };
@@ -230,8 +226,6 @@ type AuditPageRow = {
   redirectUrl: string | null;
   internalLinks: number;
   canonical: string | null;
-  title?: string | null;
-  h1s?: unknown;
 };
 
 function canonicalUrlForPage(page: AuditPageRow, planKey: string, resolve: (value: string) => string): string {
@@ -331,7 +325,7 @@ export async function loadPlanContext(
   const [auditPages, storedLinks] = await Promise.all([
     db.auditPage.findMany({
       where: { crawlId: crawl.id },
-      select: { url: true, indexable: true, redirectUrl: true, internalLinks: true, canonical: true, title: true, h1s: true },
+      select: { url: true, indexable: true, redirectUrl: true, internalLinks: true, canonical: true },
     }) as Promise<AuditPageRow[]>,
     db.auditLink.findMany({
       where: {
@@ -412,17 +406,12 @@ export async function loadPlanContext(
     const best = choosePrimaryPage(pages, planKey, resolveKey);
     if (!best) continue;
     const indexable = pages.some((page) => page.indexable);
-    const h1s = Array.isArray(best.page.h1s)
-      ? best.page.h1s.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
-      : [];
     crawledPages.set(planKey, {
       url: best.url,
       path: planKey,
       rawPath: best.rawPath,
       pageType: pageTypeFromRules(planKey, jobMap.pageTypeRules),
       indexable,
-      title: typeof best.page.title === "string" && best.page.title.trim() ? best.page.title.trim() : null,
-      h1: h1s[0]?.trim() ?? null,
     });
     if (!indexable) continue;
     primaryUrlByPlanKey.set(planKey, best.url);

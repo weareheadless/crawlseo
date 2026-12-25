@@ -27,6 +27,7 @@ import {
   relativeTime,
   scoreHint,
 } from "@/components/funnel/badges";
+import { OpportunityDecisionBar } from "@/components/funnel/decision-bar";
 import { TaskStepControls } from "@/components/funnel/task-step-controls";
 
 interface Props {
@@ -228,9 +229,17 @@ export default async function OpportunityDetailPage({ params }: Props) {
             />
           </div>
         ) : (
-          <p className="text-sm text-muted-foreground">
-            No task yet. This page is read-only evidence; approve the task on the site board to create the work.
-          </p>
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              No task yet. Accepting turns this opportunity into a task for a person to execute — the only way work enters the queue.
+            </p>
+            <OpportunityDecisionBar
+              siteId={siteId}
+              opportunityId={detail.id}
+              status={detail.status}
+              expectedDecisionId={detail.recommendation?.decisionId ?? null}
+            />
+          </div>
         )}
       </Stage>
 

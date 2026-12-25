@@ -7,6 +7,7 @@ import type {
 } from "@/lib/reports/monthly-review-board";
 import type { ReviewClaim } from "@/lib/reports/monthly-review-analyst";
 import { OpportunityCard } from "@/components/funnel/opportunity-card";
+import { MonthlyInitiativeDecisionBar } from "@/components/funnel/monthly-initiative-decision-bar";
 import { WorkAdvicePanel } from "@/components/funnel/work-advice-panel";
 import { sb7ElementLabel, SB7_ELEMENTS } from "@/lib/brandscript/story";
 import { cn } from "@/lib/utils";
@@ -31,7 +32,7 @@ import { cn } from "@/lib/utils";
  */
 
 const DECISION_LABELS = {
-  pending: "Proposed",
+  pending: "Waiting for your decision",
   accepted: "Accepted",
   parked: "Parked",
   rejected: "Rejected",
@@ -440,13 +441,25 @@ function InitiativeCard({
 
       {!interventionIsLegacy(initiative) ? (
         <div className="mt-3 border-t border-border pt-3">
-          <p className="text-xs text-muted-foreground">
-            {initiative.decision === "pending"
-              ? hasExecutableWork
-                ? "This review only selects tasks for This month; approve the task on the board."
-                : "Investigation and monitoring only — there is nothing executable to accept."
-              : `Decision recorded: ${DECISION_LABELS[initiative.decision]}.`}
-          </p>
+          {initiative.decision === "pending" && !hasExecutableWork ? (
+            <p className="text-xs text-muted-foreground">
+              Investigation and monitoring only — there is nothing executable to accept for this initiative.
+            </p>
+          ) : (
+            <>
+              <MonthlyInitiativeDecisionBar
+                siteId={siteId}
+                initiativeId={initiative.id}
+                decision={initiative.decision}
+                agentTaskId={initiative.agentTaskId}
+              />
+              {initiative.decision === "pending" && nonExecutableInterventions.length > 0 ? (
+                <p className="mt-1.5 text-[11px] text-muted-foreground">
+                  Accepting covers the implementable proposals below. Investigations and monitoring stay review-only.
+                </p>
+              ) : null}
+            </>
+          )}
         </div>
       ) : (
         <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground">
@@ -552,6 +565,12 @@ export function MonthlyReviewBoardSection({
 }) {
   if (!board.reviewId) return null;
   const diagnosis = board.diagnosis;
+  const pending = board.initiatives.filter(
+    (initiative) =>
+      initiative.decision === "pending" &&
+      !interventionIsLegacy(initiative) &&
+      (initiative.interventions ?? []).some((entry) => entry.disposition === "implement")
+  ).length;
   const legacy = board.legacy === true;
 
   return (
@@ -563,6 +582,7 @@ export function MonthlyReviewBoardSection({
         </div>
         <p className="text-xs text-muted-foreground">
           {board.initiatives.length} {board.initiatives.length === 1 ? "initiative" : "initiatives"}
+          {pending > 0 ? ` · ${pending} awaiting your decision` : ""}
         </p>
       </div>
 

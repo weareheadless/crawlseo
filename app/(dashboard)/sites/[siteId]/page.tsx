@@ -90,9 +90,10 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
       <PlanBoard siteId={siteId} plan={plan} />
 
       {/* The funnel, in order. Each stage links to its surface. */}
-      <ol className="mb-6 grid grid-cols-1 gap-2 sm:grid-cols-4">
+      <ol className="mb-6 grid grid-cols-1 gap-2 sm:grid-cols-5">
         {[
           { label: "Demand map", value: funnel ? `${funnel.clusters} clusters` : "no project", href: `/sites/${siteId}/demand` },
+          { label: "Opportunities", value: funnel ? `${funnel.counts.detected} detected` : "—", href: `/sites/${siteId}/opportunities` },
           { label: "Work", value: funnel ? `${funnel.counts.accepted + funnel.counts.inProgress} accepted` : "—", href: `/sites/${siteId}/work` },
           { label: "Delivery", value: funnel ? `${funnel.counts.closed} closed` : "—", href: `/sites/${siteId}/work` },
           { label: "Evidence", value: funnel ? `${funnel.evidenceTotal} records` : "—", href: `/sites/${siteId}/evidence` },
@@ -119,7 +120,7 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
         </div>
       ) : null}
       <div className="space-y-6">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div className="panel p-4">
               <p className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">
                 Crawl health
@@ -132,6 +133,15 @@ export default async function SiteOverviewPage({ params, searchParams }: SitePag
                   ? `${latestCrawl.pagesFound} pages · ${latestCrawl.issuesFound} issues`
                   : "Run a crawl"}
               </p>
+            </div>
+            <div className="panel p-4">
+              <p className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">
+                Open opportunities
+              </p>
+              <p className="mt-1 font-heading text-2xl font-semibold text-signal">
+                {funnel ? funnel.counts.detected + funnel.counts.accepted + funnel.counts.inProgress : "—"}
+              </p>
+              <p className="text-xs text-muted-foreground">detected and not yet closed</p>
             </div>
             <div className="panel p-4">
               <p className="text-[11px] uppercase tracking-[0.14em] text-muted-foreground">

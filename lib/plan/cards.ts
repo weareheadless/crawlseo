@@ -40,7 +40,6 @@ const OPEN_STATUS_SET = new Set<string>(PLAN_CARD_OPEN_STATUSES);
 export type PlanCardRow = {
   id: string;
   title: string;
-  summary?: string | null;
   type: string;
   status: string;
   dedupKey: string;
@@ -192,61 +191,6 @@ function normalizedQueries(row: PlanCardRow): {
 
 function normalizeToken(value: string | null): string {
   return (value ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
-}
-
-/** The ladder step a card's evidence belongs to (SPEC §5 type -> step table). */
-export function cardStepFor(
-  row: Pick<PlanCardRow, "type"> & { actionKind: string }
-): "findable" | "exists" | "right_audience" | "leads_to_offer" | "ranks" | null {
-  switch (row.type) {
-    case "O7_technical_defect":
-    case "O8_structured_data_gap":
-    case "O12_page_experience":
-      return "findable";
-    case "O10_cannibalization":
-      return "exists";
-    case "O6_business_fact_mismatch":
-    case "O13_user_pain_point":
-    case "O14_offer_positioning_gap":
-      return "right_audience";
-    case "O1_winnable_rank":
-    case "O2_striking_distance":
-    case "O3_content_gap":
-      return row.actionKind === "merge" || row.actionKind === "consolidate" ? "exists" : "ranks";
-    case "O11_freshness_decay":
-    case "O4_aeo_citation_gap":
-    case "O5_aeo_presence_gap":
-    case "O9_backlink_gap":
-      return "ranks";
-    default:
-      break;
-  }
-  if (row.actionKind === "technical") return "findable";
-  if (row.actionKind === "create_asset" || row.actionKind === "merge" || row.actionKind === "consolidate") return "exists";
-  if (row.actionKind === "investigate") return "right_audience";
-  if (row.actionKind === "update") return "ranks";
-  return null;
-}
-
-/** The owner's missing fact, when a card is a question only the owner can answer. */
-function questionOf(row: PlanCardRow, actionKind: string): string | null {
-  const decision = decisionOf(row);
-  const investigation = asRecord(decision.investigation);
-  const missing = [
-    ...(Array.isArray(decision.missingFacts) ? decision.missingFacts : []),
-    ...(Array.isArray(decision.missing_facts) ? decision.missing_facts : []),
-  ]
-    .map((entry) => text(entry))
-    .filter((entry): entry is string => Boolean(entry));
-  const question =
-    missing[0] ??
-    text(investigation.question) ??
-    text(asRecord(decision.question).text) ??
-    text(asRecord(decision.targetCheck).question) ??
-    (actionKind === "investigate" || row.type === "O6_business_fact_mismatch" ? text(row.summary) ?? text(row.title) : null);
-  if (!question) return null;
-  if (actionKind === "investigate" || row.type === "O6_business_fact_mismatch" || missing.length > 0) return question;
-  return null;
 }
 
 /**
@@ -544,8 +488,6 @@ type WorkingCard = {
   targetUrl: string | null;
   targetPath: string | null;
   actionKind: string;
-  step: "findable" | "exists" | "right_audience" | "leads_to_offer" | "ranks" | null;
-  question: string | null;
   issueTypes: string[];
   placement: PlanCardPlacement;
   jobSlug: string | null;
@@ -597,8 +539,6 @@ export function assessPlanCards(input: PlanCardAssessmentInput): PlanCardView[] 
         targetUrl: target.targetUrl,
         targetPath: target.targetPath,
         actionKind,
-        step: cardStepFor({ type: row.type, actionKind }),
-        question: questionOf(row, actionKind),
         issueTypes,
         placement: "dropped",
         jobSlug: null,
@@ -651,8 +591,6 @@ export function assessPlanCards(input: PlanCardAssessmentInput): PlanCardView[] 
       targetUrl: target.targetUrl,
       targetPath: target.targetPath,
       actionKind,
-      step: cardStepFor({ type: row.type, actionKind }),
-      question: questionOf(row, actionKind),
       issueTypes,
       placement: placed.placement,
       jobSlug: placed.jobSlug,
@@ -726,7 +664,6 @@ export function assessPlanCards(input: PlanCardAssessmentInput): PlanCardView[] 
     return {
       id: card.row.id,
       title: card.placement === "dropped" ? null : card.row.title,
-      summary: card.placement === "dropped" ? null : text(card.row.summary) ?? null,
       type: card.row.type,
       status: card.row.status,
       placement: card.placement,
@@ -736,8 +673,6 @@ export function assessPlanCards(input: PlanCardAssessmentInput): PlanCardView[] 
       targetUrl: card.targetUrl,
       targetPath: card.targetPath,
       actionKind: card.actionKind,
-      step: card.step,
-      question: card.question,
       duplicateOf: card.duplicateOf,
       mergedCardIds: card.mergedCardIds,
       flags: card.flags,
@@ -763,7 +698,6 @@ export async function loadPlanCards(
     select: {
       id: true,
       title: true,
-      summary: true,
       type: true,
       status: true,
       dedupKey: true,

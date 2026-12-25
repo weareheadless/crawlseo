@@ -1,4 +1,5 @@
 import type { PlanCardView, PlanItemView, PlanReadResult } from "@/lib/plan/types";
+import { PlanItemDecisionBar } from "@/components/funnel/plan-item-decision-bar";
 import { cn } from "@/lib/utils";
 
 /**
@@ -152,6 +153,9 @@ function ItemCard({ item, siteId, outside }: { item: PlanItemView; siteId: strin
           {item.decidedAt ? ` · ${item.decidedAt.slice(0, 10)}` : ""}
         </p>
       ) : null}
+      {item.id ? (
+        <PlanItemDecisionBar siteId={siteId} itemId={item.id} status={item.status} keyName={item.key} />
+      ) : null}
     </li>
   );
 }
@@ -225,7 +229,8 @@ export function PlanSection({ siteId, plan }: { siteId: string; plan: PlanReadRe
       ) : (
         <>
           <p className="mt-1 break-words text-xs text-muted-foreground">
-            Read-only evidence view: the owner works the board on the site overview.
+            Holes between a segment and a working path from search to the offer to the action, in plan order.
+            Accepting records the decision only; it creates no task.
           </p>
           <p className="mt-1 break-words text-xs text-muted-foreground">
             Link coverage: {plan.linkCoverage.pagesWithSegments} pages with segments ·{" "}

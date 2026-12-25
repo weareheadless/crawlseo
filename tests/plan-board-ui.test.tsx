@@ -8,7 +8,7 @@ vi.mock("@/components/funnel/plan-item-decision-bar", async () => {
   return {
     PlanItemDecisionBar: ({ status, keyName }: { status: string; keyName?: string }) =>
       status === "proposed" || status === "accepted"
-        ? React.createElement("div", { "data-decision-bar": keyName }, "Approve / Not this")
+        ? React.createElement("div", { "data-decision-bar": keyName }, `Accept / Dismiss (${status})`)
         : null,
   };
 });
@@ -26,7 +26,7 @@ function item(overrides: Partial<PlanItemView> & { key: string }): PlanItemView 
     targetUrl: null,
     newPage: false,
     jobSlug: overrides.key.includes(":job:") ? overrides.key.split(":job:")[1]! : null,
-    pages: [{ url: "https://example.test/a", path: "/a", title: "A page", pageType: "product", job: "job-a" }],
+    pages: [{ url: "https://example.test/a", path: "/a", job: "job-a" }],
     measure: "not_ranking_pages",
     measureLabel: "Not-ranking pages",
     baseline: { value: 2, window: { start: "2026-12-24", end: "2026-12-24" }, source: "crawl:c1" },
@@ -54,10 +54,7 @@ function plan(overrides: Partial<PlanReadResult> = {}): PlanReadResult {
     slots: [],
     linkCoverage: { pagesWithSegments: 10, complete: 4, linksNotStored: 3, linksOutsideCrawl: 3 },
     storySegments: [{ key: "alpha", name: "Alpha buyers" }],
-    jobs: [
-      { slug: "job-a", name: "Job A", statement: "I want A", stage: "buy", page: "/a", pageTitle: "A page", segments: ["alpha"] },
-      { slug: "job-b", name: "Job B", statement: "I want B", stage: "buy", page: "/b", pageTitle: "B page", segments: ["alpha"] },
-    ],
+    jobs: [{ slug: "job-a", name: "Job A", statement: "I want A", stage: "buy", page: "/a", segments: ["alpha"] }],
     meta: {
       hasSearchConsole: true,
       current28: { start: "2026-11-25", end: "2026-12-22" },
@@ -72,21 +69,20 @@ function plan(overrides: Partial<PlanReadResult> = {}): PlanReadResult {
 }
 
 describe("plan board UI", () => {
-  it("renders one list grouped by segment: next task, progress line, evidence, done when and Approve", () => {
+  it("renders This month, active step, folded later steps, folded rest, finished and outside with cards", () => {
     const findable = item({
       key: "unlinked_product:job:job-a",
       hole: "unlinked_product",
       measure: "unlinked_product_pages",
       measureLabel: "Product pages not indexable or not linked",
       doneWhen: "every product page is indexable and linked from its job hub",
-      currentValue: 2,
-      pages: [
-        { url: "https://example.test/amares", path: "/amares", title: "Amares", pageType: "product", job: "job-a", reason: "not linked from your A page" },
-        { url: "https://example.test/duna", path: "/duna", title: "Duna", pageType: "product", job: "job-a", reason: "not linked from your A page" },
-      ],
-      jobSlug: "job-a",
+      currentValue: 1,
     });
     const ranks = item({ key: "not_ranking:job:job-a", jobSlug: "job-a", pages: [{ url: "https://example.test/a", path: "/a", job: "job-a" }] });
+    const restItem = item({ key: "not_ranking:job:job-b", jobSlug: "job-b", segment: "alpha", segmentName: "Alpha buyers" });
+    const restItems = ["job-e", "job-f", "job-g", "job-h"].map((slug) =>
+      item({ key: `not_ranking:job:${slug}`, jobSlug: slug })
+    );
     const doneItem = item({ key: "not_ranking:job:job-c", jobSlug: "job-c", status: "done", decidedBy: "Alice", decidedAt: "2026-12-24T09:00:00.000Z" });
     const closedItem = item({ key: "not_ranking:job:job-d", jobSlug: "job-d", status: "closed" });
     const outside = item({
@@ -105,7 +101,6 @@ describe("plan board UI", () => {
       {
         id: "keeper",
         title: "Rewrite the product page",
-        summary: "The page answers the wrong query.",
         type: "O3_content_gap",
         status: "accepted",
         placement: "job",
@@ -115,8 +110,6 @@ describe("plan board UI", () => {
         targetUrl: "https://example.test/a",
         targetPath: "/a",
         actionKind: "update",
-        step: "ranks",
-        question: null,
         duplicateOf: null,
         mergedCardIds: ["dup"],
         flags: ["no longer reproduced"],
@@ -135,9 +128,6 @@ describe("plan board UI", () => {
         targetUrl: "https://example.test/a",
         targetPath: "/a",
         actionKind: "update",
-        summary: null,
-        step: "ranks",
-        question: null,
         duplicateOf: "keeper",
         mergedCardIds: [],
         flags: ["expired"],
@@ -147,7 +137,6 @@ describe("plan board UI", () => {
       {
         id: "outside-card",
         title: "Update the rental page",
-        summary: null,
         type: "O2_striking_distance",
         status: "detected",
         placement: "outside",
@@ -157,8 +146,6 @@ describe("plan board UI", () => {
         targetUrl: "https://example.test/rentals",
         targetPath: "/rentals",
         actionKind: "update",
-        step: "ranks",
-        question: null,
         duplicateOf: null,
         mergedCardIds: [],
         flags: [],
@@ -170,89 +157,71 @@ describe("plan board UI", () => {
       <PlanBoard
         siteId="site-1"
         plan={plan({
-          items: [findable, ranks, doneItem, closedItem, outside],
-          plan: [findable, ranks, doneItem, closedItem],
+          items: [findable, ranks, restItem, ...restItems, doneItem, closedItem, outside],
+          plan: [findable, ranks, restItem, ...restItems, doneItem, closedItem],
           outside: [outside],
           cards,
           jobs: [
-            { slug: "job-a", name: "Job A", statement: "I want A", stage: "buy", page: "/a", pageTitle: "A page", segments: ["alpha"] },
-            { slug: "job-c", name: "Job C", statement: "I want C", stage: "buy", page: "/c", pageTitle: "C page", segments: ["alpha"] },
-            { slug: "job-d", name: "Job D", statement: "I want D", stage: "buy", page: "/d", pageTitle: "D page", segments: ["alpha"] },
+            { slug: "job-a", name: "Job A", statement: "I want A", stage: "buy", page: "/a", segments: ["alpha"] },
+            { slug: "job-b", name: "Job B", statement: "I want B", stage: "buy", page: "/b", segments: ["alpha"] },
+            { slug: "job-c", name: "Job C", statement: "I want C", stage: "buy", page: "/c", segments: ["alpha"] },
+            { slug: "job-d", name: "Job D", statement: "I want D", stage: "buy", page: "/d", segments: ["alpha"] },
           ],
         })}
       />
     );
-    expect(html).toContain("Alpha buyers");
-    expect(html).toContain("Job A");
-    expect(html).toContain("“I want A”");
-    expect(html).toContain("Your page:");
     expect(html).toContain("This month");
-    expect(html).toContain("120 searches in the last 28 days");
-    expect(html).toContain("Next: Link two listings from your A page");
-    expect(html).toContain("Amares and Duna are live, but your A page doesn&#x27;t link to them");
-    expect(html).toContain("Who does it:");
-    expect(html).toContain("the site agent adds the links; you check them before they go live.");
-    expect(html).toContain("Done when:");
-    expect(html).toContain("Both listings are linked (checked by the next crawl).");
-    expect(html).toContain("2 left.");
-    expect(html).toContain("Can be found");
-    expect(html).toContain("Has a page");
-    expect(html).toContain("Leads to contact");
-    expect(html).toContain("Ranks");
-    expect(html).toContain("Approve / Not this");
-    // Old owner-facing noise is gone.
-    expect(html).not.toContain("Details for agents");
-    expect(html).not.toContain("Other steps");
-    expect(html).not.toContain("What is counted");
-    expect(html).not.toContain("When added");
-    expect(html).not.toContain("Accepting records");
-    expect(html).not.toContain("Link check:");
-    expect(html).not.toContain("Open opportunities for this job");
-    // Closed-only Job D is not shown; finished Job C is under Done.
-    expect(html).toContain("Done · 1");
-    expect(html).not.toContain("Job D");
-    // Outside the plan folded as Not for your customers with no buttons.
-    expect(html).toContain("Not for your customers · 2");
+    expect(html).toContain("Job A");
+    expect(html).toContain("Can be found and reached");
+    expect(html).toContain("What to do:");
+    expect(html).toContain("Make sure the page can appear in Google and link to it from the job&#x27;s main page.");
+    expect(html).toContain("Done when every product page can be found and is linked from the job&#x27;s main page.");
+    expect(html).toContain("Now: 1 · When added: 2");
+    expect(html).toContain("What is counted: Product pages not reachable from the job&#x27;s main page");
+    expect(html).toContain("Why this month:");
+    expect(html).toContain("One of the first open jobs in plan order");
+    expect(html).toContain("monthly review");
+    expect(html).toContain("Details for agents");
+    // Later step (ranks) is collapsed under the card, not the active step.
+    expect(html).toContain("Other steps · 1");
+    expect(html).toContain("Accept / Dismiss (proposed)");
+    // The rest of the board is folded, not in This month's open list first.
+    expect(html.indexOf("This month")).toBeLessThan(html.indexOf("Rest of the board"));
+    expect(html).toContain("Rest of the board · 1");
+    expect(html).toContain("Job B");
+    expect(html).toContain("job-h");
+    expect(html).toContain("Done, closed or dismissed · 2");
+    expect(html).toContain("Closed — no longer seen");
+    expect(html).toContain("Done");
+    // Opportunity cards sit under their job; duplicates folded with flags in
+    // plain owner words, machine codes behind Details for agents.
+    expect(html).toContain("Open opportunities for this job · 1");
+    expect(html).toContain("Rewrite the product page");
+    expect(html).toContain("No longer seen in the latest crawl");
+    expect(html).toContain("1 duplicate folded under this one");
+    expect(html).toContain("Duplicate product update");
+    expect(html).toContain("Expired");
+    expect(html).not.toContain("Open Opportunity cards");
+    // Owner-facing part of the first card (up to Details for agents) has no
+    // machine codes; the structured fields stay inside the collapsed details.
+    const firstCard = html.slice(html.indexOf("Job A"), html.indexOf("Details for agents"));
+    for (const machine of ["make_findable", "unlinked_product:job:job-a", "job:job-a", "O3_content_gap", "crawl:c1", "role offer"]) {
+      expect(firstCard).not.toContain(machine);
+    }
+    const detailsStart = html.indexOf("Details for agents");
+    const detailsEnd = html.indexOf("</details>", detailsStart);
+    const details = html.slice(detailsStart, detailsEnd);
+    expect(details).toContain("make_findable");
+    expect(details).toContain("unlinked_product:job:job-a");
+    expect(details).toContain("O3_content_gap");
+    expect(details).toContain("crawl:c1");
+    expect(details).toContain("&quot;role&quot;: &quot;offer&quot;");
+    // Outside the plan is folded with off-story reasons and outside cards.
+    expect(html).toContain("Outside the plan · 2");
     expect(html).toContain("Travellers looking for a hospital.");
     expect(html).toContain("Update the rental page");
-  });
-
-  it("shows the evidence folded on the ranks task for a job-only card", () => {
-    const html = renderToStaticMarkup(
-      <PlanBoard
-        siteId="site-1"
-        plan={plan({
-          cards: [
-            {
-              id: "rank-card",
-              title: "Winnable rank: ohai at position 6",
-              summary: "Positions 1-10 are reachable.",
-              type: "O1_winnable_rank",
-              status: "detected",
-              placement: "job",
-              state: "attached",
-              jobSlug: "job-b",
-              segment: "alpha",
-              targetUrl: "https://example.test/b",
-              targetPath: "/b",
-              actionKind: "update",
-              step: "ranks",
-              question: null,
-              duplicateOf: null,
-              mergedCardIds: [],
-              flags: [],
-              expiresAt: null,
-              reasons: [],
-            },
-          ],
-        })}
-      />
-    );
-    expect(html).toContain("Job B");
-    expect(html).toContain("Winnable rank: ohai at position 6");
-    expect(html).toContain("Positions 1-10 are reachable.");
-    expect(html).toContain("Approve / Not this");
-    expect(html).toContain("an editorial brief updates the page; you confirm it before it goes live.");
+    expect(html).toContain("rental searches serve no segment");
+    expect(html).toContain("Link check: 10 pages in the plan");
   });
 
   it("shows the no-story prompt", () => {
@@ -267,6 +236,6 @@ describe("plan board UI", () => {
     );
     expect(html).toContain("Your story is not accepted yet");
     expect(html).toContain("Accept your story in WAH Settings to build the plan.");
-    expect(html).not.toContain("Not for your customers");
+    expect(html).not.toContain("Outside the plan");
   });
 });

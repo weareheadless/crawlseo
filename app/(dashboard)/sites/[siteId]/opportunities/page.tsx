@@ -223,7 +223,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
       <PageHeader
         eyebrow={site.domain}
         title="Opportunities"
-        description="Read-only evidence for operators. The owner works the board on the site overview."
+        description="What we could win, why it matters, and what it costs. Accept one to turn it into a task."
         actions={<RefreshFunnelButton siteId={siteId} />}
       />
 
