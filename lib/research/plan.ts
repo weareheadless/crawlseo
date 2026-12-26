@@ -327,12 +327,12 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
   // rising forms first and then slicing would hide every falling form on a site
   // with many rising ones, which is a selection the plan never asked for.
   const trendForms = [
-    ...(demandTrends?.rising ?? []).slice(0, DEMAND_TREND_PROMPT_PER_DIRECTION),
+    ...[...(demandTrends?.rising ?? [])].sort((a, b) => Number(b.priorVolume === 0) - Number(a.priorVolume === 0)).slice(0, DEMAND_TREND_PROMPT_PER_DIRECTION),
     ...(demandTrends?.falling ?? []).slice(0, DEMAND_TREND_PROMPT_PER_DIRECTION),
   ];
   const trendLines = trendForms
     .map((form) =>
-      `- ${form.direction} ${trendChangeLabel(form.changePct)} · "${form.query}" · ${form.period ?? "period unknown"} · ${form.priorVolume ?? "?"} → ${form.recentVolume ?? "?"} searches/month`);
+      `- ${form.direction} ${form.priorVolume === 0 ? "from zero (no percentage)" : trendChangeLabel(form.changePct)} · "${form.query}" · ${form.locale ?? "unknown locale"} · ${form.basis === "measurement_delta" ? "estimate revision" : "monthly estimate"} · ${form.priorPeriod ? `${form.priorPeriod} → ` : ""}${form.period ?? "period unknown"} · ${form.priorVolume ?? "?"} → ${form.recentVolume ?? "?"} searches/month · ${form.yearAgo ? `${form.yearAgo.period}: ${form.yearAgo.volume}` : "no year-ago comparison"}`);
   const trendTrimmed =
     (demandTrends?.rising.length ?? 0) > DEMAND_TREND_PROMPT_PER_DIRECTION ||
     (demandTrends?.falling.length ?? 0) > DEMAND_TREND_PROMPT_PER_DIRECTION

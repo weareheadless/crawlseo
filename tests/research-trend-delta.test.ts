@@ -15,6 +15,8 @@ import {
  */
 
 type Row = {
+  id: string;
+  producer: string;
   observedAt: Date;
   rawResponseId: string | null;
   dimensions: { query: string; [key: string]: unknown };
@@ -25,7 +27,9 @@ function row(query: string, observedAt: string, volume: number | null, rawRespon
   return {
     observedAt: new Date(observedAt),
     rawResponseId,
-    dimensions: { query },
+    id: rawResponseId ?? observedAt,
+    producer: "dataforseo",
+    dimensions: { query, locale: "fr:2250", product: "keyword_overview" },
     metrics: volume === null ? {} : { "provider:volume": { value: volume } },
   };
 }
@@ -51,7 +55,7 @@ function datedSeries(prior: number, recent: number) {
 
 describe("demand trend from a dated monthly series", () => {
   it("compares the last three months with the three before and names the period", async () => {
-    const rows = [row("lampe artisanale", "2026-12-02T10:00:00Z", 150, "raw-1")];
+    const rows = [row("lampe artisanale", "2027-01-02T10:00:00Z", 150, "raw-1")];
     const db = dbWith(rows, {
       "raw-1": [{ keyword: "lampe artisanale", trend: [100, 150], trendMonths: datedSeries(100, 150) }],
     });
@@ -74,7 +78,7 @@ describe("demand trend from a dated monthly series", () => {
   });
 
   it("calls a movement inside the threshold flat instead of rising", async () => {
-    const rows = [row("abat jour", "2026-12-02T10:00:00Z", 105, "raw-1")];
+    const rows = [row("abat jour", "2027-01-02T10:00:00Z", 105, "raw-1")];
     const db = dbWith(rows, {
       "raw-1": [{ keyword: "abat jour", trendMonths: datedSeries(100, 105) }],
     });
@@ -85,6 +89,39 @@ describe("demand trend from a dated monthly series", () => {
     expect(trends.flat).toHaveLength(1);
     expect(trends.flat[0].changePct).toBe(5);
     expect(trends.rising).toHaveLength(0);
+  });
+
+  it("merges revisions, excludes partial/future months and compares matched months a year apart", async () => {
+    const rows = [row("a", "2027-01-02", 999, "future"), row("A", "2026-12-02", 50, "new"), row("a", "2026-04-01", 80, "old")];
+    const series = datedSeries(0, 90);
+    const db = dbWith(rows, {
+      future: [{ keyword: "a", trendMonths: datedSeries(999, 999) }],
+      new: [{ keyword: "a", trendMonths: series }],
+      old: [{ keyword: "a", trendMonths: datedSeries(30, 30).map(m => ({ ...m, year: 2025 })) }],
+    });
+    const trends = await readDemandTrends(db, { siteId: "s", projectId: "p", cutoff: new Date("2026-12-31") });
+    expect(trends.rising[0]).toMatchObject({
+      locale: "fr:2250", period: "2026-09..2026-11", priorPeriod: "2026-06..2026-08",
+      priorVolume: 0, recentVolume: 60, changePct: null, evidenceIds: ["old", "new"],
+      yearAgo: { period: "2025-09..2025-11", volume: 30, changePct: 100 },
+    });
+    expect(trends.rising[0].monthly).toHaveLength(15);
+  });
+
+  it("rejects a missing month inside either window", async () => {
+    const rows = [row("a", "2027-01-02", 100, "raw")];
+    const db = dbWith(rows, { raw: [{ keyword: "a", trendMonths: datedSeries(50, 100).filter(m => m.month !== 10) }] });
+    expect((await readDemandTrends(db, { siteId: "s", projectId: "p" })).withoutHistory).toBe(1);
+  });
+
+  it("keeps products, producers and markets apart and never joins unscoped measurements", async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => row("a", `2026-0${i + 1}-01`, i));
+    rows[1].dimensions.locale = "fr:2124";
+    rows[2].dimensions.product = "keyword_related";
+    rows[3].producer = "other";
+    delete rows[4].dimensions.locale;
+    delete rows[5].dimensions.locale;
+    expect(await readDemandTrends(dbWith(rows), { siteId: "s", projectId: "p" })).toMatchObject({ measured: 5, withoutHistory: 5 });
   });
 
   it("ignores an undated positional slice rather than reading a trend into it", async () => {

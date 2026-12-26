@@ -18,6 +18,7 @@ import {
   type PackDb,
 } from "@/lib/reports/monthly-site-review-pack";
 import { ATELIER_TAXONOMY } from "./fixtures/atelier-taxonomy";
+import { staleEvidenceFromPack } from "@/lib/reports/monthly-interventions";
 
 const PROJECT_ID = "project-1";
 const SITE_ID = "site-1";
@@ -397,12 +398,75 @@ describe("buildMonthlyMarketEvidence", () => {
       "serp_snapshot",
       "competitor_rank",
       "research_finding",
+      "demand_trends",
+      "weekly",
     ]);
     expect(market.missing.every((entry) => entry.count === 0)).toBe(true);
   });
 });
 
 describe("monthly pack market evidence wiring", () => {
+  function weekly(id: string, findings: Row[], overrides: Row = {}) {
+    return { id, siteId: SITE_ID, projectId: PROJECT_ID, completedAt: new Date("2026-12-19"),
+      report: { site: { id: SITE_ID }, market: { status: "completed_with_gaps", runId: "feed",
+        finishedAt: "2026-12-18", findings, notes: ["Seasonal baseline unavailable"] } }, ...overrides };
+  }
+  function finding(id: string, publishedAt: string | null = "2026-12-03") {
+    return { findingId: id, statement: "Local change", sourceIds: ["ref"],
+      sources: [{ sourceId: "ref", url: "https://market.example/report", publishedAt }] };
+  }
+  it("excludes foreign, late, duplicate and unbound claims; reports limits and uncertainty", async () => {
+    const runs = [
+      weekly("a", [finding("1"), finding("2"), finding("3"), finding("4")]),
+      weekly("b", [finding("1"), finding("future", "2026-12-20"), { ...finding("bad"), sourceIds: ["other"] }]),
+      weekly("c", [], { projectId: "foreign" }), weekly("d", [], { siteId: "foreign" }),
+      weekly("e", [], { completedAt: new Date("2026-12-22") }), weekly("f", [])];
+    const { market, truncations } = await build([], { db: { ...filteringDb([]), researchRun: {
+      findMany: async args => {
+        expect(args).toMatchObject({ where: { siteId: SITE_ID, projectId: PROJECT_ID, status: "COMPLETED",
+          completedAt: { gte: new Date("2026-12-01"), lte: CUTOFF } }, take: 6 });
+        return runs;
+      },
+    } } });
+    expect(market.weekly.map(r => r.run_id)).toEqual(["a", "b"]);
+    expect(market.weekly[0]?.findings).toHaveLength(3);
+    expect(market.weekly[1]?.findings).toEqual([]);
+    expect(market.weekly[1]?.gaps).toEqual(["Seasonal baseline unavailable", expect.stringContaining("3 repeated")]);
+    expect(truncations).toContainEqual({ what: "market_evidence.weekly.findings:a", kept: 3, dropped: 1 });
+    expect(truncations).toContainEqual({ what: "market_evidence.weekly.read", kept: 5, dropped: null });
+  });
+
+  it("cites frozen history and never dates an old signal by its retrieval time", async () => {
+    const db = packDb();
+    const { findMany } = db.evidenceRecord;
+    db.evidenceRecord.findMany = async args => {
+      const where = (args as Row).where;
+      if (where.kind !== "keyword_metrics") return findMany(args);
+      expect(where).toMatchObject({ siteId: SITE_ID, projectId: PROJECT_ID, createdAt: { lte: CUTOFF },
+        OR: [{ supersededById: null }, { supersededBy: { createdAt: { gt: CUTOFF } } }],
+        AND: [{ OR: [{ rawResponseId: null }, { rawResponse: { createdAt: { lte: CUTOFF }, deliveredAt: { lte: CUTOFF } } }] }] });
+      return [keywordRow("k", "chairs", new Date("2026-12-17"), { rawResponseId: "raw" })];
+    };
+    db.rawProviderResponse = { findMany: async args => {
+      expect(args).toMatchObject({ where: { id: { in: ["raw"] }, createdAt: { lte: CUTOFF }, deliveredAt: { lte: CUTOFF } } });
+      return [{ id: "raw", payload: [{ keyword: "chairs", trendMonths: Array.from({ length: 6 },
+        (_, i) => ({ year: 2026, month: 6 + i, volume: i < 3 ? 0 : 15 })) }] }];
+    } };
+    db.researchRun = { findMany: async () => [weekly("a", [finding("first"), finding("undated", null)])] };
+    const pack = await buildMonthlyReviewPack({ projectId: PROJECT_ID, siteId: SITE_ID, cutoff: CUTOFF, db,
+      gsc: { source: "stored" }, ga4: { keyEventPages: async () => [], channelSources: async () => [] } });
+    const trend = "market_evidence.demand_trends.rising[query=chairs]";
+    const claim = "market_evidence.weekly.0.findings";
+    expect(readCitation(pack.citations, `${trend}.evidenceIds.0`)).toBe("k");
+    expect(readCitation(pack.citations, `${trend}.recentVolume`)).toBe(15);
+    expect(readCitation(pack.citations, `${claim}.0.sources.0.source_id`)).toBe("ref");
+    const stale = staleEvidenceFromPack(pack, { cards: [{ id: "card", decidedAt: "2026-12-10" }] });
+    const ctx = { target_page: "/chairs", card_ids: ["card"], initiative_key: "test" };
+    expect(stale(`${trend}.recentVolume`, 15, ctx)).toBe(true);
+    expect(stale(`${claim}.0.statement`, "Local change", ctx)).toBe(true);
+    expect(stale(`${claim}.1.statement`, "Local change")).toBe(true);
+    expect(stale("market_evidence.keyword_metrics.0.volume", 1000, ctx)).toBe(false);
+  });
   const evidenceRows: Row[] = [
     keywordRow("kw-1", "beachfront homes for sale under $100k"),
     serpRow("serp-1", "beachfront homes for sale under $100k", [

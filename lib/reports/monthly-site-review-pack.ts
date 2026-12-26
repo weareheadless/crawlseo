@@ -106,6 +106,8 @@ export type PackDb = {
   crawl: { findFirst: (args: unknown) => Promise<unknown>; findMany: (args: unknown) => Promise<unknown> };
   auditPage: { findMany: (args: unknown) => Promise<unknown> };
   evidenceRecord: { findMany: (args: unknown) => Promise<unknown> };
+  rawProviderResponse?: { findMany: (args: unknown) => Promise<unknown> };
+  researchRun?: { findMany: (args: unknown) => Promise<unknown> };
   siteProfile: { findUnique: (args: unknown) => Promise<unknown> };
   monthlySiteReview?: { findFirst: (args: unknown) => Promise<unknown> };
   businessKnowledgeDocument?: { findUnique: (args: unknown) => Promise<unknown> };

@@ -181,10 +181,13 @@ describe("validateMonthlyReview", () => {
     expect(result.issues.some((issue) => issue.message === "at least one cited claim is required")).toBe(true);
   });
 
-  it("requires 3 to 5 initiatives", () => {
-    const two = validReview();
-    two.initiatives = [initiative("a"), initiative("b")];
-    expect(validate(two).issues.some((issue) => issue.message.includes("3 to 5"))).toBe(true);
+  it("allows a supported hold or one priority without padding; caps at five", () => {
+    const draft = validReview();
+    draft.initiatives = [initiative("safety-recovery")];
+    expect(validate(draft).ok).toBe(true);
+    draft.initiatives = [];
+    draft.card_placements[0] = { card_id: "card-1", placement: "kept", reason: "Wait for evidence" };
+    expect(validate(draft).ok).toBe(true);
 
     const six = validReview();
     six.initiatives = ["a", "b", "c", "d", "e", "f"].map((key) => initiative(key));
@@ -282,7 +285,7 @@ describe("validateMonthlyReview", () => {
   it("returns every issue, not just the first", () => {
     const review = validReview();
     review.diagnosis.cause = "";
-    review.initiatives = [];
+    review.initiatives = Array(6).fill(review.initiatives[0]);
     review.last_month_verdict = "";
     const result = validate(review);
     expect(result.issues.length).toBeGreaterThanOrEqual(4);

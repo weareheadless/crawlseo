@@ -699,6 +699,26 @@ function evidenceDay(root: Record<string, unknown>, cite: string): string | null
   }
   if (cite.startsWith("movers.")) return moverEvidenceDay(root, cite, cutoff);
   if (cite.startsWith("trends.")) return trendEvidenceDay(root, cite, cutoff);
+  if (cite.startsWith("market_evidence.")) {
+    // Use the same positional or named address as the validated claim. Pack
+    // cutoff, refresh time and the date an old report was re-read are not proof.
+    const index = isRecord(root.citations) ? root.citations : {};
+    const finding = /^(market_evidence\.weekly\.\d+\.findings\.\d+)\./.exec(cite);
+    if (finding) return dayOf(index[`${finding[1]}.supported_at`]);
+    const row = /^(market_evidence\.(?:keyword_metrics|serp_snapshots|competitor_rank|research_findings|demand_trends\.(?:rising|falling|flat))(?:\.\d+|\[.+\]))\./.exec(cite);
+    if (!row) return null;
+    const prefix = row[1]!;
+    if (!prefix.startsWith("market_evidence.demand_trends.")) return dayOf(index[`${prefix}.observed_at`]);
+    const observed = dayOf(index[`${prefix}.observedAt`]);
+    if (!observed) return null;
+    const monthly = /^monthly\.(\d+)\./.exec(cite.slice(prefix.length + 1));
+    const field = cite.slice(prefix.length + 1);
+    const period = index[`${prefix}.${monthly ? `monthly.${monthly[1]}.month` :
+      field.startsWith("yearAgo.") ? "yearAgo.period" : field.startsWith("prior") ? "priorPeriod" : "period"}`];
+    if (typeof period !== "string") return null;
+    const end = period.split("..").pop()!;
+    return /^\d{4}-\d{2}$/.test(end) ? monthEnd(end, observed) : dayOf(end);
+  }
   if (cite.startsWith("ga4.")) {
     const ga4 = isRecord(root.ga4) ? root.ga4 : null;
     const window = isRecord(ga4?.window) ? ga4.window : null;

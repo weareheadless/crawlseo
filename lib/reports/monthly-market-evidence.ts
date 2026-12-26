@@ -1,4 +1,6 @@
 import { resolveRankedResult } from "@/lib/dataforseo/serp-attribution";
+import { readDemandTrends } from "@/lib/research/trend-delta";
+import type { Prisma } from "@prisma/client";
 
 /**
  * Bounded existing market evidence for the monthly review pack.
@@ -24,7 +26,7 @@ import { resolveRankedResult } from "@/lib/dataforseo/serp-attribution";
  * is reported in `truncations`, and missing fields/sources are reported in
  * `missing` and `counts`.
  */
-export const MARKET_EVIDENCE_SCHEMA_VERSION = 1;
+export const MARKET_EVIDENCE_SCHEMA_VERSION = 2;
 
 /** Bounds on selected rows; totals and drops are published beside the rows. */
 export const MARKET_KEYWORD_LIMIT = 15;
@@ -51,6 +53,8 @@ export type MarketEvidenceMover = {
 export type MarketEvidenceInput = {
   db: {
     evidenceRecord: { findMany: (args: unknown) => Promise<unknown> };
+    rawProviderResponse?: { findMany: (args: unknown) => Promise<unknown> };
+    researchRun?: { findMany: (args: unknown) => Promise<unknown> };
   };
   projectId: string;
   siteId: string;
@@ -217,16 +221,83 @@ function missingEntry(missing: Array<{ what: string; count: number; note: string
   missing.push({ what, count, note });
 }
 
+// Only the findings actually bound by weekly refresh. Preserve each week's gaps,
+// including weeks where the shared researcher returned no usable evidence.
+async function weeklyEvidence({ db, siteId, projectId, cutoff, truncations }: MarketEvidenceInput) {
+  const start = new Date(Date.UTC(cutoff.getUTCFullYear(), cutoff.getUTCMonth(), 1));
+  const limit = 5;
+  const runs = await db.researchRun?.findMany({
+    where: { siteId, projectId, kind: "SEO", status: "COMPLETED", promptVersion: "weekly-refresh-v1",
+      completedAt: { gte: start, lte: cutoff } },
+    select: { id: true, siteId: true, projectId: true, completedAt: true, report: true },
+    orderBy: [{ completedAt: "desc" }, { id: "asc" }], take: limit + 1,
+  } satisfies Prisma.ResearchRunFindManyArgs);
+  if (!Array.isArray(runs)) return [];
+  if (runs.length > limit) truncations.push({ what: "market_evidence.weekly.read", kept: limit, dropped: null });
+  const seen = new Set<string>();
+  return runs.slice(0, limit).flatMap(raw => {
+    const run = asRecord(raw);
+    const report = asRecord(run.report);
+    const completed = timeOf(run.completedAt);
+    if (run.siteId !== siteId || run.projectId !== projectId || asRecord(report.site).id !== siteId ||
+        completed === null || completed < +start || completed > +cutoff) return [];
+    const market = asRecord(report.market);
+    const gaps = [report.gaps, market.notes, [market.gap]].flatMap(items =>
+      Array.isArray(items) ? items.filter((s): s is string => !!stringValue(s)) : []);
+    const finished = timeOf(market.finishedAt);
+    const feed = stringValue(market.runId);
+    const usable = feed && finished !== null && finished <= completed &&
+      (market.status === "completed" || market.status === "completed_with_gaps");
+    const findings = Array.isArray(market.findings) ? market.findings : [];
+    const bound = findings.flatMap(rawFinding => {
+      const finding = asRecord(rawFinding);
+      const id = stringValue(finding.findingId);
+      const statement = stringValue(finding.statement);
+      const ids = finding.sourceIds;
+      if (!usable || !id || !statement || statement.length > 2000 || !Array.isArray(ids) ||
+          !ids.length || ids.length > 8 || new Set(ids).size !== ids.length || !Array.isArray(finding.sources)) return [];
+      const sources = finding.sources.map(asRecord);
+      if (sources.length !== ids.length || !ids.every(key => !!stringValue(key) &&
+          sources.filter(s => s.sourceId === key).length === 1)) return [];
+      const refs = sources.flatMap(s => {
+        const url = stringValue(s.url);
+        const published = timeOf(s.publishedAt);
+        if (!url || url.length > 2048 || !/^https?:\/\//i.test(url) || !URL.canParse(url) ||
+            (s.publishedAt != null && (published === null || published > finished!))) return [];
+        return [{ source_id: s.sourceId, url, published_at: dayOf(s.publishedAt), title: stringValue(s.title)?.slice(0, 240) ?? null }];
+      });
+      const key = JSON.stringify([feed, id]);
+      if (refs.length !== ids.length || seen.has(key)) return [];
+      seen.add(key);
+      // A repeated feed never refreshes its underlying claims. An undated
+      // source can inform investigation but cannot justify an edit as fresh.
+      const dates = refs.flatMap(ref => ref.published_at ? [ref.published_at] : []);
+      return [{ finding_id: id, statement, sources: refs,
+        supported_at: dates.length === refs.length ? dates.sort()[0] : null }];
+    });
+    if (findings.length > bound.length) gaps.push(`${findings.length - bound.length} repeated, oversized or unbound findings excluded.`);
+    if (!usable) gaps.push("No valid completed market feed for this refresh.");
+    if (bound.length > 3) truncations.push({ what: `market_evidence.weekly.findings:${run.id}`, kept: 3, dropped: bound.length - 3 });
+    return [{ run_id: run.id, observed_at: dayOf(completed), feed_id: usable ? feed : null,
+      finished_at: usable ? dayOf(finished) : null, status: stringValue(market.status),
+      gaps: [...new Set(gaps)], findings: bound.slice(0, 3) }];
+  });
+}
+
 export async function buildMonthlyMarketEvidence(input: MarketEvidenceInput) {
   const { db, projectId, siteId, windowStart, cutoff, movers, truncations } = input;
   const whereBase = {
     projectId,
     siteId,
-    supersededById: null,
+    createdAt: { lte: cutoff },
+    OR: [{ supersededById: null }, { supersededBy: { createdAt: { gt: cutoff } } }],
+    AND: [{ OR: [{ rawResponseId: null }, { rawResponse: { deliveredAt: { lte: cutoff }, createdAt: { lte: cutoff } } }] }],
     observedAt: { gte: windowStart, lte: cutoff },
-  };
+  } satisfies Prisma.EvidenceRecordWhereInput;
 
-  const [keywordRaw, serpRaw, competitorRaw, findingRaw] = await Promise.all([
+  const [trends, weekly, keywordRaw, serpRaw, competitorRaw, findingRaw] = await Promise.all([
+    readDemandTrends(db as Parameters<typeof readDemandTrends>[0], { siteId, projectId, cutoff }),
+    weeklyEvidence(input),
     db.evidenceRecord.findMany({
       where: { ...whereBase, kind: "keyword_metrics" },
       orderBy: [{ observedAt: "desc" }, { id: "asc" }],
@@ -622,8 +693,14 @@ export async function buildMonthlyMarketEvidence(input: MarketEvidenceInput) {
     if (findingNoLocale > 0) missingEntry(missing, "research_findings.locale", findingNoLocale, "Findings carry no stored locale; they are not a locale-scoped provider measurement.");
   }
 
+  if (trends.omitted) truncations.push({ what: "market_evidence.demand_trends",
+    kept: trends.measured - trends.withoutHistory - trends.omitted, dropped: trends.omitted });
+  if (trends.measured === trends.withoutHistory) missingEntry(missing, "demand_trends", 0, "No comparable keyword history available at cutoff.");
+  if (!weekly.length) missingEntry(missing, "weekly", 0, "No completed weekly research available for the review month.");
   return {
     schema_version: MARKET_EVIDENCE_SCHEMA_VERSION,
+    demand_trends: trends,
+    weekly,
     window: { start: dayOf(windowStart), end: dayOf(cutoff) },
     basis:
       "Stored EvidenceRecord market rows observed inside the period window; no live fetch and no row after cutoff. Provider fields: volume searches/month, difficulty score, cpc currency, competition score. SERP URLs come only from stored raw payload items attributed by the shared resolver; mover_links {side,index,windows} point to movers[side][index] for exact normalized query matches only.",

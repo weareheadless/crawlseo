@@ -28,15 +28,7 @@ export const MARKET_NEWS_DAYS_MAX = 180;
 /** Cited sources shown per finding. The rest are counted, never silently dropped. */
 export const MARKET_SOURCES_PER_FINDING = 6;
 
-export type MarketTrendForm = {
-  query: string;
-  direction: "rising" | "flat" | "falling";
-  changePct: number | null;
-  recentVolume: number | null;
-  priorVolume: number | null;
-  period: string | null;
-  basis: "monthly_series" | "measurement_delta";
-};
+export type MarketTrendForm = DemandTrends["rising"][number];
 
 export type MarketOpportunity = {
   id: string;
@@ -223,38 +215,6 @@ function parseDecision(value: unknown): Record<string, unknown> | null {
   return asObject(value);
 }
 
-function trendForm(form: {
-  query: string;
-  direction: "rising" | "flat" | "falling";
-  changePct: number | null;
-  recentVolume: number | null;
-  priorVolume: number | null;
-  period: string | null;
-  basis: "monthly_series" | "measurement_delta";
-}): MarketTrendForm {
-  return {
-    query: form.query,
-    direction: form.direction,
-    changePct: form.changePct,
-    recentVolume: form.recentVolume,
-    priorVolume: form.priorVolume,
-    period: form.period,
-    basis: form.basis,
-  };
-}
-
-function trendsBody(trends: DemandTrends): MarketResearchOverview["trends"] {
-  return {
-    rising: trends.rising.map(trendForm),
-    flat: trends.flat.map(trendForm),
-    falling: trends.falling.map(trendForm),
-    measured: trends.measured,
-    withoutHistory: trends.withoutHistory,
-    omitted: trends.omitted,
-    notes: trends.notes,
-  };
-}
-
 function planOf(run: {
   plan: unknown;
   planVersion: string | null;
@@ -347,7 +307,7 @@ export async function readMarketResearchOverview(
 
   let trends: MarketResearchOverview["trends"] = null;
   try {
-    trends = trendsBody(await readDemandTrends(db, { siteId: site.id, projectId: site.projectId }));
+    trends = await readDemandTrends(db, { siteId: site.id, projectId: site.projectId });
   } catch (error) {
     notes.push(`Trends could not be read (${error instanceof Error ? error.message : "unknown error"}); no trend is shown.`);
   }

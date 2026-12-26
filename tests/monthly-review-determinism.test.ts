@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  orderMonthlyReviewDeterministically,
+  alignReviewInterventions,
   type MonthlyReview,
 } from "@/lib/reports/monthly-review-analyst";
 
@@ -53,35 +53,14 @@ function reviewWith(keys: string[]): MonthlyReview {
   };
 }
 
-describe("deterministic review ordering", () => {
-  const pack = {
-    ga4: { lead_pages: [{ page: "/lead" }] },
-    movers: {
-      losers: [
-        { url: "https://example.com/lead", path: "/lead", segment: "service", delta_clicks: -25, baseline_impressions: 500, current_impressions: 300 },
-        { url: "https://example.com/blog", path: "/blog", segment: "blog", delta_clicks: -90, baseline_impressions: 900, current_impressions: 200 },
-      ],
-      winners: [],
-    },
-    pages: { inventory: [] },
-  };
-
-  it("orders initiatives by lead/money loss, then click loss, impression loss and key", () => {
-    const forward = orderMonthlyReviewDeterministically(reviewWith(["lead-loss", "blog-loss"]), pack);
-    const reversed = orderMonthlyReviewDeterministically(reviewWith(["blog-loss", "lead-loss"]), pack);
-    // Both initiative keys use the same /blog or /lead pages by key in the fixture.
-    const sortedKeys = (review: MonthlyReview) => review.initiatives.map((entry) => entry.key);
-    expect(sortedKeys(forward)[0]).toBe("lead-loss");
-    expect(sortedKeys(reversed)[0]).toBe("lead-loss");
-    expect(sortedKeys(forward)).toEqual(sortedKeys(reversed));
-    expect(forward.interventions.map((entry) => entry.initiative_key)).toEqual(
-      sortedKeys(forward),
-    );
-  });
-
-  it("ties on equal measured loss by initiative key", () => {
-    const review = reviewWith(["z-initiative", "a-initiative"]);
-    const ordered = orderMonthlyReviewDeterministically(review, { movers: { losers: [], winners: [] }, pages: { inventory: [] } });
-    expect(ordered.initiatives.map((entry) => entry.key)).toEqual(["a-initiative", "z-initiative"]);
+describe("analyst priority", () => {
+  it("keeps a new audience ahead of recovery when the analyst chooses it", () => {
+    const keys = ["zero-impressions", "lead-loss"];
+    const review = reviewWith(keys);
+    review.interventions.reverse();
+    const ordered = alignReviewInterventions(review);
+    expect(ordered.initiatives.map(entry => entry.key)).toEqual(keys);
+    expect(ordered.interventions.map(entry => entry.initiative_key)).toEqual(keys);
+    expect(review.interventions[0].initiative_key).toBe("lead-loss");
   });
 });

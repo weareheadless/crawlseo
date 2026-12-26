@@ -330,8 +330,8 @@ describe("research plan prompt", () => {
     }));
 
     expect(prompt).toContain("## Demand trend (paid keyword measurements)");
-    expect(prompt).toContain('rising +50.0% · "lampe artisanale" · 2026-10..2026-12 · 100 → 150 searches/month');
-    expect(prompt).toContain('falling -20.0% · "abat jour sur mesure" · 2026-09-01..2026-12-01');
+    expect(prompt).toContain('rising +50.0% · "lampe artisanale" · unknown locale · monthly estimate · 2026-10..2026-12 · 100 → 150 searches/month');
+    expect(prompt).toContain('falling -20.0% · "abat jour sur mesure" · unknown locale · estimate revision · 2026-09-01..2026-12-01');
     expect(prompt).toContain("Demand forms compared: 4; with no comparable history: 2.");
     expect(prompt).toContain("at most 12 rising, 12 falling and 8 flat are shown");
     expect(prompt).toContain("## First-party voice");

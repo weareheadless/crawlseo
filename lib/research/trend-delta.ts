@@ -57,6 +57,16 @@ export type DemandTrendDirection = "rising" | "flat" | "falling";
 
 export type DemandTrendForm = {
   query: string;
+  locale?: string | null;
+  producer?: string;
+  product?: string | null;
+  observedAt?: string;
+  evidenceIds?: string[];
+  priorPeriod?: string;
+  /** Same three calendar months a year earlier, when all three were observed. */
+  yearAgo?: { period: string; volume: number; changePct: number | null } | null;
+  /** Keep the monthly shape visible: a one-month spike can move the mean. */
+  monthly?: Array<{ month: string; volume: number }>;
   direction: DemandTrendDirection;
   /** Percentage change between the two periods, rounded to one decimal. */
   changePct: number | null;
@@ -86,6 +96,10 @@ export type DemandTrends = {
 type TrendDb = Pick<PrismaClient, "evidenceRecord" | "rawProviderResponse">;
 
 type Observation = {
+  id: string;
+  locale: string | null;
+  producer: string;
+  product: string | null;
   query: string;
   observedAt: Date;
   volume: number | null;
@@ -143,7 +157,7 @@ function readTrendMonths(value: unknown): TrendMonth[] {
     const volume = finiteNumber(row.volume);
     if (year === null || month === null || volume === null) continue;
     if (!Number.isInteger(year) || !Number.isInteger(month)) continue;
-    if (month < 1 || month > 12 || volume < 0) continue;
+    if (year < 1900 || month < 1 || month > 12 || volume < 0) continue;
     months.set(`${year}-${month}`, { year, month, volume });
   }
   return [...months.values()].sort((a, b) => a.year - b.year || a.month - b.month);
@@ -166,20 +180,35 @@ function monthsForQuery(payload: unknown, query: string): TrendMonth[] {
   return [];
 }
 
-/**
- * The monthly-series form: mean of the last three months against the mean of the
- * three before them. The period names the recent window, which is what a reader
- * asks about ("where is it now"); the comparison baseline is the window before.
- *
- * A zero baseline is not comparable — every change is an infinite percentage —
- * so that form falls through to the measurement delta instead of being called
- * rising.
- */
+function movement(prior: number, recent: number) {
+  const changePct = prior === 0 ? null : round1(((recent - prior) / prior) * 100);
+  const direction: DemandTrendDirection = changePct === null
+    ? (recent > 0 ? "rising" : "flat") : directionOf(changePct);
+  return { direction, changePct };
+}
+
+function provenance(latest: Observation, ids: string[]) {
+  const { locale, producer, product, observedAt } = latest;
+  return { locale, producer, product, observedAt: observedAt.toISOString(), evidenceIds: [...new Set(ids.filter(Boolean))] };
+}
+
+/** Merge dated snapshots, newest revision wins. Never bridge a gap or use a partial month. */
 function monthlyForm(observations: Observation[], payloads: Map<string, unknown>): DemandTrendForm | null {
-  const latest = observations[0];
-  if (!latest?.rawResponseId) return null;
-  const months = monthsForQuery(payloads.get(latest.rawResponseId), latest.query);
-  if (months.length < DEMAND_TREND_MIN_MONTHS) return null;
+  const series = new Map<number, TrendMonth & { id: string }>();
+  for (const observation of observations) {
+    if (!observation.rawResponseId) continue;
+    const partial = observation.observedAt.getUTCFullYear() * 12 + observation.observedAt.getUTCMonth();
+    for (const month of monthsForQuery(payloads.get(observation.rawResponseId), observation.query)) {
+      const index = month.year * 12 + month.month - 1;
+      if (index < partial && !series.has(index)) series.set(index, { ...month, id: observation.id });
+    }
+  }
+  if (series.size < DEMAND_TREND_MIN_MONTHS) return null;
+  const end = Math.max(...series.keys());
+  const range = (offset: number, count: number) =>
+    Array.from({ length: count }, (_, i) => series.get(end - offset - count + 1 + i)).filter(m => m !== undefined);
+  const months = range(0, DEMAND_TREND_MIN_MONTHS);
+  if (months.length !== DEMAND_TREND_MIN_MONTHS) return null;
 
   const window = DEMAND_TREND_COMPARE_MONTHS;
   const recent = months.slice(-window);
@@ -188,15 +217,23 @@ function monthlyForm(observations: Observation[], payloads: Map<string, unknown>
 
   const recentMean = mean(recent.map((month) => month.volume));
   const priorMean = mean(prior.map((month) => month.volume));
-  if (!(priorMean > 0)) return null;
-
-  const changePct = round1(((recentMean - priorMean) / priorMean) * 100);
+  const matched = range(12, window);
+  const visible = range(0, 15);
+  const latest = observations.find(row => visible.some(month => month.id === row.id))!;
+  const previousYear = matched.length === window ? mean(matched.map(m => m.volume)) : null;
   return {
     query: latest.query,
-    direction: directionOf(changePct),
-    changePct,
-    recentVolume: Math.round(recentMean),
-    priorVolume: Math.round(priorMean),
+    ...provenance(latest, visible.map(m => m.id)),
+    ...movement(priorMean, recentMean),
+    recentVolume: round1(recentMean),
+    priorVolume: round1(priorMean),
+    priorPeriod: `${yearMonth(prior[0])}..${yearMonth(prior[window - 1])}`,
+    monthly: visible.map(m => ({ month: yearMonth(m), volume: m.volume })),
+    yearAgo: previousYear === null ? null : {
+      period: `${yearMonth(matched[0])}..${yearMonth(matched[window - 1])}`,
+      volume: round1(previousYear),
+      changePct: movement(previousYear, recentMean).changePct,
+    },
     period: `${yearMonth(recent[0])}..${yearMonth(recent[recent.length - 1])}`,
     basis: "monthly_series",
   };
@@ -205,7 +242,7 @@ function monthlyForm(observations: Observation[], payloads: Map<string, unknown>
 /**
  * The measurement form: the latest volume against the earliest volume for the
  * same phrase, when the two observations are far enough apart to mean anything.
- * A zero earliest volume is not a comparable baseline, so it is not shown.
+ * These are estimate revisions, never a reconstruction of monthly searches.
  */
 function measurementForm(observations: Observation[]): DemandTrendForm | null {
   const withVolume = observations.filter(
@@ -216,13 +253,10 @@ function measurementForm(observations: Observation[]): DemandTrendForm | null {
   const earliest = withVolume[withVolume.length - 1];
   const gapDays = (latest.observedAt.getTime() - earliest.observedAt.getTime()) / DAY_MS;
   if (!Number.isFinite(gapDays) || gapDays < DEMAND_TREND_MIN_GAP_DAYS) return null;
-  if (!(earliest.volume > 0)) return null;
-
-  const changePct = round1(((latest.volume - earliest.volume) / earliest.volume) * 100);
   return {
     query: latest.query,
-    direction: directionOf(changePct),
-    changePct,
+    ...provenance(latest, [earliest.id, latest.id]),
+    ...movement(earliest.volume, latest.volume),
     recentVolume: latest.volume,
     priorVolume: earliest.volume,
     period: `${isoDay(earliest.observedAt)}..${isoDay(latest.observedAt)}`,
@@ -241,18 +275,20 @@ function emptyTrends(notes: string[]): DemandTrends {
 /**
  * Read the site's keyword evidence and compare each form with its own history.
  *
- * `projectId` is part of the call contract, but it is deliberately not a filter:
- * the evidence that carries `siteId` is this site's history whichever project
- * row it was written under, and filtering by project would silently erase the
- * part of a site's history that predates a re-parenting.
+ * Scope to the current project and site. A historical review has an inclusive cutoff.
  */
 export async function readDemandTrends(
   db: TrendDb,
-  input: { siteId: string; projectId: string | null; limit?: number },
+  input: { siteId: string; projectId: string | null; limit?: number; cutoff?: Date },
 ): Promise<DemandTrends> {
   const evidenceLimit = Math.max(1, input.limit ?? DEMAND_TREND_EVIDENCE_LIMIT);
 
   let records: Array<{
+    id: string;
+    producer: string;
+    siteId: string | null;
+    projectId: string;
+    rawResponse?: { locale: string | null; deliveredAt: Date } | null;
     observedAt: Date;
     rawResponseId: string | null;
     dimensions: unknown;
@@ -260,10 +296,21 @@ export async function readDemandTrends(
   }>;
   try {
     records = await db.evidenceRecord.findMany({
-      where: { kind: "keyword_metrics", siteId: input.siteId, supersededById: null },
-      orderBy: { observedAt: "desc" },
-      take: evidenceLimit,
-      select: { observedAt: true, rawResponseId: true, dimensions: true, metrics: true },
+      where: {
+        kind: "keyword_metrics", siteId: input.siteId,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
+        ...(input.cutoff ? {
+          observedAt: { lte: input.cutoff },
+          createdAt: { lte: input.cutoff },
+          AND: [{ OR: [{ rawResponseId: null }, { rawResponse: {
+            deliveredAt: { lte: input.cutoff }, createdAt: { lte: input.cutoff },
+          } }] }],
+          OR: [{ supersededById: null }, { supersededBy: { createdAt: { gt: input.cutoff } } }],
+        } : { supersededById: null }),
+      },
+      orderBy: [{ observedAt: "desc" }, { id: "asc" }],
+      take: evidenceLimit + 1,
+      select: { id: true, siteId: true, projectId: true, producer: true, observedAt: true, rawResponseId: true, dimensions: true, metrics: true, rawResponse: { select: { locale: true, deliveredAt: true } } },
     });
   } catch (error) {
     // The plan is the run's first stage; an optional signal that cannot be read
@@ -274,7 +321,11 @@ export async function readDemandTrends(
   }
 
   const groups = new Map<string, Observation[]>();
-  for (const record of records) {
+  const notes: string[] = [];
+  if (records.length > evidenceLimit) notes.push(`Demand trend: only the latest ${evidenceLimit} evidence rows were examined.`);
+  for (const record of records.slice(0, evidenceLimit)) {
+    if (record.siteId !== undefined && record.siteId !== input.siteId) continue;
+    if (input.projectId && record.projectId !== undefined && record.projectId !== input.projectId) continue;
     const dimensions = asObject(record.dimensions);
     const query = typeof dimensions?.query === "string" ? dimensions.query.trim() : "";
     if (!query) continue;
@@ -284,30 +335,39 @@ export async function readDemandTrends(
     const observedAt = record.observedAt instanceof Date
       ? record.observedAt
       : new Date(record.observedAt as unknown as string);
-    if (Number.isNaN(observedAt.getTime())) continue;
+    if (Number.isNaN(observedAt.getTime()) || (input.cutoff && observedAt > input.cutoff)) continue;
+    if (input.cutoff && record.rawResponse && record.rawResponse.deliveredAt > input.cutoff) continue;
+    const locale = typeof dimensions?.locale === "string" ? dimensions.locale.trim() : record.rawResponse?.locale;
+    if (record.rawResponse?.locale && locale !== record.rawResponse.locale) {
+      if (!notes.includes("Conflicting keyword locales excluded.")) notes.push("Conflicting keyword locales excluded.");
+      continue;
+    }
     const observation: Observation = {
+      id: record.id,
+      locale: locale || null,
+      product: typeof dimensions?.product === "string" ? dimensions.product : null,
+      producer: record.producer,
       query,
       observedAt,
-      volume,
+      volume: volume !== null && volume >= 0 ? volume : null,
       rawResponseId: typeof record.rawResponseId === "string" ? record.rawResponseId : null,
     };
-    const existing = groups.get(normalizeQuery(query));
+    const key = JSON.stringify([normalizeQuery(query), observation.locale, observation.producer, observation.product]);
+    const existing = groups.get(key);
     if (existing) existing.push(observation);
-    else groups.set(normalizeQuery(query), [observation]);
+    else groups.set(key, [observation]);
   }
 
-  // One payload read per distinct latest response, not one per form.
-  const latestRawIds = new Set<string>();
+  // Adjacent snapshots can together cover last year's comparison.
+  const rawIds = new Set<string>();
   for (const observations of groups.values()) {
-    const rawResponseId = observations[0]?.rawResponseId;
-    if (rawResponseId) latestRawIds.add(rawResponseId);
+    for (const row of observations) if (row.rawResponseId) rawIds.add(row.rawResponseId);
   }
   const payloads = new Map<string, unknown>();
-  const notes: string[] = [];
-  if (latestRawIds.size > 0) {
+  if (rawIds.size > 0) {
     try {
       const rows = await db.rawProviderResponse.findMany({
-        where: { id: { in: [...latestRawIds] } },
+        where: { id: { in: [...rawIds] }, ...(input.cutoff ? { deliveredAt: { lte: input.cutoff }, createdAt: { lte: input.cutoff } } : {}) },
         select: { id: true, payload: true },
       });
       for (const row of rows) payloads.set(row.id, row.payload);
@@ -324,7 +384,9 @@ export async function readDemandTrends(
   const forms: DemandTrendForm[] = [];
   let withoutHistory = 0;
   for (const observations of groups.values()) {
-    const form = monthlyForm(observations, payloads) ?? measurementForm(observations);
+    // Unknown markets cannot be assumed to match across two separate purchases.
+    const comparable = observations[0].locale ? observations : observations.slice(0, 1);
+    const form = monthlyForm(comparable, payloads) ?? measurementForm(comparable);
     if (form) forms.push(form);
     else withoutHistory += 1;
   }
@@ -337,7 +399,12 @@ export async function readDemandTrends(
     Math.abs(b.changePct ?? 0) - Math.abs(a.changePct ?? 0) || a.query.localeCompare(b.query);
   for (const direction of Object.keys(buckets) as DemandTrendDirection[]) buckets[direction].sort(byMagnitude);
 
-  const rising = buckets.rising.slice(0, DEMAND_TREND_CAPS.rising);
+  // Reserve room for a zero-baseline movement; it has no sortable percentage.
+  const emerging = buckets.rising.filter(form => form.priorVolume === 0);
+  const rising = buckets.rising.filter(form => form.priorVolume !== 0)
+    .slice(0, Math.max(0, DEMAND_TREND_CAPS.rising - Math.min(3, emerging.length)));
+  rising.push(...emerging.slice(0, DEMAND_TREND_CAPS.rising - rising.length));
+  if (emerging.length) notes.push(`${emerging.length} estimate(s) rose from zero; percentage change is undefined.`);
   const falling = buckets.falling.slice(0, DEMAND_TREND_CAPS.falling);
   const flat = buckets.flat.slice(0, DEMAND_TREND_CAPS.flat);
   const kept = rising.length + falling.length + flat.length;
@@ -350,7 +417,7 @@ export async function readDemandTrends(
   }
   if (withoutHistory > 0) {
     notes.push(
-      `${withoutHistory} demand form(s) have no comparable history: one measurement or no dated monthly series. That is not evidence that demand is flat.`,
+      `${withoutHistory} demand form(s) have no comparable history: missing scope, dated measurements or consecutive complete months. That is not evidence that demand is flat.`,
     );
   }
 

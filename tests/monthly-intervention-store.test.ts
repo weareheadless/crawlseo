@@ -397,6 +397,19 @@ describe("monthly intervention persistence", () => {
     expect(transactionOptions).toEqual([{ maxWait: 10_000, timeout: 120_000 }]);
   });
 
+  it("saves a hold without creating work or changing accepted decisions", async () => {
+    const fake = makeFakeDb({ transaction: true });
+    seedSourceCard(fake.state);
+    await saveMonthlyReview({ db: fake.db, ...saveInput(makeReview()) } as never);
+    const prior = fake.state.initiatives[0]!;
+    prior.decision = "accepted";
+    const count = fake.state.opportunities.length;
+    const hold = { ...makeReview(), initiatives: [], interventions: [], card_placements: [] };
+    await saveMonthlyReview({ db: fake.db, ...saveInput(hold) } as never);
+    expect(fake.state.initiatives).toMatchObject([{ id: prior.id, decision: "accepted" }]);
+    expect(fake.state.opportunities).toHaveLength(count);
+  });
+
   it("creates an ordinary detected opportunity only for implement and keeps investigate/monitor review-only", async () => {
     const fake = makeFakeDb();
     seedSourceCard(fake.state);
