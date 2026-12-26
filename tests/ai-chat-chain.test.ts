@@ -77,6 +77,30 @@ describe("chatJson account chain", () => {
     ]);
   });
 
+  it("falls through after CommandCode's HTTP 400 insufficient-credit refusal", async () => {
+    const refusal = jsonResponse(400, {
+      error: { message: "Insufficient credits. Please top up your account." },
+    });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(refusal)
+      .mockResolvedValueOnce(success('{"ok":true}'));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(chatJson({
+      config: commandcode,
+      chain: [commandcode, openrouter],
+      system: "system",
+      user: "user",
+      attempts: 1,
+    })).resolves.toEqual({ ok: true });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+      "https://api.commandcode.ai/provider/v1/chat/completions",
+      "https://openrouter.ai/api/v1/chat/completions",
+    ]);
+  });
+
   it("does not spend the next account on a bad request and names the provider's text", async () => {
     vi.resetModules();
     const fresh = await import("@/lib/ai/chat");

@@ -85,6 +85,13 @@ function makeFakeDb(options: { transaction?: boolean; failCreate?: boolean } = {
       },
     },
     monthlySiteReview: {
+      findUnique: async (args: Row) => {
+        const { siteId, cutoff } = args.where.siteId_cutoff;
+        const row = state.reviews.find(
+          (entry) => entry.siteId === siteId && entry.cutoff instanceof Date && entry.cutoff.getTime() === cutoff.getTime()
+        );
+        return row ? clone(row) : null;
+      },
       upsert: async (args: Row) => {
         const siteId = args.where.siteId_cutoff.siteId;
         const cutoff = args.where.siteId_cutoff.cutoff;
@@ -342,7 +349,7 @@ function makeReview(options: { interventions?: MonthlyIntervention[] | null } = 
   };
 }
 
-function runResult(review: Row): MonthlyReviewRunResult {
+function runResult(review: Row | null): MonthlyReviewRunResult {
   return {
     status: "valid",
     review,
@@ -417,6 +424,35 @@ describe("monthly intervention persistence", () => {
     await saveMonthlyReview({ db: fake.db, ...saveInput(hold) } as never);
     expect(fake.state.initiatives).toMatchObject([{ id: prior.id, decision: "accepted" }]);
     expect(fake.state.opportunities).toHaveLength(count);
+  });
+
+  it("records a first failed run but preserves the prior review and initiatives on refusal", async () => {
+    const fake = makeFakeDb();
+    const cutoff = new Date("2026-12-17T23:59:59.999Z");
+    const first = saveInput(makeReview());
+    await saveMonthlyReview({ db: fake.db, ...first } as never);
+    const reviewBefore = clone(fake.state.reviews);
+    const initiativesBefore = clone(fake.state.initiatives);
+    const failed = {
+      ...first,
+      run: {
+        ...runResult(null),
+        status: "failed",
+        review: null,
+        issues: [{ path: "run", message: "Every AI account refused: insufficient credits" }],
+      },
+    };
+
+    await saveMonthlyReview({ db: fake.db, ...failed } as never);
+    expect(fake.state.reviews).toEqual(reviewBefore);
+    expect(fake.state.initiatives).toEqual(initiativesBefore);
+
+    const fresh = makeFakeDb();
+    await saveMonthlyReview({ db: fresh.db, ...failed } as never);
+    expect(fresh.state.reviews).toMatchObject([
+      { status: "failed", validationErrors: [{ message: "Every AI account refused: insufficient credits" }] },
+    ]);
+    expect(fresh.state.initiatives).toHaveLength(0);
   });
 
   it("takes an initiative a re-run no longer proposes out of the plan, and restores it when proposed again", async () => {

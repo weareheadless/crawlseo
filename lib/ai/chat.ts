@@ -424,7 +424,10 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
           // answered the next request once the reservation cleared.
           const inFlight = /in_flight_budget_exhausted|in-flight requests settle/i.test(body);
           const accountFailure = response.status === 401 || response.status === 403 || response.status === 404;
-          const outOfCredit = !inFlight && (response.status === 402 || /credit_balance_exhausted|insufficient_quota|no credits remaining|exceeded your current quota/i.test(body));
+          const outOfCredit = !inFlight && (
+            response.status === 402 ||
+            /credit_balance_exhausted|insufficient_quota|insufficient credits?|no credits remaining|exceeded your current quota/i.test(body)
+          );
           const fallbackEligible = accountFailure || outOfCredit;
           record({
             attempt: attempt + 1,
@@ -449,6 +452,19 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
             response.status,
             Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1_000 : undefined,
             fallbackEligible
+          );
+        }
+        if (response.status === 400) {
+          const body = (await response.text().catch(() => "")).slice(0, 4_000);
+          record({ attempt: attempt + 1, status: "error", error: `HTTP 400`, responseText: body.slice(0, 500) });
+          const insufficientCredits = /credit_balance_exhausted|insufficient_quota|insufficient credits?|no credits remaining|exceeded your current quota/i.test(body);
+          throw new ChatError(
+            insufficientCredits
+              ? `${config.model} has no credit for this account (HTTP 400): ${body.slice(0, 300)}`
+              : `${providerErrorLabel(config)} returned HTTP 400${body ? `: ${body.slice(0, 300)}` : ""}`,
+            400,
+            undefined,
+            insufficientCredits
           );
         }
         if (!response.ok) {

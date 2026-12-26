@@ -106,6 +106,15 @@ async function saveMonthlyReviewWithClient(
 ) {
   const review = input.run.review;
   const valid = input.run.status === "valid" && review !== null;
+  // A failed attempt is useful run history when no review exists yet, but it
+  // must never replace the last good review for this cutoff. In particular,
+  // a provider-wide refusal is not evidence that its initiatives disappeared.
+  if (review === null && typeof client.monthlySiteReview.findUnique === "function") {
+    const existing = await client.monthlySiteReview.findUnique({
+      where: { siteId_cutoff: { siteId: input.siteId, cutoff: input.cutoff } },
+    });
+    if (existing) return existing;
+  }
   /**
    * A site has one review per cutoff. Re-running the same cutoff (a prompt fix,
    * a provider retry, a replay) replaces that record rather than failing on the
