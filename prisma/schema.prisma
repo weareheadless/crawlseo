@@ -410,6 +410,9 @@ enum MonthlyInitiativeDecision {
   accepted
   parked
   rejected
+  /// A re-run of the review no longer proposes it and nobody had decided it.
+  /// Not an owner verdict; a later run that proposes the key again restores it.
+  withdrawn
 }
 
 /// One initiative a review proposed. It exists so an accepted card has something

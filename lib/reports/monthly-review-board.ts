@@ -360,6 +360,8 @@ export async function loadMonthlyReviewBoard(
       periodEnd: true,
       review: true,
       initiatives: {
+        // A withdrawn initiative is one the review stopped proposing: not on the board.
+        where: { decision: { not: "withdrawn" } },
         select: {
           id: true,
           key: true,
@@ -516,7 +518,8 @@ export async function loadMonthlyReviewBoard(
         successMeasure: initiative.successMeasure,
         reviewDate: initiative.reviewDate,
         size: initiative.size,
-        decision: initiative.decision,
+        // The query excludes withdrawn rows; the board's type never shows one.
+        decision: initiative.decision as BoardInitiative["decision"],
         decidedAt: initiative.decidedAt,
         decidedBy: initiative.decidedBy,
         decisionReason: initiative.decisionReason,

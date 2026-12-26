@@ -52,7 +52,7 @@ import {
 } from "@/lib/research/execution-authority";
 
 export type MonthlyInitiativeAcceptDb = TaskDb &
-  Pick<PrismaClient, "site" | "monthlyInitiative" | "businessKnowledgeDocument"> &
+  Pick<PrismaClient, "site" | "monthlyInitiative" | "monthlySiteReview" | "businessKnowledgeDocument"> &
   Partial<Pick<PrismaClient, "crawl" | "auditPage">>;
 
 /**
@@ -95,6 +95,24 @@ export type MonthlyInitiativeAcceptResult = {
    */
   message: string | null;
 };
+
+/**
+ * Only the latest valid review's initiatives are decided. An earlier month's
+ * pending proposal is not on the board any more and its evidence is stale.
+ */
+async function assertCurrentReview(
+  db: Pick<PrismaClient, "monthlySiteReview">,
+  input: { siteId: string; projectId: string; reviewId: string },
+): Promise<void> {
+  const latest = await db.monthlySiteReview.findFirst({
+    where: { siteId: input.siteId, projectId: input.projectId, status: "valid" },
+    orderBy: { cutoff: "desc" },
+    select: { id: true },
+  });
+  if (latest?.id !== input.reviewId) {
+    throw new Error("initiative belongs to an earlier monthly review; only the current review's initiatives can be decided");
+  }
+}
 
 function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
@@ -158,6 +176,7 @@ export async function acceptMonthlyInitiativeForSite(
     },
     select: {
       id: true,
+      reviewId: true,
       key: true,
       title: true,
       outcome: true,
@@ -174,6 +193,7 @@ export async function acceptMonthlyInitiativeForSite(
   if (initiative.decision !== "pending") {
     throw new Error(`initiative is already ${initiative.decision}; only a pending initiative can be accepted`);
   }
+  await assertCurrentReview(db, { siteId: site.id, projectId, reviewId: initiative.reviewId });
 
   const attachedCards = await db.opportunity.findMany({
     where: { initiativeId: initiative.id, projectId },
@@ -395,7 +415,7 @@ export async function acceptMonthlyInitiativeForSite(
  * review reads the decision and stops proposing the same initiative.
  */
 export async function decideMonthlyInitiativeForSite(
-  db: Pick<PrismaClient, "site" | "monthlyInitiative">,
+  db: Pick<PrismaClient, "site" | "monthlyInitiative" | "monthlySiteReview">,
   input: {
     siteId: string;
     initiativeId: string;
@@ -421,12 +441,13 @@ export async function decideMonthlyInitiativeForSite(
       id: input.initiativeId,
       review: { siteId: site.id, projectId, status: "valid" },
     },
-    select: { id: true, decision: true },
+    select: { id: true, decision: true, reviewId: true },
   });
   if (!initiative) throw new Error("initiative does not belong to a valid review of this site");
   if (initiative.decision !== "pending") {
     throw new Error(`initiative is already ${initiative.decision}`);
   }
+  await assertCurrentReview(db, { siteId: site.id, projectId, reviewId: initiative.reviewId });
   await db.monthlyInitiative.update({
     where: { id: initiative.id },
     data: {

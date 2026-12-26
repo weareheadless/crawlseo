@@ -114,6 +114,7 @@ function makeDb(options: { cards?: Row[]; review?: unknown; reviewId?: string; d
     reviewDate: new Date("2027-01-15T00:00:00Z"),
     size: "medium",
     decision: options.decision ?? "pending",
+    reviewId: options.reviewId ?? "review-1",
     review: { id: options.reviewId ?? "review-1", review: options.review },
   };
   const createdTasks: Row[] = [];
@@ -123,6 +124,9 @@ function makeDb(options: { cards?: Row[]; review?: unknown; reviewId?: string; d
     site: {
       findUnique: vi.fn(async () => ({ id: SITE, projectId: PROJECT })),
       findFirst: vi.fn(async () => ({ domain: "example.test" })),
+    },
+    monthlySiteReview: {
+      findFirst: vi.fn(async () => ({ id: options.reviewId ?? "review-1" })),
     },
     monthlyInitiative: {
       findFirst: vi.fn(async () => ({ ...initiative })),

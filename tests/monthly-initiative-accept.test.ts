@@ -47,6 +47,7 @@ function makeDb(options: {
   knowledge?: Record<string, unknown> | null;
   initiative?: Row | null;
   decision?: string;
+  latestReviewId?: string;
 } = {}) {
   const cards = new Map((options.cards ?? []).map((row) => [row.id, { ...row }]));
   const initiative: Row = {
@@ -59,6 +60,7 @@ function makeDb(options: {
     reviewDate: new Date("2027-01-15T00:00:00Z"),
     size: "medium",
     decision: options.decision ?? "pending",
+    reviewId: "review-current",
     ...options.initiative,
   };
   const created: Row[] = [];
@@ -68,6 +70,9 @@ function makeDb(options: {
     site: {
       findUnique: vi.fn(async () => ({ id: SITE, projectId: PROJECT })),
       findFirst: vi.fn(async () => ({ domain: "example.com" })),
+    },
+    monthlySiteReview: {
+      findFirst: vi.fn(async () => ({ id: options.latestReviewId ?? "review-current" })),
     },
     monthlyInitiative: {
       findFirst: vi.fn(async () => ({ ...initiative })),
@@ -381,6 +386,22 @@ describe("accepting a monthly initiative", () => {
       )
     ).rejects.toThrow(/already accepted/);
     expect(opportunityUpdates).toHaveLength(0);
+  });
+
+  it("refuses a withdrawn initiative and a pending one from an earlier review", async () => {
+    const withdrawn = makeDb({ decision: "withdrawn", cards: [card({ id: "card-lead" })] });
+    await expect(
+      acceptMonthlyInitiativeForSite(withdrawn.db as never, { siteId: SITE, initiativeId: INITIATIVE, decidedBy: "dana" }, deps())
+    ).rejects.toThrow(/already withdrawn/);
+    const stale = makeDb({ latestReviewId: "review-newer", cards: [card({ id: "card-lead" })] });
+    await expect(
+      acceptMonthlyInitiativeForSite(stale.db as never, { siteId: SITE, initiativeId: INITIATIVE, decidedBy: "dana" }, deps())
+    ).rejects.toThrow(/earlier monthly review/);
+    expect(stale.opportunityUpdates).toHaveLength(0);
+    expect(stale.initiativeUpdates).toHaveLength(0);
+    await expect(
+      decideMonthlyInitiativeForSite(stale.db as never, { siteId: SITE, initiativeId: INITIATIVE, decision: "parked", decidedBy: "dana" })
+    ).rejects.toThrow(/earlier monthly review/);
   });
 
   it("requires a person, as every task in the gate does", async () => {

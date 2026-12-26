@@ -141,6 +141,15 @@ function makeFakeDb(options: { transaction?: boolean; failCreate?: boolean } = {
         Object.assign(row, clone(args.data));
         return clone(row);
       },
+      updateMany: async (args: Row) => {
+        let count = 0;
+        for (const row of state.initiatives) {
+          if (!whereMatches(row, args.where)) continue;
+          Object.assign(row, clone(args.data));
+          count += 1;
+        }
+        return { count };
+      },
       deleteMany: async (args: Row) => {
         const before = state.initiatives.length;
         state.initiatives = state.initiatives.filter((row) => {
@@ -408,6 +417,43 @@ describe("monthly intervention persistence", () => {
     await saveMonthlyReview({ db: fake.db, ...saveInput(hold) } as never);
     expect(fake.state.initiatives).toMatchObject([{ id: prior.id, decision: "accepted" }]);
     expect(fake.state.opportunities).toHaveLength(count);
+  });
+
+  it("takes an initiative a re-run no longer proposes out of the plan, and restores it when proposed again", async () => {
+    const fake = makeFakeDb({ transaction: true });
+    seedSourceCard(fake.state);
+    const full = makeReview();
+    const hold = { ...makeReview(), initiatives: [], interventions: [], card_placements: [] };
+
+    await saveMonthlyReview({ db: fake.db, ...saveInput(full) } as never);
+    const initiative = fake.state.initiatives[0]!;
+    const open = fake.state.opportunities.filter((row) => row.initiativeId === initiative.id && row.status === "detected");
+    const closed = fake.state.opportunities.filter((row) => row.initiativeId === initiative.id && row.status !== "detected");
+    expect(open.length).toBeGreaterThan(0);
+    expect(closed.length).toBeGreaterThan(0);
+
+    // Undecided: open cards return to the board on their own; the closed card
+    // still names it, so it stays as history, withdrawn rather than pending.
+    await saveMonthlyReview({ db: fake.db, ...saveInput(hold) } as never);
+    expect(fake.state.initiatives).toMatchObject([
+      { id: initiative.id, decision: "withdrawn", decidedBy: "monthly-review" },
+    ]);
+    for (const card of open) {
+      expect(fake.state.opportunities.find((row) => row.id === card.id)!.initiativeId).toBeNull();
+    }
+    for (const card of closed) {
+      expect(fake.state.opportunities.find((row) => row.id === card.id)!.initiativeId).toBe(initiative.id);
+    }
+
+    // Proposed again by key: the review's own withdrawal lifts.
+    await saveMonthlyReview({ db: fake.db, ...saveInput(full) } as never);
+    expect(fake.state.initiatives).toMatchObject([
+      { id: initiative.id, decision: "pending", decidedBy: null, decisionReason: null },
+    ]);
+    // With no card left naming it, an undecided proposal that disappears is removed.
+    for (const row of fake.state.opportunities) if (row.initiativeId === initiative.id) row.initiativeId = null;
+    await saveMonthlyReview({ db: fake.db, ...saveInput(hold) } as never);
+    expect(fake.state.initiatives).toHaveLength(0);
   });
 
   it("creates an ordinary detected opportunity only for implement and keeps investigate/monitor review-only", async () => {

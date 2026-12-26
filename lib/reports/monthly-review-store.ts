@@ -148,16 +148,22 @@ async function saveMonthlyReviewWithClient(
   // --- Initiatives: update or create by key, never delete a decision --------
   const existing = (await client.monthlyInitiative.findMany({
     where: { reviewId: stored.id },
-    select: { id: true, key: true },
-  })) as Array<{ id: string; key: string }>;
+    select: { id: true, key: true, decision: true },
+  })) as Array<{ id: string; key: string; decision: string }>;
   const idByKey = new Map(existing.map((entry) => [entry.key, entry.id]));
+  const decisionById = new Map(existing.map((entry) => [entry.id, entry.decision]));
   const kept: string[] = [];
   for (let index = 0; index < review.initiatives.length; index += 1) {
     const initiative = review.initiatives[index]!;
     const fields = initiativeData(initiative);
     const id = idByKey.get(initiative.key);
     if (id) {
-      await client.monthlyInitiative.update({ where: { id }, data: fields });
+      // Proposed again: a withdrawal was the review's, not the owner's, so it lifts.
+      const restore =
+        decisionById.get(id) === "withdrawn"
+          ? { decision: "pending" as const, decidedAt: null, decidedBy: null, decisionReason: null }
+          : {};
+      await client.monthlyInitiative.update({ where: { id }, data: { ...fields, ...restore } });
       kept.push(id);
     } else {
       const created = (await client.monthlyInitiative.create({
@@ -167,16 +173,36 @@ async function saveMonthlyReviewWithClient(
       kept.push(created.id);
     }
   }
-  // A proposal this review no longer makes, that nobody decided and that no card
-  // points at, is removed. A decided one stays: its cards and task still name it.
-  await client.monthlyInitiative.deleteMany({
-    where: {
-      reviewId: stored.id,
-      id: { notIn: kept },
-      decision: "pending",
-      opportunities: { none: {} },
-    },
-  });
+  // A proposal this review no longer makes and nobody decided leaves the plan.
+  // Its open cards go back to the board on their own (as "kept" does); one with
+  // no card left is removed; one a closed or owner-decided card still names is
+  // withdrawn, so it can be neither shown nor accepted. A decided one stays.
+  const absent = existing
+    .filter((entry) => !kept.includes(entry.id) && entry.decision === "pending")
+    .map((entry) => entry.id);
+  if (absent.length > 0) {
+    await client.opportunity.updateMany({
+      where: { projectId: input.projectId, initiativeId: { in: absent }, status: "detected" },
+      data: { initiativeId: null },
+    });
+    await client.monthlyInitiative.deleteMany({
+      where: {
+        reviewId: stored.id,
+        id: { in: absent },
+        decision: "pending",
+        opportunities: { none: {} },
+      },
+    });
+    await client.monthlyInitiative.updateMany({
+      where: { reviewId: stored.id, id: { in: absent }, decision: "pending" },
+      data: {
+        decision: "withdrawn",
+        decidedAt: new Date(),
+        decidedBy: "monthly-review",
+        decisionReason: `no longer proposed by the review of ${input.cutoff.toISOString().slice(0, 10)}`,
+      },
+    });
+  }
 
   // --- Placements: attach, close or detach each open card ------------------
   const result: PlacementResult = { attached: 0, closed: 0, kept: 0, skipped: 0, unplaced: 0 };
