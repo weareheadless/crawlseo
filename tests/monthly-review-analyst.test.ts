@@ -14,11 +14,13 @@ import {
  * the pack holds. The validator only ever reads from this map, so a test can
  * exercise it without building a whole pack.
  */
-const CITATIONS: Record<string, number | string> = {
+const CITATIONS: Record<string, number | string | boolean> = {
   "trends.site.14.clicks": 21,
   "trends.site.14.impressions": 270,
   "trends.site.14.top10_queries": 2,
   "page_text.pages.0.path": "/blog/a",
+  "site_changes.covers_period_start": false,
+  "movers.losers[url=https://example.com/a?utm_source=google&amp;utm_medium=wix].current_clicks": 5,
 };
 
 const OPEN_CARDS = ["card-1", "card-2"];
@@ -28,7 +30,7 @@ const OPEN_CARDS = ["card-1", "card-2"];
  * loose strings so a test can put an invalid word in them and watch the
  * validator refuse it.
  */
-type DraftClaim = { statement: string; cite: string; value: number | string };
+type DraftClaim = { statement: string; cite: string; value: number | string | boolean };
 type DraftInitiative = {
   key: string;
   title: string;
@@ -149,6 +151,48 @@ describe("validateMonthlyReview", () => {
     const result = validate(review);
     expect(result.ok).toBe(false);
     expect(result.issues.some((issue) => issue.message.includes("is not a path in the pack"))).toBe(true);
+  });
+
+  it("accepts a boolean claim matching the pack and rejects the opposite boolean", () => {
+    const review = validReview();
+    review.diagnosis.claims.push({
+      statement: "The stored crawl record does not reach the period start.",
+      cite: "site_changes.covers_period_start",
+      value: false,
+    });
+    const result = validate(review);
+    expect(result.issues).toEqual([]);
+    expect(result.ok).toBe(true);
+
+    const inverted = validReview();
+    inverted.diagnosis.claims.push({
+      statement: "The stored crawl record reaches the period start.",
+      cite: "site_changes.covers_period_start",
+      value: true,
+    });
+    const rejected = validate(inverted);
+    expect(rejected.ok).toBe(false);
+    expect(rejected.issues[0]?.message).toContain("the pack has false at site_changes.covers_period_start, not true");
+  });
+
+  it("resolves a canonical mover URL citation when the pack label carries escaped UTM parameters", () => {
+    const review = validReview();
+    review.initiatives[0].evidence[0] = {
+      statement: "The page earned 5 clicks in the current window.",
+      cite: "movers.losers[url=https://example.com/a].current_clicks",
+      value: 5,
+    };
+    expect(validate(review).ok).toBe(true);
+
+    const invented = validReview();
+    invented.initiatives[0].evidence[0] = {
+      statement: "The page earned 6 clicks in the current window.",
+      cite: "movers.losers[url=https://example.com/a].current_clicks",
+      value: 6,
+    };
+    const rejected = validate(invented);
+    expect(rejected.ok).toBe(false);
+    expect(rejected.issues[0]?.message).toContain("the pack has 5 at movers.losers[url=https://example.com/a].current_clicks, not 6");
   });
 
   it("says which field names the array when a citation guesses another one", () => {
@@ -349,6 +393,24 @@ describe("validateMonthlyReview", () => {
 
     const paraphrase = validReview();
     paraphrase.quality_findings[0].quote = "THE SEA IS CALM AND THE BEACH IS BROAD";
+    expect(validate(paraphrase, { storedText: () => stored }).ok).toBe(false);
+  });
+
+  it("folds stored HTML character references but still rejects a paraphrase", () => {
+    const review = validReview();
+    review.quality_findings[0].quote = "C'est l'atelier des luminaires faits main pour votre maison.";
+    const stored =
+      "C&#x27;est l&#x27;atelier des luminaires faits main pour votre maison. D&#x27;autres modèles existent.";
+    expect(validate(review, { storedText: () => stored }).ok).toBe(true);
+
+    const named = validReview();
+    named.quality_findings[0].quote = 'The catalog says "lampes" & "sièges" for buyers.';
+    const storedNamed = "The catalog says &quot;lampes&quot; &amp; &quot;si\u00e8ges&quot; for buyers.";
+    expect(validate(named, { storedText: () => storedNamed }).ok).toBe(true);
+
+    const paraphrase = validReview();
+    paraphrase.quality_findings[0].quote =
+      "C'est l'atelier des meubles recyclés faits main pour votre logement.";
     expect(validate(paraphrase, { storedText: () => stored }).ok).toBe(false);
   });
 });

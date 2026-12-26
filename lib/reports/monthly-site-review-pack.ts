@@ -401,7 +401,7 @@ function labelField(entries: unknown[]): string | null {
 }
 
 type CitationWalk = {
-  citations: Record<string, number | string>;
+  citations: CitationIndex;
   /**
    * For every array whose rows are named rather than counted: the field that
    * names them. The field is data-dependent by necessity — `path` unless some
@@ -414,8 +414,197 @@ type CitationWalk = {
   labels: Record<string, string>;
 };
 
+/** A value the pack can be cited for: numbers, strings and booleans are facts. */
+export type CitationValue = number | string | boolean;
+export type CitationIndex = Record<string, CitationValue>;
+
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: "\u00a0",
+  copy: "\u00a9",
+  reg: "\u00ae",
+  trade: "\u2122",
+  deg: "\u00b0",
+  plusmn: "\u00b1",
+  middot: "\u00b7",
+  times: "\u00d7",
+  divide: "\u00f7",
+  bull: "\u2022",
+  hellip: "\u2026",
+  ndash: "\u2013",
+  mdash: "\u2014",
+  lsquo: "\u2018",
+  rsquo: "\u2019",
+  sbquo: "\u201a",
+  ldquo: "\u201c",
+  rdquo: "\u201d",
+  bdquo: "\u201e",
+  laquo: "\u00ab",
+  raquo: "\u00bb",
+  lsaquo: "\u2039",
+  rsaquo: "\u203a",
+  euro: "\u20ac",
+  pound: "\u00a3",
+  yen: "\u00a5",
+  cent: "\u00a2",
+  curren: "\u00a4",
+  sect: "\u00a7",
+  para: "\u00b6",
+  micro: "\u00b5",
+  iexcl: "\u00a1",
+  iquest: "\u00bf",
+  ordf: "\u00aa",
+  ordm: "\u00ba",
+  sup1: "\u00b9",
+  sup2: "\u00b2",
+  sup3: "\u00b3",
+  frac14: "\u00bc",
+  frac12: "\u00bd",
+  frac34: "\u00be",
+  shy: "\u00ad",
+  zwj: "\u200d",
+  zwnj: "\u200c",
+  lrm: "\u200e",
+  rlm: "\u200f",
+  ensp: "\u2002",
+  emsp: "\u2003",
+  thinsp: "\u2009",
+  Aacute: "\u00c1",
+  aacute: "\u00e1",
+  Acirc: "\u00c2",
+  acirc: "\u00e2",
+  Agrave: "\u00c0",
+  agrave: "\u00e0",
+  Aring: "\u00c5",
+  aring: "\u00e5",
+  Atilde: "\u00c3",
+  atilde: "\u00e3",
+  Auml: "\u00c4",
+  auml: "\u00e4",
+  AElig: "\u00c6",
+  aelig: "\u00e6",
+  Ccedil: "\u00c7",
+  ccedil: "\u00e7",
+  Eacute: "\u00c9",
+  eacute: "\u00e9",
+  Ecirc: "\u00ca",
+  ecirc: "\u00ea",
+  Egrave: "\u00c8",
+  egrave: "\u00e8",
+  Euml: "\u00cb",
+  euml: "\u00eb",
+  Iacute: "\u00cd",
+  iacute: "\u00ed",
+  Icirc: "\u00ce",
+  icirc: "\u00ee",
+  Igrave: "\u00cc",
+  igrave: "\u00ec",
+  Iuml: "\u00cf",
+  iuml: "\u00ef",
+  Ntilde: "\u00d1",
+  ntilde: "\u00f1",
+  Oacute: "\u00d3",
+  oacute: "\u00f3",
+  Ocirc: "\u00d4",
+  ocirc: "\u00f4",
+  Ograve: "\u00d2",
+  ograve: "\u00f2",
+  Oslash: "\u00d8",
+  oslash: "\u00f8",
+  Otilde: "\u00d5",
+  otilde: "\u00f5",
+  Ouml: "\u00d6",
+  ouml: "\u00f6",
+  Uacute: "\u00da",
+  uacute: "\u00fa",
+  Ucirc: "\u00db",
+  ucirc: "\u00fb",
+  Ugrave: "\u00d9",
+  ugrave: "\u00f9",
+  Uuml: "\u00dc",
+  uuml: "\u00fc",
+  Yacute: "\u00dd",
+  yacute: "\u00fd",
+  yuml: "\u00ff",
+  szlig: "\u00df",
+  OElig: "\u0152",
+  oelig: "\u0153",
+  Scaron: "\u0160",
+  scaron: "\u0161",
+  Zcaron: "\u017d",
+  zcaron: "\u017e",
+  Yuml: "\u0178",
+  fnof: "\u0192",
+  circ: "\u02c6",
+  tilde: "\u02dc",
+  larr: "\u2190",
+  uarr: "\u2191",
+  rarr: "\u2192",
+  darr: "\u2193",
+  harr: "\u2194",
+  nwarr: "\u2196",
+  nearr: "\u2197",
+  searr: "\u2198",
+  swarr: "\u2199",
+};
+
 /**
- * Every numeric/string leaf of the pack, keyed by its dotted path, plus the
+ * Decode HTML character references once, as an encoding fact: a stored page
+ * text or URL can spell the same character as `&#x27;`, `&#39;`, `&eacute;` or
+ * `&amp;`, and a reader quoting it writes the character, not the reference.
+ * Unknown names are left untouched and the decoded result is never rescanned,
+ * so `&amp;lt;` stays the literal text `&lt;`.
+ */
+export function decodeHtmlCharacterReferences(value: string): string {
+  return value.replace(/&(?:#([0-9]+)|#[xX]([0-9A-Fa-f]+)|([A-Za-z][A-Za-z0-9]+));/g, (match, dec, hex, name) => {
+    if (typeof dec === "string" && dec.length > 0) {
+      const codePoint = Number.parseInt(dec, 10);
+      return codePoint >= 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match;
+    }
+    if (typeof hex === "string" && hex.length > 0) {
+      const codePoint = Number.parseInt(hex, 16);
+      return codePoint >= 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match;
+    }
+    if (typeof name === "string" && name.length > 0) {
+      const decoded = HTML_NAMED_ENTITIES[name];
+      return decoded ?? match;
+    }
+    return match;
+  });
+}
+
+/**
+ * The page identity of a URL used as a name in a citation address, or null
+ * when the label is not an absolute http(s) URL.
+ *
+ * Only the origin's host scope and the pathname are a page's identity here:
+ * query parameters and fragments are dropped because a tracking variant of the
+ * same page (`?utm_source=…&amp;utm_medium=…`) is the same page. That is an
+ * addressing fact, not a value check: the cited leaf still has to equal the
+ * value the pack stores at the matched row.
+ */
+export function citationUrlIdentity(value: string): string | null {
+  const decoded = decodeHtmlCharacterReferences(value.trim());
+  if (!/^https?:\/\//i.test(decoded)) return null;
+  try {
+    const parsed = new URL(decoded);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const authority = parsed.port ? `${host}:${parsed.port}` : host;
+    const path = pageIdentity(parsed.pathname);
+    if (!path) return null;
+    return `${authority}${path}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every numeric/string/boolean leaf of the pack, keyed by its dotted path, plus the
  * field that names each named array.
  *
  * An array is also addressable by name. A position is not information the model
@@ -435,9 +624,9 @@ type CitationWalk = {
  */
 
 function walkCitations(pack: unknown): CitationWalk {
-  const index: Record<string, number | string> = {};
+  const index: CitationIndex = {};
   const labels: Record<string, string> = {};
-  const put = (path: string, value: number | string) => {
+  const put = (path: string, value: CitationValue) => {
     index[path] = value;
   };
   const walk = (value: unknown, path: string, named: string, namedUsed: boolean) => {
@@ -446,6 +635,11 @@ function walkCitations(pack: unknown): CitationWalk {
         put(path, value);
         if (named !== path) put(named, value);
       }
+      return;
+    }
+    if (typeof value === "boolean") {
+      put(path, value);
+      if (named !== path) put(named, value);
       return;
     }
     if (typeof value === "string") {
@@ -484,7 +678,7 @@ function walkCitations(pack: unknown): CitationWalk {
 }
 
 /** The address index alone: every leaf of the pack, positional and by name. */
-export function citationIndex(pack: unknown): Record<string, number | string> {
+export function citationIndex(pack: unknown): CitationIndex {
   return walkCitations(pack).citations;
 }
 
@@ -500,20 +694,44 @@ export function citationLabels(pack: unknown): Record<string, string> {
  */
 export function finalizePack<T extends object>(
   pack: T
-): T & { citation_labels: Record<string, string>; citations: Record<string, number | string> } {
+): T & { citation_labels: Record<string, string>; citations: CitationIndex } {
   const { citations, labels } = walkCitations(pack);
   return { ...pack, citation_labels: labels, citations };
 }
-
-export type CitationIndex = Record<string, number | string>;
 
 /**
  * Resolve a citation path against the pack. Returns the value, or `undefined`
  * when the path does not exist, so the validator can distinguish "wrong number"
  * from "number from nowhere".
+ *
+ * A named row whose field is a URL can be cited by the page's canonical URL
+ * (scheme + host + path, without a tracking query string or HTML escaping) when
+ * the pack's stored label carries a UTM/query suffix such as
+ * `?utm_source=…&amp;utm_medium=…`. That fallback is an address only and applies
+ * only when exactly one row of the array matches that canonical URL; an exact
+ * path always wins, and two rows sharing the canonical URL stay ambiguous.
  */
-export function readCitation(citations: CitationIndex, path: string): number | string | undefined {
-  return Object.prototype.hasOwnProperty.call(citations, path) ? citations[path] : undefined;
+export function readCitation(citations: CitationIndex, path: string): CitationValue | undefined {
+  if (Object.prototype.hasOwnProperty.call(citations, path)) return citations[path];
+  const named = /^(.*)\[([A-Za-z_]+)=([^\]]*)\](\..+)$/.exec(path);
+  if (!named) return undefined;
+  const [, arrayPath, field, rawLabel, leaf] = named;
+  if (!arrayPath || !field || !rawLabel || !leaf) return undefined;
+  if (field !== "url" && field !== "path") return undefined;
+  const wanted = citationUrlIdentity(rawLabel);
+  if (!wanted) return undefined;
+  const prefix = `${arrayPath}[${field}=`;
+  const matchedLabels = new Set<string>();
+  for (const key of Object.keys(citations)) {
+    if (!key.startsWith(prefix) || !key.endsWith(leaf)) continue;
+    const labelEnd = key.length - leaf.length - 1;
+    if (labelEnd < prefix.length || key[labelEnd] !== "]") continue;
+    const label = key.slice(prefix.length, labelEnd);
+    if (citationUrlIdentity(label) === wanted) matchedLabels.add(label);
+  }
+  if (matchedLabels.size !== 1) return undefined;
+  const [label] = matchedLabels;
+  return citations[`${prefix}${label}]${leaf}`];
 }
 
 async function chunkedRows<T>(

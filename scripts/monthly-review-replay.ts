@@ -87,7 +87,7 @@ function money(micros: number): string {
   return `$${(micros / 1_000_000).toFixed(4)}`;
 }
 
-function claimLines(title: string, claims: Array<{ statement: string; cite: string; value: number | string }>, depth = 0): string[] {
+function claimLines(title: string, claims: Array<{ statement: string; cite: string; value: number | string | boolean }>, depth = 0): string[] {
   if (claims.length === 0) return [];
   const pad = "  ".repeat(depth);
   const lines = [`${pad}**${title}**`];

@@ -18,13 +18,14 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/ai/chat", () => ({ chatJson: mocks.chatJson }));
 vi.mock("@/lib/dataforseo/serp", () => ({ fetchGoogleSerp: mocks.fetchGoogleSerp }));
 
-const CITATIONS: Record<string, number | string> = {
+const CITATIONS: Record<string, number | string | boolean> = {
   "trends.site.14.clicks": 21,
   "trends.site.14.impressions": 270,
   "movers.losers[url=https://example.com/blog/a].current_clicks": 5,
   "movers.losers[url=https://example.com/blog/a].delta_clicks": -16,
   "page_text.crawl_finished_at": "2026-12-16T00:00:00.000Z",
   "page_text.pages.0.path": "/blog/a",
+  "site_changes.covers_period_start": false,
 };
 
 const INITIATIVES = [
@@ -52,10 +53,10 @@ type DraftIntervention = {
   type?: string;
   dimension?: string;
   evidence_class?: string;
-  rationale: { statement: string; cite: string; value: number | string };
+  rationale: { statement: string; cite: string; value: number | string | boolean };
   done_when: string;
   measure: string;
-  baseline: { cite: string; value: number | string; window: string };
+  baseline: { cite: string; value: number | string | boolean; window: string };
   missing_facts: string[];
 };
 
@@ -326,6 +327,39 @@ describe("validateMonthlyInterventions", () => {
     expect(result.issues.some((issue) => issue.path === "interventions.0.baseline.window")).toBe(true);
   });
 
+  it("verifies boolean rationale and baseline values against the pack", () => {
+    const booleanCited = validInterventions();
+    booleanCited[0]!.disposition = "investigate";
+    booleanCited[0]!.question = "Does the stored crawl record reach the period start?";
+    delete booleanCited[0]!.title;
+    delete booleanCited[0]!.type;
+    delete booleanCited[0]!.dimension;
+    delete booleanCited[0]!.evidence_class;
+    booleanCited[0]!.rationale = {
+      statement: "The stored crawl record does not reach the period start.",
+      cite: "site_changes.covers_period_start",
+      value: false,
+    };
+    booleanCited[0]!.baseline = {
+      cite: "site_changes.covers_period_start",
+      value: false,
+      window: "2026-11-01..2026-12-17",
+    };
+    const result = validate(booleanCited);
+    expect(result.issues).toEqual([]);
+    expect(result.ok).toBe(true);
+
+    const invented = validInterventions();
+    invented[0]!.rationale = {
+      statement: "The stored crawl record reaches the period start.",
+      cite: "site_changes.covers_period_start",
+      value: true,
+    };
+    const rejected = validate(invented);
+    expect(rejected.ok).toBe(false);
+    expect(messages(rejected)).toContain("the pack has false at site_changes.covers_period_start, not true");
+  });
+
   it("requires missing_facts as an array and accepts an empty one", () => {
     const missing = validInterventions();
     delete (missing[0] as Partial<DraftIntervention>).missing_facts;
@@ -516,7 +550,7 @@ describe("monthly analyst integration", () => {
     "/old": "This archive page is kept for history.",
     "/keep": "This page is healthy and earns clicks.",
   };
-  const REVIEW_CITATIONS: Record<string, number | string> = {
+  const REVIEW_CITATIONS: Record<string, number | string | boolean> = {
     ...CITATIONS,
   };
 
@@ -665,6 +699,38 @@ describe("monthly analyst integration", () => {
     "movers.losers.1.current_clicks": 0,
     "movers.losers[path=/blog/omitted].current_clicks": 0,
   };
+
+  it("accepts a deferred biggest loser whose validated not_now citation names the row by its canonical URL", () => {
+    const urlCitations = {
+      ...REVIEW_CITATIONS,
+      "movers.losers[url=https://example.com/blog/a?utm_source=google&amp;utm_medium=wix].path": "/blog/a",
+      "movers.losers[url=https://example.com/blog/omitted?utm_source=google&amp;utm_medium=wix].path": "/blog/omitted",
+      "movers.losers[url=https://example.com/blog/omitted?utm_source=google&amp;utm_medium=wix].current_clicks": 0,
+    };
+    const deferred = review();
+    deferred.not_now = [
+      ...(deferred.not_now as Array<Record<string, unknown>>),
+      {
+        idea: "Defer the omitted page this month",
+        reason: "No capacity this month; monitor the loss instead.",
+        cite: {
+          statement: "The omitted page had no clicks in its current window.",
+          cite: "movers.losers[url=https://example.com/blog/omitted].current_clicks",
+          value: 0,
+        },
+      },
+    ];
+    const result = validateMonthlyReview({
+      review: deferred,
+      citations: urlCitations,
+      openCardIds: OPEN,
+      storedText: (path) => STORED[path] ?? null,
+      qualityFindingsRequired: false,
+      interventionsRequired: true,
+    });
+    expect(result.issues).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
 
   it("rejects a new run that omits a biggest loser page from both interventions and not_now", () => {
     const result = validateReview(review(), { citations: OMITTED_CITATIONS });

@@ -24,6 +24,7 @@ import type { PrismaClient } from "@prisma/client";
 
 import { db as defaultDb } from "@/lib/db";
 import type { CardPlacement, MonthlyReview, ReviewClaim } from "@/lib/reports/monthly-review-analyst";
+import type { CitationValue } from "@/lib/reports/monthly-site-review-pack";
 import {
   MONTHLY_INTERVENTION_DETECTED_BY,
   MONTHLY_INTERVENTION_SCHEMA_VERSION,
@@ -41,9 +42,9 @@ export type MonthlyReviewBoardDb = Pick<PrismaClient, "monthlySiteReview" | "mon
 export const BOARD_INTERVENTION_DISPOSITIONS = ["implement", "investigate", "monitor"] as const;
 export type BoardInterventionDisposition = (typeof BOARD_INTERVENTION_DISPOSITIONS)[number];
 
-export type BoardInterventionClaim = { statement: string; cite: string; value: number | string };
+export type BoardInterventionClaim = { statement: string; cite: string; value: CitationValue };
 
-export type BoardInterventionBaseline = { cite: string; value: number | string; window: string };
+export type BoardInterventionBaseline = { cite: string; value: CitationValue; window: string };
 
 /** A card that supports work without becoming a second action of its own. */
 export type BoardSupportingSignal = {
@@ -170,7 +171,7 @@ function readClaim(value: unknown): BoardInterventionClaim | null {
   const cite = textOrNull(value.cite);
   const rawValue = value.value;
   if (!statement || !cite) return null;
-  if (typeof rawValue !== "number" && typeof rawValue !== "string") return null;
+  if (typeof rawValue !== "number" && typeof rawValue !== "string" && typeof rawValue !== "boolean") return null;
   return { statement, cite, value: rawValue };
 }
 
@@ -180,7 +181,7 @@ function readBaseline(value: unknown): BoardInterventionBaseline | null {
   const window = textOrNull(value.window);
   const rawValue = value.value;
   if (!cite || !window) return null;
-  if (typeof rawValue !== "number" && typeof rawValue !== "string") return null;
+  if (typeof rawValue !== "number" && typeof rawValue !== "string" && typeof rawValue !== "boolean") return null;
   return { cite, value: rawValue, window };
 }
 

@@ -18,7 +18,12 @@ import { analystLlmChainConfigs } from "@/lib/ai/provider-chain";
 import { fetchGoogleSerp } from "@/lib/dataforseo/serp";
 import { readCompetitorPage } from "@/lib/funnel/competitor-page-gap";
 import { pageHostScope, pageIdentity } from "@/lib/opportunities/page-identity";
-import { readCitation } from "@/lib/reports/monthly-site-review-pack";
+import {
+  citationUrlIdentity,
+  decodeHtmlCharacterReferences,
+  readCitation,
+  type CitationValue,
+} from "@/lib/reports/monthly-site-review-pack";
 import type { MonthlyReviewPack } from "@/lib/reports/monthly-site-review-pack";
 import {
   SB7_ELEMENT_KEYS,
@@ -60,7 +65,7 @@ export const ANALYST_PROMPT_CHAR_LIMIT = 700_000;
 /** Silence allowed before a streamed call is given up: reading the full pack before the first token takes minutes. */
 export const ANALYST_CALL_TIMEOUT_MS = 5 * 60_000;
 
-export type ReviewClaim = { statement: string; cite: string; value: number | string };
+export type ReviewClaim = { statement: string; cite: string; value: CitationValue };
 
 export type ReviewInitiative = {
   key: string;
@@ -178,39 +183,56 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * The address of one `movers.losers` row, independent of whether the citation
+ * spells the row's URL with its stored tracking query or as a canonical URL.
+ */
+function moverRowAddress(cite: string): string | null {
+  const match = /^movers\.losers(?:\.(\d+)|\[([A-Za-z_]+)=([^\]]*)\])\./.exec(cite);
+  if (!match) return null;
+  const [, index, field, label] = match;
+  if (index !== undefined) return `positional:${index}`;
+  if (!field || label === undefined) return null;
+  if (field === "url") {
+    const identity = citationUrlIdentity(label);
+    if (identity) return `url:${identity}`;
+  }
+  return `${field}:${label}`;
+}
+
+/**
  * Recover `movers.losers` rows from the pack's citation index alone. A row is
  * addressed numerically (`movers.losers.1.…`) or by its published name
  * (`movers.losers[path=/a].…`); both prefixes belong to the same row so a
  * not_now citation in either form proves that exact row was considered.
  */
 function loserRowsFromCitations(
-  citations: Record<string, number | string>
-): Array<{ path: string; prefixes: string[] }> {
-  const rows = new Map<string, { path: string | null; prefixes: Set<string> }>();
+  citations: Record<string, CitationValue>
+): Array<{ path: string; addresses: string[] }> {
+  const rows = new Map<string, { path: string | null; addresses: Set<string> }>();
   for (const [cite, value] of Object.entries(citations)) {
     const match = /^movers\.losers(?:\.(\d+)|\[([A-Za-z_]+)=([^\]]*)\])\.(.+)$/.exec(cite);
     if (!match) continue;
     const [, index, field, label, leaf] = match;
     const rowKey = index !== undefined ? `positional:${index}` : `named:${field}:${label}`;
-    const prefix = index !== undefined ? `movers.losers.${index}.` : `movers.losers[${field}=${label}].`;
-    const entry = rows.get(rowKey) ?? { path: null, prefixes: new Set<string>() };
-    entry.prefixes.add(prefix);
+    const address = moverRowAddress(cite);
+    const entry = rows.get(rowKey) ?? { path: null, addresses: new Set<string>() };
+    if (address) entry.addresses.add(address);
     if (leaf === "path" && typeof value === "string") entry.path = value;
     else if (!entry.path && field === "path" && typeof label === "string") entry.path = label;
     rows.set(rowKey, entry);
   }
-  const byPath = new Map<string, { path: string; prefixes: Set<string> }>();
+  const byPath = new Map<string, { path: string; addresses: Set<string> }>();
   for (const entry of rows.values()) {
     if (!entry.path) continue;
     const key = interventionPageKey(entry.path);
     const existing = byPath.get(key);
     if (existing) {
-      for (const prefix of entry.prefixes) existing.prefixes.add(prefix);
+      for (const address of entry.addresses) existing.addresses.add(address);
     } else {
-      byPath.set(key, { path: entry.path, prefixes: new Set(entry.prefixes) });
+      byPath.set(key, { path: entry.path, addresses: new Set(entry.addresses) });
     }
   }
-  return [...byPath.values()].map((entry) => ({ path: entry.path, prefixes: [...entry.prefixes] }));
+  return [...byPath.values()].map((entry) => ({ path: entry.path, addresses: [...entry.addresses] }));
 }
 
 function isText(value: unknown, min = 1): value is string {
@@ -224,12 +246,13 @@ function stringArray(value: unknown): string[] | null {
 
 /**
  * Quote matching folds only what is the same fact in every language: case,
- * whitespace, and the curly quote and dash characters a model substitutes when
- * it retypes a sentence. It does not stem, correct spelling or drop punctuation —
- * a paraphrase must fail, because the quote is evidence that the phrase exists.
+ * whitespace, HTML character-reference encoding (`&#x27;`, `&amp;`, `&eacute;`)
+ * and the curly quote and dash characters a model substitutes when it retypes a
+ * sentence. It does not stem, correct spelling or drop punctuation — a
+ * paraphrase must fail, because the quote is evidence that the phrase exists.
  */
 function normalizeQuoted(value: string): string {
-  return value
+  return decodeHtmlCharacterReferences(value)
     .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
     .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
     .replace(/[\u2010-\u2015]/g, "-")
@@ -254,7 +277,7 @@ function citationHint(cite: string, labels: Record<string, string> | undefined):
 function validateClaims(
   claims: unknown,
   path: string,
-  citations: Record<string, number | string>,
+  citations: Record<string, CitationValue>,
   issues: ValidationIssue[],
   citationLabels?: Record<string, string>
 ): ReviewClaim[] {
@@ -277,8 +300,8 @@ function validateClaims(
       issues.push({ path: `${claimPath}.cite`, message: "cite must be a dotted path into the pack" });
       return;
     }
-    if (typeof entry.value !== "number" && typeof entry.value !== "string") {
-      issues.push({ path: `${claimPath}.value`, message: "value must be a number or string from the pack" });
+    if (typeof entry.value !== "number" && typeof entry.value !== "string" && typeof entry.value !== "boolean") {
+      issues.push({ path: `${claimPath}.value`, message: "value must be a number, string or boolean from the pack" });
       return;
     }
     const found = readCitation(citations, entry.cite);
@@ -320,7 +343,7 @@ export function alignReviewInterventions(review: MonthlyReview): MonthlyReview {
  */
 export function validateMonthlyReview(input: {
   review: unknown;
-  citations: Record<string, number | string>;
+  citations: Record<string, CitationValue>;
   openCardIds: string[];
   /**
    * The stored copy of one of our pages, as this run saw it: the pack's
@@ -353,7 +376,7 @@ export function validateMonthlyReview(input: {
   /** True when an intervention's rationale citation is stale and must be verified first. */
   staleEvidence?: (
     cite: string,
-    value: number | string,
+    value: CitationValue,
     context?: { initiative_key: string; target_page: string; card_ids: string[] },
   ) => boolean;
 }): { ok: boolean; issues: ValidationIssue[]; review: MonthlyReview | null } {
@@ -869,11 +892,11 @@ export function validateMonthlyReview(input: {
       const coveredByIntervention = interventionResult.interventions.some(
         (intervention) => interventionPageKey(intervention.target_page) === loserKey
       );
-      const coveredByNotNow = notNow.some(
-        (item) =>
-          item.cite !== undefined &&
-          loser.prefixes.some((prefix) => item.cite!.cite.startsWith(prefix))
-      );
+      const coveredByNotNow = notNow.some((item) => {
+        if (item.cite === undefined) return false;
+        const address = moverRowAddress(item.cite.cite);
+        return address !== null && loser.addresses.includes(address);
+      });
       if (!coveredByIntervention && !coveredByNotNow) {
         issues.push({
           path: "movers.losers",
@@ -1508,7 +1531,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
   }
   let answeredModel = chain[0]!.model;
   let answeredProvider: string | null = chain[0]!.provider ?? null;
-  const citations = (input.pack.citations ?? {}) as Record<string, number | string>;
+  const citations = (input.pack.citations ?? {}) as Record<string, CitationValue>;
   const citationLabels = (input.pack as { citation_labels?: Record<string, string> }).citation_labels;
   const openCardIds = input.openCards.map((card) => card.id);
   const packBrandscript = (input.pack as {

@@ -15,7 +15,8 @@
 import { EvidenceClass, OpportunityDimension, OpportunityType } from "@prisma/client";
 
 import { pageIdentity } from "@/lib/opportunities/page-identity";
-import { readCitation } from "@/lib/reports/monthly-site-review-pack";
+import { citationUrlIdentity, readCitation } from "@/lib/reports/monthly-site-review-pack";
+import type { CitationValue } from "@/lib/reports/monthly-site-review-pack";
 import { SB7_ELEMENT_KEYS, isSb7Element, type Sb7Element } from "@/lib/brandscript/story";
 
 export const INTERVENTION_DISPOSITIONS = ["implement", "investigate", "monitor"] as const;
@@ -28,14 +29,14 @@ export const EVIDENCE_CLASSES = Object.values(EvidenceClass) as EvidenceClass[];
 export type InterventionClaim = {
   statement: string;
   cite: string;
-  value: number | string;
+  value: CitationValue;
 };
 
 export type InterventionBaseline = {
-  /** Dotted path into the pack that holds the baseline number/string. */
+  /** Dotted path into the pack that holds the baseline number/string/boolean. */
   cite: string;
   /** The value at `cite`, exactly as the pack stores it. */
-  value: number | string;
+  value: CitationValue;
   /** Dated window the baseline was measured over. */
   window: string;
 };
@@ -79,7 +80,7 @@ export type InterventionEvidenceContext = {
 
 export type StaleEvidenceCheck = (
   cite: string,
-  value: number | string,
+  value: CitationValue,
   context?: InterventionEvidenceContext,
 ) => boolean;
 
@@ -90,7 +91,7 @@ export type InterventionValidationInput = {
   /** Current status of each open card; accepted/in-progress work must not be reissued. */
   cardStatuses?: Record<string, string>;
   placements?: Array<{ card_id: string; placement: string; initiative_key?: string }>;
-  citations: Record<string, number | string>;
+  citations: Record<string, CitationValue>;
   citationLabels?: Record<string, string>;
   /**
    * Critique verdict by open card id. A card with `revise` or `drop` cannot be
@@ -121,8 +122,8 @@ function isText(value: unknown, min = 1): value is string {
   return typeof value === "string" && value.trim().length >= min;
 }
 
-function isValue(value: unknown): value is number | string {
-  return typeof value === "number" || typeof value === "string";
+function isValue(value: unknown): value is CitationValue {
+  return typeof value === "number" || typeof value === "string" || typeof value === "boolean";
 }
 
 /**
@@ -150,7 +151,7 @@ function checkCitedValue(
   rawCite: unknown,
   rawValue: unknown,
   path: string,
-  citations: Record<string, number | string>,
+  citations: Record<string, CitationValue>,
   citationLabels: Record<string, string> | undefined,
   issues: InterventionIssue[],
 ): void {
@@ -159,7 +160,7 @@ function checkCitedValue(
     return;
   }
   if (!isValue(rawValue)) {
-    issues.push({ path: `${path}.value`, message: "value must be a number or string from the pack" });
+    issues.push({ path: `${path}.value`, message: "value must be a number, string or boolean from the pack" });
     return;
   }
   const found = readCitation(citations, rawCite);
@@ -635,8 +636,21 @@ function moverEvidenceDay(root: Record<string, unknown>, cite: string, cutoff: s
   const named = /^movers\.(?:losers|winners)\[([A-Za-z_]+)=([^\]]*)\]/.exec(cite);
   if (named) {
     const [, field, rawLabel] = named;
-    const match = rows.find((entry) => isRecord(entry) && String(entry[field!]) === rawLabel);
-    row = isRecord(match) ? match : null;
+    const exact = rows.find((entry) => isRecord(entry) && String(entry[field!]) === rawLabel);
+    let match = isRecord(exact) ? exact : null;
+    if (!match && field === "url") {
+      const wanted = citationUrlIdentity(rawLabel!);
+      if (wanted) {
+        const candidates = rows.filter(
+          (entry) =>
+            isRecord(entry) &&
+            typeof entry.url === "string" &&
+            citationUrlIdentity(entry.url) === wanted
+        );
+        if (candidates.length === 1 && isRecord(candidates[0])) match = candidates[0];
+      }
+    }
+    row = match;
   } else {
     const positional = /^movers\.(?:losers|winners)\.(\d+)/.exec(cite);
     if (positional) {
@@ -830,7 +844,7 @@ export function staleEvidenceFromPack(
   const periodStart = dayOf(period?.start);
   const latestByPage = latestPageChangeDays(root);
   const deliveries = latestDeliveryDays(root, Array.isArray(options.cards) ? options.cards : []);
-  return (cite: string, _value: number | string, context?: InterventionEvidenceContext) => {
+  return (cite: string, _value: CitationValue, context?: InterventionEvidenceContext) => {
     const evidenceDate = evidenceDay(root, cite);
     if (cite === "page_text" || cite.startsWith("page_text.")) {
       if (evidenceDate === null) return true;

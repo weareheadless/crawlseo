@@ -318,12 +318,13 @@ describe("trendMonths", () => {
 });
 
 describe("citationIndex and readCitation", () => {
-  it("indexes numbers and short strings by dotted path and ignores the rest", () => {
+  it("indexes numbers, short strings and booleans by dotted path and ignores the rest", () => {
     const index = citationIndex({
       a: 1,
       b: { c: "path", d: [2, 3] },
       long: "y".repeat(200),
       flag: true,
+      absent: false,
       missing: null,
       infinite: Number.POSITIVE_INFINITY,
     });
@@ -331,10 +332,43 @@ describe("citationIndex and readCitation", () => {
     expect(index["b.c"]).toBe("path");
     expect(index["b.d.0"]).toBe(2);
     expect(index["b.d.1"]).toBe(3);
+    expect(index["flag"]).toBe(true);
+    expect(index["absent"]).toBe(false);
+    expect(readCitation(index, "flag")).toBe(true);
+    expect(readCitation(index, "absent")).toBe(false);
     expect("long" in index).toBe(false);
-    expect("flag" in index).toBe(false);
     expect("missing" in index).toBe(false);
     expect("infinite" in index).toBe(false);
+  });
+
+  it("resolves a canonical mover URL when the stored label carries escaped UTM query parameters", () => {
+    const rows = [
+      { path: "/a", url: "https://example.com/a?utm_source=one", clicks: 2 },
+      { path: "/a", url: "https://example.com/a?utm_source=two", clicks: 3 },
+      { path: "/b", url: "https://example.com/b?utm_source=google&amp;utm_medium=wix", clicks: 1 },
+      { path: "/c", url: "https://example.com/c", clicks: 7 },
+    ];
+    const index = citationIndex({ movers: { losers: rows } });
+    expect(citationLabels({ movers: { losers: rows } })).toEqual({ "movers.losers": "url" });
+    expect(readCitation(index, "movers.losers[url=https://example.com/b].clicks")).toBe(1);
+    // A query re-typed without the stored HTML escaping is the same page too.
+    expect(
+      readCitation(index, "movers.losers[url=https://example.com/b?utm_source=google&utm_medium=wix].clicks")
+    ).toBe(1);
+    // An exact stored address still wins over the canonical fallback.
+    expect(readCitation(index, "movers.losers[url=https://example.com/a?utm_source=one].clicks")).toBe(2);
+    expect(readCitation(index, "movers.losers[url=https://example.com/c].clicks")).toBe(7);
+    expect(readCitation(index, "movers.losers[url=https://example.com/missing].clicks")).toBeUndefined();
+  });
+
+  it("does not guess between rows that share a canonical URL", () => {
+    const rows = [
+      { path: "/a", url: "https://example.com/a?utm_source=one", clicks: 2 },
+      { path: "/a", url: "https://example.com/a?utm_source=two", clicks: 3 },
+    ];
+    const index = citationIndex({ movers: { losers: rows } });
+    expect(readCitation(index, "movers.losers[url=https://example.com/a?utm_source=one].clicks")).toBe(2);
+    expect(readCitation(index, "movers.losers[url=https://example.com/a].clicks")).toBeUndefined();
   });
 
   it("distinguishes a missing path from a falsey value", () => {
