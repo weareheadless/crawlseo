@@ -12,8 +12,10 @@ import { contentWriterConfig } from "@/lib/ai-seo/writer";
  * language. That is a judgement call about the business, which is what the model
  * is for.
  *
- * A deterministic fallback (service + area) is kept for when the call fails, and
- * the caller reports which one produced the seeds.
+ * There is no deterministic fallback: string surgery on service labels is a
+ * market judgement made by code. The model call runs on the host chain, which
+ * moves to another account on a quota or limit; if it still yields nothing, the
+ * month buys no discovery seeds and the caller says so.
  */
 
 export type DiscoverySeedInput = {
@@ -33,7 +35,7 @@ export type DiscoverySeedInput = {
 
 export type DiscoverySeedResult = {
   seeds: string[];
-  source: "model" | "fallback";
+  source: "model" | "none";
   model: string | null;
   error: string | null;
 };
@@ -42,29 +44,10 @@ function normalize(value: string): string {
   return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 }
 
-/** Service + area, used when the model call is unavailable. */
-export function fallbackSeeds(input: DiscoverySeedInput): string[] {
-  const area = input.serviceArea[0] ?? input.location ?? "";
-  const known = new Set(input.knownQueries.map(normalize));
-  const seeds: string[] = [];
-  for (const service of input.services) {
-    const phrase = service.trim();
-    if (!phrase) continue;
-    // Keep the last three words: the head of a long label is usually the
-    // qualifier ("Private", "One-to-one"), which nobody searches for.
-    const head = phrase.split(/\s+/).slice(-3).join(" ");
-    const seed = area ? `${head} ${area}` : head;
-    if (known.has(normalize(seed)) || seeds.some((existing) => normalize(existing) === normalize(seed))) continue;
-    seeds.push(seed);
-  }
-  return seeds.slice(0, input.limit);
-}
-
 export async function proposeDiscoverySeeds(input: DiscoverySeedInput): Promise<DiscoverySeedResult> {
-  const fallback = fallbackSeeds(input);
   const config = contentWriterConfig();
   if (!config) {
-    return { seeds: fallback, source: "fallback", model: null, error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)" };
+    return { seeds: [], source: "none", model: null, error: "No model account is configured (host LLM chain or CONTENT_LLM_API_KEY)" };
   }
 
   const payload = {
@@ -116,13 +99,13 @@ export async function proposeDiscoverySeeds(input: DiscoverySeedInput): Promise<
       seeds.push(seed);
     }
     if (seeds.length === 0) {
-      return { seeds: fallback, source: "fallback", model: config.model, error: "the model returned no usable seed" };
+      return { seeds: [], source: "none", model: config.model, error: "the model returned no usable seed" };
     }
     return { seeds: seeds.slice(0, input.limit), source: "model", model: config.model, error: null };
   } catch (error) {
     return {
-      seeds: fallback,
-      source: "fallback",
+      seeds: [],
+      source: "none",
       model: config.model,
       error: error instanceof Error ? error.message.slice(0, 200) : "seed proposal failed",
     };

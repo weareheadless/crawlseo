@@ -200,7 +200,7 @@ export type BundlePlan = {
     aeoQuestions: string[];
   };
   /** Who chose the discovery seeds, and why the fallback was used if it was. */
-  discovery: { source: "model" | "fallback"; model: string | null; error: string | null };
+  discovery: { source: "model" | "none"; model: string | null; error: string | null };
   /** What the paid caps left out, counted rather than dropped in silence. */
   coverage: {
     keywordQueriesAvailable: number;
@@ -1218,14 +1218,9 @@ export async function buildBundlePlan(input: {
       `${discovery.omitted} of ${discovery.available} discovery seeds were not sent (cap ${caps.discoverySeeds})`
     );
   }
-  if (proposed.source === "fallback") {
+  if (proposed.source === "none") {
     warnings.push(
-      `discovery seeds came from the service labels, not the model${proposed.error ? ` (${proposed.error})` : ""}: long labels often return no keywords`
-    );
-  }
-  if (discovery.available === 0) {
-    warnings.push(
-      "no discovery seeds: the business knowledge has no services, so only measured queries can be measured"
+      `no discovery seeds this month: the model proposed none${proposed.error ? ` (${proposed.error})` : ""}, so only measured queries were bought`
     );
   }
   if (!taxonomy) {

@@ -454,15 +454,21 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   work that creates a page stays `investigate`. A citation with no date, page text
   older than the review period, or evidence older than the page's last change or
   delivery is stale: the intervention must verify it first.
-- **Output.** 3–5 initiatives (`MonthlyInitiative`), interventions per page (with
+- **Output.** 0–5 initiatives (`MonthlyInitiative`; zero is a stated hold), interventions per page (with
   segment, SB7 element and checklist score, all information only), `card_placements`
   (attached, kept or closed), and the review's own `Opportunity` rows, de-duplicated
   against open cards. Stop, close or change advice on owner-accepted work is stored
   as `MonthlyWorkAdvice` for the owner to accept or dismiss; nothing changes by
   itself.
-- **Order today.** `orderMonthlyReviewDeterministically` sorts initiatives by: a
-  lead or money page (home, service, category, product) with a loss first, then
-  click loss, then impression loss, then key. SPEC phase 3 replaces this.
+- **Order.** The analyst's own, by business value in the accepted story, with
+  `priority` saying why; code keeps it. The pack's `market_evidence` carries dated
+  demand trends (comparable periods, same months last year) and the weekly
+  research as attributed leads.
+- **Re-run.** A later valid review for the month detaches the open cards of an
+  undecided initiative it no longer proposes and deletes it, or sets it
+  `withdrawn` (decided by `monthly-review`) while a closed card names it; the same
+  key restores it. Only the latest valid review's initiatives can be decided
+  (`assertCurrentReview`); the board hides withdrawn ones.
 - **Schedule.** On or after the 2nd; the first reviewed month is 2026-12. Only a
   valid review whose cutoff is on or after the month's last day stands as that
   month's review. The save runs in one transaction with a 120 s ceiling.

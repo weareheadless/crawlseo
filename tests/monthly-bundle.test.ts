@@ -480,6 +480,23 @@ describe("monthly bundle run", () => {
     });
   });
 
+  it("buys no discovery seeds the model did not propose, and says so", async () => {
+    const state = makeState();
+    const db = makeDb(state);
+    const deps = makeDeps(state, {
+      proposeDiscoverySeeds: async () => ({ seeds: [], source: "none" as const, model: "test-model", error: "the model returned no usable seed" }),
+    });
+
+    const result = await runMonthlyBundle(
+      db as never,
+      { siteId: "site-1", month: "2026-11", mode: "dry-run" },
+      deps
+    );
+
+    expect(result.plan.selected.discoverySeeds).toEqual([]);
+    expect(result.plan.warnings.some((warning: string) => warning.startsWith("no discovery seeds this month: the model proposed none"))).toBe(true);
+  });
+
   it("stores one bundle and returns the receipt on the second execute", async () => {
     const state = makeState();
     const db = makeDb(state);

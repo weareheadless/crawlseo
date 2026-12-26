@@ -493,7 +493,7 @@ after a crawl or map refresh. Changes to an accepted item go through
 `MonthlyWorkAdvice` with `targetType: "plan_item"`, decided by the owner.
 `MonthlyInitiative.planItemId` names the item; null means outside the plan.
 
-**Work order**, used by the review and the board:
+**Board order**:
 
 1. blockers: a technical issue that stops a mapped page being crawled or indexed
    (status 4xx or 5xx, `noindex`, robots block, canonical to another URL), or any
@@ -524,10 +524,44 @@ analyst:
 - reads the month's Search Console and GA4 trends from the top down for holes and
   problems, and turns opportunities into plan proposals: a new item, or stop, close
   or change on an existing one;
-- proposes 3 to 5 initiatives. Each names its plan item key, an item it proposes
-  in the same review, or `outside_plan` with the reason. Code puts them in work
-  order; the model does not rank;
+- proposes zero to five initiatives, ranked by business value in the owner's
+  accepted story and goals: demand creation, capture and recovery weighed against
+  current work, timing, confidence, effort and opportunity cost, with `priority`
+  saying why each sits where it does. Offers without impressions are inspected.
+  Zero is a stated hold naming the evidence needed. Each names its plan item key,
+  an item it proposes in the same review, or `outside_plan` with the reason. Code
+  checks facts and shape and never re-ranks;
 - places every open card exactly once, as today.
+
+A later valid run for the same month replaces the proposal: an undecided
+initiative it no longer proposes loses its open cards and is deleted, or is set to
+`withdrawn` (decided by `monthly-review`) while a closed card still names it; the
+same key proposed again restores it. Only the latest valid review's initiatives
+can be accepted, parked or rejected.
+
+### 4.1 Market research
+
+Market meaning is an AI job; code runs the tools, checks evidence, holds budgets
+and keeps history. Two sources feed the monthly review, and nothing else
+researches the market:
+
+- **Weekly investigation** (wh-evidence, asked by WAH once per customer per ISO
+  week). WAH derives a neutral scope (category, geography, language) from the
+  accepted profile with its own AI call, so no business name, audience or service
+  reaches the investigator, and pins the exact request so a lost response replays
+  it. The investigator chooses its searches and reads; every claim quotes a
+  document read in that run. It keeps a standing picture of the market (state,
+  thesis, regulation, forces, segments, catalog) re-verified against the previous
+  run, and reports this period's change apart. A refusing gateway account moves
+  the call to the next one; only the account that answers is metered.
+- **Monthly bundle** (CrawlSEO, DataForSEO, once per site): dated, comparable
+  demand for the plan's queries with the same months last year.
+
+The pack carries both (`market_evidence.demand_trends`, the weekly evidence as
+attributed leads). The analyst compares them with Search Console, GA4, SERPs and
+competing offers; keyword volumes are estimates, a rise from zero has no
+percentage, and missing rows are not absence. New audiences are hypotheses for the
+owner, joining the story only as a segment the owner adds in WAH.
 
 ### 5. The board
 
@@ -637,8 +671,9 @@ or lane change is proven on a disposable tenant, never on a customer.
 | 1 Story map | `jobs[].segments` under the hero rule (a job takes the segment whose hero makes the search; a research need a supplied page answers is that hero's research job; a job grounded in something the business sells gets `[]` only when its searchers want an outcome no segment's hero wants, never because no segment names that product, piece or form; buyers wanting a segment's outcome in another form take the nearest segment with a reason naming that outcome; research and content jobs take a segment only when its hero makes the search; `[]` only with a reason naming who the searchers are), `pageJobs` with the page-job call in batches (a failed page-job or verdict batch sent once more as two halves), its null-job note contract and the no_job revision pass, retirement history saved on the map (`retirements`: slug, successor, retiredAt) and kept across cycles so a chain resolves to the job that exists now, the whole-map story checks including the slug/topic-name format check whose format word must come from a supplied offer naming more than the section and which retires stored format jobs before the refresh (releasing their carried verdict queries back to the tranche, re-judging pages that pointed at them and reporting `retiredJobs`), the save gate (final map checks and successful calls; refused refresh keeps the stored map and completes the run from it), the deterministic story attribution (`lib/research/story-pages.ts`, home and action before utility and no_job) and `scripts/story-map.ts`, which exits 1 on a refusal; no stored `pages[]`; the drafter stops writing `searchStages` | On both sites the save gate would save; every indexable page has segments and a status, or is excluded or utility; every trusted segment is led by a non-brand job and every trusted story has a brand job; every page in an off_story/no_job basis (with its note as reason) has searchers who want what no segment wants; every page selling property carries a segment; no job is a blog, news or resources section without a real supplied offer naming it; Atelier's agenda pages (fr and en), /objets-deco, /, tapisserie posts, products and upholstery/how-to posts carry the same on-story answer in the GSC and no-SC runs; Susi's buying-process, risk, scam and vet posts and /desarrollos-irregulares lead pre-deposit-due-diligence, /about and /testimonials serve every segment, blog category pages are utility, and the hospitals guide, rentals and tourism posts stay off_story with a reason naming who searches; Atelier's lamp product pages lead with luminaires; Susi's city condo pages lead with budget-condo-buyers; every category, service or place page answers a job of its own, and no job is retired to shrink the map (Susi's Akumal, Bacalar and Puerto Aventuras pages each answer their own job); both sites have 0 orphaned verdicts and carry job counts before/after follow-ups and carried return/restore counts. |
 | 2 Plan | `PlanItem`, holes, measure and dated baseline, slot order, accept and dismiss on the board; retired-job items move to their successor's key on any refresh; segment reordering in WAH Settings | Every item has a source, a measure and a dated baseline; reordering segments in WAH reorders the plan; accepting records the decision only; an open retired-job item moves to its successor keeping status, decision and baseline and a collision keeps one row by the stated rule; Susi's hospitals guide (a traffic loss on an entry page) no longer leads, her top segment's offer work does; Atelier's restoration offer page, lamp product pages and seat/decor catalog pages are in the plan under a segment |
 | 2.1 Whole-site crawl | The crawl and crawl history as in Cadence and cost: no 500-page cap, every sitemap URL and hreflang alternate queued, no `nofollow` or `/cdn-cgi/` link followed, the daily prune; the page-job tranche without a cap | Susi's crawl holds both languages and stops below the ceiling, her first map refresh on it leaves no page unjudged, and her English type pages (`/akumal-house-sale`, `/cozumel-penthouse-sale` and the four others) answer their own jobs; no crawl holds a `/cdn-cgi/` URL or follows a link from a `nofollow` page; every site's daily crawl still finishes the same day; after the first prune only kept crawls have page, link and issue rows, and the previous month's review pack gives the same site-changes section before and after it |
-| 3 Review | The plan in the pack, item status, plan proposals, initiatives named by item, work order in code | A replay on each site reports on every accepted item; every initiative names an item or `outside_plan`; three runs give the same top three |
+| 3 Review | The plan in the pack, item status, plan proposals, initiatives named by item and ranked by the analyst, withdrawal on re-run | A replay on each site reports on every accepted item; every initiative names an item or `outside_plan` and says why it sits where it does; a re-run that drops an initiative withdraws it |
 | 4 Board | Job cards in plan order with the first unfinished ladder step, the fixed action type and done check, Open Opportunity cards under their job, duplicate folding and flags, "This month" (3–5 jobs, phase 3 plug-in marked), "Outside the plan", the no-story prompt, accepted-only agent queue (`seo_get_plan_queue`), done/closed semantics in the refresh; WAH shows the same order | The board and WAH list work in the plan's order; a test proves board order equals plan order; a site without a trusted story shows the prompt; the refresh closes an unaccepted gone hole as no longer detected and reopens a recurring one |
+| 4.1 Market research | Weekly adaptive investigation with neutral scope, pinned request, standing picture and account fallback; dated trends and weekly evidence in the monthly pack | Blind expert judging of the monthly recommendations on Atelier, Susi, Inmersion and three businesses unseen during development: mean ≥ 80/100, better than the current pipeline on the same evidence, no invented data or capability, offers without impressions investigated, within budget. Nothing reaches production before this passes |
 | 5 Briefs | Segment, role, next page and trusted proof in every brief; the SB7 check on the draft | A brief for one of Susi's offer pages names its segment, role and next page and cites only trusted proof |
 
 Every phase also leaves `npx tsc --noEmit` clean, the full suite green, and no
@@ -652,9 +687,12 @@ work is measured.
 
 Remove each as the phase that replaces it lands; never keep both.
 
-- The analyst's loss-first ranking rule (`SYSTEM_PROMPT`, "Rank initiatives in this
-  deterministic order") and the loss-first score in
-  `orderMonthlyReviewDeterministically` → work order (phase 3).
+- The analyst's loss-first ranking rule, the loss-first score in
+  `orderMonthlyReviewDeterministically` and the 3-initiative minimum → the
+  analyst's own ranking (phase 3; removed on `refactor/market-research`).
+- The legacy fixed-flow synthesis for market runs in wh-evidence, the gateway
+  fetch tool as read evidence and CrawlSEO's `fallbackSeeds` → the weekly
+  investigation (4.1).
 - Story labels as "information only, never a gate": the `searchStages` phrase match
   in `matchCardStory` and the money/content page classification in
   `lib/brandscript/story.ts` → the story map (phases 1 and 4).
