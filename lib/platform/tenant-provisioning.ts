@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { createServiceCredential } from "@/lib/auth/service-credentials";
 import { enqueueJob } from "@/lib/jobs/queue";
 import { PlatformHttpError } from "./http-error";
+import { ensurePlatformResearchDefaults } from "./research-defaults";
 
 /**
  * CrawlSEO side of the platform tenant flow (TENANT-FROM-ZERO step 4a).
@@ -203,6 +204,7 @@ export async function ensurePlatformTenant(input: {
       ) {
         await tx.workspace.update({ where: { id: existingProject.workspaceId }, data: { name } });
       }
+      await ensurePlatformResearchDefaults(tx, { projectId: existingProject.id });
       const credential = input.reissue === true
         ? await reissuePlatformCredential(tx, existingProject.id)
         : undefined;
@@ -235,6 +237,7 @@ export async function ensurePlatformTenant(input: {
           adoptedAt: new Date(),
         },
       });
+      await ensurePlatformResearchDefaults(tx, { projectId: target.id });
       const credential = input.reissue === true
         ? await reissuePlatformCredential(tx, target.id)
         : undefined;
@@ -274,6 +277,7 @@ export async function ensurePlatformTenant(input: {
       },
       select: { id: true },
     });
+    await ensurePlatformResearchDefaults(tx, { projectId: project.id });
     const issued = await createServiceCredential(project.id, [...PLATFORM_CREDENTIAL_SCOPES], {
       idempotencyKey: `platform-tenant:${project.id}`,
       principalName: PLATFORM_CREDENTIAL_PRINCIPAL,
@@ -482,6 +486,9 @@ export async function upsertPlatformSite(input: {
       throw error;
     }
   }
+
+  // Every call, not only on create: a site provisioned before research defaults existed inherits them.
+  await db.$transaction((tx) => ensurePlatformResearchDefaults(tx, { projectId: project.id, siteId }));
 
   let crawlQueued = false;
   let vitalsQueued = false;

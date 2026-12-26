@@ -317,6 +317,9 @@ const state = vi.hoisted(() => {
 });
 
 vi.mock("@/lib/db", () => ({ db: state.db }));
+// Covered by tests/platform-research-defaults.test.ts; this fake has no grant/policy tables.
+const researchDefaults = vi.hoisted(() => vi.fn(async () => ({ grantCreated: false, policyCreated: false })));
+vi.mock("@/lib/platform/research-defaults", () => ({ ensurePlatformResearchDefaults: researchDefaults }));
 vi.mock("@/lib/integrations/google/platform-api", () => {
   class PlatformGoogleApi {}
   return {
