@@ -115,6 +115,7 @@ describe("platform caller tokens", () => {
     expect(authorizedPlatformRequest(req("/api/internal/platform/projects", "evidence-fake"))).toBe(true);
     expect(authorizedPlatformRequest(req("/api/internal/platform/sites/site_1/context", "evidence-fake"))).toBe(true);
     expect(authorizedPlatformRequest(req("/api/internal/platform/sites/site_1/pages", "evidence-fake"))).toBe(true);
+    expect(authorizedPlatformRequest(req("/api/internal/platform/projects/project_1/opportunities", "evidence-fake"))).toBe(true);
     expect(info).toHaveBeenCalledWith(expect.stringContaining("caller=evidence"));
 
     expect(authorizedPlatformRequest(req("/api/internal/platform/projects/p1/opportunities", "dashboard-fake"))).toBe(true);
@@ -130,6 +131,8 @@ describe("platform caller tokens", () => {
     expect(authorizedPlatformRequest(req("/api/internal/platform/projects", "evidence-fake", "POST"))).toBe(false);
     expect(authorizedPlatformRequest(req("/api/internal/platform/sites/site_1/research/findings", "evidence-fake"))).toBe(false);
     expect(authorizedPlatformRequest(req("/api/internal/platform/sites/site_1/context/extra", "evidence-fake"))).toBe(false);
+    expect(authorizedPlatformRequest(req("/api/internal/platform/projects/project_1/opportunities", "evidence-fake", "POST"))).toBe(false);
+    expect(authorizedPlatformRequest(req("/api/internal/platform/projects/project_1/keyword-research", "evidence-fake"))).toBe(false);
   });
 
   it("keeps the old shared PLATFORM_INTERNAL_TOKEN working for every route during rollout", () => {

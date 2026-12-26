@@ -92,7 +92,9 @@ function callerMayUseRoute(caller: PlatformTokenCaller, req: Request): boolean {
     return (
       path === "/api/internal/platform/projects" ||
       /^\/api\/internal\/platform\/sites\/[^/]+\/context$/.test(path) ||
-      /^\/api\/internal\/platform\/sites\/[^/]+\/pages$/.test(path)
+      /^\/api\/internal\/platform\/sites\/[^/]+\/pages$/.test(path) ||
+      // Search demand for the market investigation: read-only, same for every tenant.
+      /^\/api\/internal\/platform\/projects\/[^/]+\/opportunities$/.test(path)
     );
   }
   return false;
