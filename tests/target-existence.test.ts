@@ -374,11 +374,13 @@ describe("grouped acceptance and delivery cannot bypass target existence", () =>
       successMeasure: "Clicks rise.",
       reviewDate: new Date("2027-01-15T00:00:00Z"),
       size: "medium",
+      reviewId: "review-1",
       review: { id: "review-1", review: { card_placements: [] } },
       opportunities: cards,
     };
     const db: Row = {
       ...crawlDb({}),
+      monthlySiteReview: { findFirst: async () => ({ id: "review-1" }) },
       site: {
         findUnique: async () => ({ id: "site-1", projectId: "p1", domain: "example.test" }),
         findFirst: async () => ({ domain: "example.test", id: "site-1" }),
