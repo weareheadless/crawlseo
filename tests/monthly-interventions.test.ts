@@ -735,11 +735,13 @@ describe("monthly analyst integration", () => {
   it("rejects a new run that omits a biggest loser page from both interventions and not_now", () => {
     const result = validateReview(review(), { citations: OMITTED_CITATIONS });
     expect(result.ok).toBe(false);
-    expect(
-      result.issues.some((issue) =>
-        issue.message.includes('biggest loser page "/blog/omitted" is not addressed')
-      )
-    ).toBe(true);
+    const issue = result.issues.find((entry) =>
+      entry.message.includes('biggest loser page "/blog/omitted" is not addressed')
+    );
+    expect(issue).toBeTruthy();
+    // The repair message names the exact row address this pack indexed, so the
+    // model fixes the citation instead of guessing `[path=…]` or `[url=…]`.
+    expect(issue?.message).toContain("movers.losers[path=/blog/omitted].current_clicks");
   });
 
   it("accepts a deferred biggest loser whose validated not_now citation names that exact row numerically or by name", () => {

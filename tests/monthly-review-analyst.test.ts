@@ -348,20 +348,25 @@ describe("validateMonthlyReview", () => {
     ]);
   });
 
-  it("rejects a quote the stored copy does not hold", () => {
+  it("rejects a quote the stored copy does not hold, and names the page and read_page in the repair message", () => {
     const review = validReview();
     review.quality_findings[0].quote = "This guide was updated last year";
     const result = validate(review);
     expect(result.ok).toBe(false);
-    expect(result.issues.some((issue) => issue.message.includes("is not in the stored text of /blog/a"))).toBe(true);
+    const issue = result.issues.find((entry) => entry.path === "quality_findings.0.quote");
+    expect(issue?.message).toContain("is not in the stored text of /blog/a");
+    expect(issue?.message).toContain('call read_page with {"url":"/blog/a"}');
+    expect(issue?.message).toContain("you read on another page is not on this one");
   });
 
-  it("rejects a quote for a page the run never carried", () => {
+  it("rejects a quote for a page the run never carried, and tells it to call read_page", () => {
     const review = validReview();
     review.quality_findings[0].page = "/blog/never-read";
     const result = validate(review);
     expect(result.ok).toBe(false);
-    expect(result.issues.some((issue) => issue.message.includes("no stored text of /blog/never-read"))).toBe(true);
+    const issue = result.issues.find((entry) => entry.path === "quality_findings.0.page");
+    expect(issue?.message).toContain("no stored text of /blog/never-read");
+    expect(issue?.message).toContain('Call read_page with {"url":"/blog/never-read"}');
   });
 
   it("requires a quotable phrase and a path on our own site", () => {
