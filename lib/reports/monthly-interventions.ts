@@ -15,7 +15,7 @@
 import { EvidenceClass, OpportunityDimension, OpportunityType } from "@prisma/client";
 
 import { pageIdentity } from "@/lib/opportunities/page-identity";
-import { citationUrlIdentity, readCitation } from "@/lib/reports/monthly-site-review-pack";
+import { citationAddressHint, citationUrlIdentity, readCitation } from "@/lib/reports/monthly-site-review-pack";
 import type { CitationValue } from "@/lib/reports/monthly-site-review-pack";
 import { SB7_ELEMENT_KEYS, isSb7Element, type Sb7Element } from "@/lib/brandscript/story";
 
@@ -136,15 +136,12 @@ export function interventionPageKey(value: string): string {
   return pageIdentity(value);
 }
 
-function citationHint(cite: string, labels: Record<string, string> | undefined): string | null {
-  if (!labels) return null;
-  const match = /^(.*)\[([A-Za-z_]+)=/.exec(cite);
-  if (!match) return null;
-  const [, arrayPath, field] = match;
-  if (!arrayPath || !field) return null;
-  const names = labels[arrayPath];
-  if (!names || names === field) return null;
-  return `this pack names ${arrayPath} rows by \`${names}\`, not \`${field}\` (see citation_labels), so the address is \`${arrayPath}[${names}=…]\``;
+function citationHint(
+  cite: string,
+  citations: Record<string, CitationValue>,
+  labels: Record<string, string> | undefined
+): string | null {
+  return citationAddressHint(cite, citations, labels);
 }
 
 function checkCitedValue(
@@ -165,7 +162,7 @@ function checkCitedValue(
   }
   const found = readCitation(citations, rawCite);
   if (found === undefined) {
-    const hint = citationHint(rawCite, citationLabels);
+    const hint = citationHint(rawCite, citations, citationLabels);
     issues.push({
       path: `${path}.cite`,
       message: `"${rawCite}" is not a path in the pack${hint ? `; ${hint}` : ""}`,

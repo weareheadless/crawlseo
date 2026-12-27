@@ -384,6 +384,30 @@ function topQueriesForPage(
  */
 const LABEL_FIELDS = ["path", "group", "segment", "month", "query", "url", "key", "id", "name"] as const;
 
+/**
+ * Fields that could label a row of an array no single field names. `labelField`
+ * refuses a field as soon as one of its values repeats, which leaves a list
+ * like demand_trends rows ("freediving record" arrives from two providers)
+ * with no name at all — so the analyst has no way to address the row it read.
+ * These fields are used only for the per-leaf alias below, never published as
+ * the array's name.
+ */
+function aliasLabelFields(entries: unknown[]): string[] {
+  const objects = entries.filter(
+    (entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry)
+  );
+  if (objects.length === 0) return [];
+  if (objects.length !== entries.length) return [];
+  const present = new Set(Object.keys(objects[0]!));
+  return LABEL_FIELDS.filter((key) => {
+    if (!present.has(key)) return false;
+    return objects.every((entry) => {
+      const value = entry[key];
+      return typeof value === "string" && value.length > 0 && value.length <= 200;
+    });
+  });
+}
+
 function labelField(entries: unknown[]): string | null {
   if (entries.length === 0) return null;
   const objects = entries.filter(
@@ -655,17 +679,62 @@ function walkCitations(pack: unknown): CitationWalk {
     if (Array.isArray(value)) {
       const field = namedUsed ? null : labelField(value);
       if (field && path) labels[path] = field;
+      // Rows of an array that no single field names are still addressable by a
+      // field of their own whenever that field's value picks out the value
+      // being cited. Two rows can share `query` and disagree on `product`, yet
+      // both store the same `recentVolume`: citing the number through the
+      // shared query is then exact, while citing `product` through it is not.
+      // The alias is indexed leaf by leaf and only where every row carrying the
+      // label agrees, so the check remains an equality test and an ambiguous
+      // leaf stays uncited instead of silently taking one row's value.
+      const aliasFields = field === null && !namedUsed && path ? aliasLabelFields(value) : [];
+      const rowKeys: string[][] = [];
       value.forEach((entry, position) => {
         const label =
           field && entry && typeof entry === "object" ? (entry as Record<string, unknown>)[field] : undefined;
         const byName = typeof label === "string";
+        const before = Object.keys(index).length;
         walk(
           entry,
           `${path}.${position}`,
           byName ? `${named}[${field}=${label}]` : `${named}.${position}`,
           namedUsed || byName
         );
+        rowKeys.push(Object.keys(index).slice(before));
       });
+      for (const aliasField of aliasFields) {
+        const groups = new Map<string, number[]>();
+        value.forEach((entry, position) => {
+          const label = (entry as Record<string, unknown>)[aliasField];
+          if (typeof label !== "string") return;
+          const positions = groups.get(label) ?? [];
+          positions.push(position);
+          groups.set(label, positions);
+        });
+        for (const [label, positions] of groups) {
+          const leaves = new Map<string, CitationValue>();
+          const conflicting = new Set<string>();
+          for (const position of positions) {
+            const head = `${path}.${position}.`;
+            for (const key of rowKeys[position] ?? []) {
+              if (!key.startsWith(head)) continue;
+              const suffix = key.slice(head.length);
+              if (!suffix || conflicting.has(suffix)) continue;
+              const stored = index[key]!;
+              if (!leaves.has(suffix)) {
+                leaves.set(suffix, stored);
+              } else if (leaves.get(suffix) !== stored) {
+                leaves.delete(suffix);
+                conflicting.add(suffix);
+              }
+            }
+          }
+          for (const [suffix, stored] of leaves) {
+            const alias = `${path}[${aliasField}=${label}].${suffix}`;
+            if (!Object.prototype.hasOwnProperty.call(index, alias)) index[alias] = stored;
+          }
+        }
+      }
       return;
     }
     if (value && typeof value === "object") {
@@ -733,6 +802,56 @@ export function readCitation(citations: CitationIndex, path: string): CitationVa
   if (matchedLabels.size !== 1) return undefined;
   const [label] = matchedLabels;
   return citations[`${prefix}${label}]${leaf}`];
+}
+
+/**
+ * Why a citation address did not resolve, and the address that would.
+ *
+ * Two cases, both facts about the pack rather than a judgement of the review:
+ * an array is named by another field than the one the analyst used, or the
+ * array has no name at all because a field's values repeat, in which case the
+ * row is still addressable by position. The second case is what leaves an
+ * analyst with a bare "is not a path" and no way to correct it in one repair
+ * turn, so the hint names the exact positional addresses that carry the value
+ * it used.
+ */
+export function citationAddressHint(
+  cite: string,
+  citations: CitationIndex,
+  labels: Record<string, string> | undefined
+): string | null {
+  const match = /^(.*)\[([A-Za-z_]+)=([^\]]*)\](.*)$/.exec(cite);
+  if (!match) return null;
+  const [, arrayPath, field, rawLabel, leaf] = match;
+  if (!arrayPath || !field) return null;
+  const names = labels?.[arrayPath];
+  if (names && names !== field) {
+    return `this pack names ${arrayPath} rows by \`${names}\`, not \`${field}\` (see citation_labels), so the address is \`${arrayPath}[${names}=…]\``;
+  }
+  if (names === field) return null;
+  // Unnamed array: the row is addressable by its position. Find the positions
+  // that carry the label the analyst used, mirroring how the walk indexes a
+  // row's own fields.
+  const positions: number[] = [];
+  const keyed = new Map<string, string>();
+  for (const key of Object.keys(citations)) {
+    const head = `${arrayPath}.`;
+    if (!key.startsWith(head)) continue;
+    if (!key.endsWith(`.${field}`)) continue;
+    const middle = key.slice(head.length, key.length - field.length - 1);
+    if (!/^\d+$/.test(middle)) continue;
+    keyed.set(middle, key);
+  }
+  for (const [middle, key] of keyed) {
+    if (String(citations[key]) === rawLabel) positions.push(Number(middle));
+  }
+  if (positions.length === 0) return null;
+  const shown = positions
+    .slice(0, 3)
+    .map((position) => `\`${arrayPath}.${position}${leaf}\``)
+    .join(", ");
+  const more = positions.length > 3 ? ` and ${positions.length - 3} more` : "";
+  return `this pack names no rows of ${arrayPath} (the \`${field}\` value repeats), so cite the row by position: ${shown}${more}`;
 }
 
 async function chunkedRows<T>(

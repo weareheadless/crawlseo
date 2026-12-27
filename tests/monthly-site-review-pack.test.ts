@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildMonthlyReviewPack,
+  citationAddressHint,
   citationIndex,
   citationLabels,
   finalizePack,
@@ -396,6 +397,48 @@ describe("citationIndex and readCitation", () => {
     // reviewer copying an address should not have to guess per list.
     const rows = [{ url: "https://example.com/a", path: "/a", clicks: 1 }];
     expect(citationLabels({ movers: { losers: rows } })).toEqual({ "movers.losers": "path" });
+  });
+
+  it("addresses a row of an unnamed array by a field whose value picks out the value cited", () => {
+    // Demand trends arrive from several providers: `query` repeats across them
+    // and `product` differs, so no single field names the array. A value both
+    // providers agree on is still citable through the query that identifies it.
+    const rows = [
+      { query: "freediving record", product: "keyword_suggestions", recentVolume: 3600 },
+      { query: "freediving record", product: "keyword_related", recentVolume: 3600 },
+      { query: "freediving course near me", product: "keyword_suggestions", recentVolume: 480 },
+    ];
+    const pack = { market_evidence: { demand_trends: { rising: rows } } };
+    const index = citationIndex(pack);
+    expect(citationLabels(pack)).toEqual({});
+    expect(readCitation(index, "market_evidence.demand_trends.rising[query=freediving record].recentVolume")).toBe(3600);
+    expect(readCitation(index, "market_evidence.demand_trends.rising[query=freediving course near me].recentVolume")).toBe(
+      480,
+    );
+    // The providers disagree on `product`, so the shared query cannot address it.
+    expect(readCitation(index, "market_evidence.demand_trends.rising[query=freediving record].product")).toBeUndefined();
+    // The positional address is still what it always was.
+    expect(readCitation(index, "market_evidence.demand_trends.rising.1.product")).toBe("keyword_related");
+  });
+
+  it("points an unnamed array's failed address at the rows that carry it", () => {
+    const rows = [
+      { query: "freediving record", product: "keyword_suggestions", recentVolume: 3600 },
+      { query: "freediving record", product: "keyword_related", recentVolume: 3600 },
+    ];
+    const pack = { market_evidence: { demand_trends: { rising: rows } } };
+    const index = citationIndex(pack);
+    // `product` is not agreed between the two providers, so the alias cannot
+    // carry it; the repair message says where the row actually is.
+    expect(
+      citationAddressHint("market_evidence.demand_trends.rising[query=freediving record].product", index, {})
+    ).toBe(
+      "this pack names no rows of market_evidence.demand_trends.rising (the `query` value repeats), " +
+        "so cite the row by position: `market_evidence.demand_trends.rising.0.product`, " +
+        "`market_evidence.demand_trends.rising.1.product`",
+    );
+    // A label no row carries names nothing to point at.
+    expect(citationAddressHint("market_evidence.demand_trends.rising[query=missing].product", index, {})).toBeNull();
   });
 
   it("attaches citations and labels without indexing either", () => {

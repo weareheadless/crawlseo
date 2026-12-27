@@ -8,6 +8,7 @@ import {
   type AnalystToolDeps,
   type ToolSpend,
 } from "@/lib/reports/monthly-review-analyst";
+import { citationIndex } from "@/lib/reports/monthly-site-review-pack";
 
 /**
  * The citation index the pack builds: dotted path to the exact number or string
@@ -215,6 +216,52 @@ describe("validateMonthlyReview", () => {
     expect(result.ok).toBe(false);
     const issue = result.issues.find((entry) => entry.path === "initiatives.0.evidence.0.cite");
     expect(issue?.message).toBe('"movers.losers.0.baseline_clicks" is not a path in the pack');
+  });
+
+  it("accepts a citation to an unnamed array through the field its row shares", () => {
+    // demand_trends rows repeat `query` across providers, so the list has no
+    // published name; the volume both providers report is still exact.
+    const index = citationIndex({
+      market_evidence: {
+        demand_trends: {
+          rising: [
+            { query: "freediving record", product: "keyword_suggestions", recentVolume: 3600 },
+            { query: "freediving record", product: "keyword_related", recentVolume: 3600 },
+          ],
+        },
+      },
+    });
+    const review = validReview();
+    review.initiatives[0].evidence[0] = {
+      statement: "Two providers report a rising volume of 3,600 for that query.",
+      cite: "market_evidence.demand_trends.rising[query=freediving record].recentVolume",
+      value: 3600,
+    };
+    expect(validate(review, { citations: { ...CITATIONS, ...index } }).ok).toBe(true);
+  });
+
+  it("names the positions of an unnamed array's row in the repair message", () => {
+    const review = validReview();
+    review.initiatives[0].evidence[0] = {
+      statement: "The providers report the row, but disagree on its product.",
+      cite: "market_evidence.demand_trends.rising[query=freediving record].product",
+      value: "keyword_related",
+    };
+    const result = validate(review, {
+      citations: {
+        ...CITATIONS,
+        "market_evidence.demand_trends.rising.0.query": "freediving record",
+        "market_evidence.demand_trends.rising.0.product": "keyword_suggestions",
+        "market_evidence.demand_trends.rising.1.query": "freediving record",
+        "market_evidence.demand_trends.rising.1.product": "keyword_related",
+      },
+    });
+    expect(result.ok).toBe(false);
+    const issue = result.issues.find((entry) => entry.path === "initiatives.0.evidence.0.cite");
+    expect(issue?.message).toContain("names no rows of market_evidence.demand_trends.rising");
+    expect(issue?.message).toContain(
+      "`market_evidence.demand_trends.rising.0.product`, `market_evidence.demand_trends.rising.1.product`",
+    );
   });
 
   it("rejects a claim with nothing cited", () => {

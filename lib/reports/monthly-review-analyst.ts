@@ -20,6 +20,7 @@ import { readCompetitorPage } from "@/lib/funnel/competitor-page-gap";
 import { pageHostScope, pageIdentity } from "@/lib/opportunities/page-identity";
 import { fullestStoredCopy } from "@/lib/crawler/stored-copy";
 import {
+  citationAddressHint,
   citationUrlIdentity,
   decodeHtmlCharacterReferences,
   readCitation,
@@ -53,8 +54,17 @@ export const ANALYST_MAX_TOOL_CALLS = 40;
 export const ANALYST_MAX_PAID_CALLS = 6;
 /** Hard stop on model turns: a model that never writes the review must not bill forever. */
 export const ANALYST_MAX_TURNS = 24;
-/** One repair turn after a failed validation, then the review is stored as failed. */
-export const ANALYST_MAX_REPAIRS = 1;
+/**
+ * Repair turns after a failed validation, then the review is stored as failed.
+ *
+ * A repair returns the whole review, so a model re-typing a long stored
+ * statement can break a value no issue named: one arm's only remaining issue
+ * after its single repair was a weekly statement it had quoted exactly before
+ * and shortened while fixing five other fields. Two repairs let a document-
+ * level rewrite settle; `ANALYST_MAX_TURNS` and the run deadline still bound
+ * the cost, and a run that passes stops at the first valid review it writes.
+ */
+export const ANALYST_MAX_REPAIRS = 2;
 /**
  * The whole first message — brief, cards and pack — in characters. JSON runs
  * about four characters to the token, so 700k is roughly 175k tokens: it leaves
@@ -279,16 +289,16 @@ function normalizeQuoted(value: string): string {
     .toLowerCase();
 }
 
-/** The field that names each named array, when a run publishes it. */
-function citationHint(cite: string, labels: Record<string, string> | undefined): string | null {
-  if (!labels) return null;
-  const match = /^(.*)\[([A-Za-z_]+)=/.exec(cite);
-  if (!match) return null;
-  const [, arrayPath, field] = match;
-  if (!arrayPath || !field) return null;
-  const names = labels[arrayPath];
-  if (!names || names === field) return null;
-  return `this pack names ${arrayPath} rows by \`${names}\`, not \`${field}\` (see citation_labels), so the address is \`${arrayPath}[${names}=…]\``;
+/**
+ * The field that names each named array, when a run publishes it; the pack's
+ * own hint says how to re-address a row whose address does not resolve.
+ */
+function citationHint(
+  cite: string,
+  citations: Record<string, CitationValue>,
+  labels: Record<string, string> | undefined
+): string | null {
+  return citationAddressHint(cite, citations, labels);
 }
 
 function validateClaims(
@@ -323,7 +333,7 @@ function validateClaims(
     }
     const found = readCitation(citations, entry.cite);
     if (found === undefined) {
-      const hint = citationHint(entry.cite, citationLabels);
+      const hint = citationHint(entry.cite, citations, citationLabels);
       issues.push({
         path: `${claimPath}.cite`,
         message: `"${entry.cite}" is not a path in the pack${hint ? `; ${hint}` : ""}`,
@@ -1736,7 +1746,7 @@ export async function runMonthlyReview(input: MonthlyReviewRunInput): Promise<Mo
       messages.push({
         role: "user",
         content:
-          "Your review failed validation. Fix exactly these issues and return the corrected {\"review\":…}; do not change what you concluded, only what the check rejects. Keep every required field in the Review shape (including every initiative's priority, and exact quotes copied from the stored text); do not drop fields.\n" +
+          "Your review failed validation. Fix exactly these issues and return the corrected {\"review\":…}; do not change what you concluded, only what the check rejects. Keep every required field in the Review shape (including every initiative's priority, and exact quotes copied from the stored text); do not drop fields. Copy every value and every quote that no issue names exactly as your previous answer wrote it: the repaired review is re-sent as a whole document, so re-typing a long stored statement is how an exact quote gets shortened.\n" +
           JSON.stringify(lastIssues, null, 2).slice(0, 30_000),
       });
       continue;

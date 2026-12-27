@@ -1253,4 +1253,90 @@ describe("first-pass mocked monthly analyst run", () => {
     expect(request.messages[1]?.content).toContain('"priorExecution"');
     expect(request.messages[1]?.content).toContain('"critique"');
   });
+
+  function fixtureRun(onRepair?: (issues: Array<{ path: string; message: string }>) => void) {
+    const cutoff = new Date("2026-12-17T23:59:59.999Z");
+    return runMonthlyReview({
+      projectId: "project-1",
+      siteId: "site-1",
+      cutoff,
+      pack: realisticPack() as never,
+      openCards: enrichedCards() as never,
+      brief: { language: "en", audienceCountry: "US", facts: [] },
+      chain: [{ apiKey: "fixture", baseUrl: "https://example.invalid", model: "mock-analyst", provider: "mock" }],
+      ...(onRepair ? { onRepair } : {}),
+      deps: {
+        db: {
+          keyword: { findMany: async () => [] },
+          crawl: { findFirst: async () => null },
+          auditPage: { findMany: async () => [] },
+          opportunity: { findMany: async () => [] },
+        },
+        projectId: "project-1",
+        siteId: "site-1",
+        cutoff,
+        languageCode: "en",
+        locationCode: 2840,
+      },
+    });
+  }
+
+  it("uses a second repair when the first repair introduces a fresh failure", async () => {
+    // One arm's single repair fixed five fields and broke a statement it had
+    // quoted exactly, which no issue named. A whole-document rewrite gets a
+    // second attempt rather than failing the month.
+    mocks.chatJson.mockReset();
+    mocks.fetchGoogleSerp.mockReset();
+    const unresolvable = mockedReview();
+    unresolvable.initiatives[0].evidence[0] = {
+      statement: "The month had 21 clicks.",
+      cite: "trends.site.99.clicks",
+      value: 21,
+    };
+    const wrongValue = mockedReview();
+    wrongValue.diagnosis.claims[0] = {
+      statement: "November earned 21 clicks.",
+      cite: "trends.site.14.clicks",
+      value: 999,
+    };
+    mocks.chatJson
+      .mockResolvedValueOnce({ review: unresolvable })
+      .mockResolvedValueOnce({ review: wrongValue })
+      .mockResolvedValueOnce({ review: mockedReview() });
+    const repairs: string[] = [];
+    const result = await fixtureRun((issues) => repairs.push(issues[0]?.message ?? ""));
+
+    expect(result.status).toBe("valid");
+    expect(mocks.chatJson).toHaveBeenCalledTimes(3);
+    // Each repair names the failure it answers; the second one answers the
+    // value the first repair broke.
+    expect(repairs).toHaveLength(2);
+    expect(repairs[0]).toContain("trends.site.99.clicks");
+    expect(repairs[1]).toContain("the pack has 21 at trends.site.14.clicks, not 999");
+    // The repair says what to carry, not only what to fix: re-typing a stored
+    // statement is how an exact quote gets shortened.
+    const messages = (mocks.chatJson.mock.calls[0]?.[0] as { messages: Array<{ role: string; content: string }> }).messages;
+    expect(messages.some((message) => message.content.includes("Copy every value and every quote that no issue names exactly"))).toBe(
+      true,
+    );
+    expect(result.turns).toBe(3);
+  });
+
+  it("stops after the repair budget and stores the issues it last found", async () => {
+    mocks.chatJson.mockReset();
+    mocks.fetchGoogleSerp.mockReset();
+    const malformed = mockedReview();
+    malformed.initiatives[0].evidence[0] = {
+      statement: "The month had 21 clicks.",
+      cite: "trends.site.99.clicks",
+      value: 21,
+    };
+    mocks.chatJson.mockResolvedValue({ review: malformed });
+    const result = await fixtureRun();
+
+    expect(result.status).toBe("failed");
+    expect(mocks.chatJson).toHaveBeenCalledTimes(3);
+    expect(result.issues.some((issue) => issue.path === "initiatives.0.evidence.0.cite")).toBe(true);
+    expect(result.turns).toBe(3);
+  });
 });
