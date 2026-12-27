@@ -625,6 +625,54 @@ describe("buildMonthlyReviewPack", () => {
     expect(redirectText.text).toBeNull();
   });
 
+  it("reads one stored copy of a page the crawl stored twice, so its word count and text agree", async () => {
+    // A retried crawl job appended a second copy of every page before
+    // executeCrawl cleared its children: the two rows of one page differ.
+    const base = makeDb();
+    const pack = await buildPack({
+      db: {
+        ...base,
+        auditPage: {
+          findMany: async (args) => {
+            const rows = (await base.auditPage.findMany(args as never)) as Array<{
+              url: string;
+              title: string | null;
+              h1s: unknown;
+              wordCount: number;
+              contentText: string | null;
+              contentHash: string | null;
+            }>;
+            const where = (args as { where?: { url?: { in?: string[] } } }).where;
+            if (!where?.url?.in) return rows;
+            const full = rows.find((row) => row.url === A);
+            if (!full) return rows;
+            // The stub is the later row and the shortest text: last-wins (the
+            // old rule) would have reported this page as 100 words with a
+            // navigation-only body.
+            return [
+              { ...full, id: "cmy42t0ca0003oyy55orns0wm" },
+              ...rows.filter((row) => row.url !== A),
+              {
+                id: "cmy4a11ol1cw3oy774ky0bf38",
+                url: A,
+                title: "stub",
+                h1s: [],
+                wordCount: 100,
+                contentText: "nav and footer only",
+                contentHash: "hash-stub",
+              },
+            ];
+          },
+        },
+      },
+    });
+    const textPage = pack.page_text.pages.find((page) => page.url === A)!;
+    expect(textPage.status).toBe("stored");
+    expect(textPage.word_count).toBe(400);
+    expect(textPage.content_hash).toBe(`hash ${A}`);
+    expect(textPage.text).toBe("x".repeat(3_500));
+  });
+
   it("derives site changes from consecutive crawls and never dates the deploy", async () => {
     const pack = await buildPack();
     const changes = pack.site_changes;

@@ -29,6 +29,7 @@ import { fetchChannelSources, fetchKeyEventPages } from "@/lib/integrations/goog
 import { fetchPageAnalytics, fetchSearchAnalytics } from "@/lib/google/gsc-client";
 import { readBrandscriptStory } from "@/lib/brandscript/story";
 import { keptCrawlIds } from "@/lib/crawler/retention";
+import { fullestStoredCopyBy, pickStoredCopy } from "@/lib/crawler/stored-copy";
 
 export const MONTHLY_SITE_REVIEW_PACK_SCHEMA_VERSION = 1;
 
@@ -1673,6 +1674,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   }
 
   type StoredPageText = {
+    id: string;
     url: string;
     statusCode?: number | null;
     title: string | null;
@@ -1684,6 +1686,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   const isStoredCopy = (page: StoredPageText) =>
     typeof page.statusCode !== "number" || (page.statusCode >= 200 && page.statusCode < 300);
   const storedPageSelect = {
+    id: true,
     url: true,
     statusCode: true,
     title: true,
@@ -1702,11 +1705,9 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
         select: storedPageSelect,
       })) as StoredPageText[]).filter(isStoredCopy))
     : [];
-  const auditByKey = new Map<string, StoredPageText>();
-  for (const page of auditPages) {
-    const key = pageIdentity(page.url);
-    if (key) auditByKey.set(key, page);
-  }
+  // A retried crawl can hold two stored copies of one page; the pack, the
+  // analyst's read_page and the judge must all read the same one.
+  const auditByKey = fullestStoredCopyBy(auditPages, (page) => pageIdentity(page.url));
   if (crawl) {
     const missingKeys = new Set(
       textSelected.map((url) => pageIdentity(url)).filter((key): key is string => Boolean(key) && !auditByKey.has(key))
@@ -1733,7 +1734,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
         })) as StoredPageText[]).filter(isStoredCopy);
         for (const page of fallbackPages) {
           const key = pageIdentity(page.url);
-          if (key && !auditByKey.has(key)) auditByKey.set(key, page);
+          if (key) auditByKey.set(key, pickStoredCopy(auditByKey.get(key), page));
         }
       }
     }

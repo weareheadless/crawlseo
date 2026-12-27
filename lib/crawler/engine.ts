@@ -1482,6 +1482,28 @@ export async function persistCrawlLinks(
   }
 }
 
+/**
+ * A crawl row is reused when its job is retried (`runSiteCrawl` updates the
+ * queued row instead of creating another), and this crawl recomputes every
+ * page, link and issue in memory before it stores any of them. Clearing the
+ * children first makes the second run replace the first instead of appending a
+ * second copy of the whole site to the same crawl id.
+ *
+ * Cross-page readers assume one stored copy per page and pick the fullest one
+ * (`lib/crawler/stored-copy.ts`); this keeps new crawls from adding duplicates
+ * in the first place.
+ */
+export async function clearCrawlChildren(
+  client: Pick<typeof db, "auditPage" | "auditLink" | "crawlIssue">,
+  crawlId: string
+): Promise<void> {
+  // The same order retention deletes in: the link graph and the issues first,
+  // then the pages every one of them is keyed on.
+  await client.auditLink.deleteMany({ where: { crawlId } });
+  await client.crawlIssue.deleteMany({ where: { crawlId } });
+  await client.auditPage.deleteMany({ where: { crawlId } });
+}
+
 async function executeCrawl(
   crawlId: string,
   siteId: string,
@@ -1490,6 +1512,7 @@ async function executeCrawl(
   maxPages: number,
   priorityUrls: string[] = []
 ): Promise<CrawlResult> {
+  await clearCrawlChildren(db, crawlId);
   const issues: IssueInput[] = [];
   const pages: PageSnapshot[] = [];
   const auditPages: Array<{ url: string; projection: SchemaAuditProjection | null }> = [];

@@ -85,6 +85,17 @@ it every `MONTHLY_CYCLE_INTERVAL_MS` (6 h):
 - The site cycle queues one crawl per site per day and skips it while a crawl is
   open. An open crawl no crawl job runs any more and that started over 12 h ago
   (one worker run) is marked failed, and the day's crawl is queued.
+- A crawl row is reused by a retried crawl job, and the crawl recomputes every
+  page before it stores anything; `executeCrawl` therefore clears the crawl's
+  `AuditLink`, `CrawlIssue` and `AuditPage` rows first
+  (`clearCrawlChildren`), so a second run replaces the first instead of
+  appending a second copy of every page to the same crawl id. Crawls stored
+  before that still hold duplicates: every reader of one crawl picks the
+  **fullest stored copy** of a page (longest `contentText`, then `wordCount`,
+  then the later row, then the URL) through `lib/crawler/stored-copy.ts` — the
+  pack's `page_text`, the analyst's `read_page`, and the validation judge's
+  evidence bundle all read the same row, so a page's `word_count` and its text
+  always describe one copy.
 - Crawl history (`lib/crawler/retention.ts`): every crawl of the current and the
   previous UTC calendar month keeps its `AuditPage`, `AuditLink` and `CrawlIssue`
   rows; an older month keeps them for its first and last completed crawl; any

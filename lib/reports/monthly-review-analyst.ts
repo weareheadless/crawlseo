@@ -18,6 +18,7 @@ import { analystLlmChainConfigs } from "@/lib/ai/provider-chain";
 import { fetchGoogleSerp } from "@/lib/dataforseo/serp";
 import { readCompetitorPage } from "@/lib/funnel/competitor-page-gap";
 import { pageHostScope, pageIdentity } from "@/lib/opportunities/page-identity";
+import { fullestStoredCopy } from "@/lib/crawler/stored-copy";
 import {
   citationUrlIdentity,
   decodeHtmlCharacterReferences,
@@ -1087,8 +1088,8 @@ async function readPageTool(deps: AnalystToolDeps, url: string) {
       url: { in: matchingUrls },
     },
     orderBy: { url: "asc" },
-    select: { url: true, title: true, h1s: true, wordCount: true, contentText: true },
-  })) as Array<{ url: string; title: string | null; h1s: unknown; wordCount: number; contentText: string | null }>;
+    select: { id: true, url: true, title: true, h1s: true, wordCount: true, contentText: true },
+  })) as Array<{ id: string; url: string; title: string | null; h1s: unknown; wordCount: number; contentText: string | null }>;
   const exact = pages.filter((page) =>
     isStoredStatus(page) && pathKey(page.url) === path && samePageHost(url, page.url)
   );
@@ -1100,7 +1101,10 @@ async function readPageTool(deps: AnalystToolDeps, url: string) {
       note: "That exact page was not in the crawl; judge only what the pack shows.",
     };
   }
-  const page = exact[0]!;
+  // One crawl can store two copies of a page (a retried crawl job appended the
+  // second before `executeCrawl` cleared its children); read the same copy the
+  // pack and the judge read, so the word count and the text belong together.
+  const page = fullestStoredCopy(exact)!;
   return {
     status: "stored",
     url: page.url,
