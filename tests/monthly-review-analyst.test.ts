@@ -113,11 +113,12 @@ function validate(
     storedText?: (path: string) => string | null;
     qualityFindingsRequired?: boolean;
     citationLabels?: Record<string, string>;
+    citations?: Record<string, number | string | boolean>;
   } = {}
 ) {
   return validateMonthlyReview({
     review,
-    citations: CITATIONS,
+    citations: overrides.citations ?? CITATIONS,
     openCardIds: OPEN_CARDS,
     storedText: overrides.storedText ?? ((path) => STORED[path] ?? null),
     qualityFindingsRequired: overrides.qualityFindingsRequired ?? true,
