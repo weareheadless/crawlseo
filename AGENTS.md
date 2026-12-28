@@ -9,8 +9,10 @@
   every write, then a check of the live page. Read `docs/wix-delivery.md` and the
   bridge's `docs/PAGE_DELIVERY.md` before changing delivery code.
 - **AI is always available**: every model call goes through the Cloudflare AI
-  Gateway chain opencode → open-design → commandcode → openrouter
-  (`lib/ai/provider-chain.ts`, `lib/ai/chat.ts`), which moves to the next account
+  Gateway chain opencode → open-design → commandcode → openrouter. Try
+  OpenKodo once before OpenRouter only after OpenCode or CommandCode
+  reports exhausted credit or plan allowance. The shared client
+  (`lib/ai/provider-chain.ts`, `lib/ai/chat.ts`) moves to the next account
   on a refusal, a quota or an output limit by itself. One account's quota or
   wallet is never a reason to wait, postpone or call AI work blocked: run it and
   read the result. Only a refusal from every account is a failure.

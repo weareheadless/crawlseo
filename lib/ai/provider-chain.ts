@@ -8,7 +8,7 @@ import type { ChatConfig } from "@/lib/ai/chat";
  * Model calls are shell configuration, not tenant configuration. When
  * `AI_GATEWAY_URL` and `AI_GATEWAY_TOKEN` are set, every call goes through the
  * Cloudflare AI Gateway over the shared provider order (opencode → open-design
- * → commandcode → openrouter) using one gateway token; provider keys live in
+ * → commandcode → conditional OpenKodo → openrouter) using one gateway token; provider keys live in
  * the gateway. When the gateway is not configured, the old per-provider path
  * from `/SOCIAL/configs/llm.env` is kept as a fallback, in the same order.
  *
@@ -73,6 +73,22 @@ export function gatewayModelName(config: Pick<ChatConfig, "gatewayPrefix" | "pro
     LLM_GATEWAY_PREFIX[config.provider ?? ""] ??
     name.toLowerCase();
   return `${prefix}/${config.model}`;
+}
+
+/** Only the shared Gateway chain may expand. Keep direct and pinned subsets intact. */
+export function openKodoFallback(accounts: readonly ChatConfig[]): ChatConfig | undefined {
+  const router = accounts.find((c) => c.gateway && c.provider === "OPENROUTER");
+  if (!router || accounts.some((c) => c.provider === "OPENKODO")) return;
+  const shared = accounts.filter((c) => c.gateway && c.baseUrl === router.baseUrl && c.apiKey === router.apiKey);
+  if (!LLM_CHAIN_PROVIDERS.every(({ name }) => shared.some((c) => c.provider === name))) return;
+  return {
+    gateway: true,
+    baseUrl: router.baseUrl,
+    apiKey: router.apiKey,
+    provider: "OPENKODO",
+    gatewayPrefix: "custom-openkodo",
+    model: "deepseek-v4.1-flash-1214",
+  };
 }
 
 /**

@@ -209,7 +209,7 @@ describe("chatJson through the AI Gateway", () => {
     expect(usages).toEqual([{ provider: "OPENCODE", model: "deepseek-v4.1-flash", promptTokens: 11, completionTokens: 7, costMicros: 12 }]);
   });
 
-  it("falls through 402, 429 and 5xx accounts in order and asks OpenRouter for usage", async () => {
+  it("falls through 429, 402 and 5xx accounts in order and asks OpenRouter for usage", async () => {
     gatewayEnv();
     vi.resetModules();
     const { chatJson } = await import("@/lib/ai/chat");
@@ -218,8 +218,8 @@ describe("chatJson through the AI Gateway", () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string | URL | Request, init: RequestInit = {}) => {
       bodies.push(JSON.parse(String(init.body)));
       calls.push(init);
-      if (calls.length === 1) return new Response(JSON.stringify({ error: { message: "insufficient_quota" } }), { status: 402 });
-      if (calls.length === 2) return new Response("slow down", { status: 429 });
+      if (calls.length === 1) return new Response("slow down", { status: 429 });
+      if (calls.length === 2) return new Response(JSON.stringify({ error: { message: "insufficient_quota" } }), { status: 402 });
       if (calls.length === 3) return new Response("upstream down", { status: 503 });
       return new Response(sse('{"ok":true}'), { status: 200 });
     }));
@@ -247,6 +247,113 @@ describe("chatJson through the AI Gateway", () => {
     expect(new Headers(calls[0]!.headers).get("commandcode-session-id")).toBeNull();
     expect(new Headers(calls[2]!.headers).get("commandcode-session-id")?.startsWith("crawlseo-")).toBe(true);
     expect(new Headers(calls[3]!.headers).get("commandcode-session-id")).toBeNull();
+  });
+
+  it.each([
+    [402, "insufficient_quota", 503, "unavailable"],
+    [429, "OpenCode Go usage limit reached", 401, "unauthorized"],
+    [429, "rate limit", 400, "You have insufficient credits to make this request"],
+    [429, "credit_balance_exhausted", 402, "out of credits"],
+    [200, 'data: {"error":{"message":"insufficient balance"}}\n\n', 429, "rate limited"],
+  ] as const)("tries OpenKodo once on a spent account (%s %s, %s %s)", async (oc, ocBody, cc, ccBody) => {
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    const calls = vi.fn()
+      .mockResolvedValueOnce(new Response(ocBody, { status: oc }))
+      .mockResolvedValueOnce(new Response("no balance", { status: 402 }))
+      .mockResolvedValueOnce(new Response(ccBody, { status: cc }))
+      .mockResolvedValueOnce(new Response(sse('{"ok":true}')))
+      .mockResolvedValueOnce(new Response(sse('{"ok":true}')));
+    vi.stubGlobal("fetch", calls);
+    const beforeAttempt = vi.fn();
+    const providers: (string | undefined)[] = [];
+    const onUsage = vi.fn();
+    const chain = analystLlmChainConfigs();
+    const input = { chain, system: "s", user: "u", beforeAttempt, onUsage };
+    await expect(chatJson({ ...input, onAttempt: r => providers.push(r.provider) })).resolves.toEqual({ ok: true });
+    expect(providers).toEqual(["OPENCODE", "OPEN_DESIGN", "COMMANDCODE", "OPENKODO"]);
+    expect(beforeAttempt).toHaveBeenCalledTimes(4);
+    expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({ provider: "OPENKODO", model: "deepseek-v4.1-flash-1214" }));
+    const [url, init] = calls.mock.calls[3]!;
+    expect(url).toBe(`${GATEWAY_URL}/compat/chat/completions`);
+    const headers = new Headers(init.headers);
+    expect(headers.get("cf-aig-authorization")).toBe(`Bearer ${GATEWAY_TOKEN}`);
+    for (const name of ["authorization", "commandcode-session-id", "x-opencode-session"]) expect(headers.has(name)).toBe(false);
+    const payload = JSON.parse(init.body);
+    expect(payload.model).toBe("custom-openkodo/deepseek-v4.1-flash-1214");
+    expect(payload.stream).toBe(true);
+    for (const key of ["max_tokens", "reasoning_effort", "usage"]) expect(payload).not.toHaveProperty(key);
+    expect(chain).toHaveLength(4);
+    await chatJson(input);
+    expect(JSON.parse(calls.mock.calls[4]![1].body).model).toBe("custom-opencode-go/deepseek-v4.1-flash");
+  });
+
+  it.each([
+    [429, "too many requests"], [429, "rate_limit_exceeded"], [429, "quota per minute exceeded"],
+    [402, "in_flight_budget_exhausted"], [402, "insufficient credits until in-flight requests settle"],
+    [401, "invalid api key"], [403, "forbidden"], [404, "not found"],
+    [400, "vision image input is not supported"], [400, "model_not_in_plan"],
+    [503, "billing service unavailable"], [200, sse("", { finish: "length" })],
+  ] as const)("keeps ordinary fallthrough for HTTP %s %s", async (status, text) => {
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    const calls = vi.fn()
+      .mockResolvedValueOnce(new Response(text, { status }))
+      .mockResolvedValueOnce(new Response("out of credits", { status: 402 }))
+      .mockRejectedValueOnce(new Error("network timeout"))
+      .mockResolvedValueOnce(new Response(sse('{"ok":true}')));
+    vi.stubGlobal("fetch", calls);
+    await chatJson({ system: "s", user: "u" });
+    expect(calls.mock.calls.map(([, init]) => JSON.parse(init.body).model)).toEqual(llmChainConfigs().map(gatewayModelName));
+  });
+
+  it("continues to OpenRouter after one failed reserve attempt, even if both accounts ran out", async () => {
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    const calls = vi.fn()
+      .mockResolvedValueOnce(new Response("", { status: 402 }))
+      .mockResolvedValueOnce(new Response("", { status: 429 }))
+      .mockResolvedValueOnce(new Response("out of credits", { status: 400 }))
+      .mockResolvedValueOnce(new Response(sse("malformed")))
+      .mockResolvedValueOnce(new Response(sse('{"ok":true}')));
+    vi.stubGlobal("fetch", calls);
+    const providers: (string | undefined)[] = [];
+    await chatJson({ system: "s", user: "u", attempts: 3, onAttempt: r => providers.push(r.provider) });
+    expect(providers).toEqual(["OPENCODE", "OPEN_DESIGN", "COMMANDCODE", "OPENKODO", "OPENROUTER"]);
+  });
+
+  it("does not expand a pinned Gateway subset", async () => {
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    const calls = vi.fn(async () => new Response("out of credits", { status: 402 }));
+    vi.stubGlobal("fetch", calls);
+    await expect(chatJson({ chain: analystLlmChainConfigs().slice(0, 3), system: "s", user: "u" })).rejects.toThrow(/Every model account/);
+    expect(calls).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the earlier winner first and requires a new qualifying refusal on every call", async () => {
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    const calls = vi.fn()
+      .mockResolvedValueOnce(new Response("out of credits", { status: 402 }))
+      .mockResolvedValueOnce(new Response(sse('{"ok":true}')))
+      .mockResolvedValueOnce(new Response("insufficient balance", { status: 402 }))
+      .mockResolvedValueOnce(new Response("slow down", { status: 429 }))
+      .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
+      .mockResolvedValueOnce(new Response(sse('{"ok":true}')));
+    vi.stubGlobal("fetch", calls);
+    const input = { system: "s", user: "u" };
+    await chatJson(input);
+    await chatJson(input);
+    expect(calls.mock.calls.map(([, init]) => JSON.parse(init.body).model.split("/")[0])).toEqual([
+      "custom-opencode-go", "custom-open-design",
+      "custom-open-design", "custom-opencode-go", "custom-commandcode", "openrouter",
+    ]);
   });
 
   it("fails at once on a plain 400 without spending the next account and names the provider's text", async () => {

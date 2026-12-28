@@ -12,14 +12,14 @@
  * `Retry-After`, and serialises calls in-process so a run does not open several
  * requests at once.
  */
-import { llmChainConfigs, gatewayModelName, withOutputCeiling } from "@/lib/ai/provider-chain";
-import { assembleSse, gatewayHeaders, isGatewayExhausted } from "@/lib/ai/gateway";
+import { llmChainConfigs, gatewayModelName, openKodoFallback, withOutputCeiling } from "@/lib/ai/provider-chain";
+import { assembleSse, gatewayHeaders, isGatewayCreditExhausted, isGatewayExhausted } from "@/lib/ai/gateway";
 
 export type ChatConfig = {
   apiKey: string;
   baseUrl: string;
   model: string;
-  /** Provider id in the chain (OPENCODE, OPEN_DESIGN, COMMANDCODE, OPENROUTER). */
+  /** Provider id in the chain, including any conditional Gateway fallback. */
   provider?: string;
   /** True when apiKey is the AI Gateway token and baseUrl the gateway URL. */
   gateway?: boolean;
@@ -60,7 +60,7 @@ export type ChatJsonInput = {
   /**
    * The ordered accounts to try. Defaults to the host chain (AI Gateway when
    * configured, otherwise `/SOCIAL/configs/llm.env`) in its shared order
-   * (opencode → open-design → commandcode → openrouter). An account that
+   * (opencode → open-design → commandcode → conditional OpenKodo → openrouter). An account that
    * refuses for billing, an expired key or an unusable model moves to the next
    * one; a bad request does not.
    */
@@ -125,7 +125,8 @@ export class ChatError extends Error {
      */
     readonly billing = false,
     /** The account cannot answer this request; the chain may try the next one. */
-    readonly fallback = false
+    readonly fallback = false,
+    readonly gatewayCreditExhausted = false
   ) {
     super(message);
     this.name = "ChatError";
@@ -301,13 +302,16 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
               error: `HTTP ${response.status}`,
               responseText: body.slice(0, 500),
             });
-            if (isGatewayExhausted(response.status, body)) {
+            const spent = (config.provider === "OPENCODE" || config.provider === "COMMANDCODE") &&
+              isGatewayCreditExhausted(response.status, body);
+            if (spent || isGatewayExhausted(response.status, body)) {
               throw new ChatError(
                 `${providerLabel(config)} is unavailable for this account (HTTP ${response.status})${body ? `: ${body.slice(0, 300)}` : ""}`,
                 response.status,
                 Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1_000 : undefined,
                 false,
-                true
+                true,
+                spent
               );
             }
             throw new ChatError(
@@ -336,7 +340,8 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
               502,
               undefined,
               false,
-              true
+              true,
+              isGatewayCreditExhausted(undefined, message)
             );
           }
           const usage = assembled.usage;
@@ -615,9 +620,18 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
     ? [remembered, ...candidates.filter((config) => config !== remembered)]
     : candidates;
   const failures: string[] = [];
+  const reserve = openKodoFallback(chain);
+  if (reserve) {
+    const router = chain.findIndex((c) => c.gateway && c.provider === "OPENROUTER");
+    chain.splice(router, 0, reserve);
+  }
+  let spent = false;
   for (const config of chain) {
+    // A remembered OpenRouter may run first. Only a prior credit refusal in
+    // this call can activate its reserve, never a previous call's outcome.
+    if (config === reserve && !spent) continue;
     try {
-      const result = await chatJsonOnceThinkingOff(input, config);
+      const result = await chatJsonOnceThinkingOff(config === reserve ? { ...input, attempts: 1 } : input, config);
       lastGoodAccount = configKey(config);
       return result;
     } catch (error) {
@@ -626,6 +640,11 @@ export async function chatJson(input: ChatJsonInput): Promise<unknown> {
       // accounts' quota for nothing.
       if (!(error instanceof ChatError) || !(error.billing || error.fallback)) throw error;
       failures.push(`${providerLabel(config)}: ${error.message.slice(0, 300)}`);
+      if (reserve && error.gatewayCreditExhausted && config.gateway &&
+          (config.provider === "OPENCODE" || config.provider === "COMMANDCODE") &&
+          config.baseUrl === reserve.baseUrl && config.apiKey === reserve.apiKey) {
+        spent = true;
+      }
     }
   }
   // Name every account that refused, not only the last one. A single message

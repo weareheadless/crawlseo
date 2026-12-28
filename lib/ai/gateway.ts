@@ -37,6 +37,15 @@ const EXHAUSTED_HINTS = [
 
 const EXHAUSTED_STATUS = new Set([401, 402, 403, 404, 429]);
 
+/** A spent balance or plan allowance is narrower than an account refusal. */
+export function isGatewayCreditExhausted(status: number | undefined, body: string): boolean {
+  if (status !== undefined && ![400, 402, 429].includes(status)) return false;
+  const text = body.toLowerCase().replace(/[_-]+/g, " ");
+  if (/in flight budget exhausted|in flight requests settle/.test(text)) return false;
+  return status === 402 ||
+    /\b(insufficient (credits?|balance|quota|funds)|out of credits?|no credits? (left|remaining)|credit balance exhausted|balance is empty|credits? exhausted|exceeded your current quota|opencode go usage limit reached)\b/.test(text);
+}
+
 /**
  * Is this the provider's account problem (so the next account may answer), or
  * is the request itself wrong (a plain 400 would be refused by every account)?
