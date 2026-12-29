@@ -45,6 +45,13 @@ it("reconstructs the full original record across excerpt boundaries", () => {
   expect(first.remainingUnits).toBe(second.content.length);
   expect(JSON.parse(first.content + second.content)).toEqual(snapshot.pages[0]);
 });
+it("retrieves exact IDs together and distinguishes missing rows from text mismatches", () => {
+  const search = [{ id: "ab", query: "b" }, { id: "a", query: "b" }, { id: "b", query: "c" }];
+  const part = excerpt({ ...snapshot, search }, {
+    collection: "search", ids: ["a", "a", "b", "missing"], contains: "query\":\"b", offset: 0,
+  });
+  expect(part).toMatchObject({ matches: 1, missingIds: ["missing"], content: JSON.stringify(search[1]) });
+});
 it("searches full copy before returning an optional paginated URL inventory", () => {
   const pages = Array.from({ length: 2501 }, (_, i) => ({ id: `p${i}`, url: `/${i}`, contentText: i % 2 ? "Other" : "Visible" }));
   const request = { collection: "pages" as const, fields: ["url"], contains: "visible" };

@@ -135,6 +135,8 @@ search and website), Astra discovery, Sol review and validation. It records
 attempts, reported usage and optional evidence reads (12 per session,
 12,000 UTF-16 units per read with remaining counts). Analysts can request
 selected fields plus the original ID after a literal search across full records.
+An optional list of exact IDs retrieves originals together. The receipt lists
+IDs missing from that collection separately from records excluded by search.
 Large inventories can still exceed one session. Failed sites leave
 the cycle open. `opportunityChain` pins each role across Gateway accounts.
 These commands do not register a schedule, write to the application or
