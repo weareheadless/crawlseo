@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync, linkSync, unlinkSync } from "n
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { checkReview, checkSubmission } from "@/lib/research/opportunity-review";
-import { checkInvestigation, specialistJobs } from "@/lib/research/opportunity-session";
+import { checkInvestigation, optionalSources, specialistJobs } from "@/lib/research/opportunity-session";
 
 const root = process.argv[2];
 const stage = process.argv[3];
@@ -46,7 +46,7 @@ for (let n = 1; n <= sites; n++) {
     if (context.totals !== undefined && input("totals").length !== context.totals) throw new Error("Incomplete totals");
     const refs = new Set(["context"]);
     const sources = ["pages", "search", "ga4"];
-    if (context.previousPages !== undefined) sources.push("previousPages");
+    for (const source of optionalSources) if (context[source] !== undefined) sources.push(source);
     const evidence = ["competition", "work", "research"];
     if (context.formatVersion === 2) {
       if (context.totals === undefined || evidence.some(source => context[source] === undefined)) {
@@ -56,6 +56,7 @@ for (let n = 1; n <= sites; n++) {
     for (const source of evidence) {
       if (context[source] !== undefined) sources.push(source);
     }
+    const urls = new Map<string, string>();
     for (const source of sources) {
       const rows = input(source);
       if (!Array.isArray(rows) || rows.length !== context[source]) throw new Error("Incomplete snapshot");
@@ -65,6 +66,7 @@ for (let n = 1; n <= sites; n++) {
           throw new Error(`Invalid ${source} id`);
         }
         ids.add(row.id);
+        if (source === "pages" && typeof row.url === "string") urls.set(row.id, row.url);
         refs.add(`${source}:${row.id}`);
       }
     }
@@ -82,6 +84,13 @@ for (let n = 1; n <= sites; n++) {
       ? Object.fromEntries(Object.keys(specialistJobs).map(name =>
           [name, checkInvestigation(input(`${name}-luna`), refs)]))
       : undefined;
+    const bookmarks = investigations && context.inventoryVersion === 1
+      ? Object.fromEntries(Object.entries(investigations).flatMap(([name, report]) => {
+          if (!report.resumeAfterPageId) return [];
+          const url = urls.get(report.resumeAfterPageId);
+          if (!url) throw new Error("Missing bookmark URL");
+          return [[name, url]];
+        })) : undefined;
     const original = checkSubmission(input(analyst), refs);
     const originalHash = digest.copy().digest("hex");
     if (stage !== "check" && read(`${key}/${prefix}checked.json`).fingerprint !== originalHash) throw new Error("Review inputs changed");
@@ -102,7 +111,7 @@ for (let n = 1; n <= sites; n++) {
       const retained = new Set(review.priorities.map(item => item.index));
       // Keep reports from pre-adjacent captures byte-identical on retry.
       const includeIntent = context.previousPages !== undefined;
-      history.push({ projectId, siteId, cutoff, fingerprint, notes: checked.notes, assessment: review.assessment, investigations,
+      history.push({ projectId, siteId, cutoff, fingerprint, notes: checked.notes, assessment: review.assessment, investigations, bookmarks,
         proposals: checked.entries.map(item => {
           const { title, change, measure, uncertainty } = item.opportunity!;
           return { title, change, ...(includeIntent ? { measure, uncertainty } : {}), retained: retained.has(item.index) };

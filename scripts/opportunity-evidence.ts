@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { buildSiteBrief } from "@/lib/site/brief";
+import { readBrandscriptStory } from "@/lib/brandscript/story";
 import { queryPageTotals } from "@/lib/research/query-page-totals";
 import { lookupCompetitiveObservations } from "@/lib/research/competitive-observations";
 import { competitionRows } from "@/lib/research/replay-competition";
@@ -67,12 +68,24 @@ async function main() {
         const adjacent = compareCrawls(pages, previousCrawl ? previousPages : undefined);
         save(`${key}/previousPages.json`, previousPages);
         save(`${key}/crawlChanges.json`, adjacent.changes);
-        const search = await tx.keyword.findMany({
-          where: { siteId: site.id, date: { gte: start, lt: end } },
+        const allSearch = await tx.keyword.findMany({
+          where: { siteId: site.id, date: { lt: end } },
           orderBy: [{ impressions: "desc" }, { id: "asc" }],
           select: { id: true, date: true, query: true, page: true, device: true, country: true,
             impressions: true, clicks: true, position: true },
         });
+        const search = allSearch.filter(row => row.date >= start);
+        const earlierSearch = allSearch.filter(row => row.date < start);
+        save(`${key}/earlierSearch.json`, earlierSearch);
+        const story = await readBrandscriptStory(tx, site.projectId);
+        const monthly = await tx.monthlySiteReview.findMany({
+          where: { siteId: site.id, projectId: site.projectId, cutoff: { lte: cutoff }, updatedAt: { lte: cutoff } },
+          orderBy: [{ cutoff: "desc" }, { id: "asc" }],
+          select: { id: true, cutoff: true, periodStart: true, periodEnd: true, status: true, review: true, pack: true, packHash: true },
+        });
+        save(`${key}/monthly.json`, monthly.map(({ pack, review, ...row }) => ({
+          ...row, ...(row.status === "valid" ? { review, pack } : {}),
+        })));
         const ga4 = await tx.analyticsSnapshot.findMany({
           where: { siteId: site.id, source: "GA4", capturedAt: { lte: cutoff }, periodEnd: { lte: cutoff } },
           orderBy: [{ capturedAt: "desc" }, { id: "asc" }], select: { id: true, capturedAt: true, periodStart: true, periodEnd: true, data: true },
@@ -137,7 +150,10 @@ async function main() {
           },
           competition: competition.length, competitionCoverage: history.coverage, dedicatedSchema: dedicated,
           work: work.length, workCoverage: coverage, research: research.length,
-          priorReviews, investigationHistoryVersion: 1,
+          priorReviews, investigationHistoryVersion: 1, inventoryVersion: 1,
+          story, storyScope: "Project brandscript. Check site applicability; only trusted stories are owner accepted.",
+          earlierSearch: earlierSearch.length, earlierSearchEndExclusive: start,
+          monthly: monthly.length, monthlyScope: "Stored reviews and their original evidence packs. Only valid reviews include content. Cutoffs can be partial months. Neither review nor story proves delivery.",
           changes: changes.length, comparedWith: last?.cutoff ?? null, absent, workVersion, incomparable,
           changeScope: "Captured fields only. Absence may reflect a moving window or crawl coverage. Changes are pointers, not evidence.",
           totals: totals.length, totalsScope: "Exact query and page across returned devices and countries; cite original search row IDs.",

@@ -50,17 +50,18 @@ it("runs independent specialists, retries only a failed reviewer and leaves comp
     writeFileSync(join(cycle, "manifest.json"), JSON.stringify({ cutoff, sites: 1 }));
     writeFileSync(join(site, "context.json"), JSON.stringify({ formatVersion: 2, cutoff, investigationHistoryVersion: 1,
       brief: { projectId: "p", siteId: "s", domain: "example.invalid" },
-      pages: 0, search: 0, ga4: 0, work: 0, research: 0, competition: 0, totals: 0, crawlChanges: 0 }));
+      inventoryVersion: 1, pages: 1, search: 0, ga4: 0, work: 0, research: 0, competition: 0, totals: 0, crawlChanges: 0 }));
     const pointers = join(site, "crawlChanges.json");
     writeFileSync(pointers, "[]");
-    for (const k of ["pages", "search", "ga4", "work", "research", "competition", "totals"]) writeFileSync(join(site, k + ".json"), "[]");
+    writeFileSync(join(site, "pages.json"), JSON.stringify([{ id: "page", url: "/current" }]));
+    for (const k of ["search", "ga4", "work", "research", "competition", "totals"]) writeFileSync(join(site, k + ".json"), "[]");
     writeFileSync(mock, `
       global.fetch = async (_, init) => {
         const model = JSON.parse(init.body).model;
         require("node:fs").appendFileSync(__dirname + "/calls", model + "\\n");
         const review = model.endsWith("sol");
         if (review && process.env.FAIL_REVIEW === "1") return new Response("invalid request", {status:400});
-        const content = JSON.stringify(model.endsWith("luna") ? { findings: [], notes: "No coverage" } :
+        const content = JSON.stringify(model.endsWith("luna") ? { findings: [], notes: "No coverage", resumeAfterPageId: "page" } :
           review ? { priorities: [], assessment: "Agree" } : { opportunities: [], notes: "Hold" });
         const chunk = JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] });
         return new Response("data: " + chunk + "\\n\\ndata: [DONE]\\n\\n");
@@ -74,7 +75,8 @@ it("runs independent specialists, retries only a failed reviewer and leaves comp
     expect(run("0").status).toBe(0);
     const [history] = JSON.parse(readFileSync(join(cycle, "astra-history.json"), "utf8"));
     expect(Object.keys(history.investigations)).toEqual(["competition", "market", "analytics", "search", "website"]);
-    expect(history.investigations.market).toEqual({ findings: [], notes: "No coverage" });
+    expect(history.investigations.market).toEqual({ findings: [], notes: "No coverage", resumeAfterPageId: "page" });
+    expect(history.bookmarks.market).toBe("/current");
     expect(run("0").status).toBe(0);
     expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n").map(s => s.split("-").pop())).toEqual([
       "luna", "luna", "luna", "luna", "luna", "astra", "sol", "sol",

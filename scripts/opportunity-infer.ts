@@ -2,7 +2,7 @@
 import { appendFileSync, existsSync, linkSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { join, relative, sep } from "node:path";
-import { collections, opportunitySession, specialistJobs, type Snapshot } from "@/lib/research/opportunity-session";
+import { collections, opportunitySession, optionalSources, specialistJobs, type Snapshot } from "@/lib/research/opportunity-session";
 
 function publish(file: string, bytes: string) {
   const temp = `${file}.${randomUUID()}`;
@@ -30,7 +30,7 @@ async function main() {
         return [name, JSON.parse(bytes.toString("utf8"))];
       })) as Snapshot;
       if (snapshot.context.cutoff !== cutoff || snapshot.context.formatVersion !== 2) throw new Error("Snapshot mismatch");
-      for (const key of ["changes", "previousPages", "crawlChanges"] as const) {
+      for (const key of ["changes", ...optionalSources, "crawlChanges"] as const) {
         if (snapshot.context[key] === undefined) continue;
         const bytes = readFileSync(join(dir, `${key}.json`));
         hash.update(`${key}:${bytes.length}:`).update(bytes);

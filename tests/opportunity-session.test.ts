@@ -30,6 +30,22 @@ const snapshot: Snapshot = {
   context: { pages: 1, search: 0, competition: 0, research: 0, work: 0, totals: 0, ga4: 0 },
   pages: [{ id: "p", text: "abc".repeat(5000) }], search: [], competition: [], research: [], work: [], totals: [], ga4: [],
 };
+it("resumes each specialist independently across missing URLs and wraps without dropping pages", async () => {
+  vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
+  vi.stubEnv("AI_GATEWAY_TOKEN", "test");
+  const pages = [{ id: "z", url: "/z" }, { id: "a", url: "/a" }, { id: "c", url: "/c" }];
+  const priorReviews = [{ bookmarks: { website: "/b" } }, { bookmarks: { search: "/z" } }];
+  const input = { ...snapshot, pages, context: { ...snapshot.context, pages: 3, inventoryVersion: 1, priorReviews } };
+  for (const investigate of ["website", "market", "search"] as const) {
+    const infer = vi.fn().mockResolvedValueOnce({ read: { collection: "pages", offset: 0 } })
+      .mockResolvedValueOnce({ notes: "Hold", findings: [], resumeAfterPageId: "c" });
+    await opportunitySession(input, undefined, vi.fn(), infer, { investigate });
+    const rows = JSON.parse(infer.mock.calls[1][0].messages.at(-1).content).content.split("\n");
+    expect(rows.map((line: string) => JSON.parse(line).id)).toEqual(investigate === "website" ? ["c", "z", "a"] : ["a", "c", "z"]);
+  }
+  expect(() => checkInvestigation({ notes: "Hold", findings: [], resumeAfterPageId: "old" },
+    new Set(["previousPages:old"]))).toThrow("bookmark");
+});
 it("rejects incomplete and ambiguous previous observations before inference", async () => {
   const infer = vi.fn();
   for (const previousPages of [undefined, [], [null], [{ id: 2 }], [{ id: " " }], [{ id: "a" }, { id: "a" }]]) {
@@ -38,6 +54,20 @@ it("rejects incomplete and ambiguous previous observations before inference", as
       .rejects.toThrow(/(Invalid|Incomplete) previousPages/);
   }
   expect(infer).not.toHaveBeenCalled();
+});
+it("retrieves dated audit branches and checks older search references separately", async () => {
+  vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
+  vi.stubEnv("AI_GATEWAY_TOKEN", "test");
+  const input = { ...snapshot, context: { ...snapshot.context, monthly: 1, earlierSearch: 1 },
+    earlierSearch: [{ id: "old" }], monthly: [{ id: "audit", pack: { citations: "x".repeat(50000),
+      trends: { site: [{ clicks: 0 }] } }, review: { diagnosis: "Sparse" } }] };
+  const part = excerpt(input, { collection: "monthly", fields: ["pack.trends.site", "review.diagnosis"], offset: 0 });
+  expect(JSON.parse(part.content)).toEqual({ id: "audit", "pack.trends.site": [{ clicks: 0 }], "review.diagnosis": "Sparse" });
+  const report = { notes: "Check dates", findings: [{ observation: "A", implication: "B", uncertainty: "C",
+    sources: ["earlierSearch:old", "monthly:audit"] }] };
+  const infer = vi.fn().mockResolvedValue(report);
+  await expect(opportunitySession(input, undefined, vi.fn(), infer, { investigate: "analytics" })).resolves.toEqual(report);
+  await expect(opportunitySession({ ...input, monthly: [] }, undefined, vi.fn(), infer)).rejects.toThrow("Incomplete monthly");
 });
 it("reconstructs the full original record across excerpt boundaries", () => {
   const first = excerpt(snapshot, { collection: "pages", contains: "ABC", offset: 0 });

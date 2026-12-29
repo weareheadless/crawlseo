@@ -5,6 +5,9 @@ const identity = z.string().trim().min(1);
 const entry = z.object({
   projectId: identity, siteId: identity, cutoff: z.string().datetime(),
   fingerprint: identity, assessment: identity, notes: identity,
+  bookmarks: z.object({
+    competition: identity, market: identity, analytics: identity, search: identity, website: identity,
+  }).partial().strict().optional(),
   investigations: z.object({
     competition: investigation, market: investigation, analytics: investigation,
     search: investigation, website: investigation,

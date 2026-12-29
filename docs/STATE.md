@@ -157,6 +157,18 @@ not establish attribution. Prior reviews are readable in full by pagination.
 New automated captures retain all five validated specialist reports in that
 history. The opening brief lists their names; older observations cited in a
 report remain historical context and do not extend current citation access.
+Specialists may bookmark a current page ID. Reviewed histories resolve it to
+an exact URL for that specialist and site. The next inventory starts after
+the URL and wraps. A bookmark records a place, never proof of inspection.
+
+The private capture now carries the project's SB7 story with its trust label.
+`monthly` holds dated site reviews with the original packs for valid reviews;
+`fields` can select paths such as `pack.trends.site` or `review.diagnosis`.
+`earlierSearch` contains stored query rows before the recent 56-day window.
+Recent totals and change comparisons retain their original scope. Query-row
+sums can differ from the site totals in a monthly pack. Historical reviews
+may include an incomplete month. Check dates, source and coverage before
+comparing. An absent review or story remains absent.
 For captures with adjacent crawl support, history retains the original measure,
 uncertainty and review order. Earlier decisions keep their original fields.
 
