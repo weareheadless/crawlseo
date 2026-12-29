@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  ANALYST_MAX_PAID_CALLS,
   ANALYST_MAX_TOOL_CALLS,
   runTool,
   validateMonthlyReview,
@@ -480,8 +479,6 @@ describe("runTool budgets", () => {
       projectId: "project-1",
       siteId: "site-1",
       cutoff: new Date("2026-12-17T00:00:00Z"),
-      languageCode: "en",
-      locationCode: 2840,
       ...overrides,
     };
   }
@@ -497,43 +494,32 @@ describe("runTool budgets", () => {
     expect(budget.toolCalls).toBe(ANALYST_MAX_TOOL_CALLS);
   });
 
-  it("runs a paid SERP call and records what it cost", async () => {
-    const budget = spend();
-    let asked = "";
-    const note = await runTool(
-      "serp",
-      { query: "is puerto aventuras safe" },
-      deps({
-        serp: async (query) => {
-          asked = query;
-          return { results: [{ position: 1, title: "Result", url: "https://example.com/blog/a" }], costMicros: 2_000 };
-        },
-      }),
-      budget
-    );
-    expect(asked).toBe("is puerto aventuras safe");
-    expect(note).toContain('"position":1');
-    expect(budget.paidCalls).toBe(1);
-    expect(budget.costMicros).toBe(2_000);
-    expect(budget.toolCalls).toBe(1);
-  });
-
-  it("refuses a paid call once the paid budget is spent, without counting it", async () => {
-    const budget = spend({ paidCalls: ANALYST_MAX_PAID_CALLS });
-    const note = await runTool(
-      "serp",
-      { query: "anything" },
-      deps({
-        serp: async () => {
-          throw new Error("must not be called");
-        },
-      }),
-      budget
-    );
-    expect(note).toContain("paid-call budget exhausted");
-    expect(budget.paidCalls).toBe(ANALYST_MAX_PAID_CALLS);
-    expect(budget.toolCalls).toBe(1);
-  });
+  it.each(["serp", "competitor_page"])(
+    "returns a no-spend unavailability note for legacy %s requests",
+    async (tool) => {
+      const calls = { serp: 0, competitorPage: 0 };
+      const budget = spend({ paidCalls: 4, costMicros: 12_000 });
+      const note = await runTool(
+        tool,
+        { query: "anything", url: "https://competitor.example/page" },
+        deps({
+          serp: async () => {
+            calls.serp += 1;
+            throw new Error("must not be called");
+          },
+          competitorPage: async () => {
+            calls.competitorPage += 1;
+            throw new Error("must not be called");
+          },
+        }),
+        budget
+      );
+      expect(note).toContain(`${tool} is unavailable in the monthly review`);
+      expect(note).toContain("No provider call was made");
+      expect(calls).toEqual({ serp: 0, competitorPage: 0 });
+      expect(budget).toEqual({ toolCalls: 1, paidCalls: 4, costMicros: 12_000 });
+    }
+  );
 
   it("reads page text from the stored crawl, not the live site", async () => {
     const note = await runTool(
