@@ -1,7 +1,18 @@
 import { expect, it, vi, afterEach } from "vitest";
-import { checkInvestigation, excerpt, opportunitySession, type Snapshot } from "@/lib/research/opportunity-session";
+import { checkInvestigation, excerpt, monthlyClickRange, opportunitySession, type Snapshot } from "@/lib/research/opportunity-session";
 
 afterEach(() => vi.unstubAllEnvs());
+it("computes monthly click extremes from the entire series, excluding partial months and preserving ties", () => {
+  const site = [200, 4, 0, 0, 5, 300].map((clicks, i) => ({ month: `2026-0${i + 1}`, clicks, impressions: 400 }));
+  const record = { id: "r", cutoff: "2026-06-12", status: "valid", pack: {
+    period: { start: "2026-01-03", end: "2026-06-12", first_month_partial: true, last_month_partial: true },
+    trends: { site },
+  } };
+  expect(monthlyClickRange(record)).toMatchObject({ source: "monthly:r", calendarMonths: 4,
+    lowest: [site[2], site[3]], highest: [site[4]] });
+  expect(monthlyClickRange({ ...record, status: "invalid" })).toBeUndefined();
+  expect(monthlyClickRange(undefined)).toBeUndefined();
+});
 it("paginates historical context but requires original site observations for specialist claims", () => {
   const priorReviews = [{ notes: "A".repeat(15000) }, { notes: "B" }];
   const input = { ...snapshot, context: { ...snapshot.context, priorReviews } };

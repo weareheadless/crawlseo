@@ -97,6 +97,30 @@ export function resumeInventory(pages: unknown[], after: string) {
   return [...rows.slice(start), ...rows.slice(0, start)].map(r => r.row);
 }
 
+// A review's prose can contradict its own series. Preserve ties and distinguish
+// calendar boundaries from data completeness (see the pack's coverage).
+const monthlySeries = z.object({
+  id: z.string(), status: z.literal("valid"), cutoff: z.string(),
+  pack: z.object({
+    period: z.object({ start: z.string(), end: z.string(), first_month_partial: z.boolean(), last_month_partial: z.boolean() }),
+    trends: z.object({ site: z.array(z.object({ month: z.string(), clicks: z.number(), impressions: z.number() })) }),
+  }),
+});
+
+export function monthlyClickRange(record: unknown) {
+  const parsed = monthlySeries.safeParse(record);
+  if (!parsed.success) return undefined;
+  const { id, cutoff, pack: { period, trends } } = parsed.data;
+  const rows = trends.site.filter(row =>
+    !(period.first_month_partial && row.month === period.start.slice(0, 7)) &&
+    !(period.last_month_partial && row.month === period.end.slice(0, 7)));
+  if (!rows.length) return undefined;
+  const clicks = rows.map(row => row.clicks);
+  const low = Math.min(...clicks), high = Math.max(...clicks);
+  return { source: `monthly:${id}`, cutoff, calendarMonths: rows.length,
+    lowest: rows.filter(row => row.clicks === low), highest: rows.filter(row => row.clicks === high) };
+}
+
 export async function opportunitySession(snapshot: Snapshot, proposal: unknown | undefined,
   record: (event: object) => void, infer: (input: ChatJsonInput) => Promise<unknown> = chatJson,
   options: { investigate?: Specialty; specialists?: Partial<Record<Specialty, unknown>> } = {}) {
@@ -140,7 +164,10 @@ You can instead request {"read":{"collection":"pages","contains":"optional liter
   const messages: NonNullable<ChatJsonInput["messages"]> = [
     { role: "system", content: system + (inventory
       ? " Current pages are in URL order starting after your last bookmark and wrapping. Optionally return resumeAfterPageId (a current page ID without prefix) to bookmark your place for a future session. A bookmark does not imply inspection." : "") },
-    { role: "user", content: JSON.stringify({ context, resumeAfterUrl, priorReviewCount: Array.isArray(priorReviews) ? priorReviews.length : 0,
+    { role: "user", content: JSON.stringify({ context, resumeAfterUrl,
+      latestValidReviewSiteClicksExcludingPartialMonths: monthlyClickRange(snapshot.monthly?.find(row =>
+        (row as { status?: string })?.status === "valid")),
+      priorReviewCount: Array.isArray(priorReviews) ? priorReviews.length : 0,
       latestReview, proposal, specialistInterpretations: specialists }) },
   ];
   let corrected = false;
