@@ -6,12 +6,14 @@ page.
 
 ## What it does
 
-CrawlSEO is the SEO service behind the weareheadless platform (WAH) tenants:
-site-agent sites and Wix sites. For every site it:
+CrawlSEO is the SEO service behind WeAreHeadless (WAH). The current
+implementation uses one monthly analyst. Independent investigations,
+continuous opportunity development and strategic review are planned in
+[SPEC.md](SPEC.md). For connected sites the service:
 
 1. collects first-party evidence: Search Console, GA4, a crawl, Core Web Vitals;
-2. buys one capped monthly bundle of DataForSEO market data (rankings, SERPs,
-   volumes, competitors, AI surfaces) and runs research providers;
+2. runs research providers and a capped monthly DataForSEO bundle (rankings,
+   SERPs, volumes, competitors, AI surfaces);
 3. turns evidence into scored **opportunities** (`O1`–`O14`, `OpportunityType` in
    `prisma/schema.prisma`) on a board;
 4. once a month, has one analyst model write a **monthly site review** with
@@ -67,9 +69,11 @@ The **site cycle** (`lib/jobs/site-cycle.ts`) is the only scheduler; the worker 
 it every `MONTHLY_CYCLE_INTERVAL_MS` (6 h):
 
 - daily: knowledge, crawl, crawl history;
-- weekly: Search Console, weekly sweep, outcomes, research;
-- monthly: topic map, then the bundle (the bundle waits for the map, one retry);
-  the monthly review on or after the 2nd, for the previous month.
+- weekly: Search Console, weekly sweep and outcomes. GA4 has a sync worker
+  but no weekly job in this cycle. Market research follows the site's policy;
+- monthly: topic map, then the bundle. The monthly review is independent of
+  the purchase and runs from the second local day for the previous month,
+  starting with December 2026.
 
 ## Crawl
 
@@ -318,16 +322,16 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   crawl ids, role labels) sit behind one collapsed "Details for agents" per card.
   Open Opportunity cards sit
   under their job, duplicates fold under their keeper, flags show, "This month"
-  takes the first 3–5 open jobs in board order (phase 3's monthly review pick
-  plugs in at `selectThisMonthJobs`), and the rest, finished cards, and "Outside
+  takes the first 3–5 open jobs in board order (`selectThisMonthJobs`),
+  and the rest, finished cards, and "Outside
   the plan" are folded. A site without a trusted story shows the no-story prompt.
   `seo_get_plan_queue` returns only accepted cards in board order with action
   type, target and done check.
 
 ## Plan
 
-- `PlanItem` (per site, unique `(siteId, key)`) holds hole items and, from phase
-  3, review items. `lib/plan/` loads the trusted story (`readBrandscriptStory`),
+- `PlanItem` (per site, unique `(siteId, key)`) holds plan items. `lib/plan/`
+  loads the trusted story (`readBrandscriptStory`),
   the stored job map, the latest completed crawl's indexable pages and internal
   followed `AuditLink` rows, `attributeStoryPages` over 90 days of Search Console
   and 28-day Page/Keyword data; `--no-search-console` reads no Search Console
@@ -448,9 +452,8 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   collapsed list with their flags and collapsed duplicate count, and outside
   cards under "Outside the plan" with their reason. Accept / dismiss records
   `decidedBy`/`decidedAt`; accepting creates no task. Done is code-only.
-  Phase 3 adds the plan to the review pack and ties initiatives by `planItemId`;
-  phase 4 puts the board on the Overview page (the opportunities page keeps this
-  Plan section as a detail view).
+  The Overview page hosts the board; the opportunities page keeps this Plan
+  section as a detail view.
 
 ## Monthly review
 
@@ -586,12 +589,16 @@ slot. The worker refuses a slot whose generated client does not match its schema
   live page re-delivered.
 - The research proposal fills `audienceMotivations` with queries and `concerns`
   with analyst notes; the trust split keeps them out of `facts`.
-- The brandscript is not re-offered when evidence contradicts it, and drafts are
-  not scored on the SB7 checklist (SPEC phase 5).
+- The brandscript is not re-offered when evidence contradicts it.
 - Research jobs expire after about 21 days queued; the weekly AEO evaluation fails
   about half its questions (`~/.local/share/crawlseo-aeo-evaluation.log`); the
   outcomes cron logs only `[]`.
-- `research/pipeline.ts` and `research/topic-map-stage.ts` are unreachable.
+- The CLI and the `RESEARCH_RUN` compatibility handler can run `research/pipeline.ts`.
+  The scheduler queues `BUNDLE` separately. A research job can also trigger
+  paid acquisition and joins through tenant analysis. The bundle worker
+  refreshes detectors without first checking whether the map saw the purchase.
+- Cluster slugs and opportunity deduplication are project-wide. A site-specific
+  run in a shared project can affect another site's projections.
 - `normalizeSiteDomain` exists three times (`dataforseo/serp-attribution.ts`,
   `dataforseo/serp-competitors.ts`, `research/execution-authority.ts`).
 - `ConnectorBindingTransfer`, `LegacyBudgetImportReceipt` and
