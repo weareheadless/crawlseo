@@ -111,14 +111,27 @@ captures a read-only repeatable snapshot outside the checkout for every active
 site with a completed crawl: business brief, latest completed crawl, 56 complete
 UTC days of GSC query rows and stored GA4 periods. New captures include exact
 query/page totals with observed days, impression-weighted position and links
-to every contributing row. Treat these files as customer
+to every contributing row. Version 2 includes stored organic, local and AI
+observations, dedicated competitive snapshots where available, research
+sources, site-attributable opportunities (including detected and parked),
+recorded task targets and dated outcomes. Legacy ownership conflicts are
+withheld and counted per project. Treat these files as customer
 data. `scripts/opportunity-review.ts <directory> check` checks Luna submissions
 against each site's source IDs. `corrections` validates one separate submission
 after a reference defect. After independent Sol review, `report` verifies
 unchanged inputs and collects selected original proposals. Append `astra`
-to each stage for the separate single-analyst comparison. Neither script
-invokes inference or writes to the application. The snapshot excludes work
-history and competitor observations. A citation check establishes identity only.
+to each stage for strategic discovery, or `astra-next` for a repeat on the
+same evidence with the first Astra submission and review visible.
+A citation check establishes identity only.
+
+`scripts/opportunity-cycle.ts <private-directory> start` captures one fleet per
+UTC day or resumes unfinished work. Run `check astra` on the dated directory
+after discovery. After independent review, `finish` on the parent records all
+decisions, including holds and declined proposals. Missing reviews leave a
+failure receipt and can be retried. Later captures carry prior reviews by
+project and site. These commands do not invoke inference, register a schedule,
+write to the application or establish owner approval. `opportunityChain`
+pins each role across Gateway accounts; existing monthly jobs are unchanged.
 
 The scheduler refreshes the taxonomy before purchase. Only the first claim of
 `cycle:<month>:bundle` can buy evidence automatically. The pipeline checks the

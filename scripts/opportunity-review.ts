@@ -1,20 +1,31 @@
 /** Validate private replay outputs without changing proposals or review decisions. */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync, linkSync, unlinkSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { checkReview, checkSubmission } from "@/lib/research/opportunity-review";
 
 const root = process.argv[2];
 const stage = process.argv[3];
 const analyst = process.argv[4] ?? "luna";
-if (!["luna", "astra"].includes(analyst)) throw new Error("Expected luna or astra");
+if (!["luna", "astra", "astra-next"].includes(analyst)) throw new Error("Expected luna, astra or astra-next");
 const prefix = analyst === "luna" ? "" : `${analyst}-`;
 if (!root || !["check", "corrections", "report"].includes(stage)) throw new Error("Expected snapshot directory and check|corrections|report");
 const read = (file: string) => JSON.parse(readFileSync(join(root, file), "utf8"));
-const save = (file: string, data: unknown) =>
-  writeFileSync(join(root, file), JSON.stringify(data, null, 2), { flag: "wx", mode: 0o600 });
+const save = (file: string, data: unknown) => {
+  const target = join(root, file);
+  const bytes = JSON.stringify(data, null, 2);
+  if (existsSync(target)) {
+    if (readFileSync(target, "utf8") !== bytes) throw new Error("Existing review output differs");
+    return;
+  }
+  const temp = `${target}.${randomUUID()}`;
+  writeFileSync(temp, bytes, { flag: "wx", mode: 0o600 });
+  try { linkSync(temp, target); } finally { unlinkSync(temp); }
+};
 const { sites, cutoff } = read("manifest.json");
+if (!Number.isSafeInteger(sites) || sites < 1 || !cutoff) throw new Error("Invalid fleet manifest");
 const results = [];
+const history = [];
 for (let n = 1; n <= sites; n++) {
   const key = String(n).padStart(3, "0");
   try {
@@ -28,10 +39,35 @@ for (let n = 1; n <= sites; n++) {
     if (context.cutoff !== cutoff) throw new Error("Snapshot mismatch");
     if (context.totals !== undefined && input("totals").length !== context.totals) throw new Error("Incomplete totals");
     const refs = new Set(["context"]);
-    for (const source of ["pages", "search", "ga4"]) {
+    const sources = ["pages", "search", "ga4"];
+    const evidence = ["competition", "work", "research"];
+    if (context.formatVersion === 2) {
+      if (context.totals === undefined || evidence.some(source => context[source] === undefined)) {
+        throw new Error("Incomplete version 2 snapshot");
+      }
+    }
+    for (const source of evidence) {
+      if (context[source] !== undefined) sources.push(source);
+    }
+    for (const source of sources) {
       const rows = input(source);
-      if (rows.length !== context[source]) throw new Error("Incomplete snapshot");
-      for (const row of rows) refs.add(`${source}:${row.id}`);
+      if (!Array.isArray(rows) || rows.length !== context[source]) throw new Error("Incomplete snapshot");
+      const ids = new Set<string>();
+      for (const row of rows) {
+        if (!row || typeof row.id !== "string" || !row.id.trim() || ids.has(row.id)) {
+          throw new Error(`Invalid ${source} id`);
+        }
+        ids.add(row.id);
+        refs.add(`${source}:${row.id}`);
+      }
+    }
+    if (analyst === "astra-next") {
+      const prior = checkSubmission(input("astra"), refs);
+      const priorHash = digest.copy().digest("hex");
+      if (read(`${key}/astra-checked.json`).fingerprint !== priorHash || prior.entries.some(e => e.errors)) {
+        throw new Error("Unverified prior submission");
+      }
+      checkReview(input("astra-sol"), prior);
     }
     const original = checkSubmission(input(analyst), refs);
     const originalHash = digest.copy().digest("hex");
@@ -42,16 +78,30 @@ for (let n = 1; n <= sites; n++) {
     const checked = corrected ? checkSubmission(input(`${analyst}-correction`), refs) : original;
     const fingerprint = digest.digest("hex");
     const invalid = checked.entries.filter(entry => entry.errors).length;
+    if (invalid) process.exitCode = 1;
     const suffix = corrected ? "-correction" : "";
     if (stage !== "report") save(`${key}/${prefix}checked${suffix}.json`, { fingerprint, ...checked });
     else if (corrected && read(`${key}/${prefix}checked-correction.json`).fingerprint !== fingerprint) throw new Error("Correction changed");
     const review = stage === "report" ? checkReview(read(`${key}/${prefix}sol${suffix}.json`), checked) : undefined;
+    if (review && context.formatVersion === 2 && !invalid) {
+      const { projectId, siteId } = context.brief;
+      if (!projectId || !siteId) throw new Error("Missing review ownership");
+      const retained = new Set(review.priorities.map(item => item.index));
+      history.push({ projectId, siteId, cutoff, fingerprint, notes: checked.notes, assessment: review.assessment,
+        proposals: checked.entries.map(item => ({
+          title: item.opportunity!.title, change: item.opportunity!.change, retained: retained.has(item.index),
+        })) });
+    }
     results.push({ key, fingerprint, corrected, domain: context.brief.domain, proposed: checked.entries.length, invalid, notes: checked.notes, review });
   } catch (error) {
     results.push({ key, failure: error instanceof Error ? error.message : "Unknown failure" });
     process.exitCode = 1;
   }
 }
-if (stage === "report") save(`${prefix}review.json`, { cutoff, analyst, results });
+if (stage === "report") {
+  const file = process.exitCode ? `${prefix}failure-${randomUUID()}.json` : `${prefix}review.json`;
+  save(file, { cutoff, analyst, results });
+}
+if (stage === "report" && history.length === sites) save(`${prefix}history.json`, history);
 console.log(results.map(({ key, proposed, invalid, failure, review }) =>
   ({ key, proposed, invalid, failed: Boolean(failure), priorities: review?.priorities.length })));

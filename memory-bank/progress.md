@@ -19,6 +19,8 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Check GSC investigation cutoffs on new imports and corrections; preserve unknown legacy times.
 - [x] Capture the eligible fleet in one read-only snapshot for private opportunity evaluation.
 - [x] Review the unedited Luna results with Sol, retaining invalid citations and a separate correction.
+- [x] Compare Astra independently and verify version 2 capture against the legacy schema.
+- [x] Exercise private cycle resumption and reviewed holds; verify legacy and explicit site ownership in PostgreSQL.
 - [ ] Establish independent commercial support, continuity with existing work and outcome measurement.
 - [ ] Verify live inference and continuing progress beyond fresh research plans.
 - [ ] Record approved paid-provider, live delivery and unattended scheduler evidence separately.

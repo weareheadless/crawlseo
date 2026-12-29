@@ -2,11 +2,15 @@
  * Compatible with pre-migration sites: GSC availability is unknown, and
  * legacy project-only work cannot safely be assigned to a site.
  */
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { buildSiteBrief } from "@/lib/site/brief";
 import { queryPageTotals } from "@/lib/research/query-page-totals";
+import { lookupCompetitiveObservations } from "@/lib/research/competitive-observations";
+import { competitionRows } from "@/lib/research/replay-competition";
+import { replayWork } from "@/lib/research/replay-work";
+import { indexOpportunityHistory } from "@/lib/research/opportunity-history";
 
 async function main() {
   const destination = process.argv[2];
@@ -16,6 +20,7 @@ async function main() {
   const path = relative(realpathSync(join(import.meta.dirname, "..")), parent);
   if (path !== ".." && !path.startsWith(`..${sep}`)) throw new Error("Output must be outside checkout");
   const url = new URL(process.env.DATABASE_URL!);
+  const previous = process.argv.slice(3).map(file => JSON.parse(readFileSync(file, "utf8")));
   url.searchParams.set("options", "-c default_transaction_read_only=on");
   const db = new PrismaClient({ datasourceUrl: url.href });
   const save = (path: string, value: unknown) =>
@@ -25,7 +30,10 @@ async function main() {
       const [state] = await tx.$queryRaw<{ transaction_read_only: string }[]>`SHOW transaction_read_only`;
       if (state.transaction_read_only !== "on") throw new Error("Read-only snapshot required");
       mkdirSync(directory, { mode: 0o700 });
-      const cutoff = new Date();
+      const [{ cutoff, dedicated }] = await tx.$queryRaw<{ cutoff: Date; dedicated: boolean }[]>`
+        SELECT transaction_timestamp() AS cutoff,
+          'competitive_snapshot' = ANY(enum_range(NULL::"EvidenceRecordKind")::text[]) AS dedicated`;
+      const historyFor = indexOpportunityHistory(previous, cutoff);
       const end = new Date(cutoff);
       end.setUTCHours(0, 0, 0, 0);
       const start = new Date(end.getTime() - 56 * 86400000);
@@ -38,7 +46,7 @@ async function main() {
         const key = String(i + 1).padStart(3, "0");
         mkdirSync(join(directory, key), { mode: 0o700 });
         const brief = await buildSiteBrief(tx, site.id);
-        if (brief.projectId !== site.projectId) throw new Error("Ownership changed");
+        if (!site.projectId || brief.projectId !== site.projectId) throw new Error("Ownership changed");
         const crawl = await tx.crawl.findFirstOrThrow({
           where: { siteId: site.id, status: "COMPLETED", finishedAt: { lte: cutoff } },
           orderBy: [{ finishedAt: "desc" }, { id: "asc" }], select: { id: true, finishedAt: true },
@@ -56,14 +64,29 @@ async function main() {
         });
         const ga4 = await tx.analyticsSnapshot.findMany({
           where: { siteId: site.id, source: "GA4", capturedAt: { lte: cutoff }, periodEnd: { lte: cutoff } },
-          orderBy: { capturedAt: "desc" }, select: { id: true, capturedAt: true, periodStart: true, periodEnd: true, data: true },
+          orderBy: [{ capturedAt: "desc" }, { id: "asc" }], select: { id: true, capturedAt: true, periodStart: true, periodEnd: true, data: true },
+        });
+        const history = await lookupCompetitiveObservations(tx, {
+          projectId: site.projectId, siteId: site.id, cutoff, legacyEvidenceKinds: !dedicated,
+        });
+        const competition = competitionRows(history);
+        const { work, coverage } = await replayWork(tx, site.projectId, site.id, cutoff);
+        const research = await tx.researchSource.findMany({
+          where: { run: { projectId: site.projectId, siteId: site.id, createdAt: { lte: cutoff } },
+            createdAt: { lte: cutoff }, retrievedAt: { lte: cutoff } },
+          select: { id: true, runId: true, provider: true, url: true, title: true, language: true,
+            publishedAt: true, retrievedAt: true, contentHash: true, excerpt: true },
+          orderBy: [{ retrievedAt: "desc" }, { id: "asc" }],
         });
         const totals = queryPageTotals(search);
-        save(`${key}/context.json`, { cutoff, brief, crawl, pages: pages.length, search: search.length,
+        save(`${key}/context.json`, { formatVersion: 2, cutoff, brief, crawl, pages: pages.length, search: search.length,
+          competition: competition.length, competitionCoverage: history.coverage, dedicatedSchema: dedicated,
+          work: work.length, workCoverage: coverage, research: research.length,
+          priorReviews: historyFor(site.projectId, site.id),
           totals: totals.length, totalsScope: "Exact query and page across returned devices and countries; cite original search row IDs.",
           ga4: ga4.length, searchStart: start, searchEndExclusive: end,
-          limitations: "Latest completed crawl only. GSC report dates, import times unknown. Existing work and competitor evidence not assessed." });
-        for (const [name, rows] of Object.entries({ pages, search, ga4, totals })) {
+          limitations: "Latest completed crawl only. GSC report dates, import times unknown. Stored observations only; missing coverage is unknown. Work status alone cannot establish impact." });
+        for (const [name, rows] of Object.entries({ pages, search, ga4, totals, competition, work, research })) {
           save(`${key}/${name}.json`, rows);
         }
       }

@@ -31,3 +31,7 @@ the decisions were documented here.
   Sol or Astra for independent strategic review. Defer open-weight comparisons.
   Completion requires real commercially useful results because successful
   execution alone says nothing about the quality of advice.
+- **D010 · 2026-12-29** — Supersede D009's role assignment. Sol retained
+  15 of 16 Astra proposals and 4 of 9 Luna proposals on the same frozen fleet.
+  Use Astra for strategic discovery, Luna for investigation and Sol for review.
+  This is a provisional choice pending owner decisions and measured outcomes.

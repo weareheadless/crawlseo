@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { lookupCompetitiveObservations } from "@/lib/research/competitive-observations";
 import { planCompetition } from "@/lib/research/plan-competition";
+import { competitionRows } from "@/lib/research/replay-competition";
 import {
   buildCompetitiveRequest, competitiveLocale, competitiveScope, type CompetitiveRequest,
 } from "@/lib/dataforseo/competitive-requests";
@@ -48,6 +49,22 @@ function dbWith(rows: ReturnType<typeof evidence>[], validSite = true) {
 }
 
 describe("read-only competitive observations", () => {
+  it("keeps distinct citations for results on the same legacy SERP", async () => {
+    const db = dbWith([evidence({ id: "a", payload: { organic: [
+      { rank: 1, url: "https://one.example/x", title: "X" },
+      { rank: 2, url: "https://two.example/y", title: "Y" },
+    ] } })]);
+    const history = await lookupCompetitiveObservations(db as never, {
+      projectId: site.projectId, siteId: site.id, cutoff, legacyEvidenceKinds: true,
+    });
+    expect(db.evidenceRecord.findMany.mock.calls[0][0]).toMatchObject({
+      where: { kind: { in: ["serp_snapshot", "ai_visibility_observation"] } },
+    });
+    expect(competitionRows(history)).toMatchObject([
+      { id: "a:organic:0", evidenceId: "a", rank: 1 },
+      { id: "a:organic:1", evidenceId: "a", rank: 2 },
+    ]);
+  });
   it("counts oversized UTF-8 rows without hiding other results or losing access to the original", async () => {
     const title = "界".repeat(5000);
     const db = dbWith([evidence({ id: "deep", payload: { organic: [

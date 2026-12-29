@@ -1,0 +1,17 @@
+import { expect, it } from "vitest";
+import { indexOpportunityHistory } from "@/lib/research/opportunity-history";
+
+it("carries holds and rejected proposals by project and site, independent of fleet order", () => {
+  const cutoff = new Date("2026-04-01Z");
+  const row = { siteId: "s", projectId: "p", cutoff: "2026-02-01T00:00:00.000Z",
+    fingerprint: "a", notes: "limited", assessment: "hold", proposals: [] };
+  const later = { ...row, cutoff: "2026-03-01T00:00:00.000Z",
+    proposals: [{ title: "Example", change: "Review", retained: false }] };
+  const lookup = indexOpportunityHistory([[later], [row, { ...row, siteId: "other" }]], cutoff);
+  expect(lookup("p", "s")).toEqual([row, later]);
+  expect(lookup("p", "other")).toEqual([row].map(r => ({ ...r, siteId: "other" })));
+  expect(lookup("other", "s")).toEqual([]);
+  expect(() => indexOpportunityHistory([[row], [row]], cutoff)).toThrow("Duplicate");
+  expect(() => indexOpportunityHistory([[later]], new Date(later.cutoff))).toThrow("earlier");
+  expect(() => indexOpportunityHistory([[{ ...row, siteId: "" }]], cutoff)).toThrow();
+});

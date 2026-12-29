@@ -87,7 +87,7 @@ export function openKodoFallback(accounts: readonly ChatConfig[]): ChatConfig | 
     apiKey: router.apiKey,
     provider: "OPENKODO",
     gatewayPrefix: "custom-openkodo",
-    model: "deepseek-v4.1-flash-1214",
+    model: router.reserveModel ?? "deepseek-v4.1-flash-1214",
   };
 }
 
@@ -260,4 +260,21 @@ export function analystLlmChainConfigs(options: {
     const ceiling = outputCeilingFor(provider, model);
     return { ...config, model, ...(ceiling ? { maxOutputTokens: ceiling } : {}) };
   });
+}
+
+const opportunityModels = {
+  investigation: "gpt-6-luna",
+  discovery: "gpt-6.3-astra",
+  review: "gpt-6.2-sol",
+} as const;
+
+/** Keep the same role across provider refusals. Never fall back to a direct
+ * account or to a different analyst during a comparison. */
+export function opportunityChain(role: keyof typeof opportunityModels, env = process.env): ChatConfig[] {
+  if (!gatewayConfig(env)) throw new Error("Opportunity review requires AI Gateway");
+  const model = opportunityModels[role];
+  return llmChainConfigs({ env }).map(config => ({
+    ...config, reserveModel: model,
+    model: ["COMMANDCODE", "OPENROUTER"].includes(config.provider!) ? `openai/${model}` : model,
+  }));
 }

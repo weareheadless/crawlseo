@@ -41,6 +41,8 @@ export type CompetitiveObservationInput = {
   device?: string;
   /** Transport page size only. All pages are read; this is never a result cap. */
   pageSize?: number;
+  /** Read-only snapshots taken before the dedicated measurement migration. */
+  legacyEvidenceKinds?: boolean;
 };
 
 export type CompetitiveOrganicResult = {
@@ -348,7 +350,9 @@ export async function lookupCompetitiveObservations(
         siteId: input.siteId,
         site: { projectId: input.projectId, retiredAt: null },
         project: { retiredAt: null },
-        kind: { in: ["serp_snapshot", "ai_visibility_observation", "competitive_snapshot"] },
+        kind: { in: input.legacyEvidenceKinds
+          ? ["serp_snapshot", "ai_visibility_observation"]
+          : ["serp_snapshot", "ai_visibility_observation", "competitive_snapshot"] },
         observedAt: { lte: input.cutoff },
         createdAt: { lte: input.cutoff },
         OR: [

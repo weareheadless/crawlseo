@@ -168,6 +168,8 @@ describe("SSE assembly and exhausted-account rules", () => {
       expect(isGatewayExhausted(status, "{}")).toBe(true);
     }
     expect(isGatewayExhausted(400, "invalid request schema")).toBe(false);
+    expect(isGatewayExhausted(400, "Model example isn't included in OpenCode Go.")).toBe(true);
+    expect(isGatewayExhausted(400, '{"error":{"code":"unsupported_model"}}')).toBe(true);
     expect(isGatewayExhausted(402, "")).toBe(true);
     expect(isGatewayExhausted(400, "insufficient balance")).toBe(true);
     expect(isGatewayExhausted(400, "vision image input is not supported")).toBe(true);
