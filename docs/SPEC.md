@@ -156,10 +156,12 @@ distinguishable. A useful proposal explains the business case, the change
 and how the owner could tell whether it helped. Avoid duplicating open,
 accepted or delivered work.
 
-Use OpenAI Astra for strategic opportunity development, Luna for supporting
-investigation and Sol for independent challenge. Revisit that choice against
-owner decisions and outcomes. Evaluate open-weight alternatives later on the same
-evidence. Give the reviewer access to the underlying evidence and independent work.
+Use OpenAI Luna for specialist investigations and one Astra synthesis pass
+for strategic opportunity development and prioritisation. Keep each site's
+evidence and decisions separate. Sol is optional for independent evaluation
+during tests. Keep tests on OpenAI until the owner authorises a change.
+Revisit model choices against owner decisions and outcomes. Give any
+independent reviewer access to the underlying evidence and specialist work.
 It judges priorities and trade-offs, revisits longer-term direction and
 learns from results. Preserve meaningful disagreement. The most useful
 decision may be to wait or to do nothing. An empty recommendation set is

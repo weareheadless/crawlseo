@@ -131,7 +131,10 @@ decisions, including holds and declined proposals. Missing reviews leave a
 failure receipt and can be retried. Later captures carry prior reviews by
 project and site. For a separate private Gateway ledger, `run` combines
 capture, independent Luna investigations (competition, market, analytics,
-search and website), Astra discovery, Sol review and validation. It records
+search and website), Astra discovery, Sol review and validation. This Gateway
+command still requires the separate reviewer. The current signed-in tests
+use Luna investigators and one Astra synthesis, reserving independent review
+for comparisons. The Gateway command records
 attempts, reported usage and optional evidence reads (12 per session,
 12,000 UTF-16 units per read with remaining counts). Analysts can request
 selected fields plus the original ID after a literal search across full records.

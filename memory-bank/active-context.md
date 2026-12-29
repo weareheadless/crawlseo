@@ -5,6 +5,13 @@ Check `feat/marketing-intelligence`, the diff and draft PRs
 [platform #40](https://github.com/weareheadless/platform/pull/40) before resuming.
 See STATE for replay commands and #310 for the disposable release proof.
 
+Use D011 for ongoing tests. `../mi-blind-1/report.json` is a separate
+two-Astra benchmark. Sol prioritized six of eight submissions; two pairs
+overlap and one selected idea repeats an earlier crawl-only proposal missing
+from the supplied history. Check site and project IDs before attributing
+history. `../mi-market-time-1` splits external observations at December 1 UTC
+with fixed business context. No production inference during this test.
+
 Private `../mi-proof-1/opportunities.txt` and `proof.json` preserve five
 signed-in Astra proposals, Sol's three retained decisions and two holds,
 source rows, audit errata and retrospective accounts of influence. Keep

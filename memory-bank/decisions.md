@@ -35,3 +35,7 @@ the decisions were documented here.
   15 of 16 Astra proposals and 4 of 9 Luna proposals on the same frozen fleet.
   Use Astra for strategic discovery, Luna for investigation and Sol for review.
   This is a provisional choice pending owner decisions and measured outcomes.
+- **D011 · 2026-12-29** — Supersede D010's routine reviewer assignment in
+  signed-in tests. Use Luna workers and one Astra synthesis for decisions.
+  Keep Sol optional for independent benchmarks. The owner wants the costly
+  model concentrated on synthesis and OpenAI only until further instruction.
