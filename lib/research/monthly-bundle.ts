@@ -148,6 +148,7 @@ export type BundleRunSummary = {
   id: string;
   status: string;
   createdAt: string | null;
+  updatedAt: string | null;
   completedAt: string | null;
   costMicros: number;
   sourceCount: number;
@@ -1560,6 +1561,7 @@ export async function runMonthlyBundle(
     (!input.resume || existingRun?.status === "RUNNING" || existingRun?.status === "COMPLETED");
   let priorSpendMicros = 0;
   let priorPaidCalls = 0;
+  let originalApprovedCapMicros: number | null = null;
   if (input.mode === "execute" && input.resume && existingRun &&
       (existingRun.status === "PARTIAL" || existingRun.status === "FAILED")) {
     const prior = await db.researchRun.findFirst({ where: { id: existingRun.id } });
@@ -1569,18 +1571,31 @@ export async function runMonthlyBundle(
       Number(priorBundle.actualMicros ?? 0) || 0
     );
     priorPaidCalls = Number(priorBundle.paidCalls ?? 0) || 0;
+    originalApprovedCapMicros = originalBundleCapMicros(prior?.report);
   }
+  const runCaps = originalApprovedCapMicros === null
+    ? caps
+    : { ...caps, capMicros: Math.min(caps.capMicros, originalApprovedCapMicros) };
   const planCaps = {
-    ...caps,
-    capMicros: Math.max(1, caps.capMicros - priorSpendMicros),
+    ...runCaps,
+    capMicros: Math.max(1, runCaps.capMicros - priorSpendMicros),
   };
-  const context = await resolveSiteContext(db, site.id);
-  const locale = await resolveBundleLocale({
-    mode: input.mode,
+  const receiptRun = receiptOnly && existingRun
+    ? await db.researchRun.findFirst({ where: { id: existingRun.id } })
+    : null;
+  const receiptBundle = latestBundleReceipt(receiptRun?.report);
+  const persistedLocale = bundleLocale(receiptBundle.locale);
+  const context = receiptOnly && persistedLocale
+    ? null
+    : await resolveSiteContext(db, site.id);
+  const locale = persistedLocale ?? await resolveBundleLocale({
+    // Old receipts without locale facts still need a display plan. Use the
+    // non-provider path; never resolve a locale against DataForSEO for reuse.
+    mode: receiptOnly ? "dry-run" : input.mode,
     db,
     siteId: site.id,
     projectId: site.projectId,
-    context,
+    context: context!,
     language: input.language,
     country: input.country,
     inferMarket: input.mode === "execute" && !receiptOnly,
@@ -1596,7 +1611,7 @@ export async function runMonthlyBundle(
     deps,
     existingRun,
     inferDiscovery: input.mode === "execute" && !receiptOnly,
-    contextMarkets: context.audienceCountries,
+    contextMarkets: context?.audienceCountries ?? [],
   });
 
   if (input.mode === "dry-run") {
@@ -1618,7 +1633,9 @@ export async function runMonthlyBundle(
 
   const existingResult = async (summary: BundleRunSummary): Promise<BundleResult> => {
     plan.warnings.push("existing bundle receipt reused; no provider calls were made, and discovery seeds and market inference were not planned");
-    const stored = await db.researchRun.findFirst({ where: { id: summary.id } });
+    const stored = summary.id === receiptRun?.id
+      ? receiptRun
+      : await db.researchRun.findFirst({ where: { id: summary.id } });
     return {
       status: "existing",
       exitCode: summary.status === "RUNNING" ? 4 : 0,
@@ -1645,11 +1662,11 @@ export async function runMonthlyBundle(
   }
 
   if (!plan.credentials) throw new BundleCredentialsError();
-  if (plan.estimatedMicros > caps.capMicros - priorSpendMicros) {
+  if (plan.estimatedMicros > runCaps.capMicros - priorSpendMicros) {
     throw new BundleCapError(
       priorSpendMicros > 0
-        ? `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} plus prior actual spend $${(priorSpendMicros / 1_000_000).toFixed(4)} exceeds the cumulative bundle cap $${(caps.capMicros / 1_000_000).toFixed(4)}`
-        : `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} exceeds the bundle cap $${(caps.capMicros / 1_000_000).toFixed(4)}`
+        ? `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} plus prior actual spend $${(priorSpendMicros / 1_000_000).toFixed(4)} exceeds the cumulative bundle cap $${(runCaps.capMicros / 1_000_000).toFixed(4)}`
+        : `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} exceeds the bundle cap $${(runCaps.capMicros / 1_000_000).toFixed(4)}`
     );
   }
   if (plan.estimatedMicros > plan.budget.remainingMicros) {
@@ -1663,7 +1680,7 @@ export async function runMonthlyBundle(
   let previousCostMicros = 0;
   let previousPaidCalls = 0;
   if (existingRun) {
-    const resumed = await resumeBundleRun(db, existingRun.id);
+    const resumed = await resumeBundleRun(db, existingRun.id, existingRun.updatedAt);
     run = resumed.run;
     previousAttempt = resumed.previousAttempt;
     const previousBundle = latestBundleReceipt(previousAttempt);
@@ -1688,7 +1705,7 @@ export async function runMonthlyBundle(
   const errors: string[] = [];
   const warnings = [...plan.warnings];
   const canSpend = (estimateMicros: number) =>
-    withinBundleCap(previousCostMicros + spend.totalMicros, estimateMicros, caps.capMicros);
+    withinBundleCap(previousCostMicros + spend.totalMicros, estimateMicros, runCaps.capMicros);
 
   sections.push(await collectKnowledgeSection(db, bundleSite, deps));
   sections.push(...(await collectCrawlAndGscSections(db, bundleSite, deps)));
@@ -1697,7 +1714,7 @@ export async function runMonthlyBundle(
     plan,
     attemptToken,
     spend,
-    caps,
+    caps: runCaps,
     canSpend,
     deps,
     errors,
@@ -1891,7 +1908,8 @@ async function claimBundleRun(
 
 async function resumeBundleRun(
   db: BundleDb,
-  runId: string
+  runId: string,
+  expectedUpdatedAt: string | null
 ): Promise<{ run: RunRow; previousAttempt: unknown }> {
   const resume = async (client: BundleDb) => {
     const current = await client.researchRun.findFirst({ where: { id: runId } });
@@ -1899,9 +1917,16 @@ async function resumeBundleRun(
     if (current.status !== "PARTIAL" && current.status !== "FAILED") {
       throw new BundleError(`bundle run ${runId} is ${current.status}, not resumable`, 4);
     }
+    if (!expectedUpdatedAt || toIso(current.updatedAt) !== expectedUpdatedAt) {
+      throw new BundleError(`bundle run ${runId} changed after it was read; refusing a stale resume`, 4);
+    }
     const previousAttempt = current.report ?? null;
     const changed = await client.researchRun.updateMany({
-      where: { id: runId, status: { in: ["PARTIAL", "FAILED"] } },
+      where: {
+        id: runId,
+        status: { in: ["PARTIAL", "FAILED"] },
+        updatedAt: new Date(expectedUpdatedAt),
+      },
       data: {
         status: "RUNNING",
         errorCode: null,
@@ -1933,6 +1958,7 @@ type RunRow = {
   idempotencyKey: string | null;
   costMicros: number;
   createdAt: Date;
+  updatedAt: Date;
   completedAt: Date | null;
   sourceCount: number;
   startedAt: Date | null;
@@ -2498,6 +2524,7 @@ function summarizeRun(run: {
   id: string;
   status: string;
   createdAt: Date;
+  updatedAt: Date;
   completedAt: Date | null;
   costMicros: number;
   sourceCount: number;
@@ -2506,6 +2533,7 @@ function summarizeRun(run: {
     id: run.id,
     status: run.status,
     createdAt: toIso(run.createdAt),
+    updatedAt: toIso(run.updatedAt),
     completedAt: toIso(run.completedAt),
     costMicros: run.costMicros,
     sourceCount: run.sourceCount,
@@ -2539,6 +2567,31 @@ function latestBundleReceipt(report: unknown): Record<string, unknown> {
     if (!previous) return {};
     current = asRecord(previous);
   }
+}
+
+function originalBundleCapMicros(report: unknown): number | null {
+  let current = asRecord(report);
+  let original: number | null = null;
+  while (true) {
+    const cap = Number(asRecord(current.bundle).caps && asRecord(asRecord(current.bundle).caps).capMicros);
+    if (Number.isFinite(cap) && cap > 0) original = cap;
+    if (!current.previousAttempt) return original;
+    current = asRecord(current.previousAttempt);
+  }
+}
+
+function bundleLocale(value: unknown): BundleLocale | null {
+  const locale = asRecord(value);
+  const marketSource = locale.marketSource;
+  if (
+    typeof locale.language !== "string" ||
+    typeof locale.languageCode !== "string" ||
+    !(locale.country === null || typeof locale.country === "string") ||
+    !(locale.locationCode === null || typeof locale.locationCode === "number") ||
+    !["override", "audience", "business", "measured", "unresolved"].includes(String(marketSource)) ||
+    !(locale.unresolved === null || typeof locale.unresolved === "string")
+  ) return null;
+  return locale as BundleLocale;
 }
 
 function stringValue(value: unknown): string | null {

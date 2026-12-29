@@ -178,9 +178,15 @@ function makeDb(state: State, options: { coverage?: unknown[] } = {}) {
         Object.assign(run, args.data);
         return run;
       },
-      updateMany: async (args: { where: { id: string; status: { in: string[] } }; data: Partial<RunRow> }) => {
+      updateMany: async (args: {
+        where: { id: string; status: { in: string[] }; updatedAt: Date };
+        data: Partial<RunRow>;
+      }) => {
         const run = state.runs.find(
-          (row) => row.id === args.where.id && args.where.status.in.includes(row.status)
+          (row) =>
+            row.id === args.where.id &&
+            args.where.status.in.includes(row.status) &&
+            row.updatedAt.getTime() === args.where.updatedAt.getTime()
         );
         if (!run) return { count: 0 };
         Object.assign(run, args.data);
@@ -725,7 +731,9 @@ describe("monthly bundle run", () => {
     state.runs.push({
       id: "run-partial", siteId: "site-1", projectId: "proj-1", status: "PARTIAL",
       idempotencyKey: "monthly:site-1:2026-11:bundle", title: "Monthly evidence bundle",
-      brief: {}, report: { bundle: { actualMicros: 5_000, paidCalls: 7 } }, costMicros: 5_000,
+      brief: {},
+      report: { bundle: { actualMicros: 5_000, paidCalls: 7, caps: { capMicros: 300_000 } } },
+      costMicros: 5_000,
       sourceCount: 0, findingCount: 0, actionCount: 0,
       startedAt: new Date("2026-11-01T10:00:00Z"), completedAt: new Date("2026-11-01T10:05:00Z"),
       createdAt: new Date("2026-11-01T10:00:00Z"), updatedAt: new Date("2026-11-01T10:05:00Z"),
@@ -767,6 +775,65 @@ describe("monthly bundle run", () => {
     expect(state.runs[0].status).toBe("PARTIAL");
   });
 
+  it("does not let a resumed bundle increase its original approved cap", async () => {
+    const state = makeState();
+    state.runs.push({
+      id: "run-partial", siteId: "site-1", projectId: "proj-1", status: "PARTIAL",
+      idempotencyKey: "monthly:site-1:2026-11:bundle", title: "Monthly evidence bundle",
+      brief: {},
+      report: { bundle: { actualMicros: 5_000, paidCalls: 1, caps: { capMicros: 10_000 } } },
+      costMicros: 5_000, sourceCount: 0, findingCount: 0, actionCount: 0,
+      startedAt: new Date("2026-11-01T10:00:00Z"), completedAt: new Date("2026-11-01T10:05:00Z"),
+      createdAt: new Date("2026-11-01T10:00:00Z"), updatedAt: new Date("2026-11-01T10:05:00Z"),
+      errorCode: "BUNDLE_PARTIAL",
+    });
+    const deps = makeDeps(state);
+    await expect(
+      runMonthlyBundle(
+        makeDb(state) as never,
+        {
+          siteId: "site-1", month: "2026-11", mode: "execute", approval: "owner-2026-11",
+          resume: true, caps: { capMicros: 500_000 },
+        },
+        deps
+      )
+    ).rejects.toBeInstanceOf(BundleCapError);
+    expect((deps as unknown as { calls: Record<string, number> }).calls.keyword).toBe(0);
+    expect(state.runs[0].status).toBe("PARTIAL");
+  });
+
+  it("refuses a resume after the run revision changed since the initial read", async () => {
+    const state = makeState();
+    state.runs.push({
+      id: "run-partial", siteId: "site-1", projectId: "proj-1", status: "PARTIAL",
+      idempotencyKey: "monthly:site-1:2026-11:bundle", title: "Monthly evidence bundle",
+      brief: {}, report: { bundle: { actualMicros: 0, paidCalls: 0, caps: { capMicros: 300_000 } } },
+      costMicros: 0, sourceCount: 0, findingCount: 0, actionCount: 0,
+      startedAt: new Date("2026-11-01T10:00:00Z"), completedAt: new Date("2026-11-01T10:05:00Z"),
+      createdAt: new Date("2026-11-01T10:00:00Z"), updatedAt: new Date("2026-11-01T10:05:00Z"),
+      errorCode: "BUNDLE_PARTIAL",
+    });
+    const db = makeDb(state) as unknown as {
+      researchRun: { findFirst: (args: unknown) => Promise<unknown> };
+    };
+    const originalFindFirst = db.researchRun.findFirst.bind(db.researchRun);
+    let reads = 0;
+    db.researchRun.findFirst = async (args) => {
+      reads += 1;
+      if (reads === 2) state.runs[0].updatedAt = new Date("2026-11-06T10:00:00Z");
+      return originalFindFirst(args);
+    };
+    const deps = makeDeps(state);
+    await expect(
+      runMonthlyBundle(
+        db as never,
+        { siteId: "site-1", month: "2026-11", mode: "execute", approval: "owner-2026-11", resume: true },
+        deps
+      )
+    ).rejects.toThrow(/changed after it was read/);
+    expect((deps as unknown as { calls: Record<string, number> }).calls.keyword).toBe(0);
+  });
+
   it("refuses a resume when another claimant already changed its status", async () => {
     const state = makeState();
     state.runs.push({
@@ -779,7 +846,7 @@ describe("monthly bundle run", () => {
       errorCode: "BUNDLE_PARTIAL",
     });
     const db = makeDb(state) as unknown as {
-      researchRun: { updateMany: () => Promise<{ count: number }> };
+      researchRun: { updateMany: (args: unknown) => Promise<{ count: number }> };
     };
     db.researchRun.updateMany = async () => ({ count: 0 });
     const deps = makeDeps(state);
@@ -914,10 +981,11 @@ describe("monthly bundle run", () => {
     seedCompletedRun(state);
     const db = makeDb(state);
     const deps = makeDeps(state);
+    const resolveLocale = vi.spyOn(deps, "resolveLocale");
 
     const result = await runMonthlyBundle(
       db as never,
-      { siteId: "site-1", month: "2026-11", mode: "execute", approval: "owner-2026-11" },
+      { siteId: "site-1", month: "2026-11", mode: "execute", approval: "owner-2026-11", resume: true },
       deps
     );
 
@@ -925,5 +993,6 @@ describe("monthly bundle run", () => {
     expect(result.paidCalls).toBe(0);
     expect(result.plan.existingRun?.status).toBe("COMPLETED");
     expect((deps as unknown as { calls: Record<string, number> }).calls.keyword).toBe(0);
+    expect(resolveLocale).not.toHaveBeenCalled();
   });
 });
