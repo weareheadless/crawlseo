@@ -13,6 +13,8 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] [#310](https://github.com/weareheadless/crawlseo/issues/310): verify Phase 1 locally and smoke-test a disposable worker and MCP release.
 - [x] Verify source claim cleanup and investigate failures before checkpoint persistence.
 - [x] [#298](https://github.com/weareheadless/crawlseo/issues/298): extend competitive planning with investigator retrieval, persistent questions and incremental coverage.
+- [x] Retrieve cited GSC rows and GA4 excerpts after overwrite, including measured zero.
+- [x] Dispatch a queued review retry after the next cycle opens, retaining its original cutoff.
 - [ ] Verify historical ingestion cutoffs, live inference and continuing progress beyond fresh research plans.
 - [ ] Record approved paid-provider, live delivery and unattended scheduler evidence separately.
 

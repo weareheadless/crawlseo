@@ -44,6 +44,8 @@ it.runIf(postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS"))(
       expect(snapshots.total).toBe(1);
       const lead = { leads: [{ question: "Question", uncertainty: "Unknown", sources: snapshots.ids }] };
       expect(() => analytics.finish(lead)).toThrow(/inspected/);
+      await db.analyticsSnapshot.update({ where: { id: snapshots.ids[0] }, data: { data: { sessions: 99 } } });
+      await db.page.update({ where: { id: firstRows.ids[0] }, data: { clicks: 99 } });
       const excerpt = await analytics.read({ tool: "analyticsExcerpt", id: snapshots.ids[0], offset: 6000 });
       expect(JSON.stringify(excerpt.data)).toContain("sessions");
       expect(analytics.finish(lead).reads).toHaveLength(4);
@@ -109,6 +111,20 @@ it.runIf(postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS"))(
       await expect(inspect.read({ tool: "inventory" })).rejects.toThrow("allowance exhausted");
       expect((await openInvestigation(db, scope)).initial.openQuestions).toBe(0);
       const later = { ...scope, cutoff: new Date("2026-04-01Z") };
+      const saved = await save(analytics.finish({ leads: [{ ...lead.leads[0],
+        sources: [firstRows.ids[0], snapshots.ids[0]] }] }), after);
+      const archived = await openInvestigation(db, later);
+      const thread = `${saved.id}:0`;
+      const prior = await archived.read({ tool: "priorAnalytics", thread, id: firstRows.ids[0] });
+      expect(prior.data).toMatchObject({ original: expect.stringContaining('"clicks":0') });
+      expect((await archived.read({ tool: "priorAnalytics", thread, id: snapshots.ids[0] })).data)
+        .toMatchObject({ origin: { offset: 6000, runId: saved.id, id: snapshots.ids[0] },
+          original: expect.stringContaining('"sessions":0') });
+      for (const hidden of [scope, { ...later, siteId: sibling.id }]) {
+        await expect((await openInvestigation(db, hidden)).read({ tool: "priorAnalytics", thread, id: firstRows.ids[0] }))
+          .rejects.toThrow("Unknown thread citation");
+      }
+      const archivedResolution = archived.finish({ resolved: [{ id: thread, reason: "Original inspected", sources: prior.ids }] });
       const review = await db.monthlySiteReview.create({ data: {
         projectId, siteId, cutoff: before, periodStart: before, periodEnd: before, status: "valid",
         pack: {}, packHash: suffix, createdAt: before, updatedAt: before,
@@ -149,7 +165,8 @@ it.runIf(postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS"))(
       expect(next.initial.unseenVersions).toBe(2461);
       expect(next.initial.inventory[0].url).toBe(url(40));
       expect((await next.read({ tool: "inventory", offset: 2460 })).ids[0]).toBe(changed.id);
-      expect(next.initial.threads[0]).toMatchObject({ id: `${run.id}:0`, uncertainty: "Earlier period missing" });
+      expect(next.initial.threads).toContainEqual(expect.objectContaining({ id: `${run.id}:0`, uncertainty: "Earlier period missing" }));
+      await save(archivedResolution, later.cutoff);
       const other = await openInvestigation(db, { ...later, siteId: sibling.id });
       expect(other.initial.openQuestions).toBe(0);
       expect((await other.read({ tool: "source", id: source.id })).data).toBeNull();
@@ -171,8 +188,9 @@ it.runIf(postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS"))(
         } } },
       })) });
       expect((await openInvestigation(db, later)).initial.openQuestions).toBe(1);
-      await save(next.finish(resolution), later.cutoff);
-      expect((await openInvestigation(db, later)).initial.openQuestions).toBe(0);
+      const final = { ...later, cutoff: new Date(+later.cutoff + 1000) };
+      await save(next.finish(resolution), final.cutoff);
+      expect((await openInvestigation(db, final)).initial.openQuestions).toBe(0);
       await db.site.update({ where: { id: siteId }, data: { retiredAt: new Date() } });
       await expect(next.read({ tool: "inventory" })).rejects.toThrow("Invalid investigation scope");
     } finally {

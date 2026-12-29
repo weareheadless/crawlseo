@@ -433,6 +433,31 @@ integrationDescribe("monthly pipeline/queue PostgreSQL contract", () => {
     })).toBe(1);
     expect(external.review).toHaveBeenCalledTimes(1);
     expect(external.bundle).toHaveBeenCalledTimes(bundleCallsBeforeReview);
+
+    // A February retry can still be waiting when March opens. Its evidence
+    // window must stay in January and March must have its own job.
+    const schedule = (date: string) => runSiteCycle(db, { siteIds: [fixture.siteId], now: new Date(`${date}T12:00:00Z`) });
+    const reviewFor = (cycle: string) => db.job.findFirstOrThrow({
+      where: { siteId: fixture.siteId, projectId: fixture.projectId, kind: JobKind.MONTHLY_REVIEW,
+        idempotencyKey: `cycle:${cycle}` },
+    });
+    await schedule("2027-02-02");
+    const february = await reviewFor("2027-02:monthly-review");
+    external.review.mockRejectedValueOnce(new Error("fixture analyst unavailable"));
+    expect(await processNextJob({ jobId: february.id })).toBe(true);
+    expect((await reviewFor("2027-02:monthly-review")).status).toBe("FAILED");
+    await schedule("2027-02-28");
+    const retry = await reviewFor("2027-02:monthly-review:retry");
+    expect(retry).toMatchObject({ maxAttempts: 1, payload: february.payload });
+    await schedule("2027-03-02");
+    const march = await reviewFor("2027-03:monthly-review");
+    expect(march.payload).toMatchObject({ reviewedMonth: "2027-02" });
+    external.review.mockResolvedValueOnce(await external.review.mock.results[0].value);
+    expect(await processNextJob({ jobId: retry.id })).toBe(true);
+    expect((await reviewFor("2027-02:monthly-review:retry")).status).toBe("COMPLETED");
+    expect(external.review.mock.calls.at(-1)?.[0].cutoff).toEqual(new Date("2027-01-31T23:59:59.999Z"));
+    expect((await reviewFor("2027-03:monthly-review")).status).toBe("PENDING");
+    expect(external.bundle).toHaveBeenCalledTimes(bundleCallsBeforeReview);
   });
 
   it("blocks legacy dispatch, orphan repairs and a second canonical claim without a receipt", async () => {

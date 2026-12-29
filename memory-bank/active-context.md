@@ -8,6 +8,6 @@ for SHA-specific cycle and disposable release evidence. Keep production and paid
 `tests/investigation-postgres.integration.test.ts` exercises 2,501 URLs,
 deferred originals, analytics and sibling isolation. Daily work depends on
 policy cadence and ordinary task allowance. GSC lacks ingestion history;
-current URL metadata and open leads remain in memory. Next: preserve as-seen
-analytics for replay and compare unattended investigators with the single
+current URL metadata and open leads remain in memory. `priorAnalytics` can
+recover cited snapshots from new receipts. Next: compare unattended investigators with the single
 analyst. Live provider, scheduled production and owner delivery proof remain open.

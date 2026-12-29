@@ -704,6 +704,9 @@ Other reads: {"tool":"inventory","offset":40}, {"tool":"threads","offset":20},
 {"tool":"outcome","id":"...","offset":0} for the recorded comparison. Acceptance does not establish delivery.
 {"tool":"gsc","offset":0} for dated query and page rows (ingestion dates unknown), {"tool":"ga4","offset":0} for captured periods.
 Advance by returned rows. For oversized records read {"tool":"analyticsExcerpt","id":"...","offset":0} in UTF-16 units.
+For an open thread's earlier analytics citation use {"tool":"priorAnalytics","thread":"thread ID","id":"source ID","offset":0}.
+Each offset returns one saved observation or excerpt. Cite its returned archive ID. A missing archive means unknown.
+GSC report dates do not establish when rows were imported; live rows can include late corrections.
 Observed changes alone cannot establish attribution. Outcome excerpts use UTF-16 offsets.
 {"tool":"competition","field":"query|url|domain","value":"...","index":0}.
 Choose one field. Page, source and competition offsets count UTF-16 units; index selects an observation from zero.

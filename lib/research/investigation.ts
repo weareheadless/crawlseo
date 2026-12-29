@@ -7,7 +7,9 @@ type Scope = { siteId: string; projectId: string; cutoff: Date };
 type Page = { id: string; url: string; version: string; observedAt: Date };
 type Lead = { question: string; uncertainty: string; sources: string[] };
 type Thread = Lead & { id: string; recordedAt: string };
-type Read = { tool: string; offset: number; total: number; returned: number; ids: string[]; filter?: string };
+type Origin = { runId: string; cutoff: string; tool: string; offset: number; total: number; id: string };
+type Read = { tool: string; offset: number; total: number; returned: number; ids: string[]; filter?: string;
+  analytics?: { id: string; original: string; origin?: Origin }[] };
 type History = { id: string; completedAt: Date; receipt: Receipt };
 type Receipt = {
   version: 1;
@@ -72,7 +74,7 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
     let cursorId = "";
     for (;;) {
       const batch: History[] = await db.$queryRaw<History[]>`
-      SELECT r.id, r."completedAt", r.report #> '{plan,investigation}' AS receipt
+      SELECT r.id, r."completedAt", (r.report #> '{plan,investigation}') - 'reads' - 'inference' AS receipt
       FROM "ResearchRun" r JOIN "Site" s ON s.id = r."siteId" JOIN "Project" t ON t.id = s."projectId"
       WHERE s.id = ${siteId} AND t.id = ${projectId} AND r."projectId" = t.id
         AND s."retiredAt" IS NULL AND t."retiredAt" IS NULL
@@ -110,6 +112,9 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
   const available = new Set<string>();
   const visibleThreads = new Set<string>();
   const reads: Read[] = [];
+  // Syncs update rows in place. Pin the version offered for excerpt reads;
+  // persist only the bounded material actually shown to the investigator.
+  const analytics = new Map<string, string>();
   const inference: Receipt["inference"] = [];
   function recordAttempt({ model, provider, status }: { model?: string; provider?: string; status: "ok" | "error" }, usage?: ChatUsage) {
     inference.push({ model: model ?? null, provider: provider ?? null, status, costMicros: usage?.costMicros ?? null,
@@ -135,9 +140,9 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
     const args = object(value);
     const tool = text(args.tool);
     const offset = offsetOf(args.offset);
-    function result(total: number, returned: number, ids: string[], data: unknown, filter?: string) {
+    function result(total: number, returned: number, ids: string[], data: unknown, filter?: string, observed?: Read["analytics"]) {
       const record = { tool, offset, total, returned, ids, filter };
-      reads.push(record);
+      reads.push(observed ? { ...record, analytics: observed } : record);
       return { ...record, data, readsLeft: MAX_INVESTIGATION_READS - reads.length,
         remaining: Math.max(0, total - offset - returned) };
     }
@@ -148,31 +153,52 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
     if (tool === "gsc" || tool === "ga4") {
       const { total, rows } = await readAnalyticsHistory(db, { projectId, siteId, cutoff }, tool, offset);
       const batch = [];
+      const observed = [];
       let chars = 0;
       for (const row of rows) {
-        const size = JSON.stringify(row).length;
+        const original = analytics.get(row.id) ?? JSON.stringify(row);
+        const size = original.length;
         if (chars + size > SOURCE_CHARS && batch.length) break;
+        analytics.set(row.id, original);
         if (size > SOURCE_CHARS) {
           batch.push({ id: row.id, size, read: "analyticsExcerpt" });
           break;
         }
-        batch.push(row);
+        batch.push(JSON.parse(original));
+        observed.push({ id: row.id, original });
         chars += size;
         available.add(row.id);
       }
-      return result(total, batch.length, batch.map(row => row.id), batch);
+      return result(total, batch.length, batch.map(row => row.id), batch, undefined, observed);
     }
     if (tool === "analyticsExcerpt") {
       const id = text(args.id);
-      const source = reads.find(row => (row.tool === "gsc" || row.tool === "ga4") && row.ids.includes(id));
-      if (!source || (source.tool !== "gsc" && source.tool !== "ga4")) throw new Error("Unknown analytics row");
-      const page = await readAnalyticsHistory(db, { projectId, siteId, cutoff }, source.tool, source.offset);
-      const row = page.rows.find(row => row.id === id);
-      if (!row) return result(0, 0, [], null);
-      const original = JSON.stringify(row);
+      const original = analytics.get(id);
+      if (!original) throw new Error("Unknown analytics row");
       const excerpt = original.slice(offset, offset + SOURCE_CHARS);
       if (excerpt) available.add(id);
-      return result(original.length, excerpt.length, [id], { excerpt }, id);
+      return result(original.length, excerpt.length, [id], { excerpt }, id, excerpt ? [{ id, original: excerpt }] : []);
+    }
+    if (tool === "priorAnalytics") {
+      const thread = text(args.thread);
+      const id = text(args.id);
+      if (!visibleThreads.has(thread) || !open.get(thread)?.sources.includes(id)) throw new Error("Unknown thread citation");
+      const runId = thread.slice(0, thread.lastIndexOf(":"));
+      const run = await db.researchRun.findFirst({
+        where: { id: runId, projectId, siteId, site, status: { in: ["COMPLETED", "PARTIAL"] },
+          createdAt: { lte: cutoff }, updatedAt: { lte: cutoff }, completedAt: { lte: cutoff } },
+        select: { report: true },
+      });
+      const receipt = (run?.report as { plan?: { investigation?: Receipt } } | null)?.plan?.investigation;
+      const matches = receipt && Date.parse(receipt.cutoff) <= cutoff.getTime()
+        ? (receipt.reads ?? []).flatMap(read => (read.analytics ?? []).filter(item => item.id === id)
+          .map(item => ({ origin: item.origin ?? { runId, cutoff: receipt.cutoff, id,
+            tool: read.tool, offset: read.offset, total: read.total }, original: item.original }))) : [];
+      const match = matches[offset];
+      if (!match) return result(matches.length, 0, [], null);
+      const citation = `archive:${runId}:${reads.length}`;
+      available.add(citation);
+      return result(matches.length, 1, [citation], match, JSON.stringify({ thread, id }), [{ id: citation, ...match }]);
     }
     if (tool === "decisions") {
       const where: Prisma.MonthlyInitiativeWhereInput = {

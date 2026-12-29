@@ -87,7 +87,10 @@ The investigator gets 40 last-known URLs and 20 unresolved leads, with totals,
 and can request up to four more reads, including page text, source excerpts,
 competitor observations, dated GSC and GA4 rows, owner decisions and measured
 outcomes. GSC has report dates only; late imports can change a historical
-read. GA4 also checks capture time and both period bounds. Unseen
+read. GA4 also checks capture time and both period bounds. Investigation
+receipts retain the analytics rows and excerpt text actually shown. A visible
+open question can retrieve its cited observations via `priorAnalytics` even
+after a sync replaces them. Older receipts without snapshots stay unknown. Unseen
 versions come first, then least recently presented URLs. The run records
 presentations separately from inspections, omissions, model attempts and
 reported usage. Failed planning attempts retain usage separately and cannot
