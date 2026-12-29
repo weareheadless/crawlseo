@@ -136,6 +136,7 @@ enum EvidenceRecordKind {
   knowledge_fact
   question_coverage
   research_finding
+  competitive_snapshot
 }
 
 /// Immutable raw provider payload store. The only place raw provider
@@ -292,12 +293,14 @@ model SocialPost {
 model Opportunity {
   id                        String               @id @default(cuid())
   projectId                 String
+  /// Unattributable historical rows stay unassigned and outside site automation.
+  siteId                    String?
   type                      OpportunityType
   status                    OpportunityStatus    @default(detected)
   dimension                 OpportunityDimension
   title                     String
   summary                   String
-  /// Stable dedup identity within a project: same keyword+URL across
+  /// Stable dedup identity within a site: same keyword+URL across
   /// detectors is one opportunity (plan §2 detector hygiene).
   dedupKey                  String
   clusterId                 String?
@@ -341,13 +344,14 @@ model Opportunity {
   initiativeId          String?
 
   project               Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  site                  Site?                  @relation(fields: [siteId], references: [id], onDelete: SetNull)
   cluster               DemandMapCluster?      @relation(fields: [clusterId], references: [id], onDelete: SetNull)
   initiative            MonthlyInitiative?     @relation(fields: [initiativeId], references: [id], onDelete: SetNull)
   tasks                 Task[]
   socialPost            SocialPost?
   opportunityExecutions OpportunityExecution[]
 
-  @@unique([projectId, dedupKey])
+  @@unique([projectId, siteId, dedupKey])
   /// The board's order: evidence class, then score. Class is in the index because it
   /// is the first sort key, not a filter applied afterwards.
   @@index([projectId, status, evidenceClass])
@@ -579,6 +583,7 @@ enum ClusterIntent {
 model DemandMapCluster {
   id                String        @id @default(cuid())
   projectId         String
+  siteId            String?
   slug              String
   /// Stable identity derived from the members (shared phrase, hub query or
   /// question hash) — never from the display name.
@@ -601,12 +606,13 @@ model DemandMapCluster {
   updatedAt         DateTime      @updatedAt
 
   project       Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  site          Site?              @relation(fields: [siteId], references: [id], onDelete: SetNull)
   opportunities Opportunity[]
   supersededBy  DemandMapCluster?  @relation("ClusterSupersede", fields: [supersededById], references: [id], onDelete: SetNull)
   superseded    DemandMapCluster[] @relation("ClusterSupersede")
 
-  @@unique([projectId, slug])
-  @@unique([projectId, identityKey])
+  @@unique([projectId, siteId, slug])
+  @@unique([projectId, siteId, identityKey])
   @@index([projectId])
   @@index([supersededById])
   @@index([supersededAt])
@@ -1305,6 +1311,10 @@ model ResearchRun {
   planVersion          String?
   /// Human-readable progress: planned, collecting, synthesizing, completed.
   stage                String?
+  /// Ordinary research only: current queue attempt, 0 for a direct invocation.
+  dispatchAttempt      Int?
+  /// The scheduled retry is a separate job whose attempts start at one again.
+  dispatchJobKey       String?
   topics               Json?
   recencyDays          Int               @default(90)
   policyRevision       Int?
@@ -1510,6 +1520,7 @@ model ResearchAction {
   priority               Int                  @default(50)
   preparationStatus      PreparationStatus    @default(NONE)
   preparationRequestId   String?
+  localPreparationUntil  DateTime?
   status                 ResearchActionStatus @default(PROPOSED)
   automationMode         AutomationMode       @default(MANUAL)
   dedupeKey              String
@@ -1703,6 +1714,8 @@ model AgentTask {
   commitSha           String?
   bridgeReceiptId     String?
   publishedUrl        String?
+  /// Owner and exact reviewed Wix page snapshot, separate from editable task output.
+  pageApproval        Json?
   result              Json?
   errorCode           String?
   startedAt           DateTime?
@@ -2003,6 +2016,8 @@ model Site {
   aeoEvaluationRuns          AeoEvaluationRun[]
   opportunityExecutions      OpportunityExecution[]
   monthlySiteReviews         MonthlySiteReview[]
+  opportunities              Opportunity[]
+  demandMapClusters          DemandMapCluster[]
   planItems                  PlanItem[]
 
   @@unique([userId, domain])

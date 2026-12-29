@@ -97,6 +97,34 @@
             "recordedAt": "2026-10-25T10:00:00.000Z"
           },
           "publicationUse": "internal_only"
+        },
+        "mapsPoints": {
+          "value": [
+            {
+              "siteId": "site-42",
+              "id": "owner-approved-point",
+              "label": "Owner-confirmed measurement point",
+              "latitude": 45.764,
+              "longitude": 4.8357,
+              "zoom": 12
+            }
+          ],
+          "provenance": {
+            "kind": "owner_input",
+            "sourceId": "conversation-42",
+            "originSystem": "helloada",
+            "originRecordId": "conversation-42",
+            "originRevision": "v7",
+            "actor": {
+              "type": "owner",
+              "id": "conversation-42"
+            },
+            "status": "owner_confirmed",
+            "recordedAt": "2026-10-25T10:00:00.000Z",
+            "observedAt": "2026-10-25T09:00:00.000Z",
+            "evidenceUri": "urn:helloada:conversation:42"
+          },
+          "publicationUse": "approved"
         }
       }
     },
@@ -405,6 +433,44 @@
           "document:read",
           "document:write"
         ]
+      }
+    },
+    {
+      "schemaVersion": "business-knowledge/1",
+      "kind": "business_document",
+      "workspaceId": "workspace-ada",
+      "projectId": "project-42",
+      "documentId": "business-profile",
+      "revision": 1,
+      "state": "working",
+      "updatedAt": "2026-10-25T10:00:00.000Z",
+      "acceptedRevision": null,
+      "fields": {
+        "mapsPoints": {
+          "value": [
+            {
+              "siteId": "site-42",
+              "id": "invalid-point",
+              "label": "Invalid coordinate",
+              "latitude": 91,
+              "longitude": 4.8357,
+              "zoom": 12
+            }
+          ],
+          "provenance": {
+            "kind": "owner_input",
+            "sourceId": "conversation-42",
+            "originSystem": "helloada",
+            "originRecordId": "conversation-42",
+            "originRevision": "v7",
+            "actor": { "type": "owner", "id": "conversation-42" },
+            "status": "owner_confirmed",
+            "recordedAt": "2026-10-25T10:00:00.000Z",
+            "observedAt": "2026-10-25T09:00:00.000Z",
+            "evidenceUri": "urn:helloada:conversation:42"
+          },
+          "publicationUse": "approved"
+        }
       }
     }
   ],
