@@ -43,7 +43,7 @@ export function sourceForJobKind(kind: JobKind): SyncSource {
   }
 }
 
-export async function enqueueJob(input: EnqueueJobInput) {
+export async function enqueueJob(input: EnqueueJobInput, client: Pick<typeof db, "job"> = db) {
   const idempotencyKey = input.idempotencyKey.trim();
   if (!idempotencyKey || idempotencyKey.length > 240) {
     throw new Error("A non-empty job idempotency key is required");
@@ -58,21 +58,21 @@ export async function enqueueJob(input: EnqueueJobInput) {
   // project-only job; a partial index dedupes only rows without a site.
   if (!input.siteId) {
     if (!input.projectId) throw new Error("A project is required for a site-less job");
-    const existing = await db.job.findFirst({ where: { projectId: input.projectId, siteId: null, kind: input.kind, idempotencyKey } });
+    const existing = await client.job.findFirst({ where: { projectId: input.projectId, siteId: null, kind: input.kind, idempotencyKey } });
     if (existing) return existing;
     try {
-      return await db.job.create({ data: { projectId: input.projectId, siteId: null, kind: input.kind,
+      return await client.job.create({ data: { projectId: input.projectId, siteId: null, kind: input.kind,
         payload: payload as Prisma.InputJsonValue, idempotencyKey, maxAttempts, nextAttemptAt } });
     } catch (error) {
-      if ((error as { code?: string }).code === "P2002") {
-        const winner = await db.job.findFirst({ where: { projectId: input.projectId, siteId: null, kind: input.kind, idempotencyKey } });
+      if (client === db && (error as { code?: string }).code === "P2002") {
+        const winner = await client.job.findFirst({ where: { projectId: input.projectId, siteId: null, kind: input.kind, idempotencyKey } });
         if (winner) return winner;
       }
       throw error;
     }
   }
 
-  const existing = await db.job.findUnique({
+  const existing = await client.job.findUnique({
     where: {
       siteId_kind_idempotencyKey: {
         siteId: input.siteId,
@@ -84,7 +84,7 @@ export async function enqueueJob(input: EnqueueJobInput) {
   if (existing) return existing;
 
   try {
-    return await db.job.create({
+    return await client.job.create({
       data: {
         projectId: input.projectId ?? null,
         siteId: input.siteId,
@@ -96,8 +96,9 @@ export async function enqueueJob(input: EnqueueJobInput) {
       },
     });
   } catch (error) {
-    if ((error as { code?: string }).code === "P2002") {
-      const winner = await db.job.findUnique({
+    // PostgreSQL aborts an enclosing transaction on a uniqueness conflict.
+    if (client === db && (error as { code?: string }).code === "P2002") {
+      const winner = await client.job.findUnique({
         where: {
           siteId_kind_idempotencyKey: {
             siteId: input.siteId,
@@ -266,9 +267,10 @@ export async function completeJob(jobId: string, workerId: string): Promise<void
 export async function failJob(
   job: { id: string; attempts: number; maxAttempts: number },
   workerId: string,
-  errorCode: string
+  errorCode: string,
+  options: { terminal?: boolean } = {}
 ): Promise<void> {
-  const retry = job.attempts < job.maxAttempts;
+  const retry = !options.terminal && job.attempts < job.maxAttempts;
   const delaySeconds = Math.min(3600, 60 * 2 ** Math.max(0, job.attempts - 1));
   await db.job.updateMany({
     where: { id: job.id, status: JobStatus.RUNNING, leaseOwner: workerId },

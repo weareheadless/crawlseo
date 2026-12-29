@@ -31,11 +31,13 @@ import {
   type InitiativeBriefInput,
 } from "@/lib/agent-tasks/initiative-brief";
 import {
+  linkedTask,
   prepareInitiativeWithAgent,
   prepareOpportunityWithAgent,
   type PreparedOpportunityTask,
 } from "@/lib/agent-tasks/opportunity-task";
-import { acceptOpportunityIntoTask, taskPlanFromOpportunity, type TaskDb } from "@/lib/funnel/join";
+import { acceptOpportunityIntoTaskInTransaction, taskPlanFromOpportunity, type AcceptDb } from "@/lib/funnel/join";
+import { decisionExecutable } from "@/lib/opportunities/decision-view";
 import {
   isExecutableMonthlyInterventionForReview,
   reviewHasStructuredInterventions,
@@ -51,9 +53,9 @@ import {
   getSiteExecutionAuthority,
 } from "@/lib/research/execution-authority";
 
-export type MonthlyInitiativeAcceptDb = TaskDb &
-  Pick<PrismaClient, "site" | "monthlyInitiative" | "monthlySiteReview" | "businessKnowledgeDocument"> &
-  Partial<Pick<PrismaClient, "crawl" | "auditPage">>;
+type InitiativeTx = AcceptDb &
+  Pick<PrismaClient, "agentTask" | "monthlyInitiative" | "monthlySiteReview" | "businessKnowledgeDocument">;
+export type MonthlyInitiativeAcceptDb = Pick<PrismaClient, "$transaction" | "monthlyInitiative">;
 
 /**
  * The two steps that reach outside the database, injected so the acceptance
@@ -161,18 +163,59 @@ export async function acceptMonthlyInitiativeForSite(
   const assignedTo = input.decidedBy?.trim();
   if (!assignedTo) throw new Error("a task requires a human executor (plan decision 3)");
 
+  const { result, projectId, brief, operatorInstructions, reviewId } = await db.$transaction(
+    (tx) => persistAcceptance(tx, input, assignedTo),
+    { isolationLevel: "Serializable", timeout: 30_000 },
+  );
+  if (result.agentTaskId) return result;
+
+  // Dispatch only after the owner decision, cards, task and baseline have committed.
+  // A refusal leaves the accepted work in place and is visible to the owner.
+  try {
+    const authority = await deps.authority(input.siteId);
+    if (authority?.managed) return { ...result, externallyManaged: true, message: EXTERNAL_EXECUTION_MESSAGE };
+    const prepared = result.leadOpportunityId
+      ? await deps.prepareFromCard({ siteId: input.siteId, opportunityId: result.leadOpportunityId, operatorInstructions })
+      : await deps.prepareFromInitiative({ siteId: input.siteId, projectId, initiative: brief, operatorInstructions });
+    await db.$transaction(async (tx) => {
+      const key = result.leadOpportunityId
+        ? `opportunity:${result.leadOpportunityId}` : `monthly-initiative:${result.initiativeId}`;
+      await linkedTask(prepared.id, input.siteId, projectId, key, tx, result.leadTaskId);
+      await tx.monthlyInitiative.update({
+        where: {
+          id: result.initiativeId, reviewId, decision: "accepted", agentTaskId: null,
+          review: { siteId: input.siteId, projectId, status: "valid", site: { projectId, retiredAt: null } },
+        },
+        data: { agentTaskId: prepared.id },
+      });
+    }, { isolationLevel: "Serializable" });
+    result.agentTaskId = prepared.id;
+  } catch (error) {
+    result.message = error instanceof Error && error.message
+      ? error.message
+      : "The initiative was accepted, but the agent task could not be linked.";
+  }
+  return result;
+}
+
+async function persistAcceptance(
+  db: InitiativeTx,
+  input: { siteId: string; initiativeId: string },
+  assignedTo: string,
+) {
   const site = await db.site.findUnique({
-    where: { id: input.siteId },
+    where: { id: input.siteId, retiredAt: null },
     select: { id: true, projectId: true, domain: true },
   });
   if (!site) throw new Error("site not found");
   const projectId = site.projectId;
   if (!projectId) throw new Error("site has no project, so it cannot have a monthly review");
+  const scope = { projectId, siteId: site.id, site: { projectId, retiredAt: null } };
 
   const initiative = await db.monthlyInitiative.findFirst({
     where: {
       id: input.initiativeId,
-      review: { siteId: site.id, projectId, status: "valid" },
+      review: { ...scope, status: "valid" },
     },
     select: {
       id: true,
@@ -196,7 +239,7 @@ export async function acceptMonthlyInitiativeForSite(
   await assertCurrentReview(db, { siteId: site.id, projectId, reviewId: initiative.reviewId });
 
   const attachedCards = await db.opportunity.findMany({
-    where: { initiativeId: initiative.id, projectId },
+    where: { initiativeId: initiative.id, ...scope },
     select: {
       id: true,
       title: true,
@@ -252,7 +295,7 @@ export async function acceptMonthlyInitiativeForSite(
   const cardIds = cards.map((card) => card.id);
   const tasks = cardIds.length > 0
     ? await db.task.findMany({
-        where: { opportunityId: { in: cardIds } },
+        where: { opportunityId: { in: cardIds }, opportunity: { ...scope, initiativeId: initiative.id } },
         select: { id: true, opportunityId: true, plan: true, status: true, createdAt: true },
         orderBy: { createdAt: "desc" },
       })
@@ -284,53 +327,34 @@ export async function acceptMonthlyInitiativeForSite(
   // A card that already dispatched an agent task was accepted before (an
   // earlier acceptance may have failed after the cards moved). Link that task
   // instead of creating a second one for the same work.
-  const recovered = cards
-    .map((card) => ({
-      card,
-      agentTaskId: (tasksByCard.get(card.id) ?? []).map((task) => agentTaskIdFromPlan(task.plan)).find(Boolean) ?? null,
-    }))
+  const recovered = alreadyInFlight
+    .map((card) => {
+      const task = tasksByCard.get(card.id)?.[0];
+      return { card, task, agentTaskId: agentTaskIdFromPlan(task?.plan) };
+    })
     .find((entry) => entry.agentTaskId);
+  if (recovered?.agentTaskId) {
+    if (!decisionExecutable(recovered.task?.plan)) {
+      throw new Error("An investigation cannot be recovered as implementation work");
+    }
+    await linkedTask(recovered.agentTaskId, site.id, projectId, `opportunity:${recovered.card.id}`, db, recovered.task?.id);
+  }
 
   const acceptRemaining = async (exceptId: string | null): Promise<number> => {
     const ids = detected.filter((card) => card.id !== exceptId).map((card) => card.id);
     if (ids.length === 0) return 0;
     const moved = await db.opportunity.updateMany({
-      where: { id: { in: ids }, projectId, status: "detected" },
+      where: { id: { in: ids }, ...scope, initiativeId: initiative.id, status: "detected" },
       data: { status: "accepted", decidedBy: assignedTo, decidedAt: new Date() },
     });
+    if (moved.count !== ids.length) throw new Error("Initiative cards changed during acceptance");
     return moved.count;
   };
 
-  if (recovered) {
-    const cardsAccepted = await acceptRemaining(recovered.card.id);
-    await db.monthlyInitiative.update({
-      where: { id: initiative.id },
-      data: {
-        decision: "accepted",
-        decidedAt: new Date(),
-        decidedBy: assignedTo,
-        decisionReason: null,
-        agentTaskId: recovered.agentTaskId,
-      },
-    });
-    return {
-      initiativeId: initiative.id,
-      decision: "accepted",
-      agentTaskId: recovered.agentTaskId,
-      leadTaskId: (tasksByCard.get(recovered.card.id) ?? [])[0]?.id ?? null,
-      leadOpportunityId: recovered.card.id,
-      cardsAccepted,
-      cardsAlreadyAccepted: alreadyInFlight.length + (recovered.card.status === "detected" ? 1 : 0),
-      cardsLeftParked: leftParked.length,
-      externallyManaged: false,
-      message: null,
-    };
-  }
-
-  const lead = leadOf(detected);
+  const lead = recovered ? null : leadOf(detected);
   const leadIsMonthlyIntervention = Boolean(structured && lead);
   const leadTaskId = lead
-    ? await acceptOpportunityIntoTask(db, lead.id, {
+    ? await acceptOpportunityIntoTaskInTransaction(db, lead.id, {
         title: lead.title,
         assignedTo,
         // The task carries the decision it came from: target page, change and check.
@@ -341,49 +365,19 @@ export async function acceptMonthlyInitiativeForSite(
         recommendationDecision: leadIsMonthlyIntervention ? null : lead.recommendationDecision,
         // The board does not render a card-level decision id, so the id is read
         // here and version-checked inside the gate.
-        expectedDecisionId: leadIsMonthlyIntervention
-          ? null
-          : parsePersistedDecision(lead.recommendationDecision)?.decisionId ?? null,
+        expectedDecisionId: parsePersistedDecision(lead.recommendationDecision)?.decisionId ?? null,
         expectedProjectId: projectId,
+        expectedSiteId: site.id,
       })
-    : null;
+    : recovered?.task?.id ?? null;
   const cardsAccepted = (lead ? 1 : 0) + (await acceptRemaining(lead?.id ?? null));
-
-  // Resolve who executes before preparing: preparing an externally managed
-  // site would upsert an approved action and then be refused by the connector,
-  // leaving work behind that nobody owns.
-  const authority = await deps.authority(site.id);
-  const externallyManaged = Boolean(authority?.managed);
-  let agentTaskId: string | null = null;
-  let message: string | null = null;
-  if (externallyManaged) {
-    message = EXTERNAL_EXECUTION_MESSAGE;
-  } else {
-    try {
-      const prepared = lead
-        ? await deps.prepareFromCard({
-            siteId: site.id,
-            opportunityId: lead.id,
-            operatorInstructions,
-          })
-        : await deps.prepareFromInitiative({
-            siteId: site.id,
-            projectId,
-            initiative: { ...brief, size: initiative.size, id: initiative.id },
-            operatorInstructions,
-          });
-      agentTaskId = prepared.id;
-    } catch (error) {
-      // The decision and the cards stand; only the dispatch failed. Saying so
-      // is honest, and the acceptance can be retried without accepting twice.
-      message = error instanceof Error && error.message
-        ? error.message
-        : "The initiative was accepted, but the agent task could not be created.";
-    }
-  }
+  const agentTaskId = recovered?.agentTaskId ?? null;
 
   await db.monthlyInitiative.update({
-    where: { id: initiative.id },
+    where: {
+      id: initiative.id, reviewId: initiative.reviewId, decision: "pending",
+      review: { ...scope, status: "valid" },
+    },
     data: {
       decision: "accepted",
       decidedAt: new Date(),
@@ -393,18 +387,20 @@ export async function acceptMonthlyInitiativeForSite(
     },
   });
 
-  return {
+  const result: MonthlyInitiativeAcceptResult = {
     initiativeId: initiative.id,
     decision: "accepted",
     agentTaskId,
     leadTaskId,
-    leadOpportunityId: lead?.id ?? null,
+    leadOpportunityId: lead?.id ?? recovered?.card.id ?? null,
     cardsAccepted,
     cardsAlreadyAccepted: alreadyInFlight.length,
     cardsLeftParked: leftParked.length,
-    externallyManaged,
-    message,
+    externallyManaged: false,
+    message: null,
   };
+  return { result, projectId, reviewId: initiative.reviewId, operatorInstructions,
+    brief: { ...brief, size: initiative.size, id: initiative.id } };
 }
 
 /**
@@ -430,7 +426,7 @@ export async function decideMonthlyInitiativeForSite(
     throw new Error(`"${input.decision}" is not a decision on an initiative`);
   }
   const site = await db.site.findUnique({
-    where: { id: input.siteId },
+    where: { id: input.siteId, retiredAt: null },
     select: { id: true, projectId: true, domain: true },
   });
   if (!site) throw new Error("site not found");
@@ -449,7 +445,10 @@ export async function decideMonthlyInitiativeForSite(
   }
   await assertCurrentReview(db, { siteId: site.id, projectId, reviewId: initiative.reviewId });
   await db.monthlyInitiative.update({
-    where: { id: initiative.id },
+    where: {
+      id: initiative.id, reviewId: initiative.reviewId, decision: "pending",
+      review: { siteId: site.id, projectId, status: "valid", site: { projectId, retiredAt: null } },
+    },
     data: {
       decision: input.decision,
       decidedAt: new Date(),

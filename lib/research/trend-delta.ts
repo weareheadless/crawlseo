@@ -1,6 +1,7 @@
 import type { Prisma, PrismaClient } from "@prisma/client";
 
 import type { FirstPartyVoice } from "@/lib/research/first-party-voice";
+import { searchCoverageNote, type PlanSearchObservations } from "@/lib/research/search-observations";
 
 /**
  * Demand trend deltas from keyword evidence the system already bought.
@@ -74,7 +75,21 @@ export type DemandTrendForm = {
   basis: "monthly_series" | "measurement_delta";
 };
 
+export type DemandMeasurement = {
+  query: string;
+  locale: string | null;
+  volume: number;
+  evidenceId: string;
+  rawResponseId: string | null;
+  observedAt: string;
+  producer: string;
+  product: string | null;
+};
+
 export type DemandTrends = {
+  /** Individual measurements for the planner. Keep the monthly overview compact. */
+  observations?: DemandMeasurement[];
+  unmeasuredRows?: number;
   rising: DemandTrendForm[];
   flat: DemandTrendForm[];
   falling: DemandTrendForm[];
@@ -278,10 +293,16 @@ export async function readDemandTrends(
   input: { siteId: string; projectId: string | null; limit?: number; cutoff?: Date; includeAll?: boolean },
 ): Promise<DemandTrends> {
   const evidenceLimit = Math.max(1, input.limit ?? DEMAND_TREND_EVIDENCE_LIMIT);
+  if (input.includeAll && !input.projectId) {
+    return emptyTrends(["Demand measurements unavailable: no project scope."]);
+  }
   const where: Prisma.EvidenceRecordWhereInput = {
     kind: "keyword_metrics",
     siteId: input.siteId,
     ...(input.projectId ? { projectId: input.projectId } : {}),
+    ...(input.includeAll && input.projectId ? {
+      site: { projectId: input.projectId, retiredAt: null }, project: { retiredAt: null },
+    } : {}),
     ...(input.cutoff ? {
       observedAt: { lte: input.cutoff },
       createdAt: { lte: input.cutoff },
@@ -319,6 +340,7 @@ export async function readDemandTrends(
   }
 
   const groups = new Map<string, Observation[]>();
+  const measurements: DemandMeasurement[] = [];
   const notes: string[] = [];
   let evidenceRowsOmitted: number | null = 0;
   if (records.length > evidenceLimit) {
@@ -360,6 +382,13 @@ export async function readDemandTrends(
       volume: volume !== null && volume >= 0 ? volume : null,
       rawResponseId: typeof record.rawResponseId === "string" ? record.rawResponseId : null,
     };
+    if (input.includeAll && observation.volume !== null) {
+      measurements.push({
+        query, locale: observation.locale, volume: observation.volume, evidenceId: observation.id,
+        rawResponseId: observation.rawResponseId, observedAt: observedAt.toISOString(),
+        producer: observation.producer, product: observation.product,
+      });
+    }
     const key = JSON.stringify([normalizeQuery(query), observation.locale, observation.producer, observation.product]);
     const existing = groups.get(key);
     if (existing) existing.push(observation);
@@ -402,6 +431,8 @@ export async function readDemandTrends(
   const buckets: Record<DemandTrendDirection, DemandTrendForm[]> = { rising: [], flat: [], falling: [] };
   for (const form of forms) buckets[form.direction].push(form);
   if (input.includeAll) {
+    const unmeasuredRows = Math.min(records.length, evidenceLimit) - measurements.length;
+    if (unmeasuredRows) notes.push(`${unmeasuredRows} keyword row(s) lacked a usable volume or valid attribution.`);
     const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
     const byQueryAndLocale = (a: DemandTrendForm, b: DemandTrendForm) =>
       compareText(a.query, b.query) ||
@@ -411,6 +442,8 @@ export async function readDemandTrends(
     for (const direction of Object.keys(buckets) as DemandTrendDirection[]) buckets[direction].sort(byQueryAndLocale);
     return {
       ...buckets,
+      observations: measurements,
+      unmeasuredRows,
       measured: groups.size,
       withoutHistory,
       omitted: 0,
@@ -464,6 +497,7 @@ export async function readDemandTrends(
 export function summarisePlanSignals(signals: {
   demandTrends?: DemandTrends;
   firstPartyVoice?: FirstPartyVoice;
+  searchObservations?: PlanSearchObservations;
 }): string[] {
   const notes: string[] = [];
   const trends = signals.demandTrends;
@@ -471,7 +505,10 @@ export function summarisePlanSignals(signals: {
     notes.push(
       `plan: ${trends.measured} demand forms examined, ${trends.rising.length} rising, ${trends.falling.length} falling, ${trends.withoutHistory} with no history`,
     );
+    if (trends.observations) notes.push(`plan: ${trends.observations.length} individual keyword measurements`);
+    notes.push(...trends.notes);
   }
+  if (signals.searchObservations) notes.push(`plan: ${searchCoverageNote(signals.searchObservations)}`);
   const voice = signals.firstPartyVoice;
   if (voice) {
     notes.push(
@@ -479,6 +516,7 @@ export function summarisePlanSignals(signals: {
         ? `plan: ${voice.passages.length} first-party voice passage(s) from ${voice.pagesScanned} crawled page(s)`
         : "plan: no testimonial or review passage in the site's own pages; the plan was told not to invent one",
     );
+    notes.push(...voice.notes);
   }
   return notes;
 }

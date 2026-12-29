@@ -45,6 +45,14 @@ export type EarlyPacket = {
   characters: number;
 };
 
+type StoredPacket = {
+  id: string;
+  name: string;
+  characters: number;
+  htmlSha256: string;
+  readback: "match" | "mismatch";
+};
+
 export type WixPageComponentResult = {
   tag: string;
   route: string;
@@ -53,7 +61,7 @@ export type WixPageComponentResult = {
   sourceSha256: string;
   /** The key the deployed early packet publishes under, so a publish can be verified. */
   packetKey: string;
-  packets: Array<{ id: string; name: string; index: number; characters: number; created: boolean; readback: "match" | "mismatch" }>;
+  packets: Array<StoredPacket & { index: number; created: boolean }>;
   placement: "found" | "missing" | "unavailable";
   disabled: Array<{ id: string; name: string }>;
   /** Set once the page has been published and its packet verified live. */
@@ -298,6 +306,7 @@ async function writePacketFile(packet: EarlyPacket): Promise<string> {
  * Wix Custom Code panel to stop the bytes transferring elsewhere.
  */
 export async function deliverWixPageComponent(input: {
+  beforeWrite?: () => Promise<void>;
   siteId: string;
   route: string;
   html: string;
@@ -341,7 +350,9 @@ export async function deliverWixPageComponent(input: {
       ? { ...input.seoHead, locale: input.localeCode ?? "fr" }
       : null,
   });
+  await input.beforeWrite?.();
   const sourcePath = await writeComponentSource(repoPath, tag, source);
+  if (repoPath && !sourcePath) throw new WixEarlyPacketError("The connected repository has no component directory", 409);
   const scope = {
     route,
     query: input.query ?? null,
@@ -357,6 +368,7 @@ export async function deliverWixPageComponent(input: {
     const current = existing.find((embed) => embed.name === packet.name);
     let id: string;
     let created = false;
+    await input.beforeWrite?.();
     if (current) {
       id = current.id;
       await writeBridgePacket(alias, id, file, true, false);
@@ -381,6 +393,7 @@ export async function deliverWixPageComponent(input: {
       index: packet.index,
       characters: packet.characters,
       created,
+      htmlSha256: sha256(packet.html),
       readback: readback.embed?.htmlSha256 === sha256(packet.html) ? "match" : "mismatch",
     });
   }
@@ -392,6 +405,7 @@ export async function deliverWixPageComponent(input: {
   const staleChunks = existing.filter((embed) => embed.name.startsWith(packetPrefix) && !results.some((result) => result.id === embed.id));
   const disabled: Array<{ id: string; name: string }> = [];
   for (const embed of staleChunks) {
+    await input.beforeWrite?.();
     await disableBridgeEmbed(alias, embed.id, true);
     disabled.push({ id: embed.id, name: embed.name });
   }
@@ -405,7 +419,8 @@ export async function deliverWixPageComponent(input: {
     select: { snippetId: true },
   });
   if (previous?.snippetId) {
-    await disableBridgeEmbed(alias, previous.snippetId, true).catch(() => undefined);
+    await input.beforeWrite?.();
+    await disableBridgeEmbed(alias, previous.snippetId, true);
   }
 
   return {
@@ -416,7 +431,9 @@ export async function deliverWixPageComponent(input: {
     sourceSha256: sha256(source),
     packetKey: sha256(source).slice(0, 16),
     packets: results,
-    placement: await checkComponentPlacement(url, tag),
+    placement: await checkComponentPlacement(input.query
+      ? `${url}?${new URLSearchParams([[input.query.key, input.query.value]])}`
+      : url, tag),
     disabled,
   };
 }
@@ -552,6 +569,7 @@ function sameText(a: string | null, b: string | null): boolean {
  * is served, and reports "pending" instead of claiming success it did not see.
  */
 export async function publishDeliveredPages(input: {
+  beforeWrite?: () => Promise<void>;
   alias: string;
   pages: WixPagePublishTarget[];
   /** The primary page's title and description, written through the SEO API. */
@@ -584,6 +602,7 @@ export async function publishDeliveredPages(input: {
   // The SEO tags are written before the publish. A publish is the last write,
   // so a failed SEO write is reported after the page itself is published.
   if (input.seo) {
+    await input.beforeWrite?.();
     try {
       seo = await setBridgePageSeo(input.alias, route, input.seo, true);
     } catch (seoError) {
@@ -604,7 +623,9 @@ export async function publishDeliveredPages(input: {
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      await publishBridgeSite(input.alias, true);
+      await input.beforeWrite?.();
+      const receipt = await publishBridgeSite(input.alias, true);
+      if (receipt.status !== "ok" || receipt.published !== true) throw new Error("Wix did not confirm the site publish");
       publishes += 1;
     } catch (publishError) {
       return {
@@ -697,10 +718,11 @@ export async function publishDeliveredPage(input: {
  * same shape from the new source. It never invents a second controller.
  */
 export async function rebuildComponentPacket(input: {
+  beforeWrite?: () => Promise<void>;
   siteId: string;
   componentName: string;
   source: string;
-}): Promise<{ packets: Array<{ id: string; name: string; characters: number; readback: "match" | "mismatch" }> }> {
+}): Promise<{ packets: StoredPacket[] }> {
   const site = await db.site.findUnique({ where: { id: input.siteId }, select: { id: true, retiredAt: true } });
   if (!site || site.retiredAt) throw new WixEarlyPacketError("Site not found or retired", 404);
   const config = await getSiteDeliveryConfig(input.siteId);
@@ -743,7 +765,7 @@ export async function rebuildComponentPacket(input: {
     throw new WixEarlyPacketError("The existing packet uses an unknown startup format; refusing to guess", 409);
   }
 
-  const results: Array<{ id: string; name: string; characters: number; readback: "match" | "mismatch" }> = [];
+  const results: StoredPacket[] = [];
   for (let index = 0; index < chunks.length; index += 1) {
     const html = build(chunks[index], index, chunks.length);
     if (html.length >= PACKET_MAX_CHARACTERS) {
@@ -757,12 +779,14 @@ export async function rebuildComponentPacket(input: {
     // These packets belong to the site, not to CrawlSEO: the manifest declares
     // each one, and the update writes exactly these bytes without adding a
     // route guard to a HEAD startup script.
+    await input.beforeWrite?.();
     await updateBridgeSnippet(alias, target.id, file, true);
     const readback = await readBridgeEmbed(alias, target.id) as { embed?: { htmlSha256?: string } };
     results.push({
       id: target.id,
       name: target.name,
       characters: html.length,
+      htmlSha256: sha256(html),
       readback: readback.embed?.htmlSha256 === sha256(html) ? "match" : "mismatch",
     });
   }

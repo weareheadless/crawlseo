@@ -50,6 +50,8 @@ export type BuyerVoiceInput = {
   apiKey?: string;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
+  beforeDispatch?: () => Promise<void>;
+  onTruncation?: (kind: "voiceQueriesOmitted" | "voiceQueriesShortened" | "voiceQuestionsShortened" | "voiceExcerptsShortened", count: number) => void;
 };
 
 export type BuyerVoiceResult = {
@@ -139,7 +141,7 @@ function excludedHost(host: string, domains: string[]): boolean {
  * search API can take a question; an empty question is a plan defect the caller
  * already rejects.
  */
-export function buyerVoiceQueries(input: Pick<BuyerVoiceInput, "questions" | "maxSearches">): Array<{
+export function buyerVoiceQueries(input: Pick<BuyerVoiceInput, "questions" | "maxSearches" | "onTruncation">): Array<{
   query: string;
   question: BuyerVoiceQuestion;
 }> {
@@ -148,17 +150,26 @@ export function buyerVoiceQueries(input: Pick<BuyerVoiceInput, "questions" | "ma
     question.lens === "voice" || question.sources.includes("community"));
   const seen = new Set<string>();
   const queries: Array<{ query: string; question: BuyerVoiceQuestion }> = [];
+  let omitted = 0;
+  let shortened = 0;
   for (const question of selected) {
     const candidates = question.queries.length > 0 ? question.queries : [question.question];
     for (const raw of candidates) {
-      const query = raw.replace(/\s+/g, " ").trim().slice(0, 120);
+      const normalized = raw.replace(/\s+/g, " ").trim();
+      const query = normalized.slice(0, 120);
+      shortened += Math.max(0, normalized.length - query.length);
       const key = query.toLowerCase();
       if (!query || seen.has(key)) continue;
       seen.add(key);
+      if (queries.length >= cap) {
+        omitted += 1;
+        continue;
+      }
       queries.push({ query, question });
-      if (queries.length >= cap) return queries;
     }
   }
+  if (omitted > 0) input.onTruncation?.("voiceQueriesOmitted", omitted);
+  if (shortened > 0) input.onTruncation?.("voiceQueriesShortened", shortened);
   return queries;
 }
 
@@ -193,6 +204,12 @@ export async function fetchBuyerVoiceSources(input: BuyerVoiceInput): Promise<Bu
   for (const { query, question } of queries) {
     searched += 1;
     let rows: DeepSeekSearchRow[] = [];
+    const normalizedQuestion = question.question.replace(/\s+/g, " ").trim();
+    const oriQuestion = normalizedQuestion.slice(0, 128);
+    if (normalizedQuestion.length > oriQuestion.length) {
+      input.onTruncation?.("voiceQuestionsShortened", normalizedQuestion.length - oriQuestion.length);
+    }
+    await input.beforeDispatch?.();
     try {
       const response = await fetchImpl(`${baseUrl}/v1/tools/search`, {
         method: "POST",
@@ -203,7 +220,7 @@ export async function fetchBuyerVoiceSources(input: BuyerVoiceInput): Promise<Bu
           need_content: true,
           // The question, not the keyword alone: the search API uses it to
           // understand what the reader is trying to decide.
-          ori_question: question.question.replace(/\s+/g, " ").trim().slice(0, 128),
+          ori_question: oriQuestion,
         }),
         signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
       });
@@ -246,6 +263,12 @@ export async function fetchBuyerVoiceSources(input: BuyerVoiceInput): Promise<Bu
       // the page text; storing it would be exactly the transcript the platform
       // does not allow, so only the title and URL survive.
       const reddit = kind === "community";
+      const rawContent = typeof row.content === "string"
+        ? row.content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()
+        : "";
+      if (!reddit && rawContent.length > excerptChars) {
+        input.onTruncation?.("voiceExcerptsShortened", rawContent.length - excerptChars);
+      }
       const content = reddit ? "" : cleanText(row.content, excerptChars);
       const publishedAt = isoDate(row.published_at);
       sources.push({

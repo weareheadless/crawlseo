@@ -40,7 +40,11 @@ const db = (rawOverrides?: Partial<{ costMicros: bigint; status: string }>) => {
     supersededById: null,
   });
   return {
-    evidenceRecord: { upsert, update: vi.fn().mockResolvedValue({}) },
+    evidenceRecord: {
+      upsert,
+      findUnique: vi.fn().mockResolvedValue(null),
+      update: vi.fn().mockResolvedValue({}),
+    },
     rawProviderResponse: { findUnique: vi.fn().mockResolvedValue(raw(rawOverrides)) },
   };
 };
@@ -140,6 +144,73 @@ describe("evidence store (plan §4 invariants)", () => {
     expect(model.upsert.mock.calls[0][0].where).toEqual(model.upsert.mock.calls[1][0].where);
   });
 
+  it("scopes real writer identity to site while preserving same-site retries", async () => {
+    const stored = new Map<string, Record<string, unknown>>();
+    const upsert = vi.fn(async (args: { where: { projectId_kind_observationHash: { observationHash: string } }; create: Record<string, unknown> }) => {
+      const key = args.where.projectId_kind_observationHash.observationHash;
+      const row = stored.get(key) ?? {
+        id: `ev-${stored.size + 1}`,
+        kind: args.create.kind,
+        projectId: args.create.projectId,
+        siteId: args.create.siteId,
+        observedAt: args.create.observedAt,
+        observationHash: key,
+        supersededById: null,
+      };
+      stored.set(key, row);
+      return row;
+    });
+    const client = {
+      evidenceRecord: { upsert, findUnique: vi.fn().mockResolvedValue(null) },
+      rawProviderResponse: { findUnique: vi.fn().mockResolvedValue(raw()) },
+    };
+    const siteA = base({ siteId: "site-a" });
+    const siteB = base({ siteId: "site-b" });
+    const unscoped = base();
+
+    const a1 = await storeEvidenceRecord(client as never, siteA);
+    const b1 = await storeEvidenceRecord(client as never, siteB);
+    const a2 = await storeEvidenceRecord(client as never, siteA);
+    const projectOnly = await storeEvidenceRecord(client as never, unscoped);
+
+    expect(a1.id).toBe(a2.id);
+    expect(b1.id).not.toBe(a1.id);
+    expect(projectOnly.id).not.toBe(a1.id);
+    expect(new Set([...stored.keys()]).size).toBe(3);
+  });
+
+  it("reuses a legacy observation only when its stored project and site match", async () => {
+    const client = db();
+    client.evidenceRecord.findUnique.mockResolvedValue({
+      id: "legacy-site-a",
+      kind: "keyword_rank",
+      projectId: "p1",
+      siteId: "site-a",
+      observedAt: new Date("2026-11-02T00:00:00.000Z"),
+      observationHash: "legacy-hash",
+      supersededById: null,
+    });
+    const result = await storeEvidenceRecord(client as never, base({ siteId: "site-a" }));
+    expect(result.id).toBe("legacy-site-a");
+    expect(client.evidenceRecord.upsert).not.toHaveBeenCalled();
+  });
+
+  it("does not reuse a legacy hash owned by another site", async () => {
+    const client = db();
+    client.evidenceRecord.findUnique.mockResolvedValue({
+      id: "legacy-site-b",
+      kind: "keyword_rank",
+      projectId: "p1",
+      siteId: "site-b",
+      observedAt: new Date("2026-11-02T00:00:00.000Z"),
+      observationHash: "legacy-hash",
+      supersededById: null,
+    });
+    await storeEvidenceRecord(client as never, base({ siteId: "site-a" }));
+    expect(client.evidenceRecord.upsert).toHaveBeenCalledTimes(1);
+    expect(client.evidenceRecord.upsert.mock.calls[0][0].create.siteId).toBe("site-a");
+  });
+
   it("uses an empty update so stored records are never silently mutated", async () => {
     const client = db();
     await storeEvidenceRecord(client as never, base());
@@ -148,7 +219,30 @@ describe("evidence store (plan §4 invariants)", () => {
 
   it("supersedes by writing a replacement and pointing the old row at it, never deleting", async () => {
     const client = db();
+    client.evidenceRecord.findUnique.mockResolvedValue({ projectId: "p1", siteId: null });
     await supersedeEvidenceRecord(client as never, "ev-old", base({ observedAt: new Date("2026-11-03T00:00:00.000Z") }));
+    expect(client.evidenceRecord.update).toHaveBeenCalledWith({
+      where: { id: "ev-old" },
+      data: { supersededById: "ev1" },
+    });
+  });
+
+  it("refuses to create supersession lineage across sites or from unscoped ownership", async () => {
+    const client = db();
+    client.evidenceRecord.findUnique.mockResolvedValue({ projectId: "p1", siteId: "site-a" });
+    await expect(
+      supersedeEvidenceRecord(client as never, "ev-old", base({ siteId: "site-b" }))
+    ).rejects.toThrow(/matching project and site ownership/);
+    await expect(
+      supersedeEvidenceRecord(client as never, "ev-old", base())
+    ).rejects.toThrow(/matching project and site ownership/);
+    expect(client.evidenceRecord.update).not.toHaveBeenCalled();
+  });
+
+  it("allows supersession lineage within the same proven site", async () => {
+    const client = db();
+    client.evidenceRecord.findUnique.mockResolvedValue({ projectId: "p1", siteId: "site-a" });
+    await supersedeEvidenceRecord(client as never, "ev-old", base({ siteId: "site-a" }));
     expect(client.evidenceRecord.update).toHaveBeenCalledWith({
       where: { id: "ev-old" },
       data: { supersededById: "ev1" },
@@ -171,6 +265,6 @@ describe("evidence store (plan §4 invariants)", () => {
   });
 
   it("declares the full taxonomy of evidence kinds", () => {
-    expect(EVIDENCE_KINDS).toHaveLength(19);
+    expect(EVIDENCE_KINDS).toHaveLength(20);
   });
 });

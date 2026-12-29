@@ -10,26 +10,28 @@ import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
 import {
   createResearchAction,
   createResearchFinding,
-  researchMonthBounds,
   saveResearchSources,
   reusableResearchSources,
   claimResearchDispatch,
   releaseResearchDispatch,
 } from "@/lib/research/service";
+import { researchTaskBudgetWhere } from "@/lib/research/schedule";
 import { createAgentTaskForAction } from "@/lib/agent-tasks/service";
 import { isSupersededByExternalAuthority } from "@/lib/research/execution-authority";
 import { generateDraftForAction, generateWixBlogUpdateDraftForAction } from "@/lib/research/content";
+import { latestReadyDraft, preparationGuard } from "@/lib/research/local-preparation";
 import { isWixBlogTarget } from "@/lib/agent-tasks/targets";
 import { autoAgentDecision } from "@/lib/research/automation";
 import { reclassifyUnstableActionTargets } from "@/lib/editorial/action-policy";
 import { synthesizeResearch } from "@/lib/research/synthesizer";
+import { synthesisSourceSelect } from "@/lib/research/evidence";
 import { synthesizeNewsTakes, collectNewsTakeCandidates, type NewsTakesOutcome } from "@/lib/research/news-takes";
 import {
   buildResearchPlan,
+  planSignalTruncations,
   plannedQueries,
   readStoredResearchPlan,
   RESEARCH_PLAN_SCHEMA_VERSION,
-  type ResearchPlanSignals,
 } from "@/lib/research/plan";
 import { loadResearchPlanInput } from "@/lib/research/plan-context";
 import { summarisePlanSignals } from "@/lib/research/trend-delta";
@@ -46,6 +48,10 @@ import { sourceRecencyIssue } from "@/lib/research/quality";
 import { bridgeFindingsToEvidence } from "@/lib/research/finding-evidence";
 import { reassessProjectRecommendations } from "@/lib/recommendation/reassess";
 import { AnalysisLedger } from "@/lib/recommendation/ledger";
+import {
+  activeResearchWhere, lockResearchDispatch, requireResearchDispatch, researchJobWhere, rethrowDispatchLoss,
+  ResearchDispatchError, type ResearchDispatch, type ResearchLease,
+} from "@/lib/research/dispatch-authority";
 
 function json(value: unknown): Prisma.InputJsonValue {
   return value as Prisma.InputJsonValue;
@@ -55,6 +61,10 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
     : [];
+}
+
+function reportFields(value: Prisma.JsonValue | undefined): Prisma.JsonObject {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 
 export function researchCompletionStatus(sourceErrors: string[], savedSourceCount: number): "COMPLETED" | "PARTIAL" {
@@ -73,24 +83,32 @@ function excludedUrl(raw: string, exclusions: string[]): boolean {
 
 export async function automateRunActions(input: {
   runId: string;
-  siteDomain: string;
+  siteId: string;
+  projectId: string | null;
   autoDraft: boolean;
   autoAgent: boolean;
   hasDelivery: boolean;
   connectorExecutor?: string | null;
+  connectorGeneration?: number;
+  dispatch?: ResearchDispatch;
 }) {
+  const scope = {
+    runId: input.runId, siteId: input.siteId, projectId: input.projectId,
+    site: {
+      retiredAt: null, projectId: input.projectId,
+      connectorBinding: input.connectorExecutor
+        ? { is: { status: "ACTIVE", executor: input.connectorExecutor, generation: input.connectorGeneration } }
+        : null,
+    },
+  } satisfies Prisma.ResearchActionWhereInput;
   const actions = await db.researchAction.findMany({
     where: {
-      runId: input.runId,
-      status: { notIn: ["DISMISSED", "VERIFIED", "FULFILLED", "FAILED"] },
+      ...scope,
+      status: { in: ["PROPOSED", "APPROVED", "DRAFTING", "DRAFT_READY"] },
     },
     orderBy: [{ priority: "desc" }, { createdAt: "asc" }],
     include: {
-      _count: { select: { drafts: true } },
-      agentTasks: {
-        where: { status: { notIn: ["CLOSED", "COMPLETED", "FAILED", "CANCELLED"] } },
-        select: { id: true, status: true },
-      },
+      agentTasks: { select: { actionRevision: true } },
     },
   });
 
@@ -99,78 +117,85 @@ export async function automateRunActions(input: {
   const skipped: Array<{ actionId: string; reason: string }> = [];
 
   for (const action of actions) {
+    if (input.dispatch) await requireResearchDispatch(db, input.dispatch);
     let status = action.status;
-
-    if (input.connectorExecutor && input.connectorExecutor !== "crawlseo-agent") {
-      if (input.connectorExecutor === "weareheadless" && (input.autoDraft || input.autoAgent)) {
-        if (action.preparationStatus !== "NONE") {
-          skipped.push({ actionId: action.id, reason: `preparation_already_${String(action.preparationStatus).toLowerCase()}` });
-          continue;
-        }
-        const becameEligible = await db.$transaction(async (tx) => {
-          const updated = await tx.researchAction.updateMany({
-            where: { id: action.id, revision: action.revision, preparationStatus: "NONE" },
-            data: { preparationStatus: "ELIGIBLE" },
-          });
-          if (updated.count !== 1) return false;
-          if (action.projectId) await emitConnectorEvent(tx, { projectId: action.projectId, siteId: action.siteId,
-            actionId: action.id, actionRevision: action.revision, type: "preparation.eligible",
-            payload: { actionId: action.id, revision: action.revision, source: "research-policy" } });
-          return true;
-        });
-        if (!becameEligible) skipped.push({ actionId: action.id, reason: "preparation_state_changed" });
-      } else {
-        skipped.push({ actionId: action.id, reason: "site_has_another_active_executor" });
-      }
+    const external = input.connectorExecutor === "weareheadless";
+    if (input.connectorExecutor && input.connectorExecutor !== "crawlseo-agent" && !external) {
+      skipped.push({ actionId: action.id, reason: "site_has_another_active_executor" });
       continue;
     }
+    const eligibilityOnly = external || (status === "PROPOSED" && action.automationMode === "AUTOMATIC");
+    if (action.preparationStatus !== "NONE" && (eligibilityOnly || action.preparationStatus !== "ELIGIBLE")) {
+      skipped.push({ actionId: action.id, reason: `preparation_already_${action.preparationStatus.toLowerCase()}` });
+      continue;
+    }
+    if (action.preparationRequestId != null || action.localPreparationUntil != null) {
+      skipped.push({ actionId: action.id, reason: "preparation_already_claimed" });
+      continue;
+    }
+    // Even a failed task occupies the revision. Only an explicit retry may reopen it.
+    if (action.agentTasks.some((task) => task.actionRevision === action.revision)) {
+      skipped.push({ actionId: action.id, reason: "task_exists" });
+      continue;
+    }
+    const guard = {
+      ...scope, id: action.id, revision: action.revision, status, automationMode: action.automationMode,
+      preparationStatus: action.preparationStatus, preparationRequestId: null, localPreparationUntil: null,
+      agentTasks: { none: { actionRevision: action.revision } },
+    };
 
     // AUTOMATIC authorizes bounded preparation eligibility only. It never
     // substitutes for the owner's approval of the exact candidate/effect.
-    if (action.status === "PROPOSED" && action.automationMode === "AUTOMATIC") {
+    if (eligibilityOnly) {
       const becameEligible = await db.$transaction(async (tx) => {
+        if (input.dispatch) await lockResearchDispatch(tx, input.runId, input.dispatch);
         const updated = await tx.researchAction.updateMany({
-          where: { id: action.id, revision: action.revision, status: "PROPOSED", preparationStatus: "NONE" },
+          where: { ...guard, ...(input.dispatch && { run: activeResearchWhere(input.dispatch) }) },
           data: { preparationStatus: "ELIGIBLE" },
         });
         if (updated.count !== 1) return false;
         if (action.projectId) await emitConnectorEvent(tx, { projectId: action.projectId, siteId: action.siteId,
           actionId: action.id, actionRevision: action.revision, type: "preparation.eligible",
-          payload: { actionId: action.id, revision: action.revision, source: "automatic-research-policy" } });
+          payload: { actionId: action.id, revision: action.revision, source: external ? "research-policy" : "automatic-research-policy" } });
         return true;
       });
       if (!becameEligible) skipped.push({ actionId: action.id, reason: "preparation_state_changed" });
-      else skipped.push({ actionId: action.id, reason: "eligible_for_connector_preparation_owner_approval_required" });
+      else if (!external) skipped.push({ actionId: action.id, reason: "eligible_for_connector_preparation_owner_approval_required" });
       continue;
     }
 
     if (input.autoDraft) {
-      if (action._count.drafts > 0) {
+      if (await latestReadyDraft(action)) {
         drafts.push({ actionId: action.id, status: "skipped", reason: "draft_exists" });
       } else if (!["PROPOSED", "APPROVED", "DRAFTING"].includes(status)) {
         drafts.push({ actionId: action.id, status: "skipped", reason: "not_ready" });
       } else {
         try {
+          if (input.dispatch) await requireResearchDispatch(db, input.dispatch);
           const draft = isWixBlogTarget(action.targetUrl)
             ? await generateWixBlogUpdateDraftForAction(
                 action.id,
                 "Generated automatically from the site research policy. Review the draft and its evidence before publishing.",
+                { ...preparationGuard(action), dispatch: input.dispatch },
               )
             : await generateDraftForAction(
                 action.id,
                 "Generated automatically from the site research policy. Review the draft and its evidence before publishing.",
                 // A new page has no body to diagnose, so write page copy rather
                 // than a page_update brief.
-                { requireApproval: false, forceArticle: !action.targetUrl },
+                { ...preparationGuard(action), dispatch: input.dispatch, requireApproval: false, forceArticle: !action.targetUrl },
               );
           drafts.push({ actionId: action.id, status: "created", draftId: draft.id });
           status = "DRAFT_READY";
         } catch (error) {
+          rethrowDispatchLoss(error);
+          if (input.dispatch) await requireResearchDispatch(db, input.dispatch);
           drafts.push({
             actionId: action.id,
             status: "failed",
             error: error instanceof Error ? error.message.slice(0, 240) : "draft generation failed",
           });
+          continue;
         }
       }
     }
@@ -183,7 +208,7 @@ export async function automateRunActions(input: {
       status,
       source: action.source,
       kind: action.kind,
-      hasOpenTask: action.agentTasks.length > 0,
+      hasOpenTask: false,
       hasDelivery: input.hasDelivery,
     });
     if (!decision.eligible) {
@@ -192,13 +217,26 @@ export async function automateRunActions(input: {
     }
 
     try {
-      await db.researchAction.update({ where: { id: action.id }, data: { preparationStatus: "QUEUED" } });
+      const claim = await db.$transaction(async (tx) => {
+        if (input.dispatch) await lockResearchDispatch(tx, input.runId, input.dispatch);
+        return tx.researchAction.updateMany({
+          where: { ...guard, status, ...(input.dispatch && { run: activeResearchWhere(input.dispatch) }) },
+          data: { preparationStatus: "QUEUED" },
+        });
+      });
+      if (!claim.count) {
+        skipped.push({ actionId: action.id, reason: "preparation_state_changed" });
+        continue;
+      }
       const task = await createAgentTaskForAction(
         action.id,
         "Created automatically by the site research policy. Review the evidence and run the agent when ready.",
+        { ...preparationGuard({ ...action, status, preparationStatus: "QUEUED" }), dispatch: input.dispatch },
       );
       agentTasks.push({ actionId: action.id, status: "created", taskId: task.id });
     } catch (error) {
+      rethrowDispatchLoss(error);
+      if (input.dispatch) await requireResearchDispatch(db, input.dispatch);
       agentTasks.push({
         actionId: action.id,
         status: "failed",
@@ -231,7 +269,19 @@ async function crawlCoversWholeSite(
   return blocked === 0;
 }
 
-export async function runResearchRun(runId: string) {
+// PostgreSQL can abort a serializable transaction even for distinct runs of
+// the same project. Retry only the rolled-back claim, before any provider I/O.
+async function claimResearchRun<T>(claim: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await db.$transaction(claim, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    } catch (error) {
+      if (attempt >= 3 || (error as { code?: string })?.code !== "P2034") throw error;
+    }
+  }
+}
+
+export async function runResearchRun(runId: string, expected?: { siteId?: string; projectId?: string; lease?: ResearchLease }) {
   const run = await db.researchRun.findUnique({
     where: { id: runId },
     include: {
@@ -240,81 +290,189 @@ export async function runResearchRun(runId: string) {
           id: true,
           domain: true,
           projectId: true,
+          retiredAt: true,
           project: { select: { researchBudgetTimeZone: true } },
-          connectorBinding: { select: { executor: true, status: true } },
+          connectorBinding: { select: { executor: true, status: true, generation: true } },
           researchPolicy: { select: { autoDraft: true, autoAgent: true, maxSources: true, monthlyBudget: true,
             goals: true, recencyDays: true, revision: true, enabled: true, providers: true } },
           siteProfile: { select: { constraints: true } },
           siteDeliveryConfig: { select: { enabled: true } },
         },
       },
-      findings: { select: { id: true } },
     },
   });
   if (!run) throw new Error("Research run not found");
   // Project-scoped runs (prelaunch) have no site and use their own runner.
   if (!run.site) throw new Error("RESEARCH_RUN_SITE_REQUIRED");
   const site = run.site;
-  if (run.status === "COMPLETED" || run.status === "PARTIAL") return run;
-
-  const { start: monthStart, end: monthEnd } = researchMonthBounds(
-    new Date(), site.project?.researchBudgetTimeZone ?? "UTC",
-  );
-  const currentMonthRuns = await db.researchRun.count({
-    where: { siteId: site.id, createdAt: { gte: monthStart, lt: monthEnd } },
-  });
-  if (currentMonthRuns > Math.max(0, site.researchPolicy?.monthlyBudget ?? 9)) {
-    await db.researchRun.update({
-      where: { id: run.id },
-      data: { status: "FAILED", errorCode: "MONTHLY_RESEARCH_BUDGET_EXCEEDED", completedAt: new Date() },
-    });
-    throw new Error("Monthly research task budget is exhausted; this queued run was not dispatched");
+  if (run.promptVersion !== "research-v1" || (run.kind !== "MARKET" && run.kind !== "SEO" && run.kind !== "MIXED")) {
+    throw new Error("RESEARCH_RUN_TYPE_NOT_SUPPORTED");
   }
-
-  const currentPolicy = site.researchPolicy;
-  // A queued run is fenced on the policy revision and the tenant's on/off switch.
-  // It is not fenced on which providers the run asked for: the policy's provider
-  // list is a default, and refusing a supported provider here silently narrowed
-  // the analysis for whole tenants.
-  if (currentPolicy && (run.policyRevision !== currentPolicy.revision || currentPolicy.enabled === false)) {
-    const errorCode = currentPolicy.enabled === false ? "RESEARCH_POLICY_DISABLED" : "RESEARCH_POLICY_CHANGED";
-    await db.researchRun.update({ where: { id: run.id }, data: {
-      status: "FAILED", errorCode, completedAt: new Date(),
-    } });
-    throw new Error(currentPolicy.enabled === false
-      ? "Research was disabled before this queued run could be dispatched"
-      : "Research policy changed before this queued run could be dispatched; create a fresh run");
+  if (run.siteId !== site.id || (expected?.siteId && run.siteId !== expected.siteId)) {
+    throw new Error("RESEARCH_RUN_SITE_MISMATCH");
   }
+  if (expected?.projectId && (run.projectId !== expected.projectId || site.projectId !== expected.projectId)) {
+    throw new Error("RESEARCH_RUN_PROJECT_MISMATCH");
+  }
+  if (site.retiredAt || run.projectId !== site.projectId) {
+    throw new Error(site.retiredAt ? "RESEARCH_RUN_SITE_RETIRED" : "RESEARCH_RUN_PROJECT_MISMATCH");
+  }
+  if (run.status !== "QUEUED" && run.status !== "RUNNING") return run;
+  const lease = expected?.lease;
+  if (lease && (!lease.jobId || !lease.workerId || !Number.isSafeInteger(lease.attempt) || lease.attempt < 1)) {
+    throw new Error("RESEARCH_RUN_INVALID_LEASE");
+  }
+  // A direct call has no queue lease to reclaim. Null is a pre-migration
+  // attempt: require at least the second claim of the canonical job.
+  if (run.status === "RUNNING" && (!lease || run.dispatchAttempt === 0 || lease.attempt <= (run.dispatchAttempt ?? 1))) {
+    return run;
+  }
+  const canonicalKey = `research-run:${runId}`;
+  const scheduledRetry = run.dispatchJobKey === `${canonicalKey}:retry` &&
+    run.trigger === "SCHEDULED" && run.kind === "MARKET" && !!run.scheduleKey;
+  if (run.dispatchJobKey != null && run.dispatchJobKey !== canonicalKey && !scheduledRetry) {
+    throw new Error("RESEARCH_RUN_DISPATCH_MISMATCH");
+  }
+  if (!lease && run.dispatchJobKey != null) return run;
+  if (scheduledRetry && lease?.attempt !== 1) throw new Error("RESEARCH_RUN_INVALID_LEASE");
+  const dispatch: ResearchDispatch = { runId, siteId: site.id, projectId: run.projectId, lease, scheduledRetry };
+  const checkDispatch = () => requireResearchDispatch(db, dispatch);
+  const checkAfterError = async (error: unknown) => {
+    rethrowDispatchLoss(error);
+    await checkDispatch();
+  };
 
-  const dispatchAllowed = await db.$transaction(async (tx) => {
+  // The queued job's owner and authority are checked again under locks. A
+  // deployment-time change between the initial read and this transaction must
+  // not claim work for a retired/moved site or a stale/disabled policy.
+  const dispatchResult = await claimResearchRun(async (tx) => {
+    const originalRun = {
+      id: run.id,
+      siteId: run.siteId,
+      projectId: run.projectId,
+      kind: run.kind,
+      promptVersion: run.promptVersion,
+      createdAt: run.createdAt,
+      trigger: run.trigger,
+      policyRevision: run.policyRevision,
+      status: { equals: run.status, in: ["QUEUED", "RUNNING"] },
+      dispatchAttempt: run.dispatchAttempt,
+      dispatchJobKey: run.dispatchJobKey,
+      scheduleKey: run.scheduleKey,
+      updatedAt: run.updatedAt,
+    } satisfies Prisma.ResearchRunWhereInput;
     if (site.projectId) await tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${site.projectId} FOR UPDATE`;
     await tx.$queryRaw`SELECT "id" FROM "Site" WHERE "id" = ${site.id} FOR UPDATE`;
     await tx.$queryRaw`SELECT "id" FROM "ResearchPolicy" WHERE "siteId" = ${site.id} FOR UPDATE`;
-    const latestPolicy = await tx.researchPolicy.findUnique({ where: { siteId: site.id }, select: { enabled: true } });
-    if (latestPolicy?.enabled === false) {
+    if (lease) {
+      await tx.$queryRaw`SELECT id FROM "Job" WHERE id = ${lease.jobId} FOR UPDATE`;
+      const job = await tx.job.findUnique({ where: researchJobWhere(dispatch, lease), select: { id: true } });
+      if (!job) throw new ResearchDispatchError();
+    }
+    const latestSite = await tx.site.findUnique({
+      where: { id: site.id },
+      select: { projectId: true, retiredAt: true, project: { select: { retiredAt: true, researchBudgetTimeZone: true } } },
+    });
+    if (!latestSite || latestSite.retiredAt || latestSite.project?.retiredAt) {
       await tx.researchRun.updateMany({
-        where: { id: run.id, status: { in: ["QUEUED", "RUNNING"] } },
-        data: { status: "FAILED", errorCode: "RESEARCH_POLICY_DISABLED", completedAt: new Date() },
+        where: originalRun,
+        data: { status: "FAILED", errorCode: "RESEARCH_RUN_SITE_RETIRED", completedAt: new Date() },
       });
-      return false;
+      return "site-invalid" as const;
+    }
+    if (latestSite.projectId !== run.projectId ||
+        (expected?.siteId && expected.siteId !== site.id) ||
+        (expected?.projectId && expected.projectId !== latestSite.projectId)) {
+      await tx.researchRun.updateMany({
+        where: originalRun,
+        data: { status: "FAILED", errorCode: "RESEARCH_RUN_PROJECT_MISMATCH", completedAt: new Date() },
+      });
+      return "project-invalid" as const;
+    }
+    const latestPolicy = await tx.researchPolicy.findUnique({
+      where: { siteId: site.id }, select: { enabled: true, revision: true, monthlyBudget: true },
+    });
+    if (
+      latestPolicy?.enabled === false ||
+      (latestPolicy
+        ? run.policyRevision !== latestPolicy.revision
+        : run.policyRevision !== 0 || (run.trigger !== "MANUAL" && run.trigger !== "API"))
+    ) {
+      const disabled = latestPolicy?.enabled === false;
+      await tx.researchRun.updateMany({
+        where: originalRun,
+        data: {
+          status: "FAILED",
+          errorCode: disabled ? "RESEARCH_POLICY_DISABLED" : "RESEARCH_POLICY_CHANGED",
+          completedAt: new Date(),
+        },
+      });
+      return disabled ? "policy-disabled" as const : "policy-changed" as const;
+    }
+    const slot = await tx.researchRun.count({
+      where: researchTaskBudgetWhere(site.id, run.projectId, run.createdAt,
+        latestSite.project?.researchBudgetTimeZone ?? "UTC", run.id),
+    });
+    if (slot > Math.max(0, latestPolicy?.monthlyBudget ?? 9)) {
+      const failed = await tx.researchRun.updateMany({
+        where: originalRun,
+        data: { status: "FAILED", errorCode: "MONTHLY_RESEARCH_BUDGET_EXCEEDED", completedAt: new Date() },
+      });
+      return failed.count === 1 ? "budget-exhausted" as const : "not-claimed" as const;
     }
     const claimed = await tx.researchRun.updateMany({
-      where: { id: run.id, status: { in: ["QUEUED", "RUNNING"] } },
-      data: { status: "RUNNING", startedAt: run.startedAt ?? new Date(), errorCode: null, completedAt: null },
+      where: originalRun,
+      data: { status: "RUNNING", dispatchAttempt: lease?.attempt ?? 0,
+        dispatchJobKey: lease ? (scheduledRetry ? `${canonicalKey}:retry` : canonicalKey) : null,
+        startedAt: run.startedAt ?? new Date(), errorCode: null, completedAt: null },
     });
-    return claimed.count === 1;
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-  if (!dispatchAllowed) return (await db.researchRun.findUnique({ where: { id: run.id } })) ?? run;
+    if (claimed.count !== 1) return "not-claimed" as const;
+    if (run.status === "QUEUED" && !scheduledRetry) return run;
+    // A takeover must see the checkpoint at claim time, even if two updates
+    // shared the same millisecond in the initial updatedAt comparison.
+    const saved = await tx.researchRun.findUnique({
+      where: activeResearchWhere(dispatch),
+      select: { plan: true, model: true, report: true },
+    });
+    if (!saved) throw new ResearchDispatchError();
+    return saved;
+  });
+  if (dispatchResult === "policy-disabled") {
+    throw new Error("Research was disabled before this queued run could be dispatched");
+  }
+  if (dispatchResult === "policy-changed") {
+    throw new Error("Research policy changed before this queued run could be dispatched; create a fresh run");
+  }
+  if (dispatchResult === "site-invalid") throw new Error("Research run site is retired or unavailable");
+  if (dispatchResult === "project-invalid") throw new Error("Research run project does not own the active site");
+  if (dispatchResult === "budget-exhausted") {
+    throw new Error("Monthly research task budget is exhausted; this queued run was not dispatched");
+  }
+  if (dispatchResult === "not-claimed") return (await db.researchRun.findUnique({ where: { id: run.id } })) ?? run;
 
+  const updateRun = (data: Prisma.ResearchRunUpdateInput) => db.$transaction(async (tx) => {
+    await lockResearchDispatch(tx, run.id, dispatch);
+    return tx.researchRun.update({ where: activeResearchWhere(dispatch), data });
+  });
+
+  const heldClaims: Array<{ provider: string; query: string; owner: string }> = [];
+  const releaseClaims = async () => {
+    for (const claim of heldClaims.splice(0)) {
+      await releaseResearchDispatch(run.projectId!, site.id, claim.provider, claim.query, claim.owner)
+        .catch((error) => console.error("[research] dispatch claim release failed", error));
+    }
+  };
   try {
     // Business facts are a precondition, not an optional input: without them the
     // synthesis can only produce findings that fit any site in the market. Extract
     // once from the site's own pages when the project has none, and fail the run
     // with a named reason rather than reporting a thin analysis as complete.
+    await checkDispatch();
     const knowledge = run.projectId
-      ? await ensureBusinessKnowledge(db, { projectId: run.projectId, siteId: site.id })
+      ? await ensureBusinessKnowledge(db, { projectId: run.projectId, siteId: site.id, dispatch })
       : null;
 
+    await checkDispatch();
     const brief = run.brief as Record<string, unknown>;
     const topics = stringList(run.topics);
     const effectiveTopics = topics.length > 0 ? topics : stringList(brief.topics);
@@ -323,6 +481,7 @@ export async function runResearchRun(runId: string) {
     const providers = stringList(run.providerSet);
     const useNews = providers.includes("news");
     const useCompetitor = providers.includes("competitor");
+    const useVoice = providers.some(provider => ["reddit", "voice", "buyer_voice"].includes(provider));
     // A retry has the same persisted kind and trigger. The monthly bundle,
     // not a scheduled market run, owns paid competitor acquisition.
     const scheduledMarket = run.kind === "MARKET" && run.trigger === "SCHEDULED";
@@ -330,9 +489,12 @@ export async function runResearchRun(runId: string) {
     // policy written before the replacement must not become an unsupported
     // provider just because the provider behind it got better.
     const unsupportedProviders = providers.filter((provider) =>
-      provider !== "reddit" && provider !== "voice" && provider !== "buyer_voice"
-      && provider !== "news" && provider !== "competitor");
+      !["reddit", "voice", "buyer_voice", "news", "competitor"].includes(provider));
     const collected = new Map<string, ResearchProviderSource>();
+    const truncations: Record<string, number> = {};
+    const onTruncation = (kind: string, count: number) => {
+      truncations[kind] = (truncations[kind] ?? 0) + count;
+    };
     const addCollected = (source: ResearchProviderSource) => {
       const previous = collected.get(source.contentHash);
       const oldMeta = previous?.metadata ?? {};
@@ -354,58 +516,79 @@ export async function runResearchRun(runId: string) {
     const siteBrief = await buildSiteBrief(db, site.id);
     const language = typeof brief.language === "string" && brief.language.trim() ? brief.language : siteBrief.language;
     const market = typeof brief.market === "string" && brief.market.trim() ? brief.market : (siteBrief.market ?? "");
-    // Keyword and SERP data follow the audience, not the office. A Tulum agency
-    // selling to US buyers is measured in en/US even though the business and its
-    // market are Mexican.
+    // Keyword and SERP data follow the audience when that market is known.
     const country = siteBrief.audienceCountry ?? countryFromText(market) ?? siteBrief.country;
     const constraints = site.siteProfile?.constraints && typeof site.siteProfile.constraints === "object" && !Array.isArray(site.siteProfile.constraints)
       ? site.siteProfile.constraints as Record<string, unknown> : {};
-    const exclusions = stringList(constraints.exclusions ?? constraints.excludedTopics).slice(0, 100);
-    const excludedDomains = stringList(constraints.excludedDomains).slice(0, 100);
+    const exclusions = stringList(constraints.exclusions ?? constraints.excludedTopics);
+    const excludedDomains = stringList(constraints.excludedDomains);
     // The plan is the run's first stage: it decides the questions and the query
     // set before any paid source is called. It is stored on the run, so a retry
     // reuses it instead of paying for a second plan, and an operator can read
     // what the run intended to learn. A plan that cannot be produced fails the
     // run before collection; there is no topic-expansion fallback.
     const requiredQuestions = stringList(brief.questions);
-    const storedPlan = readStoredResearchPlan(run.plan);
+    const storedPlan = readStoredResearchPlan(dispatchResult.plan);
+    const prior = reportFields(dispatchResult.report);
+    const priorPlan = reportFields(prior.plan);
     let plan = storedPlan;
-    let planModel: string | null = null;
-    let planDropped: string[] = [];
-    // The signals the plan was built from, kept for the run report: a run whose
-    // plan saw no trend or no first-party voice says so instead of reading like a
-    // plan that had both.
-    let planSignals: ResearchPlanSignals | null = null;
+    // Keep the original input coverage with the plan itself. A later worker
+    // cannot reconstruct what the model saw by reading today's evidence.
+    let planning = {
+      model: typeof priorPlan.model === "string" ? priorPlan.model : dispatchResult.model ?? null,
+      dropped_by_model: stringList(priorPlan.dropped_by_model),
+      coverage: stringList(priorPlan.coverage),
+    };
+    if (storedPlan) {
+      for (const [key, count] of Object.entries(reportFields(prior.truncations))) {
+        if (key.startsWith("plan_") && typeof count === "number" && count > 0) truncations[key] = count;
+      }
+    }
     if (!plan) {
       try {
         const planInput = await loadResearchPlanInput(site.id, {
           brief: siteBrief,
           requiredQuestions,
         });
-        planSignals = planInput.signals;
-        const planned = await buildResearchPlan(planInput);
+        await checkDispatch();
+        const planned = await buildResearchPlan(planInput, checkDispatch);
         plan = planned.plan;
-        planModel = planned.model;
-        planDropped = planned.dropped;
-        await db.researchRun.update({
-          where: { id: run.id },
-          data: {
-            plan: json(plan),
-            planVersion: RESEARCH_PLAN_SCHEMA_VERSION,
-            stage: "planned",
-            model: planned.model,
-          },
+        planning = {
+          model: planned.model,
+          dropped_by_model: planned.dropped,
+          coverage: summarisePlanSignals(planInput.signals),
+        };
+        Object.assign(truncations, planSignalTruncations(planInput.signals));
+        await updateRun({
+          plan: json(plan),
+          planVersion: RESEARCH_PLAN_SCHEMA_VERSION,
+          stage: "planned",
+          model: planned.model,
+          report: json({ checkpoint: "planned", plan: planning, truncations: { ...truncations } }),
         });
       } catch (error) {
+        rethrowDispatchLoss(error);
         throw new Error(`RESEARCH_PLAN_FAILED: ${error instanceof Error ? error.message : "the plan could not be produced"}`);
       }
-    } else {
-      await db.researchRun.update({ where: { id: run.id }, data: { stage: "planned" } });
     }
 
     const planned = plannedQueries(plan, exclusions);
     const queryPlan = planned.queries;
     if (!queryPlan.length) throw new Error("RESEARCH_PLAN_NO_QUERIES: every planned query was removed by an exclusion");
+    // Read after claiming: a previous worker can finish a write between the
+    // initial lookup and the claim. Saved sources are one atomic collection.
+    const existingFindings = await db.researchFinding.findMany({
+      where: { runId: run.id }, select: { id: true },
+    });
+    const checkpoint = prior.checkpoint === "collected" || prior.checkpoint === "synthesized";
+    const previousSources = run.status === "RUNNING" || scheduledRetry || checkpoint || existingFindings.length > 0
+      ? await db.researchSource.findMany({
+          where: { runId: run.id },
+          select: synthesisSourceSelect,
+          orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+        })
+      : [];
+    const resume = checkpoint || previousSources.length > 0 || existingFindings.length > 0;
     const voiceQuestions = plan.questions.filter((question) =>
       question.lens === "voice" || question.sources.includes("community"));
     const newsQueries = queryPlan.filter((item) => item.sources.includes("news"));
@@ -413,16 +596,26 @@ export async function runResearchRun(runId: string) {
     // The plan decides which questions use which source. A provider the policy
     // enables runs only where the plan asks for it; a skip is recorded rather
     // than spending a call on a question the plan gave to another source.
-    const providerNotes: string[] = [];
-    // What the plan itself was given, in one line each: the trend comparison it
-    // could use and whether the site's own words were there. Both are already
-    // counted by the readers; the report repeats the count, not the content.
-    if (planSignals) providerNotes.push(...summarisePlanSignals(planSignals));
-    if (useNews && newsQueries.length === 0) {
+    const providerNotes = [...planning.coverage];
+    if (resume) {
+      for (const note of stringList(prior.provider_notes)) {
+        if (!providerNotes.includes(note) && !note.startsWith("Recovery reused ")) providerNotes.push(note);
+      }
+      providerNotes.push(`Recovery reused ${previousSources.length} stored source(s) and ${existingFindings.length} finding(s); no providers contacted.`);
+      const missingCoverage = "Original collection coverage unavailable for this older run.";
+      if (!checkpoint && !providerNotes.includes(missingCoverage)) providerNotes.push(missingCoverage);
+      for (const error of stringList(prior.source_errors)) {
+        if (!sourceErrors.includes(error)) sourceErrors.push(error);
+      }
+    }
+    if (!resume && useNews && newsQueries.length === 0) {
       providerNotes.push("news: no plan question names the news source; no news queries were dispatched");
     }
-    if (useCompetitor && competitorQueries.length === 0) {
+    if (!resume && useCompetitor && competitorQueries.length === 0) {
       providerNotes.push("competitor: no plan question names the competitor source; no competitor queries were dispatched");
+    }
+    if (!resume && !useVoice && voiceQuestions.length > 0) {
+      providerNotes.push("buyer_voice: the run did not request this provider; no buyer-voice searches were dispatched");
     }
     // `web` is explicitly reported unsupported above; never relabel news RSS
     // results as general web research.
@@ -431,34 +624,40 @@ export async function runResearchRun(runId: string) {
     const requestCount = useNews ? newsQueries.length : 0;
     // Buyer voice does not need a SERP locale; competitor evidence does.
     // The remote catalog is only needed by the direct collection path.
-    const competitorLocale = !scheduledMarket && useCompetitor && competitorQueries.length > 0 && run.projectId
-      ? await resolveDataForSeoLocale(run.projectId, language, country).catch(() => null)
+    await checkDispatch();
+    const competitorLocale = !resume && !scheduledMarket && useCompetitor && competitorQueries.length > 0 && run.projectId
+      ? await resolveDataForSeoLocale(run.projectId, language, country, checkDispatch).catch((error) => {
+          rethrowDispatchLoss(error);
+          return null;
+        })
       : null;
     const recencyDays = Math.max(1, Math.min(run.recencyDays, site.researchPolicy?.recencyDays ?? run.recencyDays, 730));
     const reuseScope = { siteId: site.id, recencyDays, excludedDomains };
-    const reusable = run.projectId && useNews && newsQueries.length > 0
+    const reusable = !resume && run.projectId && useNews && newsQueries.length > 0
       ? await reusableResearchSources({
           projectId: run.projectId, ...reuseScope, provider: "google_news_rss", queries: newsQueries.map((item) => item.query),
         })
       : [];
     const reusedQueries = new Set(reusable.map((source) => `${source.provider}:${normalizeQuery(String(source.metadata?.query ?? ""))}`));
     for (const source of reusable) addCollected(source);
-    const heldClaims: Array<{ provider: string; query: string; owner: string }> = [];
     const dispatchClaimed = async (provider: string, topic: string, fetchSources: () => Promise<ResearchProviderSource[]>) => {
       if (!run.projectId || reusedQueries.has(`${provider}:${normalizeQuery(topic)}`)) return null;
       const deadline = Date.now() + 30_000;
       const cacheInput = { ...reuseScope, projectId: run.projectId, provider, queries: [topic] };
       while (Date.now() < deadline) {
+        await checkDispatch();
         const owner = await claimResearchDispatch(run.projectId, site.id, provider, topic);
         if (owner) {
+          heldClaims.push({ provider, query: topic, owner });
           const cachedAfterClaim = await reusableResearchSources(cacheInput);
           if (cachedAfterClaim.length) {
             await releaseResearchDispatch(run.projectId, site.id, provider, topic, owner);
+            heldClaims.pop();
             for (const source of cachedAfterClaim) addCollected(source);
             reusedQueries.add(`${provider}:${normalizeQuery(topic)}`);
             return null;
           }
-          heldClaims.push({ provider, query: topic, owner });
+          await checkDispatch();
           return await fetchSources();
         }
         await new Promise((resolve) => setTimeout(resolve, 250));
@@ -482,12 +681,13 @@ export async function runResearchRun(runId: string) {
       if (/\b(403|429)\b/.test(message)) unavailable.add(provider);
     };
 
-    await db.researchRun.update({ where: { id: run.id }, data: { stage: "collecting" } }).catch(() => undefined);
-    for (const item of newsQueries) {
+    if (!resume) await updateRun({ stage: "collecting" });
+    for (const item of resume ? [] : newsQueries) {
       const topic = item.query;
       if (useNews && !unavailable.has("news") && !reusedQueries.has(`google_news_rss:${normalizeQuery(topic)}`)) {
         try {
           const sources = await dispatchClaimed("google_news_rss", topic, () => fetchGoogleNewsRssSearch({
+            onTruncation,
             query: topic,
             language,
             // The feed needs a `gl` edition; the provider owns that fallback.
@@ -503,6 +703,7 @@ export async function runResearchRun(runId: string) {
               retrieved_at: new Date().toISOString(),
             } });
         } catch (error) {
+          await checkAfterError(error);
           recordProviderError("news", error, "Google News RSS failed");
         }
         requestIndex += 1;
@@ -514,9 +715,12 @@ export async function runResearchRun(runId: string) {
     // the host's DeepSeek research account. A Reddit result is a pointer, never
     // a thread; every other source records whether it was search text or a page
     // read, so the synthesizer can tell a citation from a quote.
-    if (voiceQuestions.length > 0) {
+    if (!resume && useVoice && voiceQuestions.length > 0) {
+      await checkDispatch();
       try {
         const voice = await fetchBuyerVoiceSources({
+          beforeDispatch: checkDispatch,
+          onTruncation,
           questions: voiceQuestions.map((question) => ({
             id: question.id,
             lens: question.lens,
@@ -537,13 +741,14 @@ export async function runResearchRun(runId: string) {
           providerNotes.push("buyer_voice: no review, Q&A or forum page ranked for these questions");
         }
       } catch (error) {
+        await checkAfterError(error);
         recordProviderError("buyer_voice", error, "Buyer-voice search failed");
       }
     }
 
     let storedCompetitors: Awaited<ReturnType<typeof loadStoredCompetitorSources>> | null = null;
     let competitorReuseIssue: string | null = null;
-    if (useCompetitor && competitorQueries.length > 0) {
+    if (!resume && useCompetitor && competitorQueries.length > 0) {
       if (scheduledMarket) {
         if (!run.projectId || run.projectId !== site.projectId) {
           competitorReuseIssue = "no matching site/project scope for stored evidence";
@@ -568,24 +773,34 @@ export async function runResearchRun(runId: string) {
       } else if (!competitorLocale) {
         sourceErrors.push("competitor: DataForSEO locale could not be resolved; no competitor evidence was collected");
       } else {
+        await checkDispatch();
+        const errorsBeforeCollection = sourceErrors.length;
         try {
           const sources = await fetchDataForSeoCompetitorSources({
+            beforeDispatch: checkDispatch,
+            onTruncation,
+            onFailure: (message) => sourceErrors.push(`competitor: ${message}`),
             projectId: run.projectId!,
             queries: competitorQueries.map((item) => item.query),
             domain: site.domain,
             languageCode: competitorLocale.languageCode,
             locationCode: competitorLocale.locationCode,
             // Paid calls keep their payload and cost for provenance.
-            db: db as never,
+            db,
           });
           for (const source of sources) addCollected(source);
         } catch (error) {
-          sourceErrors.push(`competitor: ${error instanceof Error ? error.message : "DataForSEO competitor lookup failed"}`);
+          await checkAfterError(error);
+          // The callback already names each failed operation. Transport errors
+          // can include the private request and must never enter a run report.
+          if (sourceErrors.length === errorsBeforeCollection) {
+            sourceErrors.push("competitor: DataForSEO competitor lookup failed");
+          }
         }
       }
     }
 
-    const maxSources = Math.max(1, Math.min(site.researchPolicy?.maxSources ?? 30, 100));
+    const maxSources = Math.max(1, site.researchPolicy?.maxSources ?? 30);
     const collectedSources = [...collected.values()];
     const qualityFiltered = collectedSources.filter((source) => !excludedUrl(source.url, excludedDomains));
     const policyRecency = site.researchPolicy?.recencyDays ?? run.recencyDays;
@@ -607,7 +822,7 @@ export async function runResearchRun(runId: string) {
       .sort((a, b) => (PROVIDER_PRIORITY[a.source.provider] ?? 9) - (PROVIDER_PRIORITY[b.source.provider] ?? 9) || a.index - b.index)
       .map((entry) => entry.source);
     const boundedSources = prioritised.slice(0, maxSources);
-    const competitorCoverage = scheduledMarket && useCompetitor && competitorQueries.length > 0 ? (() => {
+    const competitorCoverage = !resume && scheduledMarket && useCompetitor && competitorQueries.length > 0 ? (() => {
       const included = new Set(boundedSources
         .filter((source) => source.provider === "dataforseo_serp")
         .map((source) => normalizeQuery(String(source.metadata?.query ?? ""))));
@@ -634,14 +849,41 @@ export async function runResearchRun(runId: string) {
       }
       return { locale: storedCompetitors?.locale ?? null, reused, no_competitor_ahead: noCompetitorAhead, deferred };
     })() : null;
-    if (process.env.RESEARCH_SOURCE_DEBUG === "1") {
+    if (!resume && process.env.RESEARCH_SOURCE_DEBUG === "1") {
       const count = (rows: typeof boundedSources) => rows.reduce((acc: Record<string, number>, row) => {
         acc[row.provider] = (acc[row.provider] ?? 0) + 1;
         return acc;
       }, {});
       console.log(`[research] sources collected=${collectedSources.length} fresh=${freshFiltered.length} bounded=${boundedSources.length}`, JSON.stringify(count(boundedSources)), JSON.stringify(recencyRejections));
     }
-    const savedSources = await saveResearchSources(
+    const collection = {
+      checkpoint: "collected",
+      plan: planning,
+      providers: resume ? (Array.isArray(prior.providers)
+        ? stringList(prior.providers)
+        : [...new Set(previousSources.map((source) => source.provider))]) : [
+        ...(useVoice && voiceQuestions.length > 0 ? ["buyer_voice"] : []),
+        ...(useNews && newsQueries.length > 0 ? ["google_news_rss"] : []),
+        ...new Set(collectedSources.map(source => source.provider).filter(provider =>
+          provider === "dataforseo_serp" || provider === "dataforseo_labs")),
+      ],
+      provider_notes: providerNotes,
+      source_errors: sourceErrors,
+      truncations: resume ? reportFields(prior.truncations) : truncations,
+      competitor_coverage: resume ? prior.competitor_coverage ?? null : competitorCoverage,
+      locale: resume ? prior.locale ?? null : competitorLocale
+        ? { languageCode: competitorLocale.languageCode, locationCode: competitorLocale.locationCode, fallback: competitorLocale.fallback ?? null }
+        : null,
+      source_quality: resume ? prior.source_quality ?? null : {
+        collected: collectedSources.length,
+        excluded_domains: collectedSources.length - qualityFiltered.length,
+        excluded_recency: recencyRejections,
+        freshness_eligible: freshFiltered.length,
+        capped_by_max_sources: freshFiltered.length - boundedSources.length,
+        saved: boundedSources.length,
+      },
+    };
+    const savedSources = resume ? previousSources : await saveResearchSources(
       run.id,
       boundedSources.map((source) => ({
         provider: source.provider,
@@ -655,47 +897,77 @@ export async function runResearchRun(runId: string) {
         language: source.language,
         metadata: source.metadata,
       })),
+      dispatch,
+      collection,
     );
-    for (const claim of heldClaims) await releaseResearchDispatch(run.projectId!, site.id, claim.provider, claim.query, claim.owner);
-
-    const existingFindings = await db.researchFinding.findMany({
-      where: { runId: run.id },
-      select: { id: true },
-    });
+    await releaseClaims();
 
     // A site that handed owner work to an external executor through a sibling
     // site for the same domain must not emit a second set of Actions.
     const supersededByExternalAuthority = await isSupersededByExternalAuthority(site.id);
     let synthesis: Awaited<ReturnType<typeof synthesizeResearch>> | null = null;
+    let synthesisReport: Prisma.InputJsonValue | Prisma.JsonValue = prior.synthesis ?? null;
     const actionIds: string[] = [];
     // One analysis budget for this run: new findings and existing-finding
     // reassessment share it, so a second lane cannot bypass the ceiling.
     const analysisLedger = new AnalysisLedger();
-    if (existingFindings.length === 0 && savedSources.length > 0) {
+    let bridge: Awaited<ReturnType<typeof bridgeFindingsToEvidence>> | null = null;
+    let reassessment: Awaited<ReturnType<typeof reassessProjectRecommendations>> | null = null;
+    // Keep the last committed collection/synthesis receipt intact. A worker can
+    // lose its lease after one of these failures and before terminal reporting.
+    let recoveryReport: Record<string, unknown> = resume ? prior : collection;
+    const recordFindingError = async (message: string) => {
+      if (sourceErrors.includes(message)) return;
+      sourceErrors.push(message);
+      await updateRun({ report: json({ ...recoveryReport, source_errors: [...sourceErrors] }) });
+    };
+    const publishFindings = async (stage: "bridge" | "repair") => {
+      if (!run.projectId) return null;
+      let result;
+      try {
+        result = await bridgeFindingsToEvidence(db, {
+          dispatch, projectId: run.projectId, siteId: site.id, runId: run.id, market, language, ledger: analysisLedger,
+        });
+      } catch (error) {
+        await checkAfterError(error);
+        await recordFindingError(`findings: evidence ${stage} failed`);
+        console.error(`[research] finding evidence ${stage} failed`, error);
+        return null;
+      }
+      if (result?.assessmentFailures.length) {
+        await recordFindingError(`findings: ${result.assessmentFailures.length} incomplete assessment(s) during evidence ${stage}`);
+      }
+      return result;
+    };
+    if (existingFindings.length === 0 && prior.checkpoint !== "synthesized" && savedSources.length > 0) {
       const latestCrawl = await db.crawl.findFirst({
         where: { siteId: site.id, status: "COMPLETED" },
         orderBy: { finishedAt: "desc" },
         select: { id: true },
       });
-      // Sample by page type, not by content score: a detail-page template always
-      // outscores the hub that links to it, so the top-30 by score showed the model
-      // one page type and it reported the site's other types as missing.
+      // Keep the breadth-first inventory order. Only the synthesizer bounds
+      // the payload, so it can count all omitted pages and summaries.
       const inventory = latestCrawl
         ? buildPageInventory(
             await db.auditPage.findMany({
               where: { crawlId: latestCrawl.id },
               select: { url: true, contentScore: true },
-            })
+            }),
+            Infinity,
           )
         : null;
 
       // Every page of the latest crawl, with its text, so a claim about what the
       // site answers can be checked against content rather than a URL sample.
-      const coveragePages: CoveragePage[] = latestCrawl
-        ? (await db.auditPage.findMany({
+      const pages = latestCrawl
+        ? await db.auditPage.findMany({
             where: { crawlId: latestCrawl.id },
-            select: { url: true, title: true, contentText: true, statusCode: true, indexable: true },
-          })).map((page) => ({
+            select: { url: true, title: true, contentText: true, statusCode: true, h1s: true, description: true },
+          })
+        : [];
+      const byUrl = new Map(pages.map((page) => [page.url, page]));
+      const typeByUrl = new Map(inventory?.groups.flatMap((group) => group.samples.map((url) => [url, group.type] as const)));
+      const coveragePages: CoveragePage[] = pages.map((page) => ({
             url: page.url,
             title: page.title,
             contentText: page.contentText ?? null,
@@ -704,8 +976,7 @@ export async function runResearchRun(runId: string) {
               : page.contentText
                 ? null
                 : "no text extracted",
-          }))
-        : [];
+          }));
       const crawlCoverageComplete = await crawlCoversWholeSite(db, site.id, latestCrawl?.id ?? null);
       const coverageCache = new Map<string, CoverageAssessment[]>();
       const coverageFor = (statement: string): CoverageAssessment[] => {
@@ -716,8 +987,9 @@ export async function runResearchRun(runId: string) {
         return assessed;
       };
 
-      await db.researchRun.update({ where: { id: run.id }, data: { stage: "synthesizing" } }).catch(() => undefined);
+      await updateRun({ stage: "synthesizing" });
       synthesis = await synthesizeResearch({
+        beforeAttempt: checkDispatch,
         // The run may narrow the market or the audience; the facts and goals come
         // from the same site read every other analysis path uses.
         brief: {
@@ -750,61 +1022,55 @@ export async function runResearchRun(runId: string) {
         // The model can only avoid false absence claims if it can see what the
         // sampled pages actually say. Titles and headings are enough to tell
         // "this page answers it" from "nothing here addresses it".
-        pageSummaries: inventory
-          ? (await db.auditPage.findMany({
-              where: { crawlId: latestCrawl!.id, url: { in: inventory.sampled.slice(0, 20) } },
-              select: { url: true, title: true, h1s: true, description: true },
-            })).map((page) => ({
-              url: page.url,
-              type: inventory.groups.find((group) => group.samples.includes(page.url))?.type ?? "other",
-              title: page.title,
-              h1s: Array.isArray(page.h1s) ? page.h1s.filter((value): value is string => typeof value === "string").slice(0, 3) : [],
-              description: page.description,
-            }))
-          : [],
+        pageSummaries: (inventory?.sampled ?? []).map((url) => {
+          const page = byUrl.get(url);
+          return {
+            url, type: typeByUrl.get(url)!, title: page?.title ?? null,
+            h1s: stringList(page?.h1s), description: page?.description ?? null,
+          };
+        }),
       });
 
       const findingIdByIndex = new Map<number, string>();
       const sourceIdsByFindingIndex = new Map<number, string[]>();
-      for (const [index, finding] of synthesis.findings.entries()) {
-        const sourceIds = finding.sourceIndexes
-          .map((sourceIndex) => savedSources[sourceIndex]?.id)
-          .filter((id): id is string => Boolean(id));
-        // The model often puts the search phrase on the action rather than the
-        // finding; the action is linked by finding_index, so use it as a fallback.
-        const actionQuery = synthesis.actions.find((action) => action.findingIndex === index)?.primaryQuery;
-        const savedFinding = await createResearchFinding(
-          run.id,
-          {
+      const result = synthesis;
+      synthesisReport = json({
+        model: result.model, provider: result.provider, findings: result.findings, actions: result.actions,
+        demand_queries_dropped: result.droppedDemandQueries, briefs: result.briefs,
+        unplanned_findings: result.unplannedFindings, rejected_findings: result.rejected,
+      });
+      // Never let a takeover mistake the first finding for the complete set.
+      // A valid empty result also records that synthesis finished.
+      recoveryReport = {
+        ...collection, checkpoint: "synthesized", synthesis: synthesisReport,
+        truncations: { ...collection.truncations, ...result.truncations },
+      };
+      await db.$transaction(async (tx) => {
+        await lockResearchDispatch(tx, run.id, dispatch);
+        for (const [index, finding] of result.findings.entries()) {
+          const sourceIds = finding.sourceIndexes
+            .map((sourceIndex) => savedSources[sourceIndex]?.id)
+            .filter((id): id is string => Boolean(id));
+          const actionQuery = result.actions.find((action) => action.findingIndex === index)?.primaryQuery;
+          const savedFinding = await createResearchFinding(run.id, {
             ...finding,
             brief: finding.brief ?? null,
             primaryQuery: finding.primaryQuery ?? actionQuery,
             verification: finding.verification ?? null,
-            questionId: finding.questionId,
-            lens: finding.lens,
-            implication: finding.implication,
-          },
-          sourceIds
-        );
-        findingIdByIndex.set(index, savedFinding.id);
-        sourceIdsByFindingIndex.set(index, sourceIds);
-      }
+          }, sourceIds, dispatch, tx);
+          findingIdByIndex.set(index, savedFinding.id);
+          sourceIdsByFindingIndex.set(index, sourceIds);
+        }
+        await tx.researchRun.update({
+          where: activeResearchWhere(dispatch),
+          data: { report: json(recoveryReport) },
+        });
+      });
 
       // Bridge the findings into funnel evidence so business research reaches
       // the opportunity board (the "why" leg). Additive: the legacy rows above
       // are untouched, so this is safe while the old pipeline still produces.
-      if (run.projectId) {
-        try {
-          await bridgeFindingsToEvidence(db, {
-            projectId: run.projectId,
-            siteId: site.id,
-            runId: run.id,
-            ledger: analysisLedger,
-          });
-        } catch (error) {
-          console.error("[research] finding evidence bridge failed", error);
-        }
-      }
+      bridge = await publishFindings("bridge");
 
       // Wave 6: the funnel is the single producer of work. Findings are bridged
       // into evidence above and the O13/O14 detectors turn winnable gaps into
@@ -835,6 +1101,7 @@ export async function runResearchRun(runId: string) {
             },
           },
           run.requestedBy ?? "research-worker",
+          dispatch,
         );
         actionIds.push(result.action.id);
       }
@@ -878,7 +1145,9 @@ export async function runResearchRun(runId: string) {
           newsTakes = null;
           if (alreadyWritten > 0) providerNotes.push(`news takes: ${alreadyWritten} linked item(s) already had a takeaway`);
         } else {
+          await checkDispatch();
           const outcome = await synthesizeNewsTakes({
+            beforeAttempt: checkDispatch,
             context: {
               domain: siteBrief.domain,
               language,
@@ -889,18 +1158,23 @@ export async function runResearchRun(runId: string) {
             },
             candidates,
           });
-          let persisted = 0;
-          for (const take of outcome.takes) {
-            await db.researchSource.update({
-              where: { id: take.sourceId },
-              data: { takeaway: take.takeaway, kind: take.kind },
-            });
-            persisted += 1;
-          }
+          const persisted = outcome.takes.length ? await db.$transaction(async (tx) => {
+            await lockResearchDispatch(tx, run.id, dispatch);
+            let count = 0;
+            for (const take of outcome.takes) {
+              const write = await tx.researchSource.updateMany({
+                where: { id: take.sourceId, runId: run.id, takeaway: null },
+                data: { takeaway: take.takeaway, kind: take.kind },
+              });
+              count += write.count;
+            }
+            return count;
+          }) : 0;
           newsTakes = { ...outcome, persisted, alreadyWritten };
         }
       }
     } catch (error) {
+      await checkAfterError(error);
       // No fallback sentence: the news rows keep a null takeaway and the reason
       // stands in the report.
       newsTakes = { error: error instanceof Error ? error.message : "the news takeaway pass failed" };
@@ -909,18 +1183,7 @@ export async function runResearchRun(runId: string) {
 
     // A run can be resumed after findings were saved but before they were bridged.
     // Repair that state without creating duplicate evidence.
-    if (run.projectId && existingFindings.length > 0) {
-      try {
-        await bridgeFindingsToEvidence(db, {
-          projectId: run.projectId,
-          siteId: site.id,
-          runId: run.id,
-          ledger: analysisLedger,
-        });
-      } catch (error) {
-        console.error("[research] finding evidence repair failed", error);
-      }
-    }
+    if (existingFindings.length > 0) bridge = await publishFindings("repair");
 
     // Research also feeds the business document, as an advised proposal next to
     // its source. It never overwrites a confirmed fact, and the owner accepts the
@@ -929,11 +1192,13 @@ export async function runResearchRun(runId: string) {
     if (run.projectId && savedSources.length > 0) {
       try {
         knowledgeProposal = await proposeKnowledgeFromResearch(db, {
+          dispatch,
           projectId: run.projectId,
           siteId: site.id,
           runId: run.id,
         });
       } catch (error) {
+        await checkAfterError(error);
         console.error("[research] knowledge proposal failed", error);
       }
     }
@@ -943,24 +1208,34 @@ export async function runResearchRun(runId: string) {
     // so only changed evidence or policy costs a model call.
     if (run.projectId) {
       try {
-        await reassessProjectRecommendations(db, {
+        reassessment = await reassessProjectRecommendations(db, {
+          dispatch,
           projectId: run.projectId,
           siteId: site.id,
           maxAssessments: 6,
           ledger: analysisLedger,
         });
       } catch (error) {
+        await checkAfterError(error);
+        await recordFindingError("findings: recommendation reassessment failed");
         console.error("[research] recommendation reassessment failed", error);
+      }
+      if (reassessment?.failed) {
+        await recordFindingError(`findings: ${reassessment.failed} recommendation reassessment(s) failed`);
       }
     }
 
-    const reclassified = await reclassifyUnstableActionTargets(site.id, { runId: run.id });
+    await checkDispatch();
+    const reclassified = await reclassifyUnstableActionTargets(site.id, { runId: run.id, dispatch });
 
     const policy = site.researchPolicy;
     const automation = policy && (policy.autoDraft || policy.autoAgent)
       ? await automateRunActions({
+          dispatch,
           runId: run.id,
-          siteDomain: site.domain,
+          siteId: site.id,
+          projectId: site.projectId,
+          connectorGeneration: site.connectorBinding?.generation,
           autoDraft: policy.autoDraft,
           autoAgent: policy.autoAgent,
           hasDelivery: Boolean(site.siteDeliveryConfig?.enabled),
@@ -979,31 +1254,28 @@ export async function runResearchRun(runId: string) {
       // extracted nothing is visible instead of looking like a full analysis.
       context: {
         knowledge: knowledge
-          ? { source: knowledge.state, document_id: knowledge.documentId, revision: knowledge.revision, extracted: knowledge.extracted }
+          ? { source: knowledge.state, document_id: knowledge.documentId, revision: knowledge.revision,
+              extracted: knowledge.extracted, coverage: knowledge.coverage }
           : null,
         fact_fields: siteBrief.facts.map((fact) => `${fact.field}:${fact.status}`),
         unconfirmed_fact_fields: siteBrief.unconfirmedFacts.map((fact) => `${fact.field}:${fact.status}`),
         withheld_fact_fields: siteBrief.withheldFields,
       },
-      providers: [
-        ...(voiceQuestions.length > 0 ? ["buyer_voice"] : []),
-        ...(providers.includes("news") ? ["google_news_rss"] : []),
-      ],
+      providers: collection.providers,
       requested_providers: providers,
       unsupported_providers: unsupportedProviders,
       provider_notes: providerNotes,
-      competitor_coverage: competitorCoverage,
+      truncations: { ...collection.truncations, ...synthesis?.truncations },
+      competitor_coverage: collection.competitor_coverage,
       // A locale that had to give up an axis says so here, so "measured in Spanish
       // for the Mexican market" is a recorded decision and not a silent one.
-      locale: competitorLocale
-        ? { languageCode: competitorLocale.languageCode, locationCode: competitorLocale.locationCode, fallback: competitorLocale.fallback ?? null }
-        : null,
+      locale: collection.locale,
       query_plan: queryPlan,
       plan: {
         version: RESEARCH_PLAN_SCHEMA_VERSION,
         origin: storedPlan ? "stored" : "generated",
         generated_at: plan.generatedAt,
-        model: planModel,
+        ...planning,
         questions: plan.questions.map((question) => ({
           id: question.id,
           lens: question.lens,
@@ -1013,7 +1285,6 @@ export async function runResearchRun(runId: string) {
         })),
         required_questions: requiredQuestions,
         // Caps and rejections the plan stage applied, counted rather than hidden.
-        dropped_by_model: planDropped,
         dropped_queries: planned.dropped,
       },
       exclusions_applied: { topics: exclusions, domains: excludedDomains },
@@ -1021,66 +1292,42 @@ export async function runResearchRun(runId: string) {
       max_sources: maxSources,
       topics: effectiveTopics,
       source_count: savedSources.length,
-      source_quality: {
-        collected: collectedSources.length,
-        excluded_domains: collectedSources.length - qualityFiltered.length,
-        excluded_recency: recencyRejections,
-        freshness_eligible: freshFiltered.length,
-        capped_by_max_sources: freshFiltered.length - boundedSources.length,
-        saved: savedSources.length,
-      },
+      source_quality: collection.source_quality,
       source_errors: sourceErrors,
-      synthesis: synthesis
-        ? {
-            model: synthesis.model,
-            provider: synthesis.provider,
-            findings: synthesis.findings,
-            actions: synthesis.actions,
-            // Demand forms the shape bound discarded, so a silently narrowed
-            // keyword plan is visible in the run.
-            demand_queries_dropped: synthesis.droppedDemandQueries,
-            // What the owner-facing brief bound did: a missing, long or
-            // source-numbered brief is counted here, and the finding is kept.
-            briefs: synthesis.briefs,
-            // Findings that named no plan question or no implication. With a
-            // plan, they are out of scope and stand here as a count.
-            unplanned_findings: synthesis.unplannedFindings,
-            // Claims the crawl contradicted, kept so the overreach is visible in
-            // the run rather than disappearing silently.
-            rejected_findings: synthesis.rejected,
-          }
-        : null,
+      synthesis: synthesisReport,
       // The bounded news pass, with its cap and every rejection. Null means the
       // run collected no linked news row to write about.
       news_takes: newsTakes,
       action_ids: actionIds,
       knowledge_proposal: knowledgeProposal,
+      finding_bridge: bridge,
+      reassessment: reassessment && {
+        findings: reassessment.findings, assessed: reassessment.assessed, reused: reassessment.reused,
+        failed: reassessment.failed, skipped: reassessment.skipped,
+      },
       reclassified,
       automation,
     };
 
-    return db.researchRun.update({
-      where: { id: run.id },
-      data: {
-        status,
-        report: json(report),
-        completedAt: new Date(),
-        stage: "completed",
-        // Name the providers: "PARTIAL_SOURCE_FAILURES" alone sent us reading the
-        // database to find out that Reddit had been returning 403 for weeks.
-        errorCode: status === "PARTIAL" ? `PARTIAL_SOURCE_FAILURES:${[...new Set(sourceErrors.map((error) => error.split(":")[0]))].join(",")}` : null,
-      },
+    return await updateRun({
+      status,
+      report: json(report),
+      completedAt: new Date(),
+      stage: "completed",
+      errorCode: status === "PARTIAL" ? `PARTIAL_SOURCE_FAILURES:${[...new Set(sourceErrors.map((error) => error.split(":")[0]))].join(",")}` : null,
     });
   } catch (error) {
-    await db.researchRun.update({
-      where: { id: run.id },
-      data: {
-        status: "FAILED",
-        completedAt: new Date(),
-        stage: "failed",
-        errorCode: error instanceof Error ? error.message.slice(0, 120) : "RESEARCH_RUN_FAILED",
-      },
-    }).catch(() => undefined);
+    // Even a transient failure to verify ownership ends this attempt. A later
+    // successful read must not let it mark a still-recoverable run as failed.
+    rethrowDispatchLoss(error);
+    await updateRun({
+      status: "FAILED",
+      completedAt: new Date(),
+      stage: "failed",
+      errorCode: error instanceof Error ? error.message.slice(0, 120) : "RESEARCH_RUN_FAILED",
+    }).catch(rethrowDispatchLoss);
     throw error;
+  } finally {
+    await releaseClaims();
   }
 }

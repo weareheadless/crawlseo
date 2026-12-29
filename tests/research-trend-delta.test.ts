@@ -241,11 +241,31 @@ describe("demand trend caps", () => {
     const db = dbWith(rows);
 
     const overview = await readDemandTrends(db, { siteId: "site-1", projectId: null, limit: 6 });
-    const planner = await readDemandTrends(db, { siteId: "site-1", projectId: null, limit: 6, includeAll: true });
+    const planner = await readDemandTrends(db, { siteId: "site-1", projectId: "p", limit: 6, includeAll: true });
 
     expect(overview.rising.map(form => form.query)).toEqual(["zebra", "apple", "mango"]);
     expect(planner.rising.map(form => form.query)).toEqual(["apple", "mango", "zebra"]);
     expect(planner.omitted).toBe(0);
+    expect(planner.observations).toHaveLength(6);
+  });
+
+  it("reports standalone measurements including zero, excluding unknown volume and conflicting markets", async () => {
+    const time = "2026-12-02T10:00:00.000Z";
+    const rows = [
+      { ...row("one", time, 0, "raw"), id: "measurement" },
+      row("two", time, -1), row("three", time, null), row("four", time, NaN),
+      { ...row("five", time, 80), rawResponse: { locale: "en:2840" } },
+    ];
+    const trends = await readDemandTrends(dbWith(rows), { siteId: "s", projectId: "p", includeAll: true });
+    expect(trends.observations).toEqual([{
+      query: "one", locale: "fr:2250", volume: 0, evidenceId: "measurement", rawResponseId: "raw",
+      observedAt: time, producer: "dataforseo", product: "keyword_overview",
+    }]);
+    expect(trends.unmeasuredRows).toBe(4);
+    expect(trends.flat).toEqual([]);
+    const unscoped = await readDemandTrends(dbWith(rows), { siteId: "s", projectId: null, includeAll: true });
+    expect(unscoped.measured).toBe(0);
+    expect(unscoped.notes.join(" ")).toContain("no project scope");
   });
 
   it("counts evidence rows beyond the limit using the same site and cutoff predicate", async () => {

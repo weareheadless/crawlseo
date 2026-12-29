@@ -68,4 +68,25 @@ describe("Google News RSS", () => {
     expect(parsed.searchParams.get("ceid")).toBe("MX:es");
     expect((init?.headers as Record<string, string>)["User-Agent"]).toBe("CrawlSEO test news agent");
   });
+
+  it("reports feed, excerpt, and result truncation counts at existing limits", async () => {
+    const longXml = XML.replace(
+      "Delivery risk and unfinished construction.",
+      "x".repeat(2_010),
+    ) + " ".repeat(2_000_001);
+    const fetchMock = vi.fn().mockResolvedValue(new Response(longXml, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const onTruncation = vi.fn();
+
+    const results = await fetchGoogleNewsRssSearch({
+      query: "buyer experience",
+      limit: 1,
+      onTruncation,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(onTruncation).toHaveBeenCalledWith("newsFeedCharsOmitted", longXml.length - 2_000_000);
+    expect(onTruncation).toHaveBeenCalledWith("newsExcerptsShortened", 10);
+    expect(onTruncation).toHaveBeenCalledWith("newsResultsOmitted", 1);
+  });
 });

@@ -106,11 +106,13 @@ async function writeHtmlFile(html: string): Promise<string> {
 async function adoptOrCreateEmbed(
   target: WixPageTarget,
   htmlFile: string,
+  beforeWrite?: () => Promise<void>,
 ): Promise<{ snippetId: string; created: boolean; storedHtmlSha256: string | null }> {
   const listed = await listBridgeSnippets(target.alias) as { snippets?: Array<{ id?: string; name?: string }> };
   const existing = (listed.snippets ?? []).find((snippet) => snippet.name === target.name && snippet.id);
   if (existing?.id) return { snippetId: existing.id, created: false, storedHtmlSha256: null };
 
+  await beforeWrite?.();
   const receipt = await createBridgeSnippet(target.alias, {
     name: target.name,
     htmlFile,
@@ -136,6 +138,7 @@ async function adoptOrCreateEmbed(
  * has none and writes into it on later deliveries.
  */
 export async function deliverWixPageHtml(input: {
+  beforeWrite?: () => Promise<void>;
   siteId: string;
   route: string;
   html: string;
@@ -158,7 +161,7 @@ export async function deliverWixPageHtml(input: {
   let storedSha: string | null = null;
 
   if (!snippetId) {
-    const adopted = await adoptOrCreateEmbed(target, htmlFile);
+    const adopted = await adoptOrCreateEmbed(target, htmlFile, input.beforeWrite);
     snippetId = adopted.snippetId;
     created = adopted.created;
     storedSha = adopted.storedHtmlSha256;
@@ -166,6 +169,7 @@ export async function deliverWixPageHtml(input: {
   if (!created) {
     // An adopted or existing embed is always rewritten so its content is the
     // reviewed page, and the write keeps the route guard.
+    await input.beforeWrite?.();
     const receipt = await writeBridgeEmbed(target.alias, snippetId, htmlFile, target.route, true) as {
       htmlSha256?: string;
     };
@@ -196,13 +200,6 @@ export async function deliverWixPageHtml(input: {
     },
   });
 
-  const httpStatus = await probeWixRoute(target.url);
-  let marker: WixPageDeliveryResult["live"]["marker"] = "unavailable";
-  if (httpStatus === 200) {
-    const dom = await renderPageDom(target.url);
-    if (dom) marker = dom.includes(input.marker) ? "found" : "missing";
-  }
-
   return {
     targetKey: `page:${target.route}`,
     snippetId,
@@ -211,8 +208,14 @@ export async function deliverWixPageHtml(input: {
     url: target.url,
     htmlSha256: storedSha ?? sha256(input.html),
     readback: readbackMatches ? "match" : "mismatch",
-    live: { httpStatus, marker },
+    live: await checkLiveEmbed(target.url, input.marker),
   };
+}
+
+export async function checkLiveEmbed(url: string, marker: string): Promise<WixPageDeliveryResult["live"]> {
+  const httpStatus = await probeWixRoute(url);
+  const dom = httpStatus === 200 ? await renderPageDom(url) : null;
+  return { httpStatus, marker: !dom ? "unavailable" : dom.includes(marker) ? "found" : "missing" };
 }
 
 /** Read the delivered HTML for a target, for a task's review or a re-delivery. */

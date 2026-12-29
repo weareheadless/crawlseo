@@ -273,6 +273,7 @@ async function seed(db: PrismaClient, baseUrl: string) {
     const opportunity = await db.opportunity.create({
       data: {
         projectId: project.id,
+        siteId: site.id,
         type: projection.type,
         dimension: projection.dimension,
         title: projection.title,

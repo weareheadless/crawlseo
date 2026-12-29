@@ -2,12 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockDb = vi.hoisted(() => {
   const tx = {
-    researchFinding: { create: vi.fn(), update: vi.fn() },
+    researchFinding: { create: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
     researchRun: { update: vi.fn() },
   };
   return {
     tx,
-    researchFinding: { findFirst: vi.fn(), update: vi.fn() },
+    researchFinding: tx.researchFinding,
     $transaction: vi.fn(async (callback: (client: typeof tx) => unknown) => callback(tx)),
   };
 });

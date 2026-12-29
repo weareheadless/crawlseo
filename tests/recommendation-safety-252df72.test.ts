@@ -140,7 +140,7 @@ function reuseDb(over: Partial<Record<string, unknown>> = {}) {
       findUnique: vi.fn(async () => ({ id: "doc", revision: 1, acceptedRevision: 1 })),
     },
     businessKnowledgeRevision: { findFirst: vi.fn(async () => null) },
-    evidenceRecord: { findMany: vi.fn(async () => []) },
+    evidenceRecord: { findUnique: vi.fn(async () => null), findMany: vi.fn(async () => []) },
     ...over,
   } as never;
 }
@@ -611,7 +611,7 @@ describe("fair reassessment order", () => {
           createdAt: at,
         })),
       },
-      evidenceRecord: {
+      evidenceRecord: { findUnique: vi.fn(async () => null),
         findMany: vi.fn(async (args?: { where?: { kind?: unknown } }) =>
           args?.where?.kind === "research_finding" ? rows : []
         ),
@@ -771,7 +771,7 @@ describe("failed reassessment archive", () => {
         ]),
       },
       researchFinding: { findUnique: vi.fn(async () => ({ ...finding, evidenceSourceIds: ["s1"], createdAt: at })) },
-      evidenceRecord: {
+      evidenceRecord: { findUnique: vi.fn(async ({ where }: { where: { id?: string } }) => rows.find(row => row.id === where.id) ?? null),
         findMany: vi.fn(async (args?: { where?: { kind?: unknown } }) =>
           args?.where?.kind === "research_finding" ? rows : []
         ),
@@ -870,7 +870,7 @@ describe("remaining review coverage", () => {
         ]),
       },
       researchSource: { findMany: vi.fn(async () => []) },
-      evidenceRecord: { findMany: vi.fn(async () => []) },
+      evidenceRecord: { findUnique: vi.fn(async () => null), findMany: vi.fn(async () => []) },
     } as never;
     const p = await buildEvidencePacket(db, {
       projectId: "p1",
@@ -966,7 +966,7 @@ describe("remaining review coverage", () => {
     await expect(findReusableDecision(matchingReuseDb(), searchDimensions, searchPacket, "offline")).resolves.toBeNull();
     await expect(
       findReusableDecision(
-        matchingReuseDb({ evidenceRecord: { findMany: vi.fn(async () => [{ id: "q1" }]) } }),
+        matchingReuseDb({ evidenceRecord: { findUnique: vi.fn(async () => null), findMany: vi.fn(async () => [{ id: "q1" }]) } }),
         searchDimensions,
         searchPacket,
         "offline"
@@ -1241,7 +1241,7 @@ describe("persistent failure backoff", () => {
           createdAt: at,
         })),
       },
-      evidenceRecord: {
+      evidenceRecord: { findUnique: vi.fn(async () => null),
         findMany: vi.fn(async (args?: { where?: { kind?: unknown } }) =>
           args?.where?.kind === "research_finding" ? [row] : []
         ),

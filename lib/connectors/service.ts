@@ -1100,15 +1100,34 @@ export async function updateConnectorBudgetPolicy(principal: ServicePrincipalCon
   }
 }
 
-export async function reserveConnectorBudget(principal: ServicePrincipalContext, input: {
+type SiteReservationInput = {
   siteId: string; period: string; policyRevision: number; idempotencyKey: string;
   amountMicros: string; currency: string; operation: string; detail?: unknown;
-}) {
+};
+
+export async function reserveConnectorBudget(principal: ServicePrincipalContext, input: SiteReservationInput) {
+  return (await claimConnectorBudget(principal, input)).reservation;
+}
+
+/** Only the transaction that inserted this row may dispatch paid work. */
+export async function claimConnectorBudget(
+  principal: ServicePrincipalContext, input: SiteReservationInput,
+  options: {
+    retryReleased: boolean;
+    bundle?: { runId: string; overlaps: (detail: Prisma.JsonValue) => boolean };
+  } = { retryReleased: false },
+) {
   const site = await activeSite(principal.projectId, input.siteId);
+  if (site.retiredAt) throw new ConnectorError("Project site is retired", 409);
   const amount = BigInt(input.amountMicros);
+  // Keep each worker's attempt in the audit trail. It cannot change the
+  // identity of a provider request or authorize another purchase.
+  const workDetail = (detail: unknown) => options.bundle && detail && typeof detail === "object" && !Array.isArray(detail)
+    ? Object.fromEntries(Object.entries(detail).filter(([key]) => key !== "attempt"))
+    : detail ?? null;
   const requestHash = budgetFingerprint({ projectId: principal.projectId, siteId: site.id, period: input.period,
     policyRevision: input.policyRevision, amountMicros: input.amountMicros, currency: input.currency,
-    operation: input.operation, detail: input.detail ?? null });
+    operation: input.operation, detail: workDetail(input.detail) });
   try {
     return await db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${principal.projectId} FOR UPDATE`;
@@ -1116,14 +1135,38 @@ export async function reserveConnectorBudget(principal: ServicePrincipalContext,
         monthlyResearchAllowanceMicros: true, maxResearchOperationMicros: true, researchBudgetCurrency: true,
         researchBudgetTimeZone: true, researchBudgetRevision: true,
       } });
-      const prior = await tx.researchBudgetReservation.findUnique({ where: { projectId_idempotencyKey: { projectId: principal.projectId, idempotencyKey: input.idempotencyKey } } });
-      if (prior) {
+      // A released claim has exactly one successor, independent of worker or
+      // attempt. Walk the chain under the project lock: a later resume must see
+      // any paid successor even if storing its evidence failed.
+      let idempotencyKey = input.idempotencyKey;
+      for (;;) {
+        const prior = await tx.researchBudgetReservation.findUnique({
+          where: { projectId_idempotencyKey: { projectId: principal.projectId, idempotencyKey } },
+        });
+        if (!prior) break;
         const priorHash = budgetFingerprint({ projectId: principal.projectId, siteId: prior.siteId, period: prior.period,
           policyRevision: prior.policyRevision, amountMicros: prior.amountMicros.toString(), currency: prior.currency,
-          operation: prior.operation, detail: prior.detail ?? null });
+          operation: prior.operation, detail: workDetail(prior.detail) });
         if (priorHash !== requestHash || prior.siteId !== site.id) throw new ConnectorError("Budget idempotency key was reused for different work", 409);
-        if (prior.status !== "RELEASED") return prior;
-        throw new ConnectorError("A released budget idempotency key cannot be reused for a new dispatch", 409);
+        if (prior.status !== "RELEASED") return { reservation: prior, created: false };
+        if (!options.retryReleased) throw new ConnectorError("A released budget idempotency key cannot be reused for a new dispatch", 409);
+        idempotencyKey = `${input.idempotencyKey}:resume:${prior.id}`;
+      }
+      if (options.bundle) {
+        // A smaller batch has a different key. Check individual targets under
+        // the same lock as insertion, including attempts in older budget periods.
+        const { runId, overlaps } = options.bundle;
+        const claims = await tx.researchBudgetReservation.findMany({
+          where: {
+            projectId: principal.projectId, siteId: site.id, operation: input.operation,
+            detail: { path: ["runId"], equals: runId },
+            ...(options.retryReleased ? { status: { not: "RELEASED" as const } } : {}),
+          },
+          select: { detail: true },
+        });
+        if (claims.some(row => overlaps(row.detail))) {
+          throw new ConnectorError("Bundle collection reservation already exists for an overlapping target; reconcile before retrying", 409);
+        }
       }
       if (!policy) throw new ConnectorError("Research budget policy is not configured", 409);
       // An unset allowance or per-operation ceiling means the default, not a
@@ -1136,10 +1179,10 @@ export async function reserveConnectorBudget(principal: ServicePrincipalContext,
         status: { in: ["RESERVED", "UNCERTAIN", "SETTLED"] } }, select: { status: true, amountMicros: true, actualCostMicros: true } });
       const committed = rows.reduce<bigint>((sum, row) => sum + (row.status === "SETTLED" ? row.actualCostMicros ?? row.amountMicros : row.amountMicros), BigInt(0));
       if (committed + amount > effectiveMonthlyAllowance(policy.monthlyResearchAllowanceMicros)) throw new ConnectorError("Monetary research allowance is exhausted for this period", 429);
-      const value = { projectId: principal.projectId, siteId: site.id, idempotencyKey: input.idempotencyKey,
+      const value = { projectId: principal.projectId, siteId: site.id, idempotencyKey,
         period: input.period, timeZone: policy.researchBudgetTimeZone, policyRevision: policy.researchBudgetRevision, amountMicros: amount, currency: input.currency,
         operation: input.operation, status: "RESERVED" as const, detail: input.detail === undefined ? undefined : json(input.detail) };
-      return tx.researchBudgetReservation.create({ data: value });
+      return { reservation: await tx.researchBudgetReservation.create({ data: value }), created: true };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
     if (error instanceof ConnectorError) throw error;
@@ -1152,7 +1195,7 @@ export async function reserveConnectorBudget(principal: ServicePrincipalContext,
 // making its ownership scope explicit at project level.
 export async function reserveProjectConnectorBudget(principal: ServicePrincipalContext, input: {
   period: string; policyRevision: number; idempotencyKey: string; amountMicros: string; currency: string; operation: string; detail?: unknown;
-}) {
+}, options: { requireNew?: boolean } = {}) {
   const amount = BigInt(input.amountMicros);
   try { return await db.$transaction(async tx => {
     await tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${principal.projectId} FOR UPDATE`;
@@ -1162,6 +1205,7 @@ export async function reserveProjectConnectorBudget(principal: ServicePrincipalC
     if (prior) {
       const oldFingerprint = budgetFingerprint({ projectId: principal.projectId, siteId: prior.siteId, period: prior.period, policyRevision: prior.policyRevision, idempotencyKey: prior.idempotencyKey, amountMicros: prior.amountMicros.toString(), currency: prior.currency, operation: prior.operation, detail: prior.detail ?? undefined });
       if (prior.siteId !== null || oldFingerprint !== fingerprint) throw new ConnectorError("Budget idempotency key was reused for different work", 409);
+      if (options.requireNew) throw new ConnectorError("Project budget reservation already exists; refusing duplicate dispatch", 409);
       if (prior.status !== "RELEASED") return prior;
       throw new ConnectorError("A released budget idempotency key cannot be reused for a new dispatch", 409);
     }

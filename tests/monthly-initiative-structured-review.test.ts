@@ -62,6 +62,7 @@ function card(overrides: Row = {}): Row {
   return {
     id: "card-signal",
     projectId: PROJECT,
+    siteId: SITE,
     initiativeId: INITIATIVE,
     title: "Raw detector signal",
     summary: "A detector found something on the page.",
@@ -121,7 +122,12 @@ function makeDb(options: { cards?: Row[]; review?: unknown; reviewId?: string; d
   const initiativeUpdates: Row[] = [];
   const opportunityUpdates: Row[] = [];
   const db: Row = {
+    agentTask: { findUnique: vi.fn(async () => ({
+      status: "READY", actionRevision: 1, action: { revision: 1 },
+      site: { id: SITE, projectId: PROJECT, domain: "example.test", connectorBinding: null },
+    })) },
     site: {
+      findMany: vi.fn(async () => []),
       findUnique: vi.fn(async () => ({ id: SITE, projectId: PROJECT })),
       findFirst: vi.fn(async () => ({ domain: "example.test" })),
     },
@@ -256,7 +262,8 @@ describe("accepting a monthly initiative from a structured review", () => {
       opportunityId: "card-impl",
     });
     expect(injected.prepareFromInitiative).not.toHaveBeenCalled();
-    expect(initiativeUpdates.at(-1)).toMatchObject({ decision: "accepted", agentTaskId: "agent-task-1" });
+    expect(initiativeUpdates[0]).toMatchObject({ decision: "accepted", agentTaskId: null });
+    expect(initiativeUpdates.at(-1)).toEqual({ agentTaskId: "agent-task-1" });
   });
 
   it("refuses a structured review with no executable implement intervention card and touches nothing", async () => {
@@ -359,7 +366,7 @@ describe("accepting a monthly initiative from a structured review", () => {
     }
     expect(createdTasks).toHaveLength(1);
     expect(createdTasks[0]).toMatchObject({ opportunityId: "current-impl" });
-    expect(initiativeUpdates.at(-1)).toMatchObject({ decision: "accepted" });
+    expect(initiativeUpdates[0]).toMatchObject({ decision: "accepted" });
   });
 
   it("excludes a card whose stored provenance or explicit target/type does not match the current implement intervention", async () => {
@@ -439,6 +446,6 @@ describe("accepting a monthly initiative from a structured review", () => {
     expect(cards.get("legacy-signal")).toMatchObject({ status: "accepted", decidedBy: "dana" });
     expect(cards.get("legacy-parked")).toMatchObject({ status: "parked" });
     expect(createdTasks).toHaveLength(1);
-    expect(initiativeUpdates.at(-1)).toMatchObject({ decision: "accepted" });
+    expect(initiativeUpdates[0]).toMatchObject({ decision: "accepted" });
   });
 });

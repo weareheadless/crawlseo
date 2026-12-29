@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   project: { findUnique: vi.fn(), findMany: vi.fn() },
-  site: { findFirst: vi.fn() },
+  site: { findFirst: vi.fn(), findMany: vi.fn() },
   opportunity: { findMany: vi.fn() },
   board: vi.fn(),
   analytics: vi.fn(),
@@ -124,6 +124,7 @@ beforeEach(() => {
   // By default the subject owns nothing under platform:<sub>, so membership is the claims' alone.
   mocks.project.findMany.mockResolvedValue([]);
   mocks.site.findFirst.mockResolvedValue({ id: SITE });
+  mocks.site.findMany.mockResolvedValue([{ id: SITE }]);
   mocks.opportunity.findMany.mockResolvedValue([]);
   mocks.board.mockResolvedValue({ opportunities: [], matched: 0, counts: {}, nextCursor: null });
   mocks.analytics.mockResolvedValue({ requestedPeriod: {} });

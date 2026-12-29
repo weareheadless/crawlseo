@@ -32,7 +32,8 @@ describe("Opportunity/Task connector", () => {
     // Counts describe the project, so the pipeline can be shown without reading every page.
     expect(result.counts).toEqual({ detected: 1, parked: 2, total: 3 });
     expect(result.nextCursor).toBe("one");
-    expect(mocks.db.opportunity.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { projectId: "project" }, take: 2 }));
+    expect(mocks.db.opportunity.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { projectId: "project", siteId: "site" }, take: 2 }));
+    expect(mocks.db.opportunity.groupBy).toHaveBeenCalledWith(expect.objectContaining({ where: { projectId: "project", siteId: "site" } }));
   });
 
   it("filters the page by workflow state without narrowing the counts", async () => {
@@ -40,9 +41,9 @@ describe("Opportunity/Task connector", () => {
     mocks.db.opportunity.groupBy.mockResolvedValue([{ status: "detected", _count: { _all: 1 } }]);
     const result = await listConnectorOpportunities(principal, { siteId: "site", status: "detected" });
     expect(mocks.db.opportunity.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { projectId: "project", status: "detected" },
+      where: { projectId: "project", siteId: "site", status: "detected" },
     }));
-    expect(mocks.db.opportunity.groupBy).toHaveBeenCalledWith(expect.objectContaining({ where: { projectId: "project" } }));
+    expect(mocks.db.opportunity.groupBy).toHaveBeenCalledWith(expect.objectContaining({ where: { projectId: "project", siteId: "site" } }));
     expect(result.counts).toEqual({ detected: 1, total: 1 });
   });
 
@@ -52,6 +53,9 @@ describe("Opportunity/Task connector", () => {
     const result = await listConnectorOpportunities(principal, { siteId: "site", cursor: "one" });
     expect(mocks.db.opportunity.groupBy).not.toHaveBeenCalled();
     expect(result.counts).toBeUndefined();
+    expect(mocks.db.opportunity.findFirst).toHaveBeenCalledWith({
+      where: { id: "one", projectId: "project", siteId: "site" }, select: { id: true },
+    });
   });
 
   it("rejects cross-project pagination cursors", async () => {
@@ -62,13 +66,13 @@ describe("Opportunity/Task connector", () => {
 
   function transaction() {
     const task = { id: "task", opportunityId: "op", status: "delivered", updatedAt: at,
-      opportunity: { projectId: "project", status: "delivered" } };
+      opportunity: { projectId: "project", siteId: "site", status: "delivered" } };
     const tx = {
       $queryRaw: vi.fn(), connectorBinding: { findUnique: vi.fn(async () => ({ status: "ACTIVE", executor: "weareheadless", generation: 2 })) },
       connectorOperationReceipt: { findUnique: vi.fn(async () => null), create: vi.fn() },
       task: { findFirst: vi.fn(async () => task), findUnique: vi.fn(async () => task),
         updateMany: vi.fn(async () => ({ count: 1 })) },
-      opportunity: { findFirst: vi.fn(async () => ({ id: "op", projectId: "project", status: "detected", updatedAt: at })),
+      opportunity: { findFirst: vi.fn(async () => ({ id: "op", projectId: "project", siteId: "site", status: "detected", updatedAt: at })),
         updateMany: vi.fn(async () => ({ count: 1 })) },
     };
     mocks.transaction.mockImplementation(async (fn) => fn(tx));
@@ -110,12 +114,15 @@ describe("Opportunity/Task connector", () => {
     const tx = transaction();
     tx.opportunity.findFirst.mockResolvedValue(null as never);
     await expect(operateOnOpportunity(principal, "other-op", { ...confirmation, operation: "reject", expectedUpdatedAt: at.toISOString() })).rejects.toMatchObject({ status: 404 });
+    expect(tx.opportunity.findFirst).toHaveBeenCalledWith({
+      where: { id: "other-op", projectId: "project", siteId: "site" },
+    });
     expect(tx.opportunity.updateMany).not.toHaveBeenCalled();
   });
 
   it("only the acceptance gate creates a task, and a request replay reuses that task", async () => {
     const tx = transaction();
-    const opportunity = { id: "op", projectId: "project", status: "detected", updatedAt: at, title: "Improve the page" };
+    const opportunity = { id: "op", projectId: "project", siteId: "site", status: "detected", updatedAt: at, title: "Improve the page" };
     Object.assign(tx.opportunity, { findUnique: vi.fn(async () => opportunity) });
     const create = vi.fn(async () => ({ id: "new-task" }));
     Object.assign(tx.task, { create });

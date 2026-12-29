@@ -264,13 +264,13 @@ describe("CMP-010 O11 fires on a real decline and not on noise", () => {
       auditPage: { findMany: vi.fn(async () => []) },
       opportunity: {
         findMany: vi.fn(async () => [...byDedup.values()].map((row) => ({ id: row.id, status: row.status, scoreValue: 0 }))),
-        findUnique: vi.fn(async (args: { where: { projectId_dedupKey: { dedupKey: string } } }) =>
-          byDedup.get(args.where.projectId_dedupKey.dedupKey) ?? null
+        findUnique: vi.fn(async (args: { where: { projectId_siteId_dedupKey: { projectId: string; siteId: string | null; dedupKey: string } } }) =>
+          byDedup.get(`${args.where.projectId_siteId_dedupKey.projectId}:${args.where.projectId_siteId_dedupKey.siteId}:${args.where.projectId_siteId_dedupKey.dedupKey}`) ?? null
         ),
         create: vi.fn(async (args: { data: Record<string, unknown> & { dedupKey: string } }) => {
           counter += 1;
           const record = { id: `op-${counter}`, status: "detected", ...args.data };
-          byDedup.set(args.data.dedupKey, { id: record.id, status: "detected" });
+          byDedup.set(`${args.data.projectId}:${args.data.siteId}:${args.data.dedupKey}`, { id: record.id, status: "detected" });
           created.push(record);
           return record;
         }),
@@ -280,7 +280,7 @@ describe("CMP-010 O11 fires on a real decline and not on noise", () => {
       },
       evidenceEdge: { upsert: vi.fn(async () => ({ id: "edge" })), count: vi.fn().mockResolvedValue(1) },
     };
-    await runDetectors(db as never, "p1", { now: new Date("2026-11-24T00:00:00Z") });
+    await runDetectors(db as never, "p1", { siteId: "site-one", now: new Date("2026-11-24T00:00:00Z") });
     const o11 = created.filter((row) => row.type === "O11_freshness_decay");
     expect(o11).toHaveLength(1);
     expect(String(o11[0].dedupKey)).toContain("2026-11-20");
@@ -316,7 +316,7 @@ describe("CMP-010 O11 fires on a real decline and not on noise", () => {
       },
       evidenceEdge: { upsert: vi.fn(async () => ({ id: "edge" })), count: vi.fn().mockResolvedValue(1) },
     };
-    await runDetectors(db as never, "p1", { now: new Date("2026-11-24T00:00:00Z") });
+    await runDetectors(db as never, "p1", { siteId: "site-one", now: new Date("2026-11-24T00:00:00Z") });
     expect(created.filter((row) => row.type === "O11_freshness_decay")).toEqual([]);
   });
 
@@ -339,7 +339,7 @@ describe("CMP-010 O11 fires on a real decline and not on noise", () => {
       },
       evidenceEdge: { upsert: vi.fn(async () => ({ id: "edge" })), count: vi.fn().mockResolvedValue(1) },
     };
-    const result = await runDetectors(db as never, "p1", { now: new Date("2026-11-24T00:00:00Z") });
+    const result = await runDetectors(db as never, "p1", { siteId: "site-one", now: new Date("2026-11-24T00:00:00Z") });
     const disabled = result.disabled.find((entry) => entry.type === "O11_freshness_decay");
     // A project with one window must say so, not show an empty board: "nothing declined" and
     // "we cannot tell" are different claims.
@@ -392,7 +392,7 @@ describe("CMP-010 one candidate per observation, even when the query is stored t
   it("produces one candidate for a query stored under several segments", async () => {
     const { runDetectors } = await import("@/lib/funnel/detectors");
     const { created, db } = detectingDb(duplicated);
-    await runDetectors(db as never, "p1", { now: new Date("2026-11-24T00:00:00Z") });
+    await runDetectors(db as never, "p1", { siteId: "site-one", now: new Date("2026-11-24T00:00:00Z") });
     const o11 = created.filter((row) => row.type === "O11_freshness_decay");
     expect(o11).toHaveLength(1);
   });
@@ -400,7 +400,7 @@ describe("CMP-010 one candidate per observation, even when the query is stored t
   it("keeps the projection with the most impressions, because it carries the most signal", async () => {
     const { runDetectors } = await import("@/lib/funnel/detectors");
     const { created, db } = detectingDb(duplicated);
-    await runDetectors(db as never, "p1", { now: new Date("2026-11-24T00:00:00Z") });
+    await runDetectors(db as never, "p1", { siteId: "site-one", now: new Date("2026-11-24T00:00:00Z") });
     const o11 = created.find((row) => row.type === "O11_freshness_decay")!;
     // 14 → 20 on 93 impressions, not 14 → 4 on 13. Both are stored; the choice is
     // arithmetic on a count, not a judgement about which projection is right.

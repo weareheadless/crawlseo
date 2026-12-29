@@ -103,11 +103,11 @@ async function main() {
       if (!target) throw new Error("show <opportunityId> is required");
       let brief;
       try {
-        brief = await readWorkBrief(db as never, project.projectId, target);
+        brief = await readWorkBrief(db as never, project.projectId, project.siteId, target);
       } catch (error) {
         const status = (error as { status?: unknown }).status;
         if (status !== 404) throw error;
-        brief = await readInitiativeWorkBrief(db as never, project.projectId, target);
+        brief = await readInitiativeWorkBrief(db as never, project.projectId, project.siteId, target);
         if (!brief) throw error;
       }
       process.stdout.write(JSON.stringify(brief, null, 2) + "\n");

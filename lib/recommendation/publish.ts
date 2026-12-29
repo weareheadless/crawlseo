@@ -1,7 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 
-import { upsertOpportunity, type OpportunityDb } from "@/lib/funnel/opportunity";
-import { type RecommendationDecision } from "@/lib/recommendation/contracts";
+import { detectorScope, upsertOpportunity, type OpportunityDb } from "@/lib/funnel/opportunity";
+import { readDecisionArchive, type RecommendationDecision } from "@/lib/recommendation/contracts";
 import { projectDecision } from "@/lib/recommendation/projection";
 
 /**
@@ -12,7 +12,7 @@ import { projectDecision } from "@/lib/recommendation/projection";
  * park an existing detected row instead of leaving an old premise visible.
  */
 
-export type PublishDb = OpportunityDb & Pick<PrismaClient, "opportunity">;
+export type PublishDb = OpportunityDb & Pick<PrismaClient, "evidenceRecord">;
 
 export {
   decisionOpportunityType,
@@ -25,6 +25,7 @@ export async function publishDecision(
   db: PublishDb,
   input: {
     projectId: string;
+    siteId: string;
     decision: RecommendationDecision;
     findingType: string;
     evidenceId: string;
@@ -33,6 +34,37 @@ export async function publishDecision(
   }
 ): Promise<{ published: boolean; opportunityId: string | null }> {
   const { decision } = input;
+  const scope = detectorScope(input);
+  const evidenceScope = {
+    projectId: input.projectId, siteId: input.siteId, kind: "research_finding" as const,
+    site: { projectId: input.projectId, retiredAt: null }, project: { retiredAt: null },
+  };
+  const record = await db.evidenceRecord.findUnique({
+    where: { id: input.evidenceId, ...evidenceScope, supersededById: null },
+    select: { dimensions: true },
+  });
+  const dimensions = (record?.dimensions ?? null) as Record<string, unknown> | null;
+  const archive = readDecisionArchive(dimensions, {
+    projectId: input.projectId, siteId: input.siteId, findingId: decision.candidateId, dedupKey: decision.dedupKey,
+  }, decision);
+  if (!archive || dimensions?.findingId !== decision.candidateId || archive.packet.candidate.findingType !== input.findingType) {
+    throw new Error("decision requires its active, site-owned finding archive");
+  }
+  const evidenceIds = [input.evidenceId];
+  if (input.previousEvidenceId && input.previousEvidenceId !== input.evidenceId) {
+    const previous = await db.evidenceRecord.findUnique({
+      where: { id: input.previousEvidenceId, ...evidenceScope, supersededById: input.evidenceId },
+      select: { dimensions: true },
+    });
+    if ((previous?.dimensions as { findingId?: unknown } | null)?.findingId !== decision.candidateId) {
+      throw new Error("previous evidence is not the superseded finding for this site");
+    }
+    evidenceIds.push(input.previousEvidenceId);
+  }
+  const linked = await db.evidenceEdge.findMany({
+    where: { fromType: "evidence_record", fromId: { in: evidenceIds }, toType: "opportunity", relation: "supporting" },
+    select: { toId: true },
+  });
   const projection = projectDecision({
     decision,
     findingType: input.findingType,
@@ -46,37 +78,32 @@ export async function publishDecision(
 
   if (decision.readiness === "rejected" || decision.readiness === "no_action") {
     const existing = await db.opportunity.findUnique({
-      where: { projectId_dedupKey: { projectId: input.projectId, dedupKey: decision.dedupKey } },
+      where: {
+        projectId_siteId_dedupKey: { projectId: input.projectId, siteId: input.siteId, dedupKey: decision.dedupKey },
+        detectedBy: scope.detectedBy,
+      },
       select: { id: true, status: true },
     });
     // Legacy rows may have been created under an older dedup key. The evidence edge
     // still identifies the opportunity this finding produced.
-    const linked = await db.evidenceEdge.findMany({
-      where: {
-        fromType: "evidence_record",
-        fromId: { in: [input.evidenceId, input.previousEvidenceId].filter((id): id is string => Boolean(id)) },
-        toType: "opportunity",
-      },
-      select: { toId: true },
-    });
     const ids = new Set<string>(linked.map((edge) => edge.toId));
     if (existing) ids.add(existing.id);
     for (const id of ids) {
-      const row = await db.opportunity.findUnique({ where: { id }, select: { id: true, status: true } });
+      const row = await db.opportunity.findUnique({ where: { id, ...scope }, select: { id: true, status: true } });
       if (!row) continue;
       const decisionFields = {
         recommendationDecision: decision as never,
         recommendationVersion: decision.schemaVersion,
         recommendationFingerprint: fingerprint,
         recommendationEvidenceId: input.evidenceId,
-        decidedBy: "recommendation-producer",
-        decidedAt: new Date(),
       };
       if (row.status === "detected") {
         await db.opportunity.update({
-          where: { id: row.id },
+          where: { id: row.id, ...scope, status: "detected" },
           data: {
             ...decisionFields,
+            decidedBy: "recommendation-producer",
+            decidedAt: new Date(),
             status: "parked",
             parkReason: `decision_${decision.readiness}`,
           },
@@ -86,7 +113,7 @@ export async function publishDecision(
         // records the new rejected/no-action assessment so the page can show that
         // the premise changed instead of hiding it behind a stale decision.
         await db.opportunity.update({
-          where: { id: row.id },
+          where: { id: row.id, ...scope, status: row.status },
           data: decisionFields,
         });
       }
@@ -97,19 +124,11 @@ export async function publishDecision(
   // A legacy row for this finding may have a different dedup key. Once the finding
   // has a canonical actionable decision, the unassessed legacy placeholder must not
   // remain as a second recommendation.
-  const linked = await db.evidenceEdge.findMany({
-    where: {
-      fromType: "evidence_record",
-      fromId: { in: [input.evidenceId, input.previousEvidenceId].filter((id): id is string => Boolean(id)) },
-      toType: "opportunity",
-    },
-    select: { toId: true },
-  });
   for (const edge of linked) {
-    const row = await db.opportunity.findUnique({ where: { id: edge.toId }, select: { id: true, dedupKey: true, status: true } });
+    const row = await db.opportunity.findUnique({ where: { id: edge.toId, ...scope }, select: { id: true, dedupKey: true, status: true } });
     if (!row || row.status !== "detected" || row.dedupKey === decision.dedupKey) continue;
     await db.opportunity.update({
-      where: { id: row.id },
+      where: { id: row.id, ...scope, status: "detected" },
       data: {
         status: "parked",
         parkReason: "superseded_by_decision",
@@ -121,9 +140,10 @@ export async function publishDecision(
 
   const result = await upsertOpportunity(db, {
     ...projection,
+    siteId: input.siteId,
     detectedBy: "recommendation-producer",
     whyEvidenceIds: [input.evidenceId],
     howEvidenceIds: [],
   });
-  return { published: true, opportunityId: result.id };
+  return { published: !result.unchanged, opportunityId: result.id };
 }

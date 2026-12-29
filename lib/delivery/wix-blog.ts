@@ -1,9 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ResearchActionStatus } from "@prisma/client";
+import { recordVerifiedPublication } from "@/lib/research/service";
 import { db } from "@/lib/db";
 import { recordDraftCoverage } from "@/lib/research/question-coverage";
 import { findUnsplashCover, importImageAsset, importUnsplashCover, type UnsplashCover } from "@/lib/delivery/unsplash";
 import { resolveSiteContext } from "@/lib/site/context";
+import { taskTarget } from "@/lib/opportunities/decision-view";
+import { draftMatchesAction } from "@/lib/research/local-preparation";
+import { resolveSiteAuthority } from "@/lib/research/execution-authority";
 
 const API_BASE = "https://www.wixapis.com";
 
@@ -14,17 +18,74 @@ export class WixBlogDeliveryError extends Error {
   }
 }
 
-async function assertWixBlogExecutor(siteId: string): Promise<void> {
-  const binding = await db.connectorBinding.findUnique({
-    where: { siteId },
-    select: { executor: true, status: true },
+export type WixBlogArticlePublicationGuard = {
+  taskId: string;
+  siteId: string;
+  projectId: string;
+  actionId: string;
+  actionRevision: number;
+  actionStatus: ResearchActionStatus;
+  targetUrl: string | null;
+  draftId: string;
+  taskUpdatedAt: Date;
+};
+
+async function assertArticlePublicationGuard(guard?: WixBlogArticlePublicationGuard): Promise<void> {
+  if (!guard) return;
+  const task = await db.agentTask.findUnique({
+    where: { id: guard.taskId },
+    select: {
+      id: true,
+      status: true,
+      siteId: true,
+      actionId: true,
+      actionRevision: true,
+      draftId: true,
+      updatedAt: true,
+      site: { select: { id: true, projectId: true, retiredAt: true } },
+      action: { select: { id: true, siteId: true, projectId: true, revision: true, status: true, targetUrl: true } },
+      draft: { select: { id: true, siteId: true, actionId: true } },
+    },
   });
+  if (!task || task.status !== "PUBLISHING" || task.updatedAt.getTime() !== guard.taskUpdatedAt.getTime() ||
+      task.siteId !== guard.siteId || task.actionId !== guard.actionId ||
+      task.actionRevision !== guard.actionRevision || task.draftId !== guard.draftId ||
+      task.site?.id !== guard.siteId || task.site.projectId !== guard.projectId || task.site.retiredAt !== null ||
+      task.action?.id !== guard.actionId || task.action.siteId !== guard.siteId ||
+      task.action.projectId !== guard.projectId || task.action.revision !== guard.actionRevision ||
+      task.action.status !== guard.actionStatus || task.action.targetUrl !== guard.targetUrl ||
+      task.draft?.id !== guard.draftId || task.draft.siteId !== guard.siteId ||
+      task.draft.actionId !== guard.actionId) {
+    throw new WixBlogDeliveryError("The claimed article task or action changed before Wix delivery", 409);
+  }
+  await assertWixBlogExecutor(guard.siteId);
+}
+
+async function assertWixBlogExecutor(siteId: string): Promise<void> {
+  const site = await db.site.findUnique({
+    where: { id: siteId, retiredAt: null },
+    select: {
+      id: true,
+      projectId: true,
+      domain: true,
+      retiredAt: true,
+      connectorBinding: { select: { executor: true, status: true } },
+      connectorContext: { select: { capabilities: true } },
+    },
+  });
+  if (!site?.projectId || site.retiredAt !== null) {
+    throw new WixBlogDeliveryError("The active Wix Blog site or project no longer exists", 409);
+  }
+  const binding = site.connectorBinding;
   // Legacy sites without a connector binding keep their existing Wix owner
   // flow. Once a binding exists, Wix delivery belongs only to the CrawlSEO
   // adapter; weareheadless and unsupported/transferring bindings must not be
   // bypassed through the legacy Wix routes.
   if (binding && (binding.status !== "ACTIVE" || binding.executor !== "crawlseo-agent")) {
     throw new WixBlogDeliveryError("The active execution connector does not own Wix Blog delivery for this site", 409);
+  }
+  if ((await resolveSiteAuthority(site)).managed) {
+    throw new WixBlogDeliveryError("A same-domain site has transferred Wix Blog execution to another connector", 409);
   }
 }
 
@@ -44,18 +105,64 @@ function wixCandidateHash(draft: {
   })).digest("hex");
 }
 
-export async function approveWixBlogUpdateForDraft(contentDraftId: string, userId: string) {
+function assertDraftMatchesAction(
+  draft: { siteId: string; actionId: string | null; brief: unknown },
+  action: { id: string; siteId: string; revision: number },
+) {
+  if (!draftMatchesAction(draft, action)) {
+    throw new WixBlogDeliveryError("The draft does not match the current action revision and site", 409);
+  }
+}
+
+export async function approveWixBlogUpdateForDraft(
+  contentDraftId: string,
+  userId: string,
+  expectedDraftUpdatedAt?: Date,
+  guard?: WixBlogArticlePublicationGuard,
+) {
   const draft = await db.contentDraft.findUnique({
-    where: { id: contentDraftId },
-    include: { action: { select: { id: true, revision: true, targetUrl: true } } },
+    where: {
+      id: contentDraftId,
+      site: { retiredAt: null },
+      action: { is: { site: { retiredAt: null } } },
+    },
+    include: {
+      site: { select: { id: true, projectId: true, retiredAt: true } },
+      action: { select: { id: true, siteId: true, projectId: true, revision: true, targetUrl: true, status: true } },
+    },
   });
   if (!draft?.action) throw new WixBlogDeliveryError("A linked ResearchAction is required", 404);
+  assertDraftMatchesAction(draft, draft.action);
+  assertDraftSiteAndActionSite(draft);
+  if (expectedDraftUpdatedAt && draft.updatedAt.getTime() !== expectedDraftUpdatedAt.getTime()) {
+    throw new WixBlogDeliveryError("The article draft changed after owner review; review it again", 409);
+  }
+  await assertArticlePublicationGuard(guard);
   await assertWixBlogExecutor(draft.siteId);
   // A new article has no post URL yet: the slug comes from the draft and the
   // post is created on delivery. An update still targets an existing post.
   const hash = wixCandidateHash(draft);
+  await assertCurrentDraftSnapshot(contentDraftId, draft);
+  await assertArticlePublicationGuard(guard);
+  await assertWixBlogExecutor(draft.siteId);
   const saved = await db.contentDraft.updateMany({
-    where: { id: draft.id, updatedAt: draft.updatedAt, action: { is: { revision: draft.action.revision } } },
+    where: {
+      id: draft.id,
+      siteId: draft.siteId,
+      updatedAt: draft.updatedAt,
+      site: { retiredAt: null },
+      action: {
+        is: {
+          id: draft.action.id,
+          siteId: draft.siteId,
+          projectId: draft.action.projectId,
+          revision: draft.action.revision,
+          targetUrl: draft.action.targetUrl,
+          status: draft.action.status,
+          site: { retiredAt: null },
+        },
+      },
+    },
     data: {
       wixApprovalHash: hash,
       wixApprovedBy: userId,
@@ -68,6 +175,46 @@ export async function approveWixBlogUpdateForDraft(contentDraftId: string, userI
   // coverage service itself is provider-neutral and records the reviewed draft.
   await recordDraftCoverage(contentDraftId);
   return { draftId: draft.id, candidateHash: hash, actionRevision: draft.action.revision };
+}
+
+function assertDraftSiteAndActionSite(draft: {
+  siteId: string;
+  site: { id: string; projectId: string | null; retiredAt: Date | null };
+  action: { siteId: string; projectId: string | null } | null;
+}) {
+  if (draft.site.id !== draft.siteId || !draft.site.projectId || draft.site.retiredAt !== null ||
+      !draft.action || draft.action.siteId !== draft.siteId || draft.action.projectId !== draft.site.projectId) {
+    throw new WixBlogDeliveryError("The draft site is inactive or does not match its action", 409);
+  }
+}
+
+async function assertCurrentDraftSnapshot(contentDraftId: string, expected: {
+  id: string;
+  siteId: string;
+  actionId: string | null;
+  updatedAt: Date;
+  brief: unknown;
+  site: { id: string; projectId: string | null; retiredAt: Date | null };
+  action: { id: string; siteId: string; projectId: string | null; revision: number; targetUrl: string | null; status: ResearchActionStatus } | null;
+}) {
+  const current = await db.contentDraft.findUnique({
+    where: { id: contentDraftId, site: { retiredAt: null }, action: { is: { site: { retiredAt: null } } } },
+    include: {
+      site: { select: { id: true, projectId: true, retiredAt: true } },
+      action: { select: { id: true, siteId: true, projectId: true, revision: true, targetUrl: true, status: true } },
+    },
+  });
+  if (!expected.action || !current?.action || current.id !== expected.id || current.siteId !== expected.siteId
+      || current.actionId !== expected.actionId || current.updatedAt.getTime() !== expected.updatedAt.getTime()
+      || current.action.id !== expected.action.id || current.action.siteId !== expected.action.siteId
+      || current.action.projectId !== expected.action.projectId || current.site.projectId !== expected.site.projectId
+      || current.action.revision !== expected.action.revision || current.action.targetUrl !== expected.action.targetUrl
+      || current.action.status !== expected.action.status || current.site.id !== expected.site.id
+      || current.site.retiredAt !== null || current.site.id !== current.siteId) {
+    throw new WixBlogDeliveryError("The draft or action changed before Wix delivery", 409);
+  }
+  assertDraftMatchesAction(current, current.action);
+  return current;
 }
 
 type WixConfig = {
@@ -489,11 +636,13 @@ type ImportedInlineImage = {
 async function prepareInlineImages(
   cfg: WixConfig,
   draft: { slug: string; assets?: unknown },
+  beforeMutation: () => Promise<void>,
 ): Promise<Map<string, ImportedInlineImage>> {
   const images = new Map<string, ImportedInlineImage>();
   for (const asset of plannedAssets(draft)) {
     if (asset.role !== "inline") continue;
     try {
+      await beforeMutation();
       const imported = await importImageAsset(
         (method, path, body) => wixRequest(cfg, method, path, body),
         { url: asset.url, altText: asset.alt, width: asset.width, height: asset.height },
@@ -542,9 +691,11 @@ function coverPayload(cover: UnsplashCover) {
 async function importCover(
   cfg: WixConfig,
   draft: { title: string; primaryQuery: string; slug: string; siteId: string; assets?: unknown },
+  beforeMutation: () => Promise<void>,
 ) {
   const planned = plannedAssets(draft).find((asset) => asset.role === "cover");
   if (planned) {
+    await beforeMutation();
     const imported = await importImageAsset(
       (method, path, body) => wixRequest(cfg, method, path, body),
       { url: planned.url, altText: planned.alt, width: planned.width, height: planned.height },
@@ -571,6 +722,7 @@ async function importCover(
     location: await locationForSite(draft.siteId),
     siteId: draft.siteId,
   });
+  await beforeMutation();
   const imported = await importUnsplashCover(
     (method, path, body) => wixRequest(cfg, method, path, body),
     cover,
@@ -579,12 +731,16 @@ async function importCover(
   return { ...imported, credit: { text: coverCreditText(cover), url: cover.photographerUrl } };
 }
 
-export async function createWixBlogDraftForDraft(contentDraftId: string) {
+export async function createWixBlogDraftForDraft(contentDraftId: string, guard?: WixBlogArticlePublicationGuard) {
   const draft = await db.contentDraft.findUnique({
-    where: { id: contentDraftId },
+    where: {
+      id: contentDraftId,
+      site: { retiredAt: null },
+      action: { is: { site: { retiredAt: null } } },
+    },
     include: {
-      site: { select: { id: true, domain: true } },
-      action: { select: { id: true, format: true, primaryQuery: true, status: true, targetUrl: true, evidence: true } },
+      site: { select: { id: true, projectId: true, domain: true, retiredAt: true } },
+      action: { select: { id: true, siteId: true, projectId: true, revision: true, format: true, primaryQuery: true, status: true, targetUrl: true, evidence: true } },
     },
   });
   if (!draft) throw new WixBlogDeliveryError("Content draft not found", 404);
@@ -594,6 +750,14 @@ export async function createWixBlogDraftForDraft(contentDraftId: string) {
   if (!draft.action || draft.format !== "article") {
     throw new WixBlogDeliveryError("Only article drafts linked to a ResearchAction can be delivered to Wix Blog", 409);
   }
+  assertDraftMatchesAction(draft, draft.action);
+  assertDraftSiteAndActionSite(draft);
+  const assertCreateAuthority = async () => {
+    await assertCurrentDraftSnapshot(contentDraftId, draft);
+    await assertArticlePublicationGuard(guard);
+    await assertWixBlogExecutor(draft.siteId);
+    await assertArticlePublicationGuard(guard);
+  };
 
   const deliveryConfig = await db.siteDeliveryConfig.findUnique({
     where: { siteId: draft.siteId },
@@ -603,6 +767,12 @@ export async function createWixBlogDraftForDraft(contentDraftId: string) {
   if (!deliveryConfig?.enabled || !adapters.includes("wix_blog")) {
     throw new WixBlogDeliveryError("Wix Blog delivery is not enabled for this site", 409);
   }
+
+  const alreadyPublished = await db.delivery.findFirst({
+    where: { actionId: draft.action.id, draftId: draft.id, platform: "wix_blog", status: "PUBLISHED" },
+    orderBy: { createdAt: "desc" },
+  });
+  if (alreadyPublished) return { ...alreadyPublished, recorded: false };
 
   const existing = await db.delivery.findFirst({
     where: { actionId: draft.action.id, draftId: draft.id, platform: "wix_blog", status: "DRAFT_VERIFIED" },
@@ -645,14 +815,14 @@ export async function createWixBlogDraftForDraft(contentDraftId: string) {
   const cms = await siteCmsConfig(cfg);
   let importedCover: Awaited<ReturnType<typeof importCover>>;
   try {
-    importedCover = await importCover(cfg, draft);
+    importedCover = await importCover(cfg, draft, assertCreateAuthority);
   } catch (error) {
     throw new WixBlogDeliveryError(
       `Cover image could not be prepared: ${error instanceof Error ? error.message : "Unsplash or Wix import failed"}`,
       502,
     );
   }
-  const inlineImages = await prepareInlineImages(cfg, draft);
+  const inlineImages = await prepareInlineImages(cfg, draft, assertCreateAuthority);
   const searchable = `${draft.title} ${draft.primaryQuery} ${draft.metaTitle}`.toLowerCase();
   const tagIds = cms.tags
     .filter((tag) => tag.label && searchable.includes(tag.label.toLowerCase()))
@@ -682,6 +852,7 @@ export async function createWixBlogDraftForDraft(contentDraftId: string) {
     seoData: seoData(draft),
   };
 
+  await assertCreateAuthority();
   const created = await wixRequest<{ draftPost?: { id?: string } }>(cfg, "POST", "/blog/v3/draft-posts", {
     draftPost,
     publish: false,
@@ -729,10 +900,7 @@ export async function createWixBlogDraftForDraft(contentDraftId: string) {
 export function proposesNewAsset(evidence: unknown): boolean {
   if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return false;
   const decision = (evidence as Record<string, unknown>).recommendationDecision;
-  if (!decision || typeof decision !== "object" || Array.isArray(decision)) return false;
-  const target = (decision as Record<string, unknown>).target;
-  if (!target || typeof target !== "object" || Array.isArray(target)) return false;
-  return (target as Record<string, unknown>).newAsset === true;
+  return taskTarget(decision).newAsset;
 }
 
 function blogSlugFromUrl(url: string): string | null {
@@ -783,36 +951,26 @@ export async function readWixBlogPostBySlug(slug: string, cfg: WixConfig) {
   };
 }
 
-async function markActionVerified(actionId: string) {
-  const action = await db.researchAction.findUnique({
-    where: { id: actionId },
-    select: { id: true, status: true },
-  });
-  if (!action || ["VERIFIED", "FULFILLED", "DISMISSED", "FAILED"].includes(action.status)) return;
-  const pathByStatus: Record<string, ResearchActionStatus[]> = {
-    PROPOSED: ["APPROVED", "DELIVERY_APPROVED", "DELIVERING", "DELIVERED", "VERIFIED"],
-    APPROVED: ["DELIVERY_APPROVED", "DELIVERING", "DELIVERED", "VERIFIED"],
-    DRAFTING: ["DRAFT_READY", "DELIVERY_APPROVED", "DELIVERING", "DELIVERED", "VERIFIED"],
-    DRAFT_READY: ["DELIVERY_APPROVED", "DELIVERING", "DELIVERED", "VERIFIED"],
-    DELIVERY_APPROVED: ["DELIVERING", "DELIVERED", "VERIFIED"],
-    DELIVERING: ["DELIVERED", "VERIFIED"],
-    DELIVERED: ["VERIFIED"],
-  };
-  const { updateResearchAction } = await import("@/lib/research/service");
-  for (const status of pathByStatus[action.status] ?? []) {
-    await updateResearchAction(action.id, { status }, "wix-blog-publish");
-  }
-}
-
-export async function publishWixBlogUpdateForDraft(contentDraftId: string, userId: string) {
+export async function publishWixBlogUpdateForDraft(
+  contentDraftId: string,
+  userId: string,
+  guard?: WixBlogArticlePublicationGuard,
+) {
   const draft = await db.contentDraft.findUnique({
-    where: { id: contentDraftId },
+    where: {
+      id: contentDraftId,
+      site: { retiredAt: null },
+      action: { is: { site: { retiredAt: null } } },
+    },
     include: {
-      site: { select: { id: true, domain: true } },
-      action: { select: { id: true, revision: true, targetUrl: true, status: true } },
+      site: { select: { id: true, projectId: true, domain: true, retiredAt: true } },
+      action: { select: { id: true, siteId: true, projectId: true, revision: true, targetUrl: true, status: true, evidence: true } },
     },
   });
   if (!draft) throw new WixBlogDeliveryError("Content draft not found", 404);
+  if (!draft.action) throw new WixBlogDeliveryError("A linked ResearchAction is required", 409);
+  assertDraftMatchesAction(draft, draft.action);
+  assertDraftSiteAndActionSite(draft);
   await assertWixBlogExecutor(draft.siteId);
   const approvedHash = wixCandidateHash(draft);
   if (!draft.wixApprovalHash || draft.wixApprovalHash !== approvedHash
@@ -823,7 +981,18 @@ export async function publishWixBlogUpdateForDraft(contentDraftId: string, userI
   }
   const cfg = await configForSite(draft.siteId);
   if (!cfg) throw new WixBlogDeliveryError("Wix Blog credentials are not configured for this site", 503);
-  if (!draft.action) throw new WixBlogDeliveryError("A linked ResearchAction is required", 409);
+  const assertPublishAuthority = async () => {
+    const current = await assertCurrentDraftSnapshot(contentDraftId, draft);
+    assertExactWixApproval({ ...current, action: current.action! }, userId);
+    await assertArticlePublicationGuard(guard);
+    await assertWixBlogExecutor(draft.siteId);
+    await assertArticlePublicationGuard(guard);
+  };
+  const priorReceipt = await db.delivery.findFirst({
+    where: { actionId: draft.action.id, draftId: draft.id, platform: "wix_blog", status: "PUBLISHED" },
+    orderBy: { createdAt: "desc" },
+  });
+  if (priorReceipt) return { ...priorReceipt, recorded: false };
 
   // A post created by this pipeline is published from its own draft id, not by
   // looking a slug up in the published collection. An existing post keeps the
@@ -840,13 +1009,18 @@ export async function publishWixBlogUpdateForDraft(contentDraftId: string, userI
       "GET",
       `/blog/v3/draft-posts/${encodeURIComponent(createdDraft.externalId)}`,
     );
-    if (!saved.draftPost?.id) throw new WixBlogDeliveryError("The Wix Blog draft could not be read back", 502);
+    if (saved.draftPost?.id !== createdDraft.externalId) {
+      throw new WixBlogDeliveryError("The Wix Blog draft could not be read back with the requested ID", 502);
+    }
     existing = {
       id: saved.draftPost.id,
       title: saved.draftPost.title ?? draft.title,
       slug: saved.draftPost.seoSlug ?? draft.slug,
     };
   } else {
+    if (proposesNewAsset(draft.action.evidence)) {
+      throw new WixBlogDeliveryError("The new Wix Blog draft is missing; refusing to update the proposed live target", 409);
+    }
     if (!draft.action.targetUrl) throw new WixBlogDeliveryError("This action has no Wix Blog target", 409);
     const slug = blogSlugFromUrl(draft.action.targetUrl);
     if (!slug) throw new WixBlogDeliveryError("The action target is not a Wix Blog post URL", 409);
@@ -858,18 +1032,21 @@ export async function publishWixBlogUpdateForDraft(contentDraftId: string, userI
   const title = draft.title || existing.title;
   let importedCover: Awaited<ReturnType<typeof importCover>>;
   try {
-    importedCover = await importCover(cfg, draft);
+    importedCover = await importCover(cfg, draft, async () => {
+      await assertPublishAuthority();
+    });
   } catch (error) {
     throw new WixBlogDeliveryError(
       `Cover image could not be prepared: ${error instanceof Error ? error.message : "Unsplash or Wix import failed"}`,
       502,
     );
   }
-  const inlineImages = await prepareInlineImages(cfg, draft);
+  const inlineImages = await prepareInlineImages(cfg, draft, assertPublishAuthority);
   const richContent = withCoverCredit(
     markdownToRicos(draft.markdown, title, inlineImages, siteBaseUrl(draft.site.domain)),
     importedCover.credit,
   );
+  await assertPublishAuthority();
   const updated = await wixRequest<{ draftPost?: { id?: string; title?: string; richContent?: { nodes?: unknown[] } } }>(
     cfg,
     "PATCH",
@@ -896,11 +1073,12 @@ export async function publishWixBlogUpdateForDraft(contentDraftId: string, userI
   );
   const verifiedDraft = updated.draftPost;
   const updatedNodes = verifiedDraft?.richContent?.nodes ?? [];
-  if (!verifiedDraft?.id || verifiedDraft.title !== title || !updatedNodes.length
+  if (verifiedDraft?.id !== existing.id || verifiedDraft.title !== title || !updatedNodes.length
       || countRicosImages(updatedNodes) !== inlineImages.size) {
     throw new WixBlogDeliveryError("Wix Blog update did not pass readback verification", 502);
   }
 
+  await assertPublishAuthority();
   await wixRequest<{ draftPost?: { id?: string } }>(
     cfg,
     "POST",
@@ -912,14 +1090,15 @@ export async function publishWixBlogUpdateForDraft(contentDraftId: string, userI
     "GET",
     `/blog/v3/draft-posts/${encodeURIComponent(existing.id)}`,
   );
-  if (published.draftPost?.status && published.draftPost.status !== "PUBLISHED") {
+  if (published.draftPost?.id !== existing.id || published.draftPost.status !== "PUBLISHED") {
     throw new WixBlogDeliveryError(
-      `Wix Blog post did not report PUBLISHED (got ${published.draftPost.status})`,
+      `Wix Blog post did not report PUBLISHED for the reviewed post (got ${published.draftPost?.status ?? "unknown"})`,
       502,
     );
   }
 
-  const liveUrl = draft.action.targetUrl && blogSlugFromUrl(draft.action.targetUrl)
+  const newAsset = proposesNewAsset(draft.action.evidence);
+  const liveUrl = !newAsset && draft.action.targetUrl && blogSlugFromUrl(draft.action.targetUrl)
     ? draft.action.targetUrl
     : `https://${draft.site.domain.replace(/^https?:\/\//i, "").replace(/\/+$/, "")}/post/${encodeURIComponent(slug)}`;
   const delivery = await db.delivery.create({
@@ -940,13 +1119,25 @@ export async function publishWixBlogUpdateForDraft(contentDraftId: string, userI
       },
     },
   });
-  // A new article gains its public URL here, so later updates target the post
-  // instead of creating another one.
-  if (!draft.action.targetUrl || !blogSlugFromUrl(draft.action.targetUrl)) {
-    await db.researchAction.update({ where: { id: draft.action.id }, data: { targetUrl: liveUrl } });
+  const recorded = await recordVerifiedPublication(draft.action, liveUrl, userId).catch((error) => {
+    console.error("Wix Blog publication recorded but action reconciliation failed:", error);
+    return false;
+  });
+  return { ...delivery, recorded };
+}
+
+function assertExactWixApproval(draft: Parameters<typeof wixCandidateHash>[0] & {
+  wixApprovalHash: string | null;
+  wixApprovedBy: string | null;
+  wixApprovedAt: Date | null;
+  wixApprovedRevision: number | null;
+  action: NonNullable<Parameters<typeof wixCandidateHash>[0]["action"]>;
+}, userId: string) {
+  if (!draft.wixApprovalHash || draft.wixApprovalHash !== wixCandidateHash(draft)
+      || draft.wixApprovedBy !== userId || draft.wixApprovedRevision !== draft.action.revision
+      || !draft.wixApprovedAt) {
+    throw new WixBlogDeliveryError("The exact Wix candidate approval changed before delivery", 409);
   }
-  await markActionVerified(draft.action.id);
-  return delivery;
 }
 
 /**
@@ -956,8 +1147,13 @@ export async function publishWixBlogUpdateForDraft(contentDraftId: string, userI
  * id. An existing post is patched and published. The approval hash is bound to
  * the reviewed candidate, so an edit between review and click still fails.
  */
-export async function approveAndPublishWixBlogDraft(contentDraftId: string, userId: string) {
-  await approveWixBlogUpdateForDraft(contentDraftId, userId);
-  await createWixBlogDraftForDraft(contentDraftId);
-  return publishWixBlogUpdateForDraft(contentDraftId, userId);
+export async function approveAndPublishWixBlogDraft(
+  contentDraftId: string,
+  userId: string,
+  expectedDraftUpdatedAt?: Date,
+  guard?: WixBlogArticlePublicationGuard,
+) {
+  await approveWixBlogUpdateForDraft(contentDraftId, userId, expectedDraftUpdatedAt, guard);
+  await createWixBlogDraftForDraft(contentDraftId, guard);
+  return publishWixBlogUpdateForDraft(contentDraftId, userId, guard);
 }

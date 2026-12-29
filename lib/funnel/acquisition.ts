@@ -1,5 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 import type { PerformanceWindow, QueryPagePerformance } from "@/lib/funnel/performance-window";
 
 /**
@@ -208,12 +209,18 @@ export type AcquisitionCollector = (input: {
 export async function measuredQueries(
   db: AcquisitionDb,
   projectId: string,
+  siteId: string | null,
   now = new Date(),
   /** Only measurements bought for this locale are reusable for it. */
   locale?: string
 ): Promise<{ fresh: Set<string>; noData: Set<string> }> {
+  // Project-only requests may reuse only project-only measurements.
+  if (!projectId?.trim()) throw new Error("Measurement reuse requires projectId");
+  const scope = siteId === null
+    ? { projectId, siteId: null, project: { retiredAt: null }, supersededById: null }
+    : activeSiteEvidence(projectId, siteId);
   const rows = await db.evidenceRecord.findMany({
-    where: { projectId, kind: "keyword_metrics", supersededById: null },
+    where: { ...scope, kind: "keyword_metrics", observedAt: { lte: now } },
     select: { dimensions: true, observedAt: true },
   });
   const fresh = new Set<string>();
@@ -257,7 +264,7 @@ export async function runAcquisitionPlan(
     now?: Date;
   }
 ): Promise<AcquisitionReceipt> {
-  const cache = await measuredQueries(db, input.projectId, input.now, input.locale);
+  const cache = await measuredQueries(db, input.projectId, input.siteId, input.now, input.locale);
   const plan = planAcquisition({
     observed: input.performance.map((row) => ({
       query: row.query,

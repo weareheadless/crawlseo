@@ -8,6 +8,7 @@ import { WixTaskActions } from "@/components/work/wix-task-actions";
 import { AgentRunConsole } from "@/components/work/agent-run-console";
 import { readAgentProgress } from "@/lib/agent-tasks/progress";
 import { latestAgentRunJob } from "@/lib/agent-tasks/service";
+import { pageReview } from "@/lib/agent-tasks/wix-page-review";
 
 interface Props {
   params: Promise<{ siteId: string; taskId: string }>;
@@ -42,8 +43,8 @@ export default async function AgentTaskPage({ params }: Props) {
     where: { id: taskId },
     include: {
       site: { select: { id: true, domain: true } },
-      action: { select: { id: true, title: true, targetUrl: true, primaryQuery: true, status: true } },
-      draft: { select: { id: true, title: true, metaTitle: true, metaDescription: true, excerpt: true, markdown: true } },
+      action: { select: { id: true, title: true, targetUrl: true, primaryQuery: true, status: true, revision: true, projectId: true } },
+      draft: { select: { id: true, updatedAt: true, title: true, metaTitle: true, metaDescription: true, excerpt: true, markdown: true } },
       artifacts: {
         where: {
           OR: [
@@ -51,13 +52,31 @@ export default async function AgentTaskPage({ params }: Props) {
             { kind: { in: ["preview_html", "design_notes", "navigation_notes", "navigation_edits"] } },
           ],
         },
-        orderBy: { createdAt: "desc" },
-        take: 12,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       },
       messages: { orderBy: { createdAt: "asc" }, take: 40 },
     },
   });
   if (!task || task.site.id !== siteId) notFound();
+  const reviewedPage = task.kind === "wix_page"
+    ? await pageReview({
+        id: task.id,
+        siteId: task.siteId,
+        route: task.route,
+        draftId: task.draftId,
+        actionId: task.actionId,
+        actionRevision: task.actionRevision,
+        site: { domain: task.site.domain },
+        action: task.action ? {
+          revision: task.action.revision,
+          status: task.action.status,
+          targetUrl: task.action.targetUrl,
+          projectId: task.action.projectId,
+        } : null,
+        draft: task.draft ? { updatedAt: task.draft.updatedAt } : null,
+        artifacts: task.artifacts.map((artifact) => ({ kind: artifact.kind, content: artifact.content })),
+      })
+    : null;
 
   const route = task.route;
   const result = record(task.result);
@@ -82,29 +101,8 @@ export default async function AgentTaskPage({ params }: Props) {
   const githubFiles = Array.isArray(codeSync.files) ? codeSync.files.length : 0;
   const previewArtifact = task.artifacts.find((artifact) => artifact.kind === "preview_html") ?? null;
   const latestJob = await latestAgentRunJob(task.id);
-  const pageArtifacts = task.kind === "wix_page"
-    ? task.artifacts.filter((artifact) => artifact.kind === "page_html" || artifact.kind.startsWith("page_html:"))
-    : [];
-  const html = pageArtifacts.find((artifact) => artifact.kind === "page_html")?.content ?? pageArtifacts[0]?.content ?? null;
-  const resultVariants = Array.isArray(result.variants)
-    ? result.variants.map((variant) => record(variant)).filter((variant) => typeof variant.code === "string")
-    : [];
-  const pageVariants = resultVariants.length > 0
-    ? resultVariants.map((variant) => {
-        const code = String(variant.code);
-        const artifact = pageArtifacts.find((item) => item.kind === (variant.isDefault === true ? "page_html" : `page_html:${code}`))
-          ?? pageArtifacts.find((item) => item.kind === "page_html");
-        return {
-          code,
-          route: typeof variant.route === "string" ? variant.route : route,
-          url: typeof variant.url === "string" ? variant.url : null,
-          isDefault: variant.isDefault === true,
-          html: artifact?.content ?? null,
-        };
-      })
-    : html
-      ? [{ code: "default", route, url: null, isDefault: true, html }]
-      : [];
+  const pageVariants = reviewedPage?.variants ?? [];
+  const html = pageVariants.some((variant) => typeof variant.html === "string" && variant.html.length > 0);
   const designNotes = task.artifacts.find((artifact) => artifact.kind === "design_notes")?.content ?? null;
   const navigationNotes = task.artifacts.find((artifact) => artifact.kind === "navigation_notes")?.content ?? null;
   const navigationEditsRaw = task.artifacts.find((artifact) => artifact.kind === "navigation_edits")?.content ?? null;
@@ -164,6 +162,16 @@ export default async function AgentTaskPage({ params }: Props) {
             route={route}
             publishedUrl={task.publishedUrl}
             hasPage={Boolean(html)}
+            taskUpdatedAt={task.updatedAt.toISOString()}
+            draftUpdatedAt={task.draft?.updatedAt.toISOString() ?? null}
+            pageDigest={reviewedPage?.pageDigest ?? null}
+            hasReviewablePage={Boolean(
+              reviewedPage?.variants.length &&
+              reviewedPage.variants.every((variant) =>
+                typeof variant.html === "string" && variant.html.length > 0 &&
+                typeof variant.route === "string" && variant.route.length > 0,
+              ),
+            )}
           />
         </div>
       </div>
@@ -341,6 +349,12 @@ export default async function AgentTaskPage({ params }: Props) {
                 {navigationPlan.component ? ` · ${navigationPlan.component}` : ""}
               </p>
               {navigationPlan.summary && <p className="mt-1 text-sm text-foreground">{navigationPlan.summary}</p>}
+              {Array.isArray(navigationPlan.edits) && navigationPlan.edits.map((edit, index) => (
+                <div key={index} className="mt-3 grid gap-2 text-xs">
+                  <div><span className="font-medium text-foreground">Find</span><pre className="mt-1 whitespace-pre-wrap rounded bg-background p-2">{edit.find ?? ""}</pre></div>
+                  <div><span className="font-medium text-foreground">Replace</span><pre className="mt-1 whitespace-pre-wrap rounded bg-background p-2">{edit.replace ?? ""}</pre></div>
+                </div>
+              ))}
               <p className="mt-2 text-xs text-muted-foreground">
                 Approving writes this edit to the repository and rebuilds the component&apos;s early packet.
               </p>

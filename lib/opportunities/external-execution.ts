@@ -1,12 +1,12 @@
 import { stat as stat_path } from "node:fs/promises";
 import { join as join_path, resolve as resolve_path } from "node:path";
 
-import type { PrismaClient } from "@prisma/client";
+import type { OpportunityStatus, PrismaClient } from "@prisma/client";
 
 import { withOpportunityAnchor, type OpportunityAnchor } from "@/lib/connectors/opportunity-anchor";
 import { taskPlanFromOpportunity } from "@/lib/funnel/join";
 import { readBaseline } from "@/lib/funnel/outcome-measurement";
-import { decisionExecutable, decisionView } from "@/lib/opportunities/decision-view";
+import { decisionExecutable, decisionView, taskTarget } from "@/lib/opportunities/decision-view";
 import {
   loadTargetExistence,
   structuredNewAssetTarget,
@@ -359,12 +359,15 @@ type ExistingExecution = {
 
 async function findExecutionById(
   db: ReportWorkDb,
-  id: string | null
+  id: string | null,
+  projectId: string,
+  siteId: string,
+  opportunityId: string,
 ): Promise<ExistingExecution | null> {
   if (!id) return null;
   const reader = (db.opportunityExecution as { findUnique?: (args: unknown) => Promise<ExistingExecution | null> }).findUnique;
   if (typeof reader !== "function") return null;
-  return reader.call(db.opportunityExecution, {
+  const existing = await reader.call(db.opportunityExecution, {
     where: { id },
     select: {
       id: true, opportunityId: true, projectId: true, siteId: true,
@@ -373,6 +376,10 @@ async function findExecutionById(
       note: true, resultingStatus: true,
     },
   });
+  if (existing && (existing.opportunityId !== opportunityId || existing.projectId !== projectId || existing.siteId !== siteId)) {
+    throw new ExecutionError("idempotencyKey was already used for another execution", 409);
+  }
+  return existing;
 }
 
 function reportedFromExisting(
@@ -410,6 +417,7 @@ function reportedFromExisting(
  */
 type ReportCard = {
   id: string;
+  updatedAt: Date;
   status: string;
   title: string;
   summary?: string | null;
@@ -422,7 +430,7 @@ type ReportCard = {
 };
 
 type TaskStore = {
-  findFirst?: (args: unknown) => Promise<{ id: string; status: string } | null>;
+  findFirst?: (args: unknown) => Promise<{ id: string; status: string; updatedAt: Date } | null>;
   create?: (args: unknown) => Promise<{ id: string }>;
   update?: (args: unknown) => Promise<unknown>;
 };
@@ -440,23 +448,6 @@ type BaselineSnapshotValue = {
   reason: string | null;
   scope: "query" | "page" | null;
 };
-
-/** The recorded target page of a task plan, for page-scoped baseline capture. */
-function planPageUrl(plan: unknown): string | null {
-  const record = plan && typeof plan === "object" && !Array.isArray(plan) ? (plan as Record<string, unknown>) : null;
-  if (!record) return null;
-  const target = record.target;
-  if (target && typeof target === "object" && !Array.isArray(target)) {
-    const url = (target as Record<string, unknown>).url;
-    if (typeof url === "string" && url.trim()) return url.trim();
-  }
-  const pages = record.targetPages;
-  if (Array.isArray(pages)) {
-    const first = pages.find((value): value is string => typeof value === "string" && value.trim() !== "");
-    if (first) return first.trim();
-  }
-  return null;
-}
 
 /**
  * Keep the task ledger in step with a delivered/reported card.
@@ -478,14 +469,19 @@ async function ensureTaskForCard(
 ): Promise<void> {
   const tasks = (db as { task?: TaskStore }).task;
   if (!tasks?.findFirst || !tasks?.create) return;
+  const owner = { projectId, siteId, site: { projectId, retiredAt: null } };
   const existing = await tasks.findFirst({
-    where: { opportunityId: card.id },
-    orderBy: { createdAt: "asc" },
-    select: { id: true, status: true },
+    where: { opportunityId: card.id, opportunity: owner },
+    orderBy: { createdAt: "desc" },
+    select: { id: true, status: true, updatedAt: true },
   });
   if (existing) {
     if (existing.status !== "verified_outcome" && existing.status !== status && tasks.update) {
-      await tasks.update({ where: { id: existing.id }, data: { status } });
+      if (existing.status === "delivered" && status === "in_progress") throw new ExecutionError("Task already delivered", 409);
+      await tasks.update({
+        where: { id: existing.id, status: existing.status, updatedAt: existing.updatedAt, opportunityId: card.id, opportunity: owner },
+        data: { status },
+      });
     }
     return;
   }
@@ -526,18 +522,19 @@ async function ensureTaskForCard(
   if (evidence?.findMany && card.dedupKey) {
     const sites = (db as { site?: { findFirst?: (args: unknown) => Promise<{ domain: string } | null> } }).site;
     const site = sites?.findFirst
-      ? await sites.findFirst({ where: { id: siteId, projectId }, select: { domain: true } })
+      ? await sites.findFirst({ where: { id: siteId, projectId, retiredAt: null }, select: { domain: true } })
       : null;
     baseline = await readBaseline(
       { evidenceRecord: evidence } as never,
       {
         projectId,
+        siteId,
         dedupKey: card.dedupKey,
         siteDomain: site?.domain ?? "",
         // Same recorded target and query precedence as acceptance: readBaseline
         // keeps a query from dedupKey first and uses the plan's target page only
         // when the opportunity names no query.
-        pageUrl: planPageUrl(plan),
+        pageUrl: taskTarget(plan).pageUrl,
       }
     );
   }
@@ -584,6 +581,25 @@ async function targetExistenceForCards(
  * brief lists them.
  */
 export async function reportOpportunityWork(
+  db: Pick<PrismaClient, "$transaction">,
+  projectId: string,
+  input: ReportWorkInput
+): Promise<ReportedWork> {
+  if (!input.siteId || !projectId) throw new ExecutionError("Project and site are required", 400);
+  try {
+    return await db.$transaction(
+      (tx) => recordWork(tx, projectId, input),
+      { isolationLevel: "Serializable", timeout: 30_000 },
+    );
+  } catch (error) {
+    if (["P2025", "P2034", "P2002"].includes((error as { code?: string })?.code ?? "")) {
+      throw new ExecutionError("Work changed while reporting; refresh and retry", 409);
+    }
+    throw error;
+  }
+}
+
+async function recordWork(
   db: ReportWorkDb,
   projectId: string,
   input: ReportWorkInput
@@ -618,10 +634,12 @@ export async function reportOpportunityWork(
     );
   }
 
+  const scope = { projectId, siteId: input.siteId, site: { projectId, retiredAt: null } };
   const opportunity = (await db.opportunity.findFirst({
-    where: { id: input.opportunityId, projectId },
+    where: { id: input.opportunityId, ...scope },
     select: {
       id: true,
+      updatedAt: true,
       status: true,
       title: true,
       summary: true,
@@ -640,7 +658,7 @@ export async function reportOpportunityWork(
       ? await monthlyInitiative.findFirst({
           where: {
             id: input.opportunityId,
-            review: { projectId, siteId: input.siteId, status: "valid" },
+            review: { ...scope, status: "valid" },
           },
           select: {
             id: true,
@@ -648,8 +666,10 @@ export async function reportOpportunityWork(
             decision: true,
             review: { select: { id: true, review: true } },
             opportunities: {
+              where: scope,
               select: {
                 id: true,
+                updatedAt: true,
                 status: true,
                 title: true,
                 summary: true,
@@ -711,18 +731,10 @@ export async function reportOpportunityWork(
         const historical = await Promise.all(
           historicalCards.map(async (card) => {
             const id = executionIdFor(idempotencyKey, card.id);
-            return { card, existing: await findExecutionById(db, id) };
+            return { card, existing: await findExecutionById(db, id, projectId, input.siteId, card.id) };
           })
         );
         if (historical.length > 0 && historical.every((entry) => entry.existing)) {
-          for (const entry of historical) {
-            if (
-              entry.existing!.opportunityId !== entry.card.id ||
-              entry.existing!.projectId !== projectId
-            ) {
-              throw new ExecutionError("idempotencyKey was already used for another execution", 409);
-            }
-          }
           const recorded = historical[0]!.existing!;
           return {
             schemaVersion: "1.0",
@@ -761,14 +773,9 @@ export async function reportOpportunityWork(
     const replay = await Promise.all(
       (cards as ReportCard[]).map(async (card) => {
         const id = executionIdFor(idempotencyKey, card.id);
-        return { card, id, existing: await findExecutionById(db, id) };
+        return { card, id, existing: await findExecutionById(db, id, projectId, input.siteId, card.id) };
       })
     );
-    for (const entry of replay) {
-      if (entry.existing && (entry.existing.opportunityId !== entry.card.id || entry.existing.projectId !== projectId)) {
-        throw new ExecutionError("idempotencyKey was already used for another execution", 409);
-      }
-    }
     if (replay.length > 0 && replay.every((entry) => entry.existing)) {
       const recorded = replay[0]!.existing!;
       return {
@@ -793,8 +800,8 @@ export async function reportOpportunityWork(
       };
     }
 
-    await monthlyInitiative!.update({
-      where: { id: initiative.id },
+    if (initiative.decision === "pending") await monthlyInitiative!.update({
+      where: { id: initiative.id, decision: "pending", review: { ...scope, status: "valid" } },
       data: {
         decision: "accepted",
         decidedBy: executorId,
@@ -804,14 +811,13 @@ export async function reportOpportunityWork(
     });
 
     const executionIds: string[] = [];
-    for (const card of cards as ReportCard[]) {
-      const cardNote = `${note} — ${status === "delivered" ? "delivered" : "in progress"} as part of initiative ${initiative.key}`;
-      const cardExecutionId = executionIdFor(idempotencyKey, card.id);
-      const existing = await findExecutionById(db, cardExecutionId);
-      if (existing && (existing.opportunityId !== card.id || existing.projectId !== projectId)) {
-        throw new ExecutionError("idempotencyKey was already used for another execution", 409);
+    for (const { card, id: cardExecutionId, existing } of replay) {
+      if (existing) {
+        executionIds.push(existing.id);
+        continue;
       }
-      const execution = existing ?? await db.opportunityExecution.create({
+      const cardNote = `${note} — ${status === "delivered" ? "delivered" : "in progress"} as part of initiative ${initiative.key}`;
+      const execution = await db.opportunityExecution.create({
         data: {
           ...(cardExecutionId ? { id: cardExecutionId } : {}),
           opportunityId: card.id,
@@ -829,7 +835,10 @@ export async function reportOpportunityWork(
         select: { id: true },
       });
       if (card.status !== status) {
-        await db.opportunity.update({ where: { id: card.id }, data: { status } });
+        await db.opportunity.update({
+          where: { id: card.id, ...scope, initiativeId: initiative.id, status: card.status as OpportunityStatus, updatedAt: card.updatedAt },
+          data: { status },
+        });
       }
       await ensureTaskForCard(db, projectId, input.siteId, card, status, executorId);
       executionIds.push(execution.id);
@@ -876,11 +885,8 @@ export async function reportOpportunityWork(
   }
 
   const singleExecutionId = executionIdFor(idempotencyKey);
-  const existing = await findExecutionById(db, singleExecutionId);
+  const existing = await findExecutionById(db, singleExecutionId, projectId, input.siteId, opportunity.id);
   if (existing) {
-    if (existing.opportunityId !== opportunity.id || existing.projectId !== projectId) {
-      throw new ExecutionError("idempotencyKey was already used for another execution", 409);
-    }
     // A historical retry returns the delivery already recorded even if a later
     // review has since reattached the card as a review-only source.
     return reportedFromExisting(input, projectId, opportunity.id, status, existing);
@@ -895,13 +901,14 @@ export async function reportOpportunityWork(
     const reader = db.monthlyInitiative;
     if (reader?.findFirst) {
       const attached = (await reader.findFirst({
-        where: { id: opportunity.initiativeId, review: { projectId, status: "valid" } },
+        where: { id: opportunity.initiativeId, review: { ...scope, status: "valid" } },
         select: { key: true, review: { select: { id: true, review: true } } },
       })) as {
         key?: unknown;
         review?: { id?: unknown; review?: unknown } | null;
       } | null;
-      if (attached && reviewHasStructuredInterventions(attached.review?.review)) {
+      if (!attached) throw new ExecutionError("Opportunity has no valid initiative for this site", 409);
+      if (reviewHasStructuredInterventions(attached.review?.review)) {
         const allowed = isExecutableMonthlyInterventionForReview(opportunity, {
           reviewId: attached.review?.id,
           reviewDocument: attached.review?.review,
@@ -938,7 +945,7 @@ export async function reportOpportunityWork(
 
   if (opportunity.status !== status) {
     await db.opportunity.update({
-      where: { id: opportunity.id },
+      where: { id: opportunity.id, ...scope, status: opportunity.status as OpportunityStatus, updatedAt: opportunity.updatedAt },
       data: { status },
     });
   }
@@ -1009,12 +1016,13 @@ function executionRecord(row: {
 export async function listExecutionsForOpportunities(
   db: Pick<PrismaClient, "opportunityExecution">,
   projectId: string,
+  siteId: string,
   opportunityIds: string[],
   limit = 50
 ): Promise<ExecutionRecord[]> {
   if (opportunityIds.length === 0) return [];
   const rows = await db.opportunityExecution.findMany({
-    where: { opportunityId: { in: opportunityIds }, projectId },
+    where: { opportunityId: { in: opportunityIds }, projectId, siteId },
     orderBy: { createdAt: "desc" },
     take: limit,
   });

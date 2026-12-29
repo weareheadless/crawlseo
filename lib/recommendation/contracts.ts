@@ -533,8 +533,10 @@ function targetPage(packet: EvidencePacket, pageId: string | null) {
  */
 export function validateDecision(decision: RecommendationDecision, packet: EvidencePacket): DecisionValidation {
   const errors: string[] = [];
-  if (decision.packetHash !== packet.packetHash) errors.push("the decision was not made from this packet");
+  if (decision.packetId !== packet.packetId || decision.packetHash !== packet.packetHash) errors.push("the decision was not made from this packet");
   if (decision.candidateId !== packet.candidate.findingId) errors.push("the decision names another candidate");
+  if (decision.dedupKey !== packet.candidate.dedupKey) errors.push("the decision names another opportunity");
+  if (decision.policyVersion !== packet.policyVersion) errors.push("the decision names another packet policy");
 
   const allowed = packetRefIds(packet);
   const allReferences = [
@@ -1229,6 +1231,31 @@ export function parsePersistedDecision(value: unknown): RecommendationDecision |
   }
   const parsed = RecommendationDecisionSchema.safeParse(value);
   return parsed.success ? parsed.data : null;
+}
+
+/** Historical comparisons allow old evidence, but the decision and its exact packet must travel together. */
+export function readDecisionArchive(
+  dimensions: Record<string, unknown> | null,
+  owner: { projectId: string; siteId: string; findingId: string; dedupKey: string },
+  published?: unknown
+): { decision: RecommendationDecision; packet: EvidencePacket } | null {
+  if (!dimensions || !owner.findingId || !owner.dedupKey) return null;
+  const decision = parsePersistedDecision(dimensions.recommendationDecisionJson);
+  if (!decision) return null;
+  if (published !== undefined && hashValue(parsePersistedDecision(published)) !== hashValue(decision)) return null;
+  // Older archives have only recommendationPacketJson. Never mask a corrupt final packet.
+  const packet = parsePersistedPacket(
+    "recommendationFinalPacketJson" in dimensions ? dimensions.recommendationFinalPacketJson : dimensions.recommendationPacketJson
+  );
+  if (
+    !packet || packet.projectId !== owner.projectId || packet.siteId !== owner.siteId ||
+    packet.candidate.findingId !== owner.findingId || packet.candidate.dedupKey !== owner.dedupKey ||
+    (dimensions.findingId !== undefined && dimensions.findingId !== owner.findingId) ||
+    (dimensions.recommendationDedupKey !== undefined && dimensions.recommendationDedupKey !== owner.dedupKey) ||
+    (dimensions.recommendationPacketHash !== undefined && dimensions.recommendationPacketHash !== packet.packetHash) ||
+    hashPacket(packet) !== packet.packetHash || !validateDecision(decision, packet).ok
+  ) return null;
+  return { decision, packet };
 }
 
 export function decisionFingerprint(input: {

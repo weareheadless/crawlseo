@@ -87,13 +87,20 @@ describe("buildCompetitiveRequest", () => {
 
   it.each([
     { kind: "maps", keyword: " ", device: "desktop", languageCode: "en", latitude: 0, longitude: 0, zoom: 10, depth: 1 },
-    { kind: "maps", keyword: "x", device: "tablet", languageCode: "en", latitude: 0, longitude: 0, zoom: 10, depth: 1 },
     { kind: "maps", keyword: "x", device: "desktop", languageCode: "en", latitude: 91, longitude: 0, zoom: 10, depth: 1 },
     { kind: "maps", keyword: "x", device: "desktop", languageCode: "en", latitude: 0, longitude: 181, zoom: 10, depth: 1 },
     { kind: "maps", keyword: "x", device: "desktop", languageCode: "en", latitude: 0, longitude: 0, zoom: 0, depth: 1 },
     { kind: "maps", keyword: "x", device: "desktop", languageCode: "en", latitude: 0, longitude: 0, zoom: 10, depth: 0 },
   ] as const)("rejects invalid Maps inputs", (request) => {
     expect(() => buildCompetitiveRequest(request)).toThrow();
+  });
+
+  it("rejects unsupported devices at runtime", () => {
+    expect(() => buildCompetitiveRequest({
+      kind: "maps", keyword: "x", languageCode: "en", latitude: 0, longitude: 0, zoom: 10, depth: 1,
+      // @ts-expect-error Deliberately simulate an untyped caller.
+      device: "tablet",
+    })).toThrow();
   });
 
   it.each([

@@ -29,17 +29,27 @@ const evidence = (overrides: Record<string, unknown> = {}) => ({
 
 function db(overrides: Record<string, unknown> = {}) {
   const base = {
-    opportunity: {
+      opportunity: {
+        findMany: vi.fn().mockResolvedValue([]),
+        findUnique: vi.fn().mockResolvedValue(null),
+        findFirst: vi.fn().mockResolvedValue(null),
+        groupBy: vi.fn().mockResolvedValue([]),
+      },
+    evidenceRecord: {
       findMany: vi.fn().mockResolvedValue([]),
-      findUnique: vi.fn().mockResolvedValue(null),
-      groupBy: vi.fn().mockResolvedValue([]),
+      findFirst: vi.fn().mockResolvedValue(null),
+      count: vi.fn().mockResolvedValue(0),
     },
-    evidenceRecord: { findMany: vi.fn().mockResolvedValue([]), count: vi.fn().mockResolvedValue(0) },
     evidenceEdge: { findMany: vi.fn().mockResolvedValue([]) },
     task: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]) },
     baseline: { findMany: vi.fn().mockResolvedValue([]) },
     outcomeObservation: { findMany: vi.fn().mockResolvedValue([]) },
-    demandMapCluster: { findMany: vi.fn().mockResolvedValue([]), findUnique: vi.fn().mockResolvedValue(null), count: vi.fn().mockResolvedValue(0) },
+    demandMapCluster: {
+      findMany: vi.fn().mockResolvedValue([]),
+      findUnique: vi.fn().mockResolvedValue(null),
+      findFirst: vi.fn().mockResolvedValue(null),
+      count: vi.fn().mockResolvedValue(0),
+    },
     researchAction: { findFirst: vi.fn().mockResolvedValue(null) },
     site: { findUnique: vi.fn().mockResolvedValue(null) },
     project: { findUnique: vi.fn().mockResolvedValue(null) },
@@ -104,11 +114,15 @@ describe("funnel read model (wave 4 surfaces)", () => {
       evidenceEdge: { findMany: vi.fn().mockResolvedValue([{ toId: "op-1", fromId: "ev-1" }]) },
       evidenceRecord: { findMany: vi.fn().mockResolvedValue([evidence()]), count: vi.fn().mockResolvedValue(1) },
     });
-    const rows = await listOpportunities(client, { projectId: "p1", statuses: ["detected"] });
+    const rows = await listOpportunities(client, { projectId: "p1", siteId: "site-1", statuses: ["detected"] });
     expect(rows).toHaveLength(1);
     expect(rows[0].reason).toContain("coral print");
     expect(rows[0].score).toBe(42);
     expect(rows[0].evidenceCount).toBe(1);
+    expect(
+      (client as unknown as { opportunity: { findMany: ReturnType<typeof vi.fn> } }).opportunity.findMany.mock.calls[0][0]
+        .where,
+    ).toMatchObject({ projectId: "p1", siteId: "site-1" });
     // The one shared order, not a literal that can drift: see
     // `lib/funnel/opportunity-order.ts`. Asserting the shared value means a change to
     // the board's ranking fails here instead of quietly applying to one surface.
@@ -155,6 +169,46 @@ describe("funnel read model (wave 4 surfaces)", () => {
           parkReason: null,
           dedupKey: "d",
         }),
+        findFirst: vi.fn().mockResolvedValue({
+          id: "op-1",
+          projectId: "p1",
+          type: "O13_user_pain_point",
+          status: "detected",
+          dimension: "content",
+          title: "Pain point",
+          summary: "s",
+          scoreValue: 12,
+          scoreInputs: {
+            worth: {
+              readiness: "actionable",
+              measurement: "unquantified",
+              benefitTrack: "customer_value",
+              intervention: "update_page",
+              change: "Add a worked cost example and the current fee ranges.",
+              targetPages: ["https://site.test/services"],
+              successMeasure: "A buyer can state the expected cost after reading.",
+              uncertainty: ["the frequency of the question is not measured"],
+              coverageSummary: "partially answers at https://site.test/services",
+              needRationale: "Three buyers asked before booking.",
+              needEvidenceUrls: ["https://forum.test/cost"],
+              offerFitRationale: "The business makes fitted wardrobes.",
+              offerFitEvidenceUrls: ["https://site.test/about"],
+              assessmentModel: "fixture-model",
+            },
+          },
+          evidenceClass: "measured",
+          evidenceCompleteness: "why",
+          detectedBy: "funnel-refresh",
+          firstDetectedAt: new Date(),
+          clusterId: null,
+          decidedBy: null,
+          decidedAt: null,
+          parkReason: null,
+          dedupKey: "d",
+          recommendationDecision: null,
+          recommendationEvidenceId: null,
+          initiativeId: null,
+        }),
         findMany: vi.fn(),
         groupBy: vi.fn(),
       },
@@ -166,7 +220,7 @@ describe("funnel read model (wave 4 surfaces)", () => {
         count: vi.fn(),
       },
     });
-    const detail = await getOpportunityDetail(client, "op-1");
+    const detail = await getOpportunityDetail(client, "op-1", "site-1");
     expect(detail?.whyEvidence).toHaveLength(1);
     expect(detail?.howEvidence).toHaveLength(0);
     expect(detail?.completeness).toBe("why");
@@ -181,7 +235,7 @@ describe("funnel read model (wave 4 surfaces)", () => {
 
   it("returns null for an unknown opportunity instead of an empty shell", async () => {
     const client = db();
-    expect(await getOpportunityDetail(client, "missing")).toBeNull();
+    expect(await getOpportunityDetail(client, "missing", "site-1")).toBeNull();
   });
 
   it("counts stages, dimensions, legs and unknown scores honestly", async () => {
@@ -197,7 +251,7 @@ describe("funnel read model (wave 4 surfaces)", () => {
       },
       evidenceRecord: { findMany: vi.fn(), count: vi.fn().mockResolvedValue(5) },
     });
-    const counts = await getFunnelCounts(client, "p1");
+    const counts = await getFunnelCounts(client, "p1", "site-1");
     expect(counts.total).toBe(3);
     expect(counts.detected).toBe(2);
     expect(counts.parked).toBe(1);
@@ -217,7 +271,7 @@ describe("funnel read model (wave 4 surfaces)", () => {
       },
       evidenceEdge: { findMany: vi.fn().mockResolvedValue([{ fromId: "ev-1" }]) },
     });
-    const rows = await listEvidence(client, { projectId: "p1" });
+    const rows = await listEvidence(client, { projectId: "p1", siteId: "site-1" });
     expect(rows[0].usedBy).toBe(1);
     expect(rows[0].superseded).toBe(false);
     expect(rows[1].usedBy).toBe(0);
@@ -244,7 +298,7 @@ describe("funnel read model (wave 4 surfaces)", () => {
         ]),
       },
     });
-    const rows = await listTasks(client, "p1");
+    const rows = await listTasks(client, "p1", "site-1");
     expect(rows[0]).toMatchObject({
       opportunityId: "op-1",
       opportunityType: "O8_structured_data_gap",
@@ -325,13 +379,14 @@ describe("funnel views follow the review's executable decision", () => {
       monthlySiteReview: { findFirst: vi.fn().mockResolvedValue(null) },
       monthlyInitiative: { findMany: vi.fn().mockResolvedValue([]) },
       opportunity: {
-        findUnique: vi.fn().mockResolvedValue(row),
+        findUnique: vi.fn(),
+        findFirst: vi.fn().mockResolvedValue(row),
         findMany: vi.fn().mockResolvedValue([]),
         groupBy: vi.fn().mockResolvedValue([]),
       },
       site: { findFirst: vi.fn().mockResolvedValue({ id: "site-1" }) },
     });
-    const detail = await getOpportunityDetail(client, "op-1");
+    const detail = await getOpportunityDetail(client, "op-1", "site-1");
     expect(detail).not.toBeNull();
     expect(detail?.decisionReady).toBe(false);
     expect(detail?.proposal?.action).toBeNull();
@@ -359,13 +414,14 @@ describe("funnel views follow the review's executable decision", () => {
       monthlySiteReview: { findFirst: vi.fn().mockResolvedValue(null) },
       monthlyInitiative: { findMany: vi.fn().mockResolvedValue([]) },
       opportunity: {
-        findUnique: vi.fn().mockResolvedValue(row),
+        findUnique: vi.fn(),
+        findFirst: vi.fn().mockResolvedValue(row),
         findMany: vi.fn().mockResolvedValue([]),
         groupBy: vi.fn().mockResolvedValue([]),
       },
       site: { findFirst: vi.fn().mockResolvedValue({ id: "site-1" }) },
     });
-    const detail = await getOpportunityDetail(client, "op-1");
+    const detail = await getOpportunityDetail(client, "op-1", "site-1");
     expect(detail?.decision.change).toBe("Explain the deposit");
     expect(detail?.decision.successMeasure).toBe("Readers see the deposit before booking.");
     expect(detail?.proposal).toBeNull();
@@ -380,7 +436,11 @@ describe("funnel views follow the review's executable decision", () => {
       opportunity({ id: "parked-history", title: "Parked history", status: "parked" }),
     ];
     const client = overviewDb(rows, review);
-    const listed = await listOpportunities(client, { projectId: "p1", statuses: ["detected", "parked"] });
+    const listed = await listOpportunities(client, {
+      projectId: "p1",
+      siteId: "site-1",
+      statuses: ["detected", "parked"],
+    });
     const monitored = listed.find((row) => row.id === "op-monitored");
     const history = listed.find((row) => row.id === "parked-history");
     expect(monitored).toMatchObject({ decisionReady: false, groupedAction: false });
@@ -489,7 +549,7 @@ describe("funnel views follow the review's executable decision", () => {
       opportunity({ id: "ready-without-review", scoreValue: 10 }),
     ];
     const client = overviewDb(rows, null);
-    const overview = await getFunnelOverview(client, "p1");
+    const overview = await getFunnelOverview(client, "p1", "site-1");
     expect(overview.topOpportunities.map((row) => row.id)).toEqual([
       "blocked-without-review",
       "ready-without-review",

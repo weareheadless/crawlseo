@@ -84,6 +84,7 @@ describe("when a bundle adds impressions, the stored score moves on its own", ()
       id: "op-apnea",
       title: "New Spanish article: apnea as a sport",
       status: "detected",
+      updatedAt: new Date("2026-12-01T00:00:00Z"),
       scoreValue: before,
       scoreInputs: measured(),
     };
@@ -92,14 +93,17 @@ describe("when a bundle adds impressions, the stored score moves on its own", ()
     const db = {
       opportunity: {
         findMany: vi.fn(async () => [row]),
-        update: vi.fn(async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+        updateMany: vi.fn(async (args: { where: { id: string }; data: Record<string, unknown> }) => {
           updates.push(args);
-          return row;
+          return { count: 1 };
         }),
       },
       // The re-score reads the site's declared offer values for this project and the
       // cluster's intent; neither is declared in this fixture, so both stay unknown.
-      site: { findMany: vi.fn(async () => []), findFirst: vi.fn(async () => null) },
+      site: {
+        findMany: vi.fn(async () => [{ id: "s1" }]),
+        findUnique: vi.fn(async () => ({ id: "s1", projectId: "p1", retiredAt: null })),
+      },
       siteProfile: { findUnique: vi.fn(async () => null) },
       demandMapCluster: { findMany: vi.fn(async () => []) },
       evidenceRecord: { findMany: vi.fn(async () => []) },
@@ -111,7 +115,9 @@ describe("when a bundle adds impressions, the stored score moves on its own", ()
     expect(updates[0].data.scoreValue).toBe(expected);
     expect(expected).not.toBe(before);
     // The identity and the text are untouched: this is the same opportunity, re-priced.
-    expect(updates[0].where.id).toBe("op-apnea");
+    expect(updates[0].where).toMatchObject({
+      id: "op-apnea", siteId: "s1", projectId: "p1", status: row.status, updatedAt: row.updatedAt,
+    });
     // The class and the model version are written with the score, never separately: a
     // number whose class was stale would sort in the wrong band. `scoreInputs` is written
     // too, because the score is computed from *repaired* inputs (a missing window or target

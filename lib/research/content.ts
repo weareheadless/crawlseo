@@ -10,6 +10,8 @@ import {
 } from "@/lib/ai-seo/action-plan";
 import { briefForDraft, generateContentDraft } from "@/lib/ai-seo/writer";
 import { ResearchServiceError } from "@/lib/research/service";
+import { assertPreparation, checkPreparationDispatch, preparationGuard, verifyPreparation, type PreparationGuard } from "@/lib/research/local-preparation";
+import { resolveSiteAuthority } from "@/lib/research/execution-authority";
 import { selectEvidenceSources, sourceIdsForAction, sourcePublisher } from "@/lib/research/evidence";
 import { isWixBlogTarget } from "@/lib/agent-tasks/targets";
 import { configForSite, readWixBlogPostBySlug } from "@/lib/delivery/wix-blog";
@@ -109,7 +111,7 @@ export function contentActionFromResearchAction(action: ResearchAction): Content
 export async function generateDraftForAction(
   actionId: string,
   instructions?: string,
-  options: {
+  options: PreparationGuard & {
     requireApproval?: boolean;
     forceArticle?: boolean;
     currentBody?: string;
@@ -118,15 +120,17 @@ export async function generateDraftForAction(
   } = {},
 ) {
   const action = await db.researchAction.findUnique({
-    where: { id: actionId },
+    where: { id: actionId, site: { retiredAt: null } },
     include: {
-      site: { select: { id: true, domain: true, connectorBinding: { select: { executor: true, status: true } } } },
+      site: { select: { id: true, projectId: true, domain: true, connectorBinding: { select: { executor: true, status: true } } } },
       finding: { select: { evidenceSourceIds: true } },
-      run: { select: { sources: { orderBy: { retrievedAt: "desc" }, take: 200 } } },
+      run: { select: { sources: { orderBy: { retrievedAt: "desc" } } } },
     },
   });
   if (!action) throw new ResearchServiceError("Research action not found", 404);
-  if (action.site.connectorBinding?.status === "ACTIVE" && action.site.connectorBinding.executor !== "crawlseo-agent") {
+  assertPreparation(action, options);
+  await checkPreparationDispatch(action, options);
+  if ((action.projectId && action.site.projectId !== action.projectId) || (await resolveSiteAuthority(action.site)).managed) {
     throw new ResearchServiceError("This site is owned by another execution connector", 409);
   }
   const requireApproval = options.requireApproval !== false;
@@ -157,7 +161,7 @@ export async function generateDraftForAction(
   const citedSources = selectEvidenceSources(
     action.run?.sources ?? [],
     sourceIdsForAction(action),
-  ).slice(0, 12);
+  );
   const writerAction = citedSources.length === 0
     ? mapped
     : {
@@ -170,7 +174,7 @@ export async function generateDraftForAction(
             provider: source.provider,
             publisher: sourcePublisher(source),
             published_at: source.publishedAt?.toISOString() ?? null,
-            excerpt: source.excerpt?.slice(0, 1_500) ?? null,
+            excerpt: source.excerpt ?? null,
           })),
         } as unknown as typeof mapped.evidence,
       };
@@ -178,6 +182,7 @@ export async function generateDraftForAction(
     domain: action.site.domain,
     action: writerAction,
     instructions,
+    beforeAttempt: () => checkPreparationDispatch(action, options),
   });
 
   // The writer decides the title. An action that asks to retitle must change
@@ -194,8 +199,7 @@ export async function generateDraftForAction(
   const markdown = options.factSource
     ? stripUnsupportedNumericBlocks(withoutH1, options.factSource)
     : withoutH1;
-  const draft = await db.contentDraft.create({
-    data: {
+  const data: Prisma.ContentDraftUncheckedCreateInput = {
       siteId: action.siteId,
       actionId: action.id,
       opportunityKey: action.dedupeKey,
@@ -211,32 +215,31 @@ export async function generateDraftForAction(
       excerpt: generated.excerpt,
       markdown,
       outline: generated.outline as Prisma.InputJsonValue,
-      brief: briefForDraft(writerAction) as Prisma.InputJsonValue,
+      brief: { ...briefForDraft(writerAction), action: { id: action.id, revision: action.revision } } as Prisma.InputJsonValue,
       model: generated.model,
       provider: generated.provider,
-    },
-  });
-
-  await db.researchAction.update({
-    where: { id: action.id },
-    data: { status: "DRAFT_READY" },
-  });
-
-  return draft;
+  };
+  return db.$transaction(async (tx) => {
+    const where = await verifyPreparation(tx, action, options);
+    await tx.researchAction.update({ where, data: { status: "DRAFT_READY" } });
+    return tx.contentDraft.create({ data });
+  }, { isolationLevel: "Serializable" });
 }
 
 
 export async function generateWixBlogUpdateDraftForAction(
   actionId: string,
   instructions?: string,
+  guard: PreparationGuard = {},
 ) {
   const action = await db.researchAction.findUnique({
-    where: { id: actionId },
-    select: { id: true, siteId: true, targetUrl: true, status: true,
-      site: { select: { connectorBinding: { select: { executor: true, status: true } } } } },
+    where: { id: actionId, site: { retiredAt: null } },
+    include: { site: { select: { id: true, projectId: true, domain: true, connectorBinding: { select: { executor: true, status: true } } } } },
   });
   if (!action) throw new ResearchServiceError("Research action not found", 404);
-  if (action.site.connectorBinding?.status === "ACTIVE" && action.site.connectorBinding.executor !== "crawlseo-agent") {
+  assertPreparation(action, guard);
+  await checkPreparationDispatch(action, guard);
+  if ((action.projectId && action.site.projectId !== action.projectId) || (await resolveSiteAuthority(action.site)).managed) {
     throw new ResearchServiceError("This site is owned by another execution connector", 409);
   }
   if (!action.targetUrl || !isWixBlogTarget(action.targetUrl)) {
@@ -247,6 +250,7 @@ export async function generateWixBlogUpdateDraftForAction(
 
   const cfg = await configForSite(action.siteId);
   if (!cfg) throw new ResearchServiceError("Wix Blog credentials are not configured for this site", 503);
+  await checkPreparationDispatch(action, guard);
   const existing = await readWixBlogPostBySlug(decodeURIComponent(slug), cfg);
   return generateDraftForAction(
     actionId,
@@ -254,6 +258,8 @@ export async function generateWixBlogUpdateDraftForAction(
     // update only preserves what the action did not ask to change.
     instructions || "Make a targeted update to the existing Wix Blog post. Keep its URL. Preserve established facts and useful detail, and keep the existing title, introduction and structure unless the action asks for them to change. Only add or strengthen what the action requires. Do not add cost comparisons, statistics, or new FAQs unless they are already in the current post or evidence.",
     {
+      ...preparationGuard(action),
+      dispatch: guard.dispatch,
       requireApproval: false,
       forceArticle: true,
       currentBody: existing.plainContent,

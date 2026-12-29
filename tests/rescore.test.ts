@@ -72,11 +72,17 @@ type Row = {
   scoreValue: number | null;
   scoreInputs: unknown;
   evidenceClass?: string;
+  updatedAt?: Date;
+  siteId?: string;
 };
 
 /** A client that records updates, like the mocks the rest of the funnel tests use. */
 function mockDb(rows: Row[]) {
-  const updates: { where: { id: string }; data: Record<string, unknown> }[] = [];
+  const updates: { where: Record<string, unknown>; data: Record<string, unknown> }[] = [];
+  for (const row of rows) {
+    row.siteId ??= "only-site";
+    row.updatedAt ??= new Date("2026-12-01T00:00:00.000Z");
+  }
   return {
     updates,
     db: {
@@ -85,15 +91,26 @@ function mockDb(rows: Row[]) {
       // and no cluster means both stay unknown, which is the state these fixtures test.
       // `site` carries both reads: the sweep filters retired sites, and the re-score
       // reads the site's declared offer values for this project.
-      site: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []) },
+      site: {
+        findFirst: vi.fn(async () => null),
+        findMany: vi.fn(async () => [{ id: "only-site" }]),
+        findUnique: vi.fn(async () => ({ id: "only-site", projectId: "p1", retiredAt: null })),
+      },
       siteProfile: { findUnique: vi.fn(async () => null) },
       opportunity: {
-        findMany: vi.fn(async () => rows),
-        update: vi.fn(async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+        findMany: vi.fn(async (args: { where: Record<string, unknown> }) =>
+          rows.filter((row) => row.siteId === args.where.siteId)
+        ),
+        updateMany: vi.fn(async (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
           updates.push(args);
-          const row = rows.find((candidate) => candidate.id === args.where.id);
+          const row = rows.find((candidate) =>
+            candidate.id === args.where.id &&
+            candidate.siteId === args.where.siteId &&
+            candidate.status === args.where.status &&
+            candidate.updatedAt === args.where.updatedAt
+          );
           if (row) Object.assign(row, args.data);
-          return row;
+          return { count: row ? 1 : 0 };
         }),
       },
     },
@@ -215,23 +232,23 @@ describe("the sweep walks live sites only", () => {
   it("skips a project whose site is retired", async () => {
     // A retired site's board is history. Rewriting its numbers changes a record nobody
     // asked to change.
-    const findMany = vi.fn(async () => [{ domain: "live.test", projectId: "p1" }]);
+    const findMany = vi.fn(async () => []);
     const db = {
       opportunity: {
         findMany: vi.fn(async (args: { where: { projectId: string } }) =>
           args.where.projectId === "p1"
-            ? [{ id: "op-1", title: "t", status: "detected", scoreValue: 0, scoreInputs: inputs() }]
+          ? [{ id: "op-1", title: "t", status: "detected", scoreValue: 0, scoreInputs: inputs(), siteId: "live-site" }]
             : []
         ),
-        update: vi.fn(),
+        updateMany: vi.fn(),
       },
-      site: { findMany, findFirst: vi.fn(async () => null) },
+      site: { findMany, findUnique: vi.fn(async () => ({ id: "live-site", projectId: "p1", retiredAt: null })) },
       siteProfile: { findUnique: vi.fn(async () => null) },
       demandMapCluster: { findMany: vi.fn(async () => []) },
       evidenceRecord: { findMany: vi.fn(async () => []) },
     };
     const out = await rescoreAllProjects(db as never, { dryRun: true });
-    expect([...out.keys()]).toEqual(["p1"]);
+    expect([...out.keys()]).toEqual([]);
     // The query itself filters retired sites, so the sweep cannot see a retired one.
     expect((findMany.mock.calls[0] as unknown[])[0]).toMatchObject({ where: { retiredAt: null } });
   });
@@ -244,5 +261,123 @@ describe("the sweep walks live sites only", () => {
     ]);
     const result = await rescoreProjectOpportunities(db as never, { projectId: "p1" });
     expect(result.movements[0].id).toBe("big");
+  });
+
+  it("scopes opportunity, cluster and evidence reads and guards writes by site, status and updatedAt", async () => {
+    const updatedAt = new Date("2026-12-01T00:00:00.000Z");
+    const rows = [
+      { id: "owned-one", title: "one", status: "detected", scoreValue: 0, scoreInputs: inputs(), updatedAt },
+      { id: "owned-two", title: "two", status: "detected", scoreValue: 0, scoreInputs: inputs(), updatedAt },
+    ];
+    const updates: Array<{ where: Record<string, unknown> }> = [];
+    const evidenceFindMany = vi.fn(async (args: { where: Record<string, unknown> }) => {
+      if ("kind" in args.where) {
+        return [{ dimensions: { windowRole: "current", windowDays: 90 } }];
+      }
+      return [];
+    });
+    const profileFindUnique = vi.fn(async () => ({ constraints: { offers: [] } }));
+    const opportunityFindMany = vi.fn(async (args: { where: Record<string, unknown> }) =>
+      args.where.siteId === "site-one" ? [rows[0]] : [rows[1]]
+    );
+    const db = {
+      site: {
+        findUnique: vi.fn(async () => ({ id: "site-one", projectId: "p1", retiredAt: null })),
+      },
+      evidenceRecord: { findMany: evidenceFindMany },
+      siteProfile: { findUnique: profileFindUnique },
+      demandMapCluster: { findMany: vi.fn(async () => []) },
+      opportunity: {
+        findMany: opportunityFindMany,
+        updateMany: vi.fn(async (args: { where: Record<string, unknown> }) => {
+          updates.push(args);
+          return { count: 1 };
+        }),
+      },
+    };
+
+    const result = await rescoreProjectOpportunities(db as never, { projectId: "p1", siteId: "site-one" });
+
+    expect(result.changed).toBe(1);
+    expect(opportunityFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { projectId: "p1", siteId: "site-one" },
+    }));
+    expect(updates[0].where).toEqual({
+      id: "owned-one", projectId: "p1", siteId: "site-one", status: "detected", updatedAt,
+    });
+    expect(evidenceFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ projectId: "p1", siteId: "site-one", kind: "keyword_rank" }),
+    }));
+    expect(profileFindUnique).toHaveBeenCalledWith({ where: { siteId: "site-one" }, select: { constraints: true } });
+  });
+
+  it("keeps legacy project-only calls scoped when the project has one live site", async () => {
+    const profileFindUnique = vi.fn(async () => null);
+    const opportunityFindMany = vi.fn(async (args: { where: Record<string, unknown> }) =>
+      args.where.siteId === "only-site"
+        ? [{ id: "op-1", title: "t", status: "detected", scoreValue: 0, scoreInputs: inputs(), siteId: "only-site", updatedAt: new Date() }]
+        : []
+    );
+    const db = {
+      site: {
+        findMany: vi.fn(async () => [{ id: "only-site" }]),
+        findUnique: vi.fn(async () => ({ id: "only-site", projectId: "p1", retiredAt: null })),
+      },
+      evidenceRecord: { findMany: vi.fn(async () => []) },
+      siteProfile: { findUnique: profileFindUnique },
+      demandMapCluster: { findMany: vi.fn(async () => []) },
+      opportunity: {
+        findMany: opportunityFindMany,
+        updateMany: vi.fn(async () => ({ count: 1 })),
+      },
+    };
+    await rescoreProjectOpportunities(db as never, { projectId: "p1" });
+    expect(profileFindUnique).toHaveBeenCalledWith({ where: { siteId: "only-site" }, select: { constraints: true } });
+    expect(opportunityFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { projectId: "p1", siteId: "only-site" },
+    }));
+  });
+
+  it("sweeps each live site independently and aggregates the project result", async () => {
+    const sites = [{ id: "site-one", projectId: "p1" }, { id: "site-two", projectId: "p1" }];
+    const rows = [
+      { id: "op-one", recommendationEvidenceId: "e-one", title: "one", status: "detected", scoreValue: 0, scoreInputs: inputs() },
+      { id: "op-two", recommendationEvidenceId: "e-two", title: "two", status: "detected", scoreValue: 0, scoreInputs: inputs() },
+    ];
+    const scopedProfileReads: string[] = [];
+    const db = {
+      site: {
+        findMany: vi.fn(async () => sites),
+        findUnique: vi.fn(async ({ where }: { where: { id: string } }) => ({
+          id: where.id, projectId: "p1", retiredAt: null,
+        })),
+      },
+      evidenceRecord: {
+        findMany: vi.fn(async (args: { where: Record<string, unknown> }) =>
+          "kind" in args.where
+            ? []
+            : [{ id: "e-one", siteId: "site-one" }, { id: "e-two", siteId: "site-two" }]
+        ),
+      },
+      siteProfile: {
+        findUnique: vi.fn(async ({ where }: { where: { siteId: string } }) => {
+          scopedProfileReads.push(where.siteId);
+          return null;
+        }),
+      },
+      demandMapCluster: { findMany: vi.fn(async () => []) },
+      opportunity: {
+        findMany: vi.fn(async (args: { where: Record<string, unknown> }) =>
+          rows.filter((_row, index) => index === (args.where.siteId === "site-one" ? 0 : 1))
+        ),
+        updateMany: vi.fn(async () => ({ count: 1 })),
+      },
+    };
+
+    const result = await rescoreAllProjects(db as never);
+
+    expect(scopedProfileReads).toEqual(["site-one", "site-two"]);
+    expect(result.get("p1")?.changed).toBe(2);
+    expect(result.get("p1")?.movements.map((movement) => movement.id).sort()).toEqual(["op-one", "op-two"]);
   });
 });

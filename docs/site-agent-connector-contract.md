@@ -199,9 +199,12 @@ the implementation itself.
 
 ## Research limits
 
-`ResearchPolicy.monthlyBudget` is a maximum number of research runs created in
-the project's configured IANA timezone calendar month, including scheduled
-and failed runs. `maxSources` limits
+`ResearchPolicy.monthlyBudget` limits ordinary research tasks (`research-v1`,
+MARKET, MIXED or SEO) per site in the project's local calendar month. Manual,
+API, scheduled and failed tasks all count. Zero prevents new tasks. Retries
+keep their original slot and creation month. Topic maps, weekly refreshes,
+article lookups and bundle receipts share the table but consume no task slots.
+`maxSources` limits
 saved sources per run. Unsupported providers are reported explicitly; they do
 not silently produce results. This run-count limit is separate from the
 weareheadless paid-provider allowance ledger, which reserves and settles billable

@@ -173,6 +173,13 @@ function makeFakeDb() {
   const db: Row = {
     $transaction: async (fn: (tx: Row) => Promise<unknown>) => fn(db),
     monthlySiteReview: {
+      findUnique: async (args: Row) => {
+        const { siteId, cutoff } = args.where.siteId_cutoff;
+        const row = state.reviews.find(
+          (entry) => entry.siteId === siteId && entry.cutoff.getTime() === cutoff.getTime(),
+        );
+        return row ? structuredClone(row) : null;
+      },
       upsert: async (args: Row) => {
         const existing = state.reviews.find(
           (row) => row.siteId === args.where.siteId_cutoff.siteId && row.cutoff.getTime() === args.where.siteId_cutoff.cutoff.getTime(),
@@ -207,7 +214,7 @@ function makeFakeDb() {
       },
       findFirst: async (args: Row) => {
         const rows = state.reviews
-          .filter((row) => row.siteId === args.where.siteId && row.projectId === args.where.projectId && row.status === args.where.status)
+          .filter((row) => Object.entries(args.where).every(([key, value]) => row[key] === value))
           .sort((a, b) => b.cutoff.getTime() - a.cutoff.getTime());
         const row = rows[0];
         if (!row) return null;
@@ -268,7 +275,9 @@ function makeFakeDb() {
         const statuses: string[] | undefined = rawStatus?.in ?? (typeof rawStatus === "string" ? [rawStatus] : undefined);
         let count = 0;
         for (const row of state.opportunities) {
-          if (row.id !== args.where.id || (args.where.projectId && row.projectId !== args.where.projectId)) continue;
+          if (row.id !== args.where.id ||
+              (args.where.projectId && row.projectId !== args.where.projectId) ||
+              (args.where.siteId && row.siteId !== args.where.siteId)) continue;
           if (statuses && !statuses.includes(row.status)) continue;
           Object.assign(row, structuredClone(args.data));
           count += 1;
@@ -326,11 +335,30 @@ function makeFakeDb() {
         const row = state.advice.find((entry) => entry.id === args.where.id);
         return row ? structuredClone(row) : null;
       },
+      findFirst: async (args: Row) => {
+        const row = state.advice.find((entry) =>
+          Object.entries(args.where).every(([key, value]) => entry[key] === value),
+        );
+        return row ? structuredClone(row) : null;
+      },
       update: async (args: Row) => {
         const row = state.advice.find((entry) => entry.id === args.where.id)!;
         Object.assign(row, structuredClone(args.data));
         return structuredClone(row);
       },
+      updateMany: async (args: Row) => {
+        let count = 0;
+        for (const row of state.advice) {
+          if (!Object.entries(args.where).every(([key, value]) => row[key] === value)) continue;
+          Object.assign(row, structuredClone(args.data));
+          count += 1;
+        }
+        return { count };
+      },
+    },
+    site: {
+      findUnique: async (args: Row) =>
+        args.where.id === "site-1" ? { id: "site-1", projectId: "proj-1" } : null,
     },
   };
   return { db, state };

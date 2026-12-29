@@ -10,7 +10,8 @@ vi.mock("@/lib/research/topic-map-run", () => ({
   runTopicMap: mocks.runTopicMap,
   TopicMapRunError: class TopicMapRunError extends Error {},
 }));
-vi.mock("@/lib/research/map-staleness", () => ({
+vi.mock("@/lib/research/map-staleness", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/research/map-staleness")>(),
   readTopicMapStaleness: mocks.readTopicMapStaleness,
   mapStaleness: () => ({ state: "unknown" }),
 }));
@@ -23,6 +24,7 @@ import { runTopicMapStage } from "@/lib/research/topic-map-stage";
 
 function makeDb(existing: unknown = null) {
   return {
+    site: { findUnique: vi.fn(async () => ({ projectId: "p1", domain: "example.test" })) },
     researchRun: {
       findFirst: vi.fn(async () => existing),
     },
@@ -30,6 +32,7 @@ function makeDb(existing: unknown = null) {
 }
 
 const map = {
+  siteId: "s1", projectId: "p1", domain: "example.test", month: "2026-12",
   inputs: { bundleRunId: "bundle-1" },
   clusters: [],
   counts: { queries: 0, clusteredQueries: 0, unmappedQueries: 0 },
@@ -55,6 +58,28 @@ describe("runTopicMapStage", () => {
     const result = await runTopicMapStage(db, { siteId: "s1", month: "2026-12", mode: "execute" });
     expect(result).toMatchObject({ status: "skipped", runId: "run-1", map });
     expect(result.detail).toContain("stale: bundle changed");
+    expect(mocks.readTopicMapStaleness).toHaveBeenCalledWith(db, {
+      siteId: "s1", projectId: "p1", domain: "example.test", month: "2026-12",
+    });
+    expect(mocks.runTopicMap).not.toHaveBeenCalled();
+  });
+
+  it.each([{ siteId: "s2" }, { projectId: "p2" }, { domain: "old.test" }, { month: "2026-11" }])(
+    "does not return cached content with foreign identity %o", async (identity) => {
+      const db = makeDb({ id: "run-1", status: "COMPLETED", report: { map: { ...map, ...identity } } });
+      const result = await runTopicMapStage(db, { siteId: "s1", month: "2026-12", mode: "execute" });
+      expect(result).toMatchObject({ status: "failed", runId: null, map: null });
+      expect(mocks.readTopicMapStaleness).not.toHaveBeenCalled();
+      expect(mocks.runTopicMap).not.toHaveBeenCalled();
+    },
+  );
+
+  it("stops a moved site even when a refresh was requested", async () => {
+    const result = await runTopicMapStage(makeDb(), {
+      siteId: "s1", month: "2026-12", mode: "execute", approval: "approved", refresh: true,
+      expectedSite: { projectId: "p2", domain: "example.test" },
+    });
+    expect(result).toMatchObject({ status: "failed", map: null });
     expect(mocks.runTopicMap).not.toHaveBeenCalled();
   });
 

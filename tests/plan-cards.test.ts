@@ -8,6 +8,7 @@ import { buildHolePreviewRecords } from "@/lib/plan/view";
 import {
   assessPlanCards,
   cardActionKind,
+  loadPlanCards,
   type PlanCardEvidenceRow,
   type PlanCardRow,
 } from "@/lib/plan/cards";
@@ -451,6 +452,43 @@ describe("plan cards", () => {
     const byId = new Map(views.map((view) => [view.id, view]));
     expect(byId.get("past")).toMatchObject({ state: "attached", flags: ["expired"], status: "accepted", expiresAt: "2026-12-12" });
     expect(byId.get("future")?.flags).toEqual([]);
+  });
+
+  it("scopes persisted plan cards and their evidence to the context site and project", async () => {
+    const opportunityFindMany = async () => [
+      card({
+        id: "scoped-card",
+        type: "O7_technical_defect",
+        recommendationDecision: decision("https://example.test/condos", "technical", {
+          evidenceRefs: ["evidence-1"],
+        }),
+      }),
+    ];
+    let opportunityArgs: Record<string, unknown> | undefined;
+    let evidenceArgs: Record<string, unknown> | undefined;
+    const db = {
+      opportunity: {
+        findMany: async (args: Record<string, unknown>) => {
+          opportunityArgs = args;
+          return opportunityFindMany();
+        },
+      },
+      evidenceRecord: {
+        findMany: async (args: Record<string, unknown>) => {
+          evidenceArgs = args;
+          return [{ id: "evidence-1", kind: "onpage_crawl", dimensions: {} }];
+        },
+      },
+      crawlIssue: { findMany: async () => [] },
+      auditPage: { findMany: async () => [] },
+    };
+    await loadPlanCards(db as never, ctx, ctx.projectId, new Date("2026-12-24T00:00:00Z"));
+    expect(opportunityArgs?.where).toMatchObject({ projectId: ctx.projectId, siteId: ctx.siteId });
+    expect(evidenceArgs?.where).toMatchObject({
+      id: { in: ["evidence-1"] },
+      projectId: ctx.projectId,
+      siteId: ctx.siteId,
+    });
   });
 });
 

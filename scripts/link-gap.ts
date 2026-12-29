@@ -23,6 +23,7 @@ import { loadEnvConfig } from "@next/env";
 if (!process.env.DATABASE_URL) loadEnvConfig(process.cwd());
 
 import { runLinkGapPass, storeOwnDomainGap, DEFAULT_COMPETITOR_CALL_CAP } from "@/lib/funnel/link-gap-pass";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 import { backlinkGap, normalizeDomain, type ReferringDomain } from "@/lib/funnel/backlink-gap";
 
 type Args = { siteId: string; apply: boolean; cap: number; limit?: number; competitors: string[] };
@@ -65,7 +66,7 @@ async function chooseCompetitors(
   }
 
   const rows = await db.evidenceRecord.findMany({
-    where: { projectId: input.projectId, kind: "competitor_rank", supersededById: null },
+    where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "competitor_rank" },
     select: { dimensions: true },
   });
   const counts = new Map<string, number>();

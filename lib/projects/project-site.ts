@@ -3,23 +3,23 @@ import { db } from "@/lib/db";
 /**
  * Resolve the site a project-scoped MCP caller represents. A project may hold
  * both a locally managed production site and an externally bound tenant site
- * (for example a HelloAda test host). The bound site is the tenant identity, so
- * it wins over the oldest project row.
+ * The active binding identifies the tenant only when it is unique.
  */
 export async function projectSite(projectId: string) {
   const select = { id: true, domain: true, gscProperty: true, userId: true } as const;
-  const bound = await db.site.findFirst({
-    where: { projectId, connectorBinding: { is: { status: "ACTIVE" } } },
+  if (!projectId?.trim()) throw new Error("Project identity is required");
+  const owner = { projectId, retiredAt: null, project: { retiredAt: null } };
+  const bound = await db.site.findMany({
+    where: { ...owner, connectorBinding: { is: { status: "ACTIVE" } } },
     select,
-    orderBy: { createdAt: "asc" },
+    take: 2,
   });
-  if (bound) return bound;
-
-  const site = await db.site.findFirst({
-    where: { projectId },
+  const sites = bound.length ? bound : await db.site.findMany({
+    where: owner,
     select,
-    orderBy: { createdAt: "asc" },
+    take: 2,
   });
-  if (!site) throw new Error("Project has no site");
-  return site;
+  if (sites.length > 1) throw new Error("Project has multiple sites and no unique active binding");
+  if (!sites.length) throw new Error("Project has no site");
+  return sites[0];
 }

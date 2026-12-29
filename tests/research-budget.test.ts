@@ -1,11 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockDb = vi.hoisted(() => ({
   site: { findUnique: vi.fn() },
   $transaction: vi.fn(),
   researchPolicy: { findUnique: vi.fn() },
   project: { findUnique: vi.fn() },
-  researchRun: { count: vi.fn(), create: vi.fn(), findUnique: vi.fn() },
+  researchRun: { count: vi.fn(), create: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() },
   $queryRaw: vi.fn(),
   job: { findUnique: vi.fn(), create: vi.fn() },
 }));
@@ -27,19 +27,27 @@ const input = {
 };
 
 describe("monthly research task budget", () => {
+  afterEach(() => { vi.useRealTimers(); });
   beforeEach(() => {
+    // Monday in UTC, still Sunday in the project.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-26T02:00:00Z"));
     vi.clearAllMocks();
-    mockDb.site.findUnique.mockResolvedValue({ id: "site-1", projectId: "project-1" });
+    mockDb.site.findUnique.mockResolvedValue({ id: "site-1", projectId: "project-1", domain: "example.test" });
     mockDb.$transaction.mockImplementation(async (callback) => callback({
+      site: mockDb.site,
       researchPolicy: mockDb.researchPolicy,
       project: mockDb.project,
       researchRun: mockDb.researchRun,
       $queryRaw: mockDb.$queryRaw,
     }));
-    mockDb.researchPolicy.findUnique.mockResolvedValue({ monthlyBudget: 1 });
+    mockDb.researchPolicy.findUnique.mockResolvedValue({
+      monthlyBudget: 1, revision: 0, enabled: true, cadence: "weekly", recencyDays: 30,
+    });
     mockDb.project.findUnique.mockResolvedValue({ researchBudgetTimeZone: "America/Cancun" });
     mockDb.researchRun.count.mockResolvedValue(0);
-    mockDb.researchRun.create.mockResolvedValue({ id: "run-1" });
+    mockDb.researchRun.findUnique.mockResolvedValue(null);
+    mockDb.researchRun.create.mockResolvedValue({ id: "run-1", status: "QUEUED" });
     mockDb.job.findUnique.mockResolvedValue(null);
     mockDb.job.create.mockResolvedValue({ id: "job-1" });
   });
@@ -51,7 +59,7 @@ describe("monthly research task budget", () => {
   });
 
   it("locks the site and queues a run while under the cap", async () => {
-    await expect(createResearchRun("site-1", input, "user-1")).resolves.toEqual({ id: "run-1" });
+    await expect(createResearchRun("site-1", input, "user-1")).resolves.toEqual({ id: "run-1", status: "QUEUED" });
     expect(mockDb.$queryRaw).toHaveBeenCalledTimes(3);
     const lockSql = mockDb.$queryRaw.mock.calls.map(([parts]) => parts.join("?"));
     expect(lockSql[0]).toContain('FROM "Project"');
@@ -123,13 +131,126 @@ describe("monthly research task budget", () => {
     expect(mockDb.researchRun.create).not.toHaveBeenCalled();
   });
 
+  it.each([[0, 0], [1, 1], [2, 3]])("blocks scheduled creation at budget %i with %i tasks used", async (monthlyBudget, used) => {
+    mockDb.researchPolicy.findUnique.mockResolvedValue({ monthlyBudget, revision: 7, enabled: true, cadence: "weekly" });
+    mockDb.researchRun.count.mockResolvedValue(used);
+    await expect(createResearchRun("site-1", { ...input, trigger: "SCHEDULED" }, "scheduler", "weekly:2026-10-19"))
+      .rejects.toMatchObject({ status: 429 });
+    expect(mockDb.researchRun.create).not.toHaveBeenCalled();
+    expect(mockDb.job.create).not.toHaveBeenCalled();
+  });
+
   it("returns an existing scheduled run without spending another budget slot", async () => {
-    const existing = { id: "scheduled-run" };
+    mockDb.researchPolicy.findUnique.mockResolvedValue({
+      monthlyBudget: 2, revision: 7, enabled: true, cadence: "weekly", recencyDays: 30,
+    });
+    mockDb.researchRun.count.mockResolvedValue(2);
+    const existing = {
+      id: "scheduled-run", siteId: "site-1", projectId: "project-1", kind: "MARKET",
+      trigger: "SCHEDULED", policyRevision: 7, status: "QUEUED",
+    };
     mockDb.researchRun.findUnique.mockResolvedValue(existing);
     await expect(createResearchRun("site-1", { ...input, trigger: "SCHEDULED" }, "scheduler", "weekly:2026-10-19"))
       .resolves.toEqual(existing);
     expect(mockDb.researchRun.count).not.toHaveBeenCalled();
     expect(mockDb.researchRun.create).not.toHaveBeenCalled();
     expect(mockDb.job.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("binds the scheduler snapshot to an active site and project before the transaction", async () => {
+    mockDb.site.findUnique.mockResolvedValue({ id: "site-1", projectId: "project-other", domain: "example.test" });
+    await expect(createResearchRun("site-1", input, "user-1", undefined, {
+      projectId: "project-1", domain: "example.test",
+    })).rejects.toMatchObject({ status: 409 });
+    expect(mockDb.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("rechecks site ownership after acquiring serializable locks", async () => {
+    mockDb.site.findUnique
+      .mockResolvedValueOnce({ id: "site-1", projectId: "project-1", domain: "example.test" })
+      .mockResolvedValueOnce({ id: "site-1", projectId: "project-other", domain: "example.test" });
+    await expect(createResearchRun("site-1", input, "user-1", undefined, {
+      projectId: "project-1", domain: "example.test",
+    })).rejects.toMatchObject({ status: 409 });
+    expect(mockDb.researchRun.count).not.toHaveBeenCalled();
+    expect(mockDb.researchRun.create).not.toHaveBeenCalled();
+  });
+
+  it("requires a schedule key and matching enabled policy cadence for scheduled runs", async () => {
+    await expect(createResearchRun("site-1", { ...input, trigger: "SCHEDULED" }, "scheduler"))
+      .rejects.toMatchObject({ status: 400 });
+    mockDb.researchPolicy.findUnique.mockResolvedValue({
+      monthlyBudget: 2, revision: 7, enabled: true, cadence: "weekly", recencyDays: 30,
+    });
+    await expect(createResearchRun("site-1", { ...input, trigger: "SCHEDULED" }, "scheduler", "monthly:2026-10-01"))
+      .rejects.toMatchObject({ status: 400 });
+    expect(mockDb.researchRun.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects a scheduled policy that is absent, disabled, or manual", async () => {
+    for (const policy of [null, { enabled: false, revision: 1, cadence: "weekly" },
+      { enabled: true, revision: 1, cadence: "manual" }]) {
+      mockDb.researchPolicy.findUnique.mockResolvedValue(policy);
+      await expect(createResearchRun(
+        "site-1", { ...input, trigger: "SCHEDULED" }, "scheduler", "weekly:2026-10-19",
+      )).rejects.toMatchObject({ status: 409 });
+    }
+    expect(mockDb.researchRun.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["weekly:2026-10-12", "weekly:2026-10-26", "weekly:2026-10-20"])(
+    "rejects %s before reuse or creation outside the local week", async (key) => {
+      await expect(createResearchRun("site-1", { ...input, trigger: "SCHEDULED" }, "scheduler", key))
+        .rejects.toMatchObject({ status: 400 });
+      expect(mockDb.researchRun.findUnique).not.toHaveBeenCalled();
+      expect(mockDb.researchRun.create).not.toHaveBeenCalled();
+      expect(mockDb.job.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reserves the cadence key for scheduled market research", async () => {
+    await expect(createResearchRun("site-1", input, "user", "weekly:2026-10-19")).rejects.toMatchObject({ status: 400 });
+    await expect(createResearchRun("site-1", { ...input, kind: "SEO", trigger: "SCHEDULED" }, "scheduler", "weekly:2026-10-19"))
+      .rejects.toMatchObject({ status: 400 });
+    expect(mockDb.researchRun.create).not.toHaveBeenCalled();
+  });
+
+  it("does not reuse a colliding schedule key owned by another project or policy revision", async () => {
+    mockDb.researchPolicy.findUnique.mockResolvedValue({
+      monthlyBudget: 2, revision: 7, enabled: true, cadence: "weekly", recencyDays: 30,
+    });
+    mockDb.researchRun.findUnique.mockResolvedValue({
+      id: "foreign-run", siteId: "site-1", projectId: "another-project", kind: "MARKET",
+      trigger: "SCHEDULED", policyRevision: 7, status: "QUEUED",
+    });
+    await expect(createResearchRun(
+      "site-1", { ...input, trigger: "SCHEDULED" }, "scheduler", "weekly:2026-10-19",
+    )).rejects.toMatchObject({ status: 409 });
+    expect(mockDb.job.create).not.toHaveBeenCalled();
+    expect(mockDb.researchRun.create).not.toHaveBeenCalled();
+  });
+
+  it("does not enqueue a reused run that is no longer queued", async () => {
+    mockDb.researchPolicy.findUnique.mockResolvedValue({
+      monthlyBudget: 2, revision: 7, enabled: true, cadence: "weekly", recencyDays: 30,
+    });
+    const existing = {
+      id: "completed", siteId: "site-1", projectId: "project-1", kind: "MARKET",
+      trigger: "SCHEDULED", policyRevision: 7, status: "COMPLETED",
+    };
+    mockDb.researchRun.findUnique.mockResolvedValue(existing);
+    await expect(createResearchRun(
+      "site-1", { ...input, trigger: "SCHEDULED" }, "scheduler", "weekly:2026-10-19",
+    )).resolves.toEqual(existing);
+    expect(mockDb.job.create).not.toHaveBeenCalled();
+  });
+
+  it("marks only a still-queued, still-owned run failed if enqueueing fails", async () => {
+    mockDb.job.create.mockRejectedValueOnce(new Error("queue unavailable"));
+    await expect(createResearchRun("site-1", input, "user-1")).rejects.toMatchObject({ status: 500 });
+    expect(mockDb.researchRun.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "run-1", projectId: "project-1", siteId: "site-1", status: "QUEUED" },
+      data: expect.objectContaining({ status: "FAILED", errorCode: "RESEARCH_JOB_ENQUEUE_FAILED" }),
+    }));
   });
 });

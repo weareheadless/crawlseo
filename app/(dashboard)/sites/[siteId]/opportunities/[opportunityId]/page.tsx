@@ -45,10 +45,10 @@ export default async function OpportunityDetailPage({ params }: Props) {
   const { siteId, opportunityId } = await params;
   if (!userId) redirect("/login");
 
-  const site = await db.site.findUnique({ where: { id: siteId }, select: { userId: true, domain: true, projectId: true } });
-  if (!site) redirect("/sites");
+  const site = await db.site.findUnique({ where: { id: siteId, retiredAt: null, project: { retiredAt: null } }, select: { userId: true, domain: true, projectId: true } });
+  if (!site?.projectId) redirect("/sites");
 
-  const detail = await getOpportunityDetail(db, opportunityId);
+  const detail = await getOpportunityDetail(db, opportunityId, siteId);
   if (!detail) notFound();
 
   // CMP-005: the panel states the demand, its source and when it was observed. The
@@ -59,8 +59,12 @@ export default async function OpportunityDetailPage({ params }: Props) {
     select: { fromId: true },
   });
   const supportingRecord = supporting
-    ? await db.evidenceRecord.findUnique({
-        where: { id: supporting.fromId },
+    ? await db.evidenceRecord.findFirst({
+        where: {
+          id: supporting.fromId,
+          projectId: site.projectId,
+          OR: [{ siteId }, { siteId: null, kind: "knowledge_fact" }],
+        },
         select: { observedAt: true, dimensions: true },
       })
     : null;
@@ -75,7 +79,7 @@ export default async function OpportunityDetailPage({ params }: Props) {
   // CMP-006: the pages winning this query, from the profiles a previous pass
   // already fetched. Reading stored evidence only — a page view never crawls.
   const pageGapResult = impactContext.query && site.projectId
-    ? await storedPageGap(db, { projectId: site.projectId, query: impactContext.query })
+    ? await storedPageGap(db, { projectId: site.projectId, siteId, query: impactContext.query })
     : null;
 
   // CMP-007: a link-gap opportunity shows its target list. Read from the own-domain
@@ -85,6 +89,7 @@ export default async function OpportunityDetailPage({ params }: Props) {
     detail.type === "O9_backlink_gap" && site.projectId
       ? await linkTargetsForOpportunity(db, {
           projectId: site.projectId,
+          siteId,
           howEvidenceIds: detail.howEvidence.map((line) => line.id),
         })
       : null;

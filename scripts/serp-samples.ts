@@ -25,6 +25,7 @@ import { collectSerpSnapshots } from "@/lib/dataforseo/collection";
 import { readWatchList } from "@/lib/funnel/serp-watch-list";
 import { resolveSiteContext, providerCountry } from "@/lib/site/context";
 import { resolveDataForSeoLocale } from "@/lib/dataforseo/client";
+import { localDataForSeoLocale } from "@/scripts/local-dataforseo-locale";
 
 type Args = { siteId: string; month: string; apply: boolean; cap?: number };
 
@@ -58,16 +59,26 @@ async function main(): Promise<void> {
   try {
     const site = await db.site.findUnique({
       where: { id: args.siteId },
-      select: { id: true, domain: true, projectId: true },
+      select: { id: true, domain: true, projectId: true, retiredAt: true, project: { select: { retiredAt: true, status: true } } },
     });
-    if (!site || !site.projectId) throw new Error(`no site with a project for ${args.siteId}`);
+    if (!site || !site.projectId || site.retiredAt || site.project?.retiredAt || site.project?.status !== "ACTIVE") {
+      throw new Error(`no active site with an active project for ${args.siteId}`);
+    }
 
     const { start } = monthBounds(month);
     const perCallMicros = BUNDLE_COST_ESTIMATES.serpPerQueryMicros;
+    const context = await resolveSiteContext(db as never, site.id);
+    const country = providerCountry(context);
+    if (!country) throw new Error(`${site.domain} has no audience market or country: refusing to buy a SERP for a market nobody named`);
+    const resolved = args.apply
+      ? await resolveDataForSeoLocale(site.projectId, context.language ?? "en", country)
+      : localDataForSeoLocale(context.language ?? "en", country);
 
     const watch = await readWatchList(db, {
       projectId: site.projectId,
+      siteId: site.id,
       monthStart: start,
+      locale: `${resolved.languageCode}:${resolved.locationCode}`,
       perCallMicros,
       cap: args.cap,
     });
@@ -94,12 +105,8 @@ async function main(): Promise<void> {
       return;
     }
 
-    const context = await resolveSiteContext(db as never, site.id);
-    const country = providerCountry(context);
-    if (!country) throw new Error(`${site.domain} has no audience market or country: refusing to buy a SERP for a market nobody named`);
     // The bundle resolves the market through the provider's own locale catalog, so
     // a sampled SERP is measured in the same market the keyword data came from.
-    const resolved = await resolveDataForSeoLocale(site.projectId, context.language ?? "en", country);
     const result = await collectSerpSnapshots(db, {
       projectId: site.projectId,
       siteId: site.id,

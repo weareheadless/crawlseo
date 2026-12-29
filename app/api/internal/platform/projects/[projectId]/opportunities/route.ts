@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
 import { resolveProjectId } from "@/lib/platform/platform-ref";
+import { opportunitySite } from "@/lib/platform/opportunity-site";
 import { authorizePlatformCaller, noStore } from "@/lib/platform/internal-auth";
 import { decisionView } from "@/lib/opportunities/decision-view";
 import { decisionReady, readReviewDecisionContext, selectReviewCard } from "@/lib/platform/decision-ready";
@@ -7,13 +8,7 @@ import { decisionReady, readReviewDecisionContext, selectReviewCard } from "@/li
 /**
  * Opportunities for the platform, as a projection of the same board the product shows.
  *
- * The board is per site, so the project's oldest site is used exactly as `readWorkBrief` does:
- * one project is one customer, and a project with more than one site must not silently show
- * the newest site's rows.
- *
- * `counts` is the whole project — 42 new, 827 set aside — while `total` is what the request's
- * filters match. A client needs both to say "showing 25 of 42" without counting a page and
- * calling it the project.
+ * `counts` covers the selected site, while `total` is what the request's filters match.
  *
  * Each row is re-read from the stored decision, because the two fields a prompt needs are not
  * on the board row: they live on the validated decision and the score's `worth`, exactly where
@@ -49,12 +44,8 @@ export async function GET(
   const project = await db.project.findUnique({ where: { id: projectId }, select: { id: true } });
   if (!project) return noStore({ error: "Project not found" }, 404);
 
-  const site = await db.site.findFirst({
-    where: { projectId },
-    select: { id: true, domain: true },
-    orderBy: { createdAt: "asc" },
-  });
-  if (!site) return noStore({ error: "Project has no site" }, 404);
+  const site = await opportunitySite(projectId, url.searchParams.get("siteId"));
+  if (site instanceof Response) return site;
   if (
     caller.actor === "workspace-gateway" &&
     !caller.claims.crawlseo_sites.includes(site.id)
@@ -111,7 +102,7 @@ export async function GET(
   const ids = board.opportunities.map((row) => row.id);
   const detail = ids.length
     ? await db.opportunity.findMany({
-        where: { id: { in: ids } },
+        where: { projectId, siteId: site.id, id: { in: ids } },
         select: {
           id: true,
           status: true,

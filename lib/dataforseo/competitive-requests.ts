@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * Validated, transport-free request construction for the three competitive
  * DataForSEO endpoints. Callers remain responsible for geographic approval and
@@ -37,6 +39,18 @@ export type BuiltCompetitiveRequest = {
   task: Record<string, string | number>;
   estimateMicros: number;
 };
+
+/** Identity follows the submitted task, independent of investigator or JSON key order. */
+export function competitiveScope(request: CompetitiveRequest): string {
+  const { task } = buildCompetitiveRequest(request);
+  return `${request.kind}:${createHash("sha256").update(JSON.stringify(task)).digest("hex")}`;
+}
+
+export function competitiveLocale(request: CompetitiveRequest): string {
+  return request.kind === "maps"
+    ? `${request.languageCode}:${request.latitude},${request.longitude},${request.zoom}z`
+    : `${request.languageCode}:${request.locationCode}`;
+}
 
 const MAPS_PATH = "/v3/serp/google/maps/live/advanced";
 const RANKED_KEYWORDS_PATH = "/v3/dataforseo_labs/google/ranked_keywords/live";

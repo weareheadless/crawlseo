@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { bridgeFindingsToEvidence, findingDimensions } from "@/lib/research/finding-evidence";
+import { researchCandidateQueries } from "@/lib/research/demand-candidates";
+import { planKeywordCandidates } from "@/lib/research/monthly-bundle";
 import { finaliseDecision, type EvidencePacket, type ModelDecision } from "@/lib/recommendation/contracts";
 
 const AT = new Date("2026-11-02T00:00:00.000Z");
@@ -65,7 +67,7 @@ function decisionFor(packet: EvidencePacket): ModelDecision {
   };
 }
 
-function fakeDb(findings: Array<Record<string, unknown>>) {
+function fakeDb(findings: Array<Record<string, unknown>>, options: { nullProviderCodes?: boolean } = {}) {
   const evidence: Array<Record<string, unknown>> = [];
   const opportunities: Array<Record<string, unknown>> = [];
   const knowledge = {
@@ -74,6 +76,16 @@ function fakeDb(findings: Array<Record<string, unknown>>) {
     revisions: [{ revision: 1, fields: { services: { value: ["fitted wardrobes"], provenance: { evidenceUri: "https://site.test/services", kind: "ai_observation", status: "assumed" } } } }],
   };
   const db = {
+    researchRun: {
+      findUnique: vi.fn(async () => ({
+        id: "run-1",
+        projectId: "p1",
+        siteId: "s1",
+        brief: { market: "United Kingdom" },
+         providerLanguageCode: options.nullProviderCodes ? null : "en",
+         providerLocationCode: options.nullProviderCodes ? null : 2826,
+      })),
+    },
     site: {
       findUnique: vi.fn(async () => ({ id: "s1", projectId: "p1", domain: "site.test" })),
     },
@@ -103,10 +115,21 @@ function fakeDb(findings: Array<Record<string, unknown>>) {
       count: vi.fn(async () => 0),
     },
     researchSource: {
-      findMany: vi.fn(async () => [{ id: "src-1", url: "https://forum.test/cost", title: "What did you pay?", provider: "community", excerpt: "I could not find a price before booking.", retrievedAt: AT, language: "en" }]),
+      findMany: vi.fn(async () => [{ id: "src-1", runId: "run-1", url: "https://forum.test/cost", title: "What did you pay?", provider: "community", excerpt: "I could not find a price before booking.", retrievedAt: AT, language: "en" }]),
     },
-    researchFinding: { findMany: vi.fn(async () => findings) },
+    researchFinding: {
+      findMany: vi.fn(async () => findings),
+      findUnique: vi.fn(async ({ where }: { where: { id: string; runId: string; run: { projectId: string; siteId: string } } }) =>
+        where.run.projectId === "p1" && where.run.siteId === "s1"
+          ? findings.find(row => row.id === where.id && row.runId === where.runId) ?? null
+          : null
+      ),
+    },
     evidenceRecord: {
+      findUnique: vi.fn(async (args: { where: { id: string } }) => {
+        const row = evidence.find((entry) => entry.id === args.where.id);
+        return row ?? null;
+      }),
       findMany: vi.fn(async (args?: { where?: { kind?: unknown } }) => {
         const kind = args?.where?.kind;
         if (!kind) return evidence;
@@ -121,8 +144,12 @@ function fakeDb(findings: Array<Record<string, unknown>>) {
       update: vi.fn(async () => ({})),
     },
     opportunity: {
-      findUnique: vi.fn(async (args: { where?: { projectId_dedupKey?: { dedupKey?: string } } }) =>
-        opportunities.find((row) => row.dedupKey === args?.where?.projectId_dedupKey?.dedupKey) ?? null
+      findUnique: vi.fn(async (args: { where?: { projectId_siteId_dedupKey?: { projectId: string; siteId: string | null; dedupKey: string } } }) =>
+        opportunities.find((row) =>
+          row.projectId === args?.where?.projectId_siteId_dedupKey?.projectId &&
+          (row.siteId ?? null) === args?.where?.projectId_siteId_dedupKey?.siteId &&
+          row.dedupKey === args?.where?.projectId_siteId_dedupKey?.dedupKey
+        ) ?? null
       ),
       findMany: vi.fn(async () => opportunities),
       create: vi.fn(async (args: { data: Record<string, unknown> }) => {
@@ -149,10 +176,46 @@ function fakeDb(findings: Array<Record<string, unknown>>) {
 }
 
 describe("research finding → canonical decision → evidence", () => {
+  it("bridges a MARKET finding with effective scope when provider codes are null, then reserves its form", async () => {
+    const { db, evidence } = fakeDb([finding({
+      type: "MARKET",
+      primaryQuery: "fitted wardrobe prices",
+      demandQueries: ["wardrobe cost"],
+    })], { nullProviderCodes: true });
+    await bridgeFindingsToEvidence(db, {
+      projectId: "p1", siteId: "s1", runId: "run-1", market: "United Kingdom", language: "en",
+    });
+    const dimensions = evidence[0].dimensions as Record<string, unknown>;
+    expect(dimensions.market).toBe("United Kingdom");
+    expect(dimensions.language).toBe("en");
+    expect(dimensions.sourceIds).toEqual(["src-1"]);
+    expect(dimensions.locale).toBeNull();
+    const taxonomy = {
+      version: 1, proposedBy: "human", model: null, generatedAt: "2026-11-01T00:00:00.000Z",
+      topics: [{
+        slug: "wardrobe-cost", name: "Wardrobe cost", kind: "market", intent: "commercial",
+        relevance: "high", coverageKind: "service", offerKey: "wardrobes", rationale: "Relevant need.",
+        requireAny: ["wardrobe"], terms: ["wardrobe"], strongTerms: ["wardrobe"], pageTerms: ["wardrobe"],
+        coverageRequireAny: ["wardrobe"], actionHint: "Review page.",
+        market: { scope: "international", places: [], localIntent: [] }, need: { terms: ["wardrobe"] },
+      }],
+      pageTypeRules: [], excludePaths: [], newsQueries: [], summary: null,
+    };
+    const selection = await researchCandidateQueries(db, {
+      projectId: "p1", siteId: "s1", since: new Date("2026-01-01T00:00:00Z"),
+      taxonomy: taxonomy as never, market: "United Kingdom", language: "en", locale: "en:2826", locationCode: 2826,
+    });
+    const plan = planKeywordCandidates({
+      researchClaimed: selection.purchases.map((entry) => entry.query), inMarket: [], cap: 5,
+    });
+    expect(selection.purchases.map((entry) => entry.query)).toContain("fitted wardrobe prices");
+    expect(plan.ordered).toContain("fitted wardrobe prices");
+  });
+
   it("does not assess a context-only finding", async () => {
     const { db, evidence } = fakeDb([finding({ type: "GENERAL" })]);
     const assess = vi.fn();
-    const result = await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", assess });
+    const result = await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", market: "United Kingdom", language: "en", assess });
     expect(result.assessed).toBe(0);
     expect(assess).not.toHaveBeenCalled();
     expect(evidence[0].dimensions).not.toHaveProperty("recommendationDecisionJson");
@@ -166,7 +229,7 @@ describe("research finding → canonical decision → evidence", () => {
       raw: null,
       decision: finaliseDecision({ model: decisionFor(packet), packet, modelName: "fixture-model", promptVersion: "recommendation-prompt/2" }),
     }));
-    const result = await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", assess });
+    const result = await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", market: "United Kingdom", language: "en", assess });
     expect(result.assessed).toBe(1);
     const dimensions = evidence[0].dimensions as Record<string, unknown>;
     expect(dimensions.recommendationOutcome).toBe("actionable");
@@ -183,8 +246,8 @@ describe("research finding → canonical decision → evidence", () => {
       raw: null,
       decision: finaliseDecision({ model: decisionFor(packet), packet, modelName: "fixture-model", promptVersion: "recommendation-prompt/2" }),
     }));
-    await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", assess });
-    await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", assess });
+    await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", market: "United Kingdom", language: "en", assess });
+    await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", market: "United Kingdom", language: "en", assess });
     expect(assess).toHaveBeenCalledTimes(1);
   });
 
@@ -194,6 +257,8 @@ describe("research finding → canonical decision → evidence", () => {
       projectId: "p1",
       siteId: "s1",
       runId: "run-1",
+      market: "United Kingdom",
+      language: "en",
       assess: async () => ({ kind: "failure" as const, attempts: 2, errors: ["invalid output"], raw: null }),
     });
     expect(result.assessed).toBe(0);
@@ -205,7 +270,7 @@ describe("research finding → canonical decision → evidence", () => {
   it("counts failed attempts against the assessment ceiling", async () => {
     const { db } = fakeDb([finding({ id: "f1" }), finding({ id: "f2", theme: "second question" })]);
     const assess = vi.fn(async () => ({ kind: "failure" as const, attempts: 1, errors: ["bad"], raw: null }));
-    await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", assess, maxAssessments: 1 });
+    await bridgeFindingsToEvidence(db, { projectId: "p1", siteId: "s1", runId: "run-1", market: "United Kingdom", language: "en", assess, maxAssessments: 1 });
     expect(assess).toHaveBeenCalledTimes(1);
   });
 

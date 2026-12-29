@@ -14,6 +14,7 @@ import { clusterCompetitors } from "@/lib/funnel/competitor-leaderboard";
  */
 
 type Row = {
+  siteId?: string;
   dimensions: Record<string, unknown>;
   metrics: Record<string, { value: number | null }>;
   observedAt?: Date;
@@ -22,10 +23,10 @@ type Row = {
 function mockDb(input: { competitors: Row[]; memberships?: Row[]; ranks?: Row[] }) {
   return {
     evidenceRecord: {
-      findMany: vi.fn(async (args: { where: { kind: string } }) => {
-        if (args.where.kind === "competitor_rank") return input.competitors;
-        if (args.where.kind === "keyword_universe_membership") return input.memberships ?? [];
-        return input.ranks ?? [];
+      findMany: vi.fn(async (args: { where: { kind: string; siteId: string } }) => {
+        const rows = args.where.kind === "competitor_rank" ? input.competitors
+          : args.where.kind === "keyword_universe_membership" ? input.memberships ?? [] : input.ranks ?? [];
+        return rows.filter((row) => (row.siteId ?? "s1") === args.where.siteId);
       }),
     },
   };
@@ -50,7 +51,7 @@ describe("CMP-003 competitor leaderboard", () => {
       memberships: [membership("a"), membership("b")],
       ranks: [ourRank("a", 9), ourRank("b", 14)],
     });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors).toHaveLength(1);
     expect(board.competitors[0]).toMatchObject({
       domain: "rival.com",
@@ -68,7 +69,7 @@ describe("CMP-003 competitor leaderboard", () => {
       memberships: [membership("only query")],
       ranks: [ourRank("only query", 12)],
     });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors).toHaveLength(1);
     expect(board.competitors[0].queries).toBe(1);
     expect(board.samples).toBe(1);
@@ -81,7 +82,7 @@ describe("CMP-003 competitor leaderboard", () => {
       // We have a rank only for the first query.
       ranks: [ourRank("we rank", 8)],
     });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors[0].queriesWeDoNotRank).toEqual(["we do not"]);
   });
 
@@ -95,7 +96,7 @@ describe("CMP-003 competitor leaderboard", () => {
       memberships: [membership("a"), membership("b"), membership("c")],
       ranks: [],
     });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors[0]).toMatchObject({ at1to3: 1, at4to10: 1, at11to20: 1 });
   });
 
@@ -110,7 +111,7 @@ describe("CMP-003 competitor leaderboard", () => {
       memberships: [membership("a")],
       ranks: [ourRank("a", 14)],
     });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors[0].queries).toBe(1);
     expect(board.competitors[0].bestPosition).toBe(3);
     expect(board.samples).toBe(2);
@@ -126,7 +127,7 @@ describe("CMP-003 competitor leaderboard", () => {
       memberships: [membership("a"), membership("b")],
       ranks: [],
     });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors[0].domain).toBe("big.com");
     expect(board.competitors[0].queries).toBe(2);
   });
@@ -137,7 +138,7 @@ describe("CMP-003 competitor leaderboard", () => {
       memberships: [membership("mine", "c1")],
       ranks: [],
     });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors).toEqual([]);
   });
 
@@ -150,14 +151,28 @@ describe("CMP-003 competitor leaderboard", () => {
       memberships: [membership("mine", "c1")],
       ranks: [ourRank("mine", 10)],
     });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors).toHaveLength(1);
     expect(board.competitors[0].domain).toBe("rival.com");
   });
 
+  it("excludes competitor, membership, and rank evidence owned by a sibling site", async () => {
+    const db = mockDb({
+      competitors: [competitor("mine", "ours.com", 5), { ...competitor("mine", "sibling.com", 1), siteId: "s2" }],
+      memberships: [membership("mine"), { ...membership("sibling-only"), siteId: "s2" }],
+      ranks: [{ ...ourRank("sibling-only", 9), siteId: "s2" }],
+    });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
+    expect(board.competitors.map((row) => row.domain)).toEqual(["ours.com"]);
+    expect(board.queriesWithoutSample).toBe(0);
+    for (const call of db.evidenceRecord.findMany.mock.calls) {
+      expect(call[0].where).toMatchObject({ projectId: "p1", siteId: "s1" });
+    }
+  });
+
   it("says there is no sample rather than showing an empty table", async () => {
     const db = mockDb({ competitors: [], memberships: [membership("a"), membership("b")], ranks: [] });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors).toEqual([]);
     expect(board.reason).toContain("No sampled SERP");
     expect(board.queriesWithoutSample).toBe(2);
@@ -165,7 +180,7 @@ describe("CMP-003 competitor leaderboard", () => {
 
   it("says the cluster is empty rather than that nothing ranks", async () => {
     const db = mockDb({ competitors: [], memberships: [], ranks: [] });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.reason).toContain("no members");
   });
 
@@ -177,6 +192,7 @@ describe("CMP-003 competitor leaderboard", () => {
     });
     const board = await clusterCompetitors(db as never, {
       projectId: "p1",
+      siteId: "s1",
       clusterSlug: "c1",
       declared: ["Declared.com"],
     });
@@ -198,7 +214,7 @@ describe("CMP-003 competitor leaderboard", () => {
       memberships: [membership("a")],
       ranks: [],
     });
-    const board = await clusterCompetitors(db as never, { projectId: "p1", clusterSlug: "c1" });
+    const board = await clusterCompetitors(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
     expect(board.competitors.map((row) => row.domain)).toEqual(["real.com"]);
   });
 });

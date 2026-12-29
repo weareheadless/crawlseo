@@ -8,6 +8,7 @@ import {
   monthlyInterventionDedupKey,
   monthlyInterventionPageKey,
   monthlyInterventionTargetUrl,
+  persistMonthlyInterventions,
 } from "@/lib/reports/monthly-intervention-store";
 import type { MonthlyIntervention } from "@/lib/reports/monthly-interventions";
 import { saveMonthlyReview } from "@/lib/reports/monthly-review-store";
@@ -368,6 +369,7 @@ function seedSourceCard(state: State, overrides: Row = {}): void {
   state.opportunities.push({
     id: "source-1",
     projectId: "proj-1",
+    siteId: "site-1",
     type: "O7_technical_defect",
     status: "detected",
     dimension: "technical",
@@ -404,6 +406,15 @@ function saveInput(review: Row) {
 const transactionOptions: unknown[] = [];
 
 describe("monthly intervention persistence", () => {
+  it("requires both identifiers before resolving or writing interventions", async () => {
+    const input = {
+      db: makeFakeDb().db, reviewId: "review", interventions: [], initiativeIdByKey: new Map(),
+    };
+    for (const scope of [{ projectId: "", siteId: "s" }, { projectId: "p", siteId: "" }]) {
+      await expect(persistMonthlyInterventions({ ...input, ...scope } as never)).rejects.toThrow("require a project and site");
+    }
+  });
+
   it("gives the save transaction a ceiling a real remote write fits in", async () => {
     transactionOptions.length = 0;
     const fake = makeFakeDb({ transaction: true });
@@ -668,6 +679,7 @@ describe("monthly intervention persistence", () => {
     fake.state.opportunities.push({
       id: "accepted-opp",
       projectId: "proj-1",
+      siteId: "site-1",
       type: "O1_winnable_rank",
       status: "accepted",
       dimension: "seo",
@@ -730,6 +742,7 @@ describe("monthly intervention persistence", () => {
     fake.state.opportunities.push({
       id: "executed-opp",
       projectId: "proj-1",
+      siteId: "site-1",
       type: "O1_winnable_rank",
       status: "detected",
       dimension: "seo",
@@ -826,7 +839,7 @@ describe("monthly intervention persistence", () => {
       score: null,
     });
 
-    const brief = await readWorkBrief(fake.db, "proj-1", created.id);
+    const brief = await readWorkBrief(fake.db, "proj-1", "site-1", created.id);
     expect(brief).toMatchObject({
       newPage: false,
       doneWhen: "The first screen answers the question and cites a dated source.",

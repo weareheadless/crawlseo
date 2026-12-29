@@ -138,6 +138,49 @@ describe("buyer-voice provider", () => {
     expect(result.notes.join(" ")).toContain("1 of 2 searches failed");
   });
 
+  it("runs the dispatch guard before each fetch and propagates a failed guard without continuing", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(searchResponse([]));
+    const beforeDispatch = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("lease lost"));
+    await expect(fetchBuyerVoiceSources({
+      questions: [
+        question({ id: "q1", queries: ["first"] }),
+        question({ id: "q2", queries: ["second"] }),
+        question({ id: "q3", queries: ["third"] }),
+      ],
+      language: "en",
+      apiKey: "test-key",
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      beforeDispatch,
+    })).rejects.toThrow("lease lost");
+    expect(beforeDispatch).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("reports omitted and shortened queries, questions, and excerpts at their named limits", async () => {
+    const onTruncation = vi.fn();
+    const fetchMock = vi.fn().mockResolvedValue(searchResponse([
+      { url: "https://www.trustpilot.com/review/acme", title: "Acme", content: "x".repeat(210) },
+    ]));
+    const longQuery = "q".repeat(130);
+    await fetchBuyerVoiceSources({
+      questions: [
+        question({ id: "q1", question: "p".repeat(130), queries: [longQuery, "second"] }),
+      ],
+      maxSearches: 1,
+      excerptChars: 200,
+      language: "en",
+      apiKey: "test-key",
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      onTruncation,
+    });
+    expect(onTruncation).toHaveBeenCalledWith("voiceQueriesOmitted", 1);
+    expect(onTruncation).toHaveBeenCalledWith("voiceQueriesShortened", 10);
+    expect(onTruncation).toHaveBeenCalledWith("voiceQuestionsShortened", 2);
+    expect(onTruncation).toHaveBeenCalledWith("voiceExcerptsShortened", 10);
+  });
+
   it("fails loudly when the host has no DeepSeek research key", async () => {
     await expect(fetchBuyerVoiceSources({
       questions: [question({ id: "q1", queries: ["web design"] })],

@@ -5,6 +5,8 @@ import {
   WIN_STREAK_SAMPLES,
   clusterStatus,
   computeShareOfVoice,
+  observedWeeks,
+  shareOfVoice,
   storeShareOfVoice,
   type ClusterShareOfVoice,
 } from "@/lib/funnel/share-of-voice";
@@ -161,6 +163,20 @@ describe("CMP-008 unobserved is never 0%", () => {
   });
 });
 
+describe("CMP-008 reads are scoped to one site", () => {
+  it("requires site scope on both source reads and observed-week discovery", async () => {
+    const db = { evidenceRecord: { findMany: vi.fn(async (_args: { where: Record<string, unknown> }) => []) } };
+    await shareOfVoice(db as never, {
+      projectId: "p1", siteId: "s1", clusterSlug: "c1", week: "2026-11-02", domain: "oursite.com",
+    });
+    await observedWeeks(db as never, { projectId: "p1", siteId: "s1", clusterSlug: "c1" });
+    expect(db.evidenceRecord.findMany).toHaveBeenCalledTimes(3);
+    for (const call of db.evidenceRecord.findMany.mock.calls) {
+      expect(call[0].where).toEqual(expect.objectContaining({ projectId: "p1", siteId: "s1" }));
+    }
+  });
+});
+
 describe("CMP-008 the win condition is four consecutive samples and a delivered win", () => {
   const sample = (week: string, ours: number, rival: number): ClusterShareOfVoice => ({
     cluster: "c1",
@@ -263,7 +279,7 @@ describe("CMP-008 the series is stored and recomputable", () => {
   it("writes one row per domain for a measured week", async () => {
     const written: Array<Record<string, unknown>> = [];
     const db = {
-      evidenceRecord: {
+      evidenceRecord: { findUnique: vi.fn(async () => null),
         findMany: vi.fn(async () => []),
         upsert: vi.fn(async (args: { create: Record<string, unknown> }) => {
           written.push(args.create);
@@ -293,7 +309,7 @@ describe("CMP-008 the series is stored and recomputable", () => {
   it("writes nothing for an unobserved week", async () => {
     const written: Array<Record<string, unknown>> = [];
     const db = {
-      evidenceRecord: {
+      evidenceRecord: { findUnique: vi.fn(async () => null),
         findMany: vi.fn(async () => []),
         upsert: vi.fn(async (args: { create: Record<string, unknown> }) => {
           written.push(args.create);

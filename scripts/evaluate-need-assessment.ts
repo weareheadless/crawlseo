@@ -115,6 +115,12 @@ async function main() {
     report.extraction = {
       method: "ensureTenantAnalysis (dry run, same orchestration as the monthly bootstrap)",
       pagesRead: extracted.pagesRead,
+      pagesFromCrawl: extracted.pagesFromCrawl,
+      crawlPagesNotSent: extracted.crawlPagesNotSent,
+      fetchCandidatesNotSent: extracted.fetchCandidatesNotSent,
+      pagesFetched: extracted.pagesFetched,
+      pagesUnreadable: extracted.pagesUnreadable,
+      charactersNotSent: extracted.charactersNotSent,
       pageUrls: extracted.pageUrls,
       contentLanguage: extracted.contentLanguage,
       extractedFields: extracted.extracted,

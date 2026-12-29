@@ -20,6 +20,7 @@ function card(overrides: Row = {}): Row {
   return {
     id: "card-1",
     projectId: PROJECT,
+    siteId: SITE,
     initiativeId: INITIATIVE,
     title: "Rewrite the Puerto Aventuras guide",
     summary: "The page answers a different question than the one it ranks for.",
@@ -36,8 +37,7 @@ function card(overrides: Row = {}): Row {
 }
 
 /**
- * The acceptance reads five tables plus the knowledge document, and dispatches
- * through `acceptOpportunityIntoTask`, which opens a transaction. The fake is
+ * The acceptance transaction includes the lead task and its baseline. The fake is
  * the smallest store those paths actually touch: no query is answered by a
  * pattern, and every write is visible to the assertions.
  */
@@ -67,7 +67,12 @@ function makeDb(options: {
   const initiativeUpdates: Row[] = [];
   const opportunityUpdates: Row[] = [];
   const db: Row = {
+    agentTask: { findUnique: vi.fn(async () => ({
+      status: "READY", actionRevision: 2, action: { revision: 2 },
+      site: { id: SITE, projectId: PROJECT, domain: "example.com", connectorBinding: null },
+    })) },
     site: {
+      findMany: vi.fn(async () => []),
       findUnique: vi.fn(async () => ({ id: SITE, projectId: PROJECT })),
       findFirst: vi.fn(async () => ({ domain: "example.com" })),
     },
@@ -87,7 +92,7 @@ function makeDb(options: {
       findUnique: vi.fn(async (args: Row) => {
         const row = cards.get(args.where.id);
         return row
-          ? { ...row, projectId: PROJECT, recommendationFingerprint: row.recommendationFingerprint ?? null }
+          ? { ...row, projectId: PROJECT, siteId: SITE, recommendationFingerprint: row.recommendationFingerprint ?? null }
           : null;
       }),
       updateMany: vi.fn(async (args: Row) => {
@@ -158,6 +163,46 @@ function deps(overrides: Partial<MonthlyInitiativeAcceptDeps> = {}): MonthlyInit
 }
 
 describe("accepting a monthly initiative", () => {
+  it.each(["FAILED", "CANCELLED"])("does not recover a %s agent task as ongoing work", async (status) => {
+    const { db, initiativeUpdates, opportunityUpdates } = makeDb({
+      cards: [card({ status: "accepted" }), card({ id: "other" })],
+      tasks: [{ opportunityId: "card-1", plan: { agentTaskId: "failed" } }],
+    });
+    db.agentTask.findUnique.mockResolvedValue({ status, actionRevision: 2, action: { revision: 2 } });
+    await expect(acceptMonthlyInitiativeForSite(db as never,
+      { siteId: SITE, initiativeId: INITIATIVE, decidedBy: "owner" }, deps())).rejects.toThrow(/cannot be reused/);
+    expect(initiativeUpdates).toHaveLength(0);
+    expect(opportunityUpdates).toHaveLength(0);
+  });
+
+  it("keeps the acceptance but refuses the link after the executor changes", async () => {
+    const { db, initiative } = makeDb();
+    db.agentTask.findUnique.mockResolvedValue({
+      status: "READY", actionRevision: 1, action: { revision: 1 },
+      site: { id: SITE, projectId: PROJECT, domain: "example.com", connectorBinding: { status: "ACTIVE", executor: "other" } },
+    });
+    const result = await acceptMonthlyInitiativeForSite(db as never,
+      { siteId: SITE, initiativeId: INITIATIVE, decidedBy: "owner" }, deps());
+    expect(result.message).toBe(EXTERNAL_EXECUTION_MESSAGE);
+    expect(initiative).toMatchObject({ decision: "accepted", agentTaskId: null });
+  });
+
+  it("preserves acceptance without linking a stale task returned by dispatch", async () => {
+    const { db, initiative } = makeDb({ cards: [] });
+    db.agentTask.findUnique.mockResolvedValue({ actionRevision: 2, action: { revision: 3 } });
+    const result = await acceptMonthlyInitiativeForSite(db as never, {
+      siteId: SITE, initiativeId: INITIATIVE, decidedBy: "owner",
+    }, deps());
+    expect(result.message).toMatch(/current action revision/);
+    expect(initiative).toMatchObject({ decision: "accepted", agentTaskId: null, decidedBy: "owner" });
+    expect(db.agentTask.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        siteId: SITE, id: "agent-task-init",
+        action: { projectId: PROJECT, siteId: SITE, source: "monthly_review", dedupeKey: `monthly-initiative:${INITIATIVE}` },
+      }),
+    }));
+  });
+
   it("accepts every detected card and creates one agent task for the whole initiative", async () => {
     // The stored shape: a text fact for `voice`, a list fact for the two lists,
     // each with its own `publicationUse`. The instructions forward all three.
@@ -235,11 +280,12 @@ describe("accepting a monthly initiative", () => {
     );
     expect(injected.prepareFromInitiative).not.toHaveBeenCalled();
 
-    expect(initiativeUpdates.at(-1)).toMatchObject({
+    expect(initiativeUpdates[0]).toMatchObject({
       decision: "accepted",
       decidedBy: "dana",
-      agentTaskId: "agent-task-1",
+      agentTaskId: null,
     });
+    expect(initiativeUpdates.at(-1)).toEqual({ agentTaskId: "agent-task-1" });
   });
 
   it("leaves a parked card parked and counts the cards already in flight", async () => {
@@ -371,6 +417,44 @@ describe("accepting a monthly initiative", () => {
       message: "the connector refused the page",
     });
     expect(initiativeUpdates.at(-1)).toMatchObject({ decision: "accepted" });
+  });
+
+  it("refuses to recover an unrelated task id from a plan before accepting any work", async () => {
+    const { db, initiativeUpdates, opportunityUpdates } = makeDb({
+      cards: [card({ status: "accepted" }), card({ id: "other" })],
+      tasks: [{ opportunityId: "card-1", plan: { agentTaskId: "unrelated" } }],
+    });
+    db.agentTask.findUnique.mockResolvedValue(null);
+    const injected = deps();
+    await expect(acceptMonthlyInitiativeForSite(db as never,
+      { siteId: SITE, initiativeId: INITIATIVE, decidedBy: "dana" }, injected)).rejects.toThrow(/does not belong/);
+    expect(db.agentTask.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        id: "unrelated", siteId: SITE, site: { projectId: PROJECT, retiredAt: null },
+        action: { siteId: SITE, projectId: PROJECT, source: "opportunity", dedupeKey: "opportunity:card-1" },
+      },
+    }));
+    expect(initiativeUpdates).toHaveLength(0);
+    expect(opportunityUpdates).toHaveLength(0);
+    expect(injected.prepareFromCard).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["implementation", /current action revision/],
+    ["investigation", /investigation/],
+  ] as const)("rejects an invalid recovered %s task before changing any cards", async (kind, error) => {
+    const { db, initiativeUpdates, opportunityUpdates } = makeDb({
+      cards: [card({ status: "accepted" }), card({ id: "other" })],
+      tasks: [{ opportunityId: "card-1", plan: { kind, agentTaskId: "old" } }],
+    });
+    db.agentTask.findUnique.mockResolvedValue({ actionRevision: 1, action: { revision: 2 } });
+    const injected = deps();
+    await expect(acceptMonthlyInitiativeForSite(db as never,
+      { siteId: SITE, initiativeId: INITIATIVE, decidedBy: "dana" }, injected)).rejects.toThrow(error);
+    expect(initiativeUpdates).toHaveLength(0);
+    expect(opportunityUpdates).toHaveLength(0);
+    expect(injected.prepareFromCard).not.toHaveBeenCalled();
+    expect(injected.prepareFromInitiative).not.toHaveBeenCalled();
   });
 
   it("refuses to accept an initiative that is no longer pending", async () => {

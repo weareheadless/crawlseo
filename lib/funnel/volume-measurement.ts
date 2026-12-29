@@ -2,6 +2,8 @@ import type { PrismaClient } from "@prisma/client";
 
 import { BUNDLE_COST_ESTIMATES, estimateKeywordBatchMicros } from "@/lib/research/monthly-bundle";
 import { collectKeywordMetrics } from "@/lib/dataforseo/collection";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
+import { canonicalKeyword } from "@/lib/research/keyword-identity";
 
 /**
  * CMP-005: measure the demand behind the tracked grid.
@@ -49,28 +51,34 @@ export type VolumeDb = Pick<PrismaClient, "evidenceRecord" | "demandMapCluster">
  */
 export async function planVolumeMeasurement(
   db: VolumeDb,
-  input: { projectId: string; monthStart: Date }
+  input: { projectId: string; siteId: string; monthStart: Date; locale: string }
 ): Promise<VolumePlan> {
+  const monthEnd = new Date(Date.UTC(input.monthStart.getUTCFullYear(), input.monthStart.getUTCMonth() + 1, 1));
   const [memberships, measured] = await Promise.all([
     db.evidenceRecord.findMany({
-      where: { projectId: input.projectId, kind: "keyword_universe_membership", supersededById: null },
+      where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "keyword_universe_membership" },
       select: { dimensions: true },
     }),
     db.evidenceRecord.findMany({
       where: {
-        projectId: input.projectId,
+        ...activeSiteEvidence(input.projectId, input.siteId),
         kind: "keyword_metrics",
-        supersededById: null,
-        observedAt: { gte: input.monthStart },
+        observedAt: { gte: input.monthStart, lt: monthEnd },
       },
-      select: { dimensions: true },
+      select: { dimensions: true, metrics: true, observedAt: true },
     }),
   ]);
 
   const measuredThisMonth = new Set<string>();
   for (const row of measured) {
-    const query = (row.dimensions as { query?: string })?.query;
-    if (typeof query === "string" && query.trim()) measuredThisMonth.add(query.trim().toLowerCase());
+    const dimensions = row.dimensions as { query?: string; locale?: string };
+    if (dimensions?.locale !== input.locale) continue;
+    if (!(row.observedAt instanceof Date) || row.observedAt < input.monthStart || row.observedAt >= monthEnd) continue;
+    const metrics = (row.metrics ?? {}) as Record<string, { value?: unknown }>;
+    const volume = metrics["provider:volume"]?.value;
+    if (typeof volume !== "number" || !Number.isFinite(volume) || volume < 0) continue;
+    const query = dimensions?.query;
+    if (typeof query === "string" && query.trim()) measuredThisMonth.add(canonicalKeyword(query));
   }
 
   const grid: string[] = [];
@@ -80,7 +88,7 @@ export async function planVolumeMeasurement(
     if (dims.grid !== "tracked" || typeof dims.query !== "string") continue;
     const trimmed = dims.query.trim();
     if (!trimmed) continue;
-    const key = trimmed.toLowerCase();
+    const key = canonicalKeyword(trimmed);
     if (seen.has(key)) continue;
     seen.add(key);
     grid.push(trimmed);
@@ -89,7 +97,7 @@ export async function planVolumeMeasurement(
   const toMeasure: string[] = [];
   const reused: string[] = [];
   for (const query of grid) {
-    if (measuredThisMonth.has(query.toLowerCase())) reused.push(query);
+    if (measuredThisMonth.has(canonicalKeyword(query))) reused.push(query);
     else toMeasure.push(query);
   }
 
@@ -130,7 +138,7 @@ export async function measureGridVolume(
   db: PrismaClient,
   input: {
     projectId: string;
-    siteId: string | null;
+    siteId: string;
     monthStart: Date;
     languageCode: string;
     locationCode: number;
@@ -140,7 +148,12 @@ export async function measureGridVolume(
     collect?: typeof collectKeywordMetrics;
   }
 ): Promise<{ plan: VolumePlan; result: VolumeResult }> {
-  const plan = await planVolumeMeasurement(db, input);
+  const plan = await planVolumeMeasurement(db, {
+    projectId: input.projectId,
+    siteId: input.siteId,
+    monthStart: input.monthStart,
+    locale: `${input.languageCode}:${input.locationCode}`,
+  });
   const result: VolumeResult = {
     measured: [],
     unmeasured: [],
@@ -152,7 +165,7 @@ export async function measureGridVolume(
 
   const collect = input.collect ?? collectKeywordMetrics;
   const capMicros = input.capMicros ?? Number.POSITIVE_INFINITY;
-  const asked = new Set<string>();
+  const sent = new Set<string>();
 
   for (let index = 0; index < plan.batches.length; index += 1) {
     const batch = plan.batches[index];
@@ -163,6 +176,7 @@ export async function measureGridVolume(
       break;
     }
     try {
+      for (const query of batch.queries) sent.add(canonicalKeyword(query));
       const output = await collect(db as never, {
         projectId: input.projectId,
         siteId: input.siteId,
@@ -173,13 +187,15 @@ export async function measureGridVolume(
       result.spentMicros += output.spentMicros;
       result.batches += 1;
       for (const row of output.evidence) {
-        const dims = (row.dimensions ?? {}) as { query?: string };
+        const dims = (row.dimensions ?? {}) as { query?: string; locale?: string };
         const metrics = (row.metrics ?? {}) as Record<string, { value: number | null }>;
+        const observedAt = row.observedAt;
         const query = typeof dims.query === "string" ? dims.query : "";
-        if (!query) continue;
-        asked.add(query.toLowerCase());
+        if (!query || dims.locale !== `${input.languageCode}:${input.locationCode}`) continue;
+        if (!(observedAt instanceof Date) || observedAt < input.monthStart ||
+            observedAt >= new Date(Date.UTC(input.monthStart.getUTCFullYear(), input.monthStart.getUTCMonth() + 1, 1))) continue;
         const volume = metrics["provider:volume"]?.value;
-        if (typeof volume === "number" && volume > 0) result.measured.push({ query, volume });
+        if (typeof volume === "number" && Number.isFinite(volume) && volume >= 0) result.measured.push({ query, volume });
       }
     } catch (error) {
       // The provider refused (budget, credentials, outage). Every batch from this
@@ -195,12 +211,12 @@ export async function measureGridVolume(
   // A query that was sent but came back without a volume is "not measured". A
   // query that was never sent because the cap stopped the run is a truncation,
   // and saying the two are the same would hide the cap.
-  const measuredKeys = new Set(result.measured.map((row) => row.query.toLowerCase()));
+  const measuredKeys = new Set(result.measured.map((row) => canonicalKeyword(row.query)));
   for (const query of plan.toMeasure) {
-    const key = query.toLowerCase();
+    const key = canonicalKeyword(query);
     if (measuredKeys.has(key)) continue;
-    if (result.truncations.queries.some((row) => row.toLowerCase() === key)) continue;
-    if (!asked.has(key)) continue;
+    if (result.truncations.queries.some((row) => canonicalKeyword(row) === key)) continue;
+    if (!sent.has(key)) continue;
     result.unmeasured.push(query);
   }
 

@@ -1,8 +1,9 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockDb = vi.hoisted(() => ({
+  $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
   project: { findUnique: vi.fn() },
-  site: { findFirst: vi.fn() },
+  site: { findFirst: vi.fn(), findMany: vi.fn() },
   opportunity: { findFirst: vi.fn(), update: vi.fn() },
   opportunityExecution: { create: vi.fn(), findUnique: vi.fn() },
   monthlyInitiative: { findFirst: vi.fn(), update: vi.fn() },
@@ -41,6 +42,7 @@ beforeEach(() => {
   process.env.PLATFORM_INTERNAL_TOKEN = TOKEN;
   mockDb.project.findUnique.mockResolvedValue({ id: "project-1" });
   mockDb.site.findFirst.mockResolvedValue({ id: "site-1" });
+  mockDb.site.findMany.mockResolvedValue([{ id: "site-1" }]);
   mockDb.opportunity.findFirst.mockResolvedValue({
     id: "op-1", status: "accepted", title: "t", summary: "s", dedupKey: "O3:x", scoreInputs: {}, recommendationDecision: {},
   });
@@ -109,6 +111,19 @@ describe("platform report-work route", () => {
     );
   });
 
+  it("never replays another site's execution or writes after a collision", async () => {
+    mockDb.opportunityExecution.findUnique.mockResolvedValueOnce({
+      id: body.idempotencyKey, projectId: "project-1", siteId: "other-site", opportunityId: "op-1",
+    });
+    const response = await POST(request(body), params);
+    expect(response.status).toBe(409);
+    expect(mockDb.opportunity.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "op-1", projectId: "project-1", siteId: "site-1", site: { projectId: "project-1", retiredAt: null } },
+    }));
+    expect(mockDb.opportunityExecution.create).not.toHaveBeenCalled();
+    expect(mockDb.opportunity.update).not.toHaveBeenCalled();
+  });
+
   it("maps an intake refusal (for example a detected row) to its status", async () => {
     mockDb.opportunity.findFirst.mockResolvedValue({
       id: "op-1", status: "detected", title: "t", summary: "s", dedupKey: "O3:x", scoreInputs: {}, recommendationDecision: {},
@@ -118,20 +133,22 @@ describe("platform report-work route", () => {
     expect((await response.json()) as { error: string }).toMatchObject({ error: expect.stringMatching(/accept it before reporting/) });
   });
 
-  it("rejects a site outside the project and falls back to the project's oldest site when omitted", async () => {
-    mockDb.site.findFirst.mockResolvedValueOnce(null);
+  it("requires an explicit live site on shared projects", async () => {
+    mockDb.site.findMany.mockResolvedValueOnce([]);
     const outside = await POST(request(body), params);
     expect(outside.status).toBe(404);
-    expect(mockDb.site.findFirst).toHaveBeenCalledWith({ where: { id: "site-1", projectId: "project-1" }, select: { id: true } });
+    expect(mockDb.site.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "site-1", projectId: "project-1", retiredAt: null },
+    }));
 
-    mockDb.site.findFirst.mockResolvedValueOnce({ id: "site-oldest" });
+    mockDb.site.findMany.mockResolvedValueOnce([{ id: "site-1" }, { id: "site-2" }]);
+    expect((await POST(request({ ...body, siteId: undefined }), params)).status).toBe(409);
+    expect(mockDb.opportunity.findFirst).not.toHaveBeenCalled();
     const omitted = await POST(request({ ...body, siteId: undefined }), params);
     expect(omitted.status).toBe(200);
-    expect(mockDb.site.findFirst).toHaveBeenLastCalledWith({
-      where: { projectId: "project-1" },
-      orderBy: { createdAt: "asc" },
-      select: { id: true },
-    });
+    expect(mockDb.site.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { projectId: "project-1", retiredAt: null }, take: 2,
+    }));
   });
 });
 

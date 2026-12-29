@@ -5,11 +5,13 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 
 import { db } from "@/lib/db";
+import { acceptOpportunityForSite } from "@/lib/funnel/accept";
 import { refreshFunnelForSite } from "@/lib/funnel/backfill";
 import { restoreBoardSnapshot, takeBoardSnapshot } from "@/lib/ops/board-snapshot";
 import { bridgeFindingsToEvidence } from "@/lib/research/finding-evidence";
-import { finaliseDecision, hashPacket } from "@/lib/recommendation/contracts";
+import { finaliseDecision, hashPacket, parsePersistedDecision } from "@/lib/recommendation/contracts";
 import { AnalysisLedger } from "@/lib/recommendation/ledger";
+import { buildEvidencePacket } from "@/lib/recommendation/packet";
 import { publishDecision } from "@/lib/recommendation/publish";
 import { reassessProjectRecommendations } from "@/lib/recommendation/reassess";
 import { assessFinding } from "@/lib/recommendation/run";
@@ -98,9 +100,79 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
     await db.$disconnect();
   });
 
+  it("keeps sibling runs, sources and search observations out of assessments and retries", async () => {
+    const suffix = randomUUID();
+    const { project, site } = await seedTenant(suffix);
+    const sibling = await db.site.create({ data: { projectId: project.id, domain: `other-${suffix}.example` } });
+    const createRun = (siteId: string) => db.researchRun.create({
+      data: { siteId, projectId: project.id, title: "Sources", brief: {}, status: "COMPLETED" },
+    });
+    const run = await createRun(site.id);
+    const otherRun = await createRun(site.id);
+    const foreign = await createRun(sibling.id);
+    const sourceIds = [];
+    for (const { id } of [foreign, otherRun, run]) {
+      const source = await db.researchSource.create({
+        data: { runId: id, provider: "fixture", url: `https://source.example/${id}` },
+      });
+      sourceIds.push(source.id);
+    }
+    const finding = await db.researchFinding.create({
+      data: { runId: run.id, type: "CONCERN", theme: "Delivery", summary: "When?", evidenceSourceIds: sourceIds },
+    });
+    const owner = { projectId: project.id, siteId: site.id };
+    await expect(bridgeFindingsToEvidence(db, { ...owner, siteId: sibling.id, runId: run.id, maxAssessments: 0 }))
+      .rejects.toThrow(/research run does not belong/);
+    expect(await db.evidenceRecord.count({ where: { projectId: project.id } })).toBe(0);
+    await db.evidenceRecord.createMany({
+      data: [sibling.id, null, ...Array<string>(41).fill(site.id)].map((siteId, index) => ({
+        projectId: project.id, siteId, producer: "fixture", kind: "gsc_query" as const,
+        observationHash: `${suffix}-${index}`, observedAt: new Date(Date.now() - index * 1000),
+        dimensions: { query: siteId === site.id ? "own" : "other" }, metrics: {},
+      })),
+    });
+    const packet = await buildEvidencePacket(db, {
+      ...owner, maxLiveFetches: 0, maxSources: 1,
+      candidate: {
+        findingId: finding.id, findingType: finding.type, theme: finding.theme, summary: finding.summary,
+        dedupKey: "fixture", premise: null, observedAt: finding.createdAt, sourceIds,
+      },
+    });
+    expect(packet.candidate.sourceIds).toEqual([sourceIds[2]]);
+    expect(packet.sources.map((source) => source.url)).toEqual([`https://source.example/${run.id}`]);
+    expect(packet.search).toHaveLength(40);
+    expect(packet.search.every((row) => row.query === "own")).toBe(true);
+    expect(packet.limitations).toContainEqual(expect.stringContaining("1 older search"));
+    expect(packet.limitations).toContainEqual(expect.stringContaining("2 cited sources"));
+    await bridgeFindingsToEvidence(db, { ...owner, runId: run.id, maxAssessments: 0 });
+    const evidence = await db.evidenceRecord.findFirstOrThrow({ where: { ...owner, kind: "research_finding" } });
+    expect(evidence.dimensions).toMatchObject({ sourceIds: [sourceIds[2]] });
+    await db.site.update({ where: { id: site.id }, data: { retiredAt: new Date() } });
+    await expect(bridgeFindingsToEvidence(db, { ...owner, runId: run.id, maxAssessments: 0 }))
+      .rejects.toThrow(/research run does not belong/);
+  });
+
   it("rejects a recorded contradiction and keeps an unassessed legacy finding in backlog", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 10);
     const { project, site } = await seedTenant(suffix);
+    const legacyRun = await db.researchRun.create({
+      data: {
+        projectId: project.id,
+        siteId: site.id,
+        title: "Legacy finding fixture",
+        brief: {},
+        status: "COMPLETED",
+      },
+    });
+    const legacyFinding = await db.researchFinding.create({
+      data: {
+        runId: legacyRun.id,
+        type: "CONTENT_GAP",
+        theme: "Fitted wardrobe pricing",
+        summary: "The site has no page explaining what fitted wardrobes cost or how a quote works.",
+        evidenceSourceIds: [],
+      },
+    });
 
     // A legacy finding with no verification, claiming an answer that exists.
     await db.evidenceRecord.create({
@@ -111,7 +183,8 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
         observedAt: new Date("2026-10-01T00:00:00.000Z"),
         producer: "research-runner",
         dimensions: {
-          findingId: "legacy-1",
+          findingId: legacyFinding.id,
+          runId: legacyRun.id,
           findingType: "CONTENT_GAP",
           theme: "Fitted wardrobe pricing",
           title: "Fitted wardrobe pricing",
@@ -273,7 +346,7 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
         status: "COMPLETED",
       },
     });
-    const finding = await db.researchFinding.create({
+    await db.researchFinding.create({
       data: {
         runId: run.id,
         type: "CONCERN",
@@ -355,7 +428,7 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
       select: { scoreInputs: true, scoreValue: true, recommendationDecision: true },
     });
     expect(opportunity).toBeTruthy();
-    const decision = opportunity!.recommendationDecision as Record<string, any>;
+    const decision = parsePersistedDecision(opportunity!.recommendationDecision)!;
     expect(decision.readiness).toBe("actionable");
     expect(decision.intervention).toBe("update_page");
     expect(decision.change).toContain("price range");
@@ -385,9 +458,11 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
   it("restores the board without overwriting a newer human decision", async () => {
     const suffix = randomUUID().replaceAll("-", "").slice(0, 10);
     const { project, site } = await seedTenant(suffix);
+    const sibling = await db.site.create({ data: { projectId: project.id, domain: `sibling-${suffix}.example` } });
     const opportunity = await db.opportunity.create({
       data: {
         projectId: project.id,
+        siteId: site.id,
         type: "O13_user_pain_point",
         dimension: "content",
         title: "Before",
@@ -404,6 +479,7 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
     const decided = await db.opportunity.create({
       data: {
         projectId: project.id,
+        siteId: site.id,
         type: "O13_user_pain_point",
         dimension: "content",
         title: "Accepted work",
@@ -419,12 +495,25 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
 
     const dir = mkdtempSync(join(tmpdir(), "board-snapshot-"));
     const path = join(dir, "board.json");
-    await takeBoardSnapshot(db, path);
+    const scope = { projectId: project.id, siteId: site.id };
+    const createSiblingRow = (dedupKey: string) => db.opportunity.create({
+      data: {
+        projectId: project.id, siteId: sibling.id, dedupKey, title: "Sibling", summary: "Untouched",
+        type: "O13_user_pain_point", dimension: "content", scoreInputs: {}, detectedBy: "fixture",
+      },
+    });
+    const siblingBefore = await createSiblingRow(opportunity.dedupKey);
+    const snapshot = await takeBoardSnapshot(db, path, scope);
+    expect(snapshot.sites).toHaveLength(1);
+    expect(snapshot.sites[0].opportunities).toHaveLength(2);
+    await db.opportunity.update({ where: { id: siblingBefore.id }, data: { title: "Sibling updated" } });
+    const siblingAfter = await createSiblingRow("O13:new-after-snapshot");
 
     // A new recommendation appears after the snapshot and was never reviewed.
     const newRow = await db.opportunity.create({
       data: {
         projectId: project.id,
+        siteId: site.id,
         type: "O13_user_pain_point",
         dimension: "content",
         title: "New after snapshot",
@@ -447,7 +536,7 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
       data: { title: "Accepted later", decidedBy: "owner-2", decidedAt: new Date(Date.now() + 1000) },
     });
 
-    const result = await restoreBoardSnapshot(db, path, { all: true });
+    const result = await restoreBoardSnapshot(db, path, scope);
     expect(result.restored).toBeGreaterThan(0);
     expect(result.conflicts.length).toBe(2);
     expect(result.conflicts.join(" ")).toContain("created after the snapshot");
@@ -465,7 +554,8 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
     const createdAfter = await db.opportunity.findUniqueOrThrow({ where: { id: newRow.id } });
     expect(createdAfter.status).toBe("parked");
     expect(createdAfter.parkReason).toBe("rollback_new_row");
-    void site;
+    expect(await db.opportunity.findUniqueOrThrow({ where: { id: siblingBefore.id } })).toMatchObject({ title: "Sibling updated" });
+    expect(await db.opportunity.findUniqueOrThrow({ where: { id: siblingAfter.id } })).toMatchObject({ status: "detected" });
   });
 
   it("refuses a snapshot whose checksum does not match", async () => {
@@ -842,6 +932,7 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
     await db.opportunity.create({
       data: {
         projectId: project.id,
+        siteId: site.id,
         type: "O13_user_pain_point",
         dimension: "content",
         title: "Accepted after snapshot",
@@ -1012,14 +1103,28 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
     expect(proposed).not.toBeNull();
     expect(projection).not.toBeNull();
 
+    const publication = { projectId: project.id, siteId: site.id, decision: proposed!, findingType: finding.type, evidenceId: evidence.id };
+    await expect(publishDecision(db, publication)).rejects.toThrow(/finding archive/);
+    await db.evidenceRecord.update({
+      where: { id: evidence.id },
+      data: { dimensions: {
+        ...evidence.dimensions as Record<string, string>,
+        recommendationDecisionJson: JSON.stringify(proposed),
+        recommendationFinalPacketJson: JSON.stringify(report.entries[0].proposedPacket),
+      } },
+    });
+    await expect(publishDecision(db, { ...publication, previousEvidenceId: "wrong" })).rejects.toThrow(/superseded finding/);
+    await expect(publishDecision(db, { ...publication, siteId: "wrong" })).rejects.toThrow(/finding archive/);
+    expect(await db.opportunity.count({ where: { projectId: project.id } })).toBe(before);
     await publishDecision(db, {
       projectId: project.id,
+      siteId: site.id,
       decision: proposed!,
       findingType: finding.type,
       evidenceId: evidence.id,
     });
     const applied = await db.opportunity.findUniqueOrThrow({
-      where: { projectId_dedupKey: { projectId: project.id, dedupKey: proposed!.dedupKey } },
+      where: { projectId_siteId_dedupKey: { projectId: project.id, siteId: site.id, dedupKey: proposed!.dedupKey } },
     });
     expect(applied.title).toBe(projection!.title);
     expect(applied.summary).toBe(projection!.summary);
@@ -1030,11 +1135,28 @@ dbDescribe("customer-centred recommendations on a disposable schema", { timeout:
 
     await publishDecision(db, {
       projectId: project.id,
+      siteId: site.id,
       decision: proposed!,
       findingType: finding.type,
       evidenceId: evidence.id,
     });
     expect(await db.opportunity.count({ where: { projectId: project.id, dedupKey: proposed!.dedupKey } })).toBe(1);
+
+    const acceptance = {
+      siteId: site.id, opportunityId: applied.id, assignedTo: "reviewer", expectedDecisionId: proposed!.decisionId,
+    };
+    const replacement = await db.evidenceRecord.create({
+      data: {
+        projectId: project.id, siteId: site.id, kind: "research_finding", producer: "research-runner",
+        observedAt: new Date(), dimensions: { findingId: finding.id }, metrics: {}, observationHash: `replacement-${suffix}`,
+      },
+    });
+    await db.evidenceRecord.update({ where: { id: evidence.id }, data: { supersededById: replacement.id } });
+    await expect(acceptOpportunityForSite(db, acceptance)).rejects.toThrow(/active finding archive/);
+    expect(await db.task.count({ where: { opportunityId: applied.id } })).toBe(0);
+    await db.evidenceRecord.update({ where: { id: evidence.id }, data: { supersededById: null } });
+    const taskId = await acceptOpportunityForSite(db, acceptance);
+    expect(await db.baseline.count({ where: { taskId } })).toBe(1);
   });
 
 });

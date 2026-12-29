@@ -69,6 +69,7 @@ describe("phase 3 acceptance", () => {
         findUnique: async () => ({
           id: "opp-1",
           projectId: "proj-1",
+          siteId: "site-1",
           status: "detected",
           type: "O3_content_gap",
           title: proposal.title,
@@ -93,6 +94,7 @@ describe("phase 3 acceptance", () => {
       assignedTo: "owner@example.com",
       recommendationDecision: proposal,
       expectedProjectId: "proj-1",
+      expectedSiteId: "site-1",
       expectedDecisionId: null,
     });
 

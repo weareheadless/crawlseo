@@ -44,7 +44,7 @@ function fakeDb() {
       }),
       findUnique: vi.fn(async () => ({ costMicros: BigInt(1200), status: "ok" })),
     },
-    evidenceRecord: {
+    evidenceRecord: { findUnique: vi.fn(async () => null),
       upsert: vi.fn(async (args: { create: Record<string, unknown> }) => {
         const row = { id: `ev-${evidence.length + 1}`, ...args.create };
         evidence.push(row);

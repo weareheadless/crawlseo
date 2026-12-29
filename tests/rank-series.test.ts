@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   MIN_WEEK_IMPRESSIONS,
@@ -6,7 +6,25 @@ import {
   buildRankChart,
   combineWeeklySeries,
   isoWeekStart,
+  sampledRankSeries,
 } from "@/lib/funnel/rank-series";
+
+it("restricts sampled ranks to the active site and the requested interval", async () => {
+  const findMany = vi.fn(async () => []);
+  const db = { evidenceRecord: { findMany } } as never;
+  const now = new Date("2026-11-30T00:00:00Z");
+  const input = { projectId: "p", siteId: "s", queries: ["q"], weeks: 1, now };
+  await sampledRankSeries(db, input);
+  expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
+    where: {
+      projectId: "p", siteId: "s", kind: "serp_snapshot", supersededById: null,
+      site: { projectId: "p", retiredAt: null, project: { retiredAt: null } },
+      observedAt: { gte: new Date("2026-11-23T00:00:00Z"), lte: now },
+    },
+  }));
+  await expect(sampledRankSeries(db, { ...input, siteId: "" })).rejects.toThrow(/siteId/);
+  expect(findMany).toHaveBeenCalledTimes(1);
+});
 
 /**
  * CMP-004's chart maths.

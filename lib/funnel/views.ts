@@ -21,7 +21,7 @@ import {
   selectReviewCard,
   type ReviewDecisionContext,
 } from "@/lib/platform/decision-ready";
-import { parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
+import { parsePersistedDecision, readDecisionArchive, type EvidencePacket, type RecommendationDecision } from "@/lib/recommendation/contracts";
 import {
   loadStoryContext,
   matchCardStory,
@@ -321,6 +321,7 @@ function evidenceLine(record: RawEvidence, leg: EvidenceLeg): EvidenceLine {
 
 export type OpportunityFilter = {
   projectId: string;
+  siteId: string;
   statuses?: OpportunityStatus[];
   types?: OpportunityType[];
   dimensions?: OpportunityDimension[];
@@ -337,8 +338,6 @@ export type OpportunityFilter = {
   ids?: string[];
   /** Monthly-review card order; attached cards first in review order. */
   cardOrder?: ReviewCardOrder;
-  /** Site whose review blocks govern execution; resolved from the project when absent. */
-  siteId?: string;
   /** Pre-read review context; avoids a second review read on aggregated surfaces. */
   reviewContext?: ReviewDecisionContext;
 };
@@ -407,18 +406,8 @@ function decisionFromScoreInputs(inputs: unknown): OpportunityDetail["decision"]
 type ResolvedReference = { label: string; url: string | null };
 
 /** Resolve packet refs to readable labels and URLs for the detail page. */
-function resolvePacketReferences(packetJson: unknown): Map<string, ResolvedReference> {
+function resolvePacketReferences(packet: EvidencePacket | null): Map<string, ResolvedReference> {
   const refs = new Map<string, ResolvedReference>();
-  const packet = (() => {
-    if (typeof packetJson === "string") {
-      try {
-        return JSON.parse(packetJson) as Record<string, unknown>;
-      } catch {
-        return null;
-      }
-    }
-    return (packetJson ?? null) as Record<string, unknown> | null;
-  })();
   if (!packet) return refs;
   const facts = Array.isArray(packet.businessFacts) ? (packet.businessFacts as Array<Record<string, unknown>>) : [];
   for (const fact of facts) {
@@ -529,29 +518,12 @@ function emptyReviewContext(): ReviewDecisionContext {
 async function reviewContextForProject(
   db: FunnelDb,
   projectId: string | null | undefined,
-  siteId?: string,
+  siteId: string,
 ): Promise<ReviewDecisionContext> {
   if (!projectId) return emptyReviewContext();
-  let resolvedSiteId = siteId;
-  let siteDomain: string | null = null;
-  if (!resolvedSiteId) {
-    const siteReader = (db as unknown as {
-      site?: { findFirst?: (args: unknown) => Promise<{ id?: unknown; domain?: unknown } | null> };
-    }).site;
-    if (typeof siteReader?.findFirst === "function") {
-      const site = await siteReader.findFirst({
-        where: { projectId },
-        select: { id: true, domain: true },
-        orderBy: { createdAt: "asc" },
-      });
-      if (typeof site?.id === "string") resolvedSiteId = site.id;
-      if (typeof site?.domain === "string") siteDomain = site.domain;
-    }
-  }
   return readReviewDecisionContext(db, {
     projectId,
-    siteId: resolvedSiteId,
-    siteDomain,
+    siteId,
   });
 }
 
@@ -637,6 +609,7 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
   const opportunities = await db.opportunity.findMany({
     where: {
       projectId: filter.projectId,
+      siteId: filter.siteId,
       status: filter.statuses?.length ? { in: filter.statuses } : undefined,
       type: filter.types?.length ? { in: filter.types } : undefined,
       dimension: filter.dimensions?.length ? { in: filter.dimensions } : undefined,
@@ -681,14 +654,21 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
   const evidenceIds = [...new Set(edges.map((edge) => edge.fromId))];
   const evidence = evidenceIds.length
     ? await db.evidenceRecord.findMany({
-        where: { id: { in: evidenceIds } },
+        where: {
+          projectId: filter.projectId,
+          id: { in: evidenceIds },
+          OR: [{ siteId: filter.siteId }, { siteId: null, kind: "knowledge_fact" }],
+        },
         select: { id: true, kind: true, producer: true, observedAt: true, dimensions: true, metrics: true },
       })
     : [];
   const evidenceById = new Map(evidence.map((row) => [row.id, row as RawEvidence]));
   const clusterIds = [...new Set(opportunities.map((row) => row.clusterId).filter((id): id is string => Boolean(id)))];
   const clusters = clusterIds.length
-    ? await db.demandMapCluster.findMany({ where: { id: { in: clusterIds } }, select: { id: true, slug: true } })
+    ? await db.demandMapCluster.findMany({
+        where: { id: { in: clusterIds }, projectId: filter.projectId, siteId: filter.siteId },
+        select: { id: true, slug: true },
+      })
     : [];
   const clusterSlug = new Map(clusters.map((row) => [row.id, row.slug]));
   const reviewContext =
@@ -697,16 +677,8 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
   // Story labels are information for a reader, never a filter or gate. The
   // stored story map answers from the card's mapped page, then its job. No
   // trusted story means no story map, so the label stays null.
-  let storySiteId = filter.siteId ?? null;
-  if (!storySiteId && typeof db.site?.findFirst === "function") {
-    const site = await db.site.findFirst({
-      where: { projectId: filter.projectId },
-      select: { id: true },
-      orderBy: { createdAt: "asc" },
-    } as never) as { id?: string } | null;
-    storySiteId = typeof site?.id === "string" ? site.id : null;
-  }
-  const adviceSiteId = filter.siteId ?? storySiteId;
+  const storySiteId = filter.siteId;
+  const adviceSiteId = filter.siteId;
   const [storyContext, pendingAdvice] = await Promise.all([
     loadStoryContext(db, { projectId: filter.projectId, siteId: storySiteId }),
     adviceSiteId && opportunities.length > 0
@@ -783,9 +755,13 @@ export async function listOpportunities(db: FunnelDb, filter: OpportunityFilter)
 }
 
 /** One page per opportunity: the whole chain, both legs, task, delivery, outcome. */
-export async function getOpportunityDetail(db: FunnelDb, opportunityId: string): Promise<OpportunityDetail | null> {
-  const row = await db.opportunity.findUnique({
-    where: { id: opportunityId },
+export async function getOpportunityDetail(
+  db: FunnelDb,
+  opportunityId: string,
+  siteId: string,
+): Promise<OpportunityDetail | null> {
+  const row = await db.opportunity.findFirst({
+    where: { id: opportunityId, siteId, site: { retiredAt: null }, project: { retiredAt: null } },
     select: {
       id: true,
       projectId: true,
@@ -818,7 +794,11 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
   });
   const evidence = edges.length
     ? await db.evidenceRecord.findMany({
-        where: { id: { in: edges.map((edge) => edge.fromId) } },
+        where: {
+          projectId: row.projectId,
+          id: { in: edges.map((edge) => edge.fromId) },
+          OR: [{ siteId }, { siteId: null, kind: "knowledge_fact" }],
+        },
         orderBy: { observedAt: "desc" },
         select: { id: true, kind: true, producer: true, observedAt: true, dimensions: true, metrics: true },
       })
@@ -826,11 +806,14 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
 
   const lines = evidence.map((record) => evidenceLine(record as RawEvidence, legForKind(record.kind)));
   const cluster = row.clusterId
-    ? await db.demandMapCluster.findUnique({ where: { id: row.clusterId }, select: { slug: true } })
+    ? await db.demandMapCluster.findFirst({
+        where: { id: row.clusterId, projectId: row.projectId, siteId },
+        select: { slug: true },
+      })
     : null;
 
   const task = await db.task.findFirst({
-    where: { opportunityId },
+    where: { opportunityId, opportunity: { projectId: row.projectId, siteId } },
     orderBy: { createdAt: "desc" },
     select: {
       id: true,
@@ -845,7 +828,7 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
   });
 
   const linkedAction = await db.researchAction.findFirst({
-    where: { projectId: row.projectId, dedupeKey: `opportunity:${opportunityId}` },
+    where: { projectId: row.projectId, siteId, dedupeKey: `opportunity:${opportunityId}` },
     select: {
       agentTasks: {
         orderBy: { createdAt: "desc" },
@@ -856,19 +839,17 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
   });
 
   const canonical = parsePersistedDecision(row.recommendationDecision);
-  let packetJson: unknown = null;
+  let packet: EvidencePacket | null = null;
   if (canonical && row.recommendationEvidenceId) {
-    const packetRow = await db.evidenceRecord.findUnique({
-      where: { id: row.recommendationEvidenceId },
+    const packetRow = await db.evidenceRecord.findFirst({
+      where: { id: row.recommendationEvidenceId, projectId: row.projectId, siteId, kind: "research_finding" },
       select: { dimensions: true },
     });
-    const dimensions = (packetRow?.dimensions ?? null) as {
-      recommendationFinalPacketJson?: unknown;
-      recommendationPacketJson?: unknown;
-    } | null;
-    packetJson = dimensions?.recommendationFinalPacketJson ?? dimensions?.recommendationPacketJson ?? null;
+    packet = readDecisionArchive((packetRow?.dimensions ?? null) as Record<string, unknown> | null, {
+      projectId: row.projectId, siteId, findingId: canonical.candidateId, dedupKey: row.dedupKey,
+    }, canonical)?.packet ?? null;
   }
-  const references = resolvePacketReferences(packetJson);
+  const references = resolvePacketReferences(packet);
   const taskDecisionId = (task?.plan as { decisionId?: unknown } | null)?.decisionId;
   const decisionChanged = Boolean(
     task && canonical && typeof taskDecisionId === "string" && taskDecisionId !== canonical.decisionId
@@ -881,7 +862,7 @@ export async function getOpportunityDetail(db: FunnelDb, opportunityId: string):
       ])
     : [[], []];
 
-  const reviewContext = await reviewContextForProject(db, row.projectId);
+  const reviewContext = await reviewContextForProject(db, row.projectId, siteId);
   const state = decisionStateForView(row, reviewContext);
   const rawProposal = state.proposal;
   const rawDecision = canonical ? decisionFromCanonical(canonical, references) : decisionFromScoreInputs(row.scoreInputs);
@@ -977,9 +958,9 @@ export type FunnelCounts = {
   evidenceTotal: number;
 };
 
-export async function getFunnelCounts(db: FunnelDb, projectId: string): Promise<FunnelCounts> {
+export async function getFunnelCounts(db: FunnelDb, projectId: string, siteId: string): Promise<FunnelCounts> {
   const rows = await db.opportunity.findMany({
-    where: { projectId },
+    where: { projectId, siteId },
     select: { status: true, dimension: true, type: true, evidenceCompleteness: true, scoreValue: true, recommendationDecision: true },
   });
   const counts: FunnelCounts = {
@@ -1025,7 +1006,9 @@ export async function getFunnelCounts(db: FunnelDb, projectId: string): Promise<
   counts.byType = [...typeCounts.entries()]
     .map(([type, count]) => ({ type, count }))
     .sort((a, b) => b.count - a.count);
-  counts.evidenceTotal = await db.evidenceRecord.count({ where: { projectId } });
+  counts.evidenceTotal = await db.evidenceRecord.count({
+    where: { projectId, OR: [{ siteId }, { siteId: null, kind: "knowledge_fact" }] },
+  });
   return counts;
 }
 
@@ -1048,9 +1031,9 @@ export type DemandClusterRow = {
   openOpportunities: number;
 };
 
-export async function listDemandClusters(db: FunnelDb, projectId: string): Promise<DemandClusterRow[]> {
+export async function listDemandClusters(db: FunnelDb, projectId: string, siteId: string): Promise<DemandClusterRow[]> {
   const clusters = await db.demandMapCluster.findMany({
-    where: { projectId, supersededAt: null },
+    where: { projectId, siteId, supersededAt: null },
     orderBy: { slug: "asc" },
     select: {
       id: true,
@@ -1066,7 +1049,7 @@ export async function listDemandClusters(db: FunnelDb, projectId: string): Promi
   });
   const counts = await db.opportunity.groupBy({
     by: ["clusterId"],
-    where: { projectId, status: { in: ["detected", "accepted", "in_progress"] } },
+    where: { projectId, siteId, status: { in: ["detected", "accepted", "in_progress"] } },
     _count: { _all: true },
   });
   const countByCluster = new Map(counts.map((row) => [row.clusterId, row._count._all]));
@@ -1080,7 +1063,7 @@ export async function listDemandClusters(db: FunnelDb, projectId: string): Promi
     db.$queryRaw<Array<{ slug: string; query: string }>>`
       SELECT "dimensions"->>'cluster' AS slug, "dimensions"->>'query' AS query
       FROM "EvidenceRecord"
-      WHERE "projectId" = ${projectId}
+      WHERE "projectId" = ${projectId} AND "siteId" = ${siteId}
         AND "kind" = 'keyword_universe_membership'
         AND "supersededById" IS NULL
         AND "dimensions" ? 'cluster' AND "dimensions" ? 'query'
@@ -1092,7 +1075,7 @@ export async function listDemandClusters(db: FunnelDb, projectId: string): Promi
                ("metrics"->'first_party:position'->>'value')::float8
              )) AS position
       FROM "EvidenceRecord"
-      WHERE "projectId" = ${projectId}
+      WHERE "projectId" = ${projectId} AND "siteId" = ${siteId}
         AND "kind" = 'keyword_rank'
         AND "supersededById" IS NULL
         AND COALESCE(
@@ -1153,10 +1136,10 @@ export type TaskRow = {
   positionDelta: number | null;
 };
 
-export async function listTasks(db: FunnelDb, projectId: string, statuses?: TaskStatus[]): Promise<TaskRow[]> {
+export async function listTasks(db: FunnelDb, projectId: string, siteId: string, statuses?: TaskStatus[]): Promise<TaskRow[]> {
   const tasks = await db.task.findMany({
     where: {
-      opportunity: { projectId },
+      opportunity: { projectId, siteId },
       status: statuses?.length ? { in: statuses } : undefined,
     },
     orderBy: [{ createdAt: "desc" }],
@@ -1218,11 +1201,12 @@ export type EvidenceRow = {
 
 export async function listEvidence(
   db: FunnelDb,
-  filter: { projectId: string; kinds?: EvidenceRecordKind[]; search?: string; limit?: number }
+  filter: { projectId: string; siteId: string; kinds?: EvidenceRecordKind[]; search?: string; limit?: number }
 ): Promise<EvidenceRow[]> {
   const records = await db.evidenceRecord.findMany({
     where: {
       projectId: filter.projectId,
+      OR: [{ siteId: filter.siteId }, { siteId: null, kind: "knowledge_fact" }],
       kind: filter.kinds?.length ? { in: filter.kinds } : undefined,
     },
     orderBy: { observedAt: "desc" },
@@ -1237,8 +1221,17 @@ export async function listEvidence(
       supersededById: true,
     },
   });
+  const opportunityIds = await db.opportunity.findMany({
+    where: { projectId: filter.projectId, siteId: filter.siteId },
+    select: { id: true },
+  });
   const edges = await db.evidenceEdge.findMany({
-    where: { fromType: "evidence_record", fromId: { in: records.map((row) => row.id) } },
+    where: {
+      fromType: "evidence_record",
+      fromId: { in: records.map((row) => row.id) },
+      toType: "opportunity",
+      toId: { in: opportunityIds.map((row) => row.id) },
+    },
     select: { fromId: true },
   });
   const usage = new Map<string, number>();
@@ -1314,14 +1307,14 @@ export type FunnelOverview = {
   clusters: number;
 };
 
-export async function getFunnelOverview(db: FunnelDb, projectId: string, siteId?: string): Promise<FunnelOverview> {
+export async function getFunnelOverview(db: FunnelDb, projectId: string, siteId: string): Promise<FunnelOverview> {
   const [counts, tasks, evidenceTotal, clusters, outcomes, reviewOrder, reviewContext] = await Promise.all([
-    getFunnelCounts(db, projectId),
-    listTasks(db, projectId),
-    db.evidenceRecord.count({ where: { projectId } }),
-    db.demandMapCluster.count({ where: { projectId } }),
+    getFunnelCounts(db, projectId, siteId),
+    listTasks(db, projectId, siteId),
+    db.evidenceRecord.count({ where: { projectId, OR: [{ siteId }, { siteId: null, kind: "knowledge_fact" }] } }),
+    db.demandMapCluster.count({ where: { projectId, siteId } }),
     db.outcomeObservation.findMany({
-      where: { task: { opportunity: { projectId } } },
+      where: { task: { opportunity: { projectId, siteId } } },
       select: {
         verdict: true,
         task: {
@@ -1336,8 +1329,8 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string, siteId?
   ]);
   const openOpportunities = await listOpportunities(db, {
     projectId,
-    statuses: ["detected", "accepted", "in_progress"],
     siteId,
+    statuses: ["detected", "accepted", "in_progress"],
     reviewContext,
   });
   // A reviewed site shows only what a person can act on today, through the same
@@ -1364,7 +1357,7 @@ export async function getFunnelOverview(db: FunnelDb, projectId: string, siteId?
   // several queries that could drift: `measured` and `observationRows` are the same
   // number by construction, and the delivered list is the denominator.
   const deliveredTasks = await db.task.findMany({
-    where: { status: "delivered", opportunity: { projectId } },
+    where: { status: "delivered", opportunity: { projectId, siteId } },
     select: {
       id: true,
       updatedAt: true,

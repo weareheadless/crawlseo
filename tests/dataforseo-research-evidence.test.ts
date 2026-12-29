@@ -37,7 +37,7 @@ function fakeDb() {
       }),
       findUnique: vi.fn(async () => ({ costMicros: BigInt(4200), status: "succeeded" })),
     },
-    evidenceRecord: {
+    evidenceRecord: { findUnique: vi.fn(async () => null),
       upsert: vi.fn(async (args: { where: { projectId_kind_observationHash: { observationHash: string } }; create: Record<string, unknown> }) => {
         const hash = args.where.projectId_kind_observationHash.observationHash;
         const existing = evidence.find((row) => row.observationHash === hash);

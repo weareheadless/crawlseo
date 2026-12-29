@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { runDetectors } from "@/lib/funnel/detectors";
+import { projectBusinessSchemaMismatch } from "@/lib/funnel/backfill";
 import { acceptOpportunityIntoTask, confirmHumanStep, recordDeliveryOutcome } from "@/lib/funnel/join";
 
 /**
@@ -11,6 +12,46 @@ import { acceptOpportunityIntoTask, confirmHumanStep, recordDeliveryOutcome } fr
  */
 
 const AT = new Date("2026-11-03T00:00:00.000Z");
+
+describe("business-schema semantic evidence projection", () => {
+  it("projects only persisted mismatch verdicts and keeps their crawler provenance", () => {
+    expect(projectBusinessSchemaMismatch({
+      id: "crawl-issue-1",
+      details: {
+        kind: "business_schema_semantics",
+        status: "mismatch",
+        field: "businessName",
+        stableKey: "page:businessName:visible",
+        expected: "Canonical Name",
+        observed: "Other Name",
+      },
+    })).toEqual({
+      field: "businessName",
+      stableKey: "page:businessName:visible",
+      expected: "Canonical Name",
+      observed: "Other Name",
+      sourceIssueId: "crawl-issue-1",
+    });
+  });
+
+  it("does not turn unknown or absent semantic verdicts into mismatch or closure evidence", () => {
+    expect(projectBusinessSchemaMismatch({
+      id: "unknown",
+      details: { kind: "business_schema_semantics", status: "unknown", field: "businessName" },
+    })).toBeNull();
+    expect(projectBusinessSchemaMismatch({
+      id: "other",
+      details: { kind: "sitemap_coverage", status: "mismatch", field: "businessName" },
+    })).toBeNull();
+    // A successful comparison currently persists no positive per-field verdict.
+    // Backfill only projects explicit mismatch rows, so silence cannot become a
+    // false sentinel that would make this mismatch look closed.
+    expect(projectBusinessSchemaMismatch({
+      id: "no-semantic-row",
+      details: undefined,
+    })).toBeNull();
+  });
+});
 
 function mockDb(seed: Array<Record<string, unknown>>) {
   const opportunities = new Map<string, Record<string, unknown>>();
@@ -38,9 +79,12 @@ function mockDb(seed: Array<Record<string, unknown>>) {
           })
           .filter((row) => args?.where?.scoreValue?.lt == null || ((row.scoreValue as number) ?? 0) < args.where.scoreValue.lt);
       }),
-      findUnique: vi.fn(async (args: { where: { id?: string; projectId_dedupKey?: { dedupKey: string } } }) => {
+      findUnique: vi.fn(async (args: { where: { id?: string; projectId_siteId_dedupKey?: { projectId: string; siteId: string | null; dedupKey: string } } }) => {
         if (args.where.id) return opportunities.get(args.where.id) ?? null;
-        for (const row of opportunities.values()) if (row.dedupKey === args.where.projectId_dedupKey!.dedupKey) return row;
+        const key = args.where.projectId_siteId_dedupKey!;
+        for (const row of opportunities.values()) {
+          if (row.projectId === key.projectId && row.siteId === key.siteId && row.dedupKey === key.dedupKey) return row;
+        }
         return null;
       }),
       create: vi.fn(async (args: { data: Record<string, unknown> }) => {
@@ -134,7 +178,7 @@ describe("crawl gap → work lifecycle (ported from the retired action factory)"
   it("turns a crawl gap into an opportunity, a task, a delivery and an outcome", async () => {
     const { db, opportunities, tasks } = mockDb([crawlIssue, pageDemand]);
 
-    await runDetectors(db, "p1", { now: AT });
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
     expect(opportunities.size).toBe(1);
     const opportunity = [...opportunities.values()][0];
     expect(opportunity.type).toBe("O8_structured_data_gap");
@@ -144,16 +188,20 @@ describe("crawl gap → work lifecycle (ported from the retired action factory)"
     const taskId = await acceptOpportunityIntoTask(db, opportunity.id as string, {
       title: String(opportunity.title),
       assignedTo: "dana",
+      expectedProjectId: "p1",
+      expectedSiteId: "site-one",
     });
     expect(opportunities.get(opportunity.id as string)?.status).toBe("accepted");
     expect(tasks[0]).toMatchObject({ opportunityId: opportunity.id, status: "todo", assignedTo: "dana" });
 
-      await confirmHumanStep(db, taskId, { status: "in_progress", confirmedBy: "dana", expectedProjectId: "p1", opportunityId: String(opportunity.id) });
-      await confirmHumanStep(db, taskId, { status: "delivered", confirmedBy: "dana", expectedProjectId: "p1", opportunityId: String(opportunity.id) });
+      await confirmHumanStep(db, taskId, { status: "in_progress", confirmedBy: "dana", expectedProjectId: "p1", expectedSiteId: "site-one", opportunityId: String(opportunity.id) });
+      await confirmHumanStep(db, taskId, { status: "delivered", confirmedBy: "dana", expectedProjectId: "p1", expectedSiteId: "site-one", opportunityId: String(opportunity.id) });
     expect(tasks[0].status).toBe("delivered");
 
     await recordDeliveryOutcome(db, {
       taskId,
+      projectId: "p1",
+      siteId: "site-one",
       baseline: { metrics: { "first_party:issueCount": { value: 1, unit: "count" } }, observedAt: new Date("2026-11-03T00:00:00.000Z") },
       after: { metrics: { "first_party:issueCount": { value: 0, unit: "count" } }, observedAt: new Date("2026-11-10T00:00:00.000Z") },
       verdict: "verified_win",
@@ -166,8 +214,8 @@ describe("crawl gap → work lifecycle (ported from the retired action factory)"
     // Demand is part of the fixture: a schema gap whose page earns nothing is a health
     // line now, so omitting it would leave this test asserting an empty board.
     const { db, opportunities } = mockDb([crawlIssue, pageDemand]);
-    await runDetectors(db, "p1", { now: AT });
-    await runDetectors(db, "p1", { now: AT });
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
     expect(opportunities.size).toBe(1);
   });
 
@@ -175,7 +223,7 @@ describe("crawl gap → work lifecycle (ported from the retired action factory)"
     // The gate: a presentational gap is not an opportunity until the page it affects
     // carries demand. Its row stays on the crawl page, and the run counts it.
     const { db, opportunities } = mockDb([crawlIssue]);
-    const result = await runDetectors(db, "p1", { now: AT });
+    const result = await runDetectors(db, "p1", { siteId: "site-one", now: AT });
     expect(opportunities.size).toBe(0);
     expect(result.hygieneOnly).toBe(1);
   });
@@ -193,7 +241,7 @@ describe("crawl gap → work lifecycle (ported from the retired action factory)"
       metrics: { "first_party:issueCount": { value: 2, unit: "count", source: "first_party" } },
     }));
     const { db, opportunities } = mockDb(broken);
-    const result = await runDetectors(db, "p1", { now: AT });
+    const result = await runDetectors(db, "p1", { siteId: "site-one", now: AT });
     expect([...opportunities.values()].some((row) => row.type === "O7_technical_defect")).toBe(true);
     expect(result.hygieneOnly ?? 0).toBe(0);
   });

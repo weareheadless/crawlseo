@@ -1,16 +1,13 @@
 import { chatJson } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
+import { canonicalKeyword } from "@/lib/research/keyword-identity";
 
 /**
  * Search seeds for a site with no measured demand.
  *
- * Search Console cannot seed discovery when it has two queries, and the owner's
- * service labels are navigation text, not search phrases: `Private freediving
- * coaching Playa del Carmen` returns zero keywords from the provider while
- * `freediving Playa del Carmen` returns eight. The provider only expands phrases
- * that people actually type, so something has to turn the business into market
- * language. That is a judgement call about the business, which is what the model
- * is for.
+ * Search Console may have too little visibility to seed discovery. Owner service
+ * labels and offer context are not necessarily phrases buyers search, so the
+ * model uses the business and market context to propose possible search language.
  *
  * There is no deterministic fallback: string surgery on service labels is a
  * market judgement made by code. The model call runs on the host chain, which
@@ -31,6 +28,8 @@ export type DiscoverySeedInput = {
   /** Phrases already measured, so the model does not spend a seed on them. */
   knownQueries: string[];
   limit: number;
+  market?: { country: string | null; locationCode: number | null };
+  offers?: unknown[];
 };
 
 export type DiscoverySeedResult = {
@@ -38,11 +37,8 @@ export type DiscoverySeedResult = {
   source: "model" | "none";
   model: string | null;
   error: string | null;
+  excluded?: number;
 };
-
-function normalize(value: string): string {
-  return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
-}
 
 export async function proposeDiscoverySeeds(input: DiscoverySeedInput): Promise<DiscoverySeedResult> {
   const config = contentWriterConfig();
@@ -59,17 +55,17 @@ export async function proposeDiscoverySeeds(input: DiscoverySeedInput): Promise<
       location: input.location,
       serviceArea: input.serviceArea,
       audience: input.audience,
+      market: input.market,
+      offers: input.offers,
     },
-    pageTitles: input.pageTitles.slice(0, 40),
-    alreadyMeasured: input.knownQueries.slice(0, 40),
+    pageTitles: input.pageTitles,
+    alreadyMeasured: input.knownQueries,
     limit: input.limit,
   };
   const system = [
-    "You turn a business into the short search phrases its buyers type.",
-    "You are given the owner's services, location and page titles. The services are navigation labels, often too long to be searched.",
-    "Return the shortest phrases a buyer would type into Google: one to three words, in the site language. The head term matters most.",
-    "A long phrase is not a keyword. The provider only expands phrases that exist in its index, so 'freediving course Playa del Carmen' returns nothing while 'freediving' returns thousands of searches a month and expands to every place variant.",
-    "Prefer the trade word on its own (freediving, ceramics, roofing), then the trade with the place, then one specific service. Do not include the brand name. Do not repeat a phrase already measured.",
+    "Use the supplied business, market, offers, pages, and measured queries to judge whether there are useful buyer search phrases to discover.",
+    "Offers with zero measured visibility are in scope; they are not excluded just because current search data is absent. You may return no seeds when none are justified.",
+    "Return concise phrases buyers might search, in the site language. Do not include the brand name or repeat a measured phrase.",
     `Return exactly one JSON object: { seeds: string[] } with at most ${input.limit} entries, most valuable first.`,
   ].join("\n");
 
@@ -83,25 +79,33 @@ export async function proposeDiscoverySeeds(input: DiscoverySeedInput): Promise<
       timeoutMs: 90_000,
       jsonMode: false,
     });
-    const record = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-    const rows = Array.isArray(record.seeds) ? record.seeds : [];
-    const known = new Set(input.knownQueries.map(normalize));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray((parsed as Record<string, unknown>).seeds)) {
+      return { seeds: [], source: "none", model: config.model, error: "the model returned an invalid seed response" };
+    }
+    const rows = (parsed as Record<string, unknown>).seeds as unknown[];
+    const known = new Set(input.knownQueries.map(canonicalKeyword).filter(Boolean));
     const seeds: string[] = [];
+    const seen = new Set<string>();
+    let excluded = 0;
     for (const row of rows) {
-      if (typeof row !== "string") continue;
+      if (typeof row !== "string") {
+        excluded++;
+        continue;
+      }
       const seed = row.trim().replace(/\s+/g, " ");
-      if (!seed || seed.length > 70) continue;
-      // A seed longer than four words is a sentence, and the provider will not
-      // expand it: it returns nothing for phrases that are not in its index.
-      if (seed.split(/\s+/).length > 4) continue;
-      const key = normalize(seed);
-      if (!key || known.has(key) || seeds.some((existing) => normalize(existing) === key)) continue;
+      if (!seed || seed.length > 70) {
+        excluded++;
+        continue;
+      }
+      const key = canonicalKeyword(seed);
+      if (!key || known.has(key) || seen.has(key)) {
+        excluded++;
+        continue;
+      }
+      seen.add(key);
       seeds.push(seed);
     }
-    if (seeds.length === 0) {
-      return { seeds: [], source: "none", model: config.model, error: "the model returned no usable seed" };
-    }
-    return { seeds: seeds.slice(0, input.limit), source: "model", model: config.model, error: null };
+    return { seeds, source: "model", model: config.model, error: null, ...(excluded ? { excluded } : {}) };
   } catch (error) {
     return {
       seeds: [],

@@ -1,4 +1,5 @@
 import { chatJson } from "@/lib/ai/chat";
+import { ChatDispatchError } from "@/lib/ai/dispatch-error";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import {
   finaliseDecision,
@@ -115,7 +116,8 @@ export type AssessmentOutcome =
 
 export async function assessRecommendation(
   packet: EvidencePacket,
-  opts: { maxAttempts?: number; ledger?: AnalysisLedger; now?: Date; round?: number; feedback?: string } = {}
+  opts: { maxAttempts?: number; ledger?: AnalysisLedger; now?: Date; round?: number; feedback?: string;
+    beforeDispatch?: () => Promise<void> } = {}
 ): Promise<AssessmentOutcome> {
   const config = contentWriterConfig();
   if (!config) throw new Error("No model account is configured for recommendation assessment (host LLM chain or CONTENT_LLM_API_KEY)");
@@ -152,7 +154,8 @@ export async function assessRecommendation(
         timeoutMs: ledger.policy.timeoutMs,
         // Charge every transport attempt immediately before it is dispatched,
         // including retries. A failed request still spends the run's allowance.
-        beforeAttempt: () => {
+        beforeAttempt: async () => {
+          await opts.beforeDispatch?.();
           if (!ledger.canCallModel()) throw new Error("analysis model-call budget exhausted before dispatch");
           ledger.chargeModelCall(round, attempt === 1 ? "assessment transport" : "repair transport");
         },
@@ -173,6 +176,7 @@ export async function assessRecommendation(
       });
       rawAttempts.push(raw);
     } catch (error) {
+      if (error instanceof ChatDispatchError) throw error;
       lastErrors = [error instanceof Error ? error.message : String(error)];
       if (!history.some((entry) => entry.kind === "transport_error" && entry.attempt === attempt)) {
         history.push({

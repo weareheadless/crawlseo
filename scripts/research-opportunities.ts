@@ -11,11 +11,8 @@
  * proposals from the stored map". What is left here is argument parsing,
  * printing and where the report file goes.
  *
- * Both modes draft proposals with the model, because the board's copy, targets
- * and confidence come from the evidence rather than from a template. Dry run
- * prints them and writes nothing; execute stores them in the existing
- * Opportunity table. `--ai` adds one critique review, which can challenge a
- * proposal but cannot add queries, pages or evidence.
+ * Dry run checks the stored map and receipt without model calls or writes.
+ * Execute drafts and stores proposals. `--ai` adds an advisory critique.
  */
 
 import { loadEnvConfig } from "@next/env";
@@ -25,63 +22,8 @@ import path from "node:path";
 
 import { runOpportunitiesStage } from "@/lib/research/opportunities-stage";
 import type { Proposal } from "@/lib/research/opportunity-generation";
+import { researchArgs, ResearchCliError } from "./research-cli";
 
-loadEnvConfig(process.cwd());
-
-type Args = {
-  siteId: string;
-  month?: string;
-  mode: "dry-run" | "execute";
-  approval?: string;
-  ai: boolean;
-  refresh: boolean;
-  out?: string;
-  json: boolean;
-};
-
-class CliError extends Error {
-  constructor(message: string, readonly exitCode: number) {
-    super(message);
-    this.name = "CliError";
-  }
-}
-
-function parseArgs(argv: string[]): Args {
-  const values = new Map<string, string>();
-  const flags = new Set<string>();
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (!arg.startsWith("--")) throw new CliError(`unexpected argument ${arg}`, 2);
-    const equals = arg.indexOf("=");
-    if (equals !== -1) {
-      values.set(arg.slice(2, equals), arg.slice(equals + 1));
-      continue;
-    }
-    const name = arg.slice(2);
-    const next = argv[index + 1];
-    if (!next || next.startsWith("--")) {
-      flags.add(name);
-      continue;
-    }
-    values.set(name, next);
-    index += 1;
-  }
-  const siteId = values.get("site");
-  if (!siteId) throw new CliError("--site <siteId> is required", 2);
-  const dryRun = flags.has("dry-run");
-  const execute = flags.has("execute");
-  if (dryRun === execute) throw new CliError("choose exactly one of --dry-run or --execute", 2);
-  return {
-    siteId,
-    month: values.get("month"),
-    mode: execute ? "execute" : "dry-run",
-    approval: values.get("approval"),
-    ai: flags.has("ai"),
-    refresh: flags.has("refresh"),
-    out: values.get("out"),
-    json: flags.has("json"),
-  };
-}
 
 function printProposals(proposals: Proposal[]): void {
   for (const proposal of proposals) {
@@ -94,53 +36,57 @@ function printProposals(proposals: Proposal[]): void {
   }
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+export async function main(argv = process.argv.slice(2)): Promise<void> {
+  const { common, flag, value } = researchArgs(argv, "opportunities");
+  loadEnvConfig(process.cwd());
   const db = new PrismaClient();
   try {
-    const month = args.month?.trim() || new Date().toISOString().slice(0, 7);
-    const site = await db.site.findUnique({ where: { id: args.siteId }, select: { domain: true } });
-    const slug = (site?.domain ?? args.siteId).replace(/[^a-z0-9.-]+/gi, "-");
-    const outPath = args.out ?? path.join("docs", `${slug}-opportunities-${month}.md`);
-
+    const month = common.month ?? new Date().toISOString().slice(0, 7);
+    const requestedOut = value("out");
+    let reportPath: string | null = null;
     const result = await runOpportunitiesStage(db, {
-      siteId: args.siteId,
+      siteId: common.siteId,
       month,
-      mode: args.mode,
-      approval: args.approval,
-      ai: args.ai,
-      refresh: args.refresh,
+      mode: common.mode,
+      approval: common.approval,
+      ai: flag("ai"),
+      refresh: flag("refresh"),
+      allowPartial: flag("allow-partial"),
       onNote: (message) => process.stderr.write(`${message}\n`),
-      reports: {
+      reports: common.mode === "execute" ? {
         write: async (name, body) => {
-          const target = name.endsWith(`-opportunities-${month}.md`) ? outPath : path.join("docs", name);
+          const target = requestedOut ?? path.join("docs", name);
           await writeFile(target, body, "utf8");
+          reportPath = target;
         },
-      },
+      } : undefined,
     });
 
     if (result.status === "failed") {
-      if (args.json) process.stdout.write(`${JSON.stringify({ status: "failed", detail: result.detail }, null, 2)}\n`);
-      else process.stderr.write(`${result.detail}\n`);
+      if (flag("json")) process.stdout.write(`${JSON.stringify({ ...result, reportPath }, null, 2)}\n`);
+      else process.stderr.write(`${result.detail}${result.runId ? `\nrun: ${result.runId}` : ""}${reportPath ? `\nreport: ${reportPath}` : ""}\n`);
       process.exitCode = 4;
       return;
     }
 
     if (result.status === "skipped") {
-      if (args.json) {
-        process.stdout.write(`${JSON.stringify({ status: "existing", runId: result.runId }, null, 2)}\n`);
+      if (flag("json")) {
+        const info = common.mode === "dry-run"
+          ? { status: "planned", topicMapRunId: result.runId, detail: result.detail }
+          : { status: "existing", runId: result.runId, detail: result.detail };
+        process.stdout.write(`${JSON.stringify({ ...info, reportPath }, null, 2)}\n`);
       } else {
-        process.stdout.write(`existing opportunity run: ${result.runId}; ${result.detail}\n`);
+        process.stdout.write(`${result.detail}\n`);
       }
       process.exitCode = 0;
       return;
     }
 
-    if (args.json) {
-      process.stdout.write(`${JSON.stringify({ status: "completed", runId: result.runId, proposals: result.proposals, detail: result.detail }, null, 2)}\n`);
+    if (flag("json")) {
+      process.stdout.write(`${JSON.stringify({ status: "completed", runId: result.runId, proposals: result.proposals, detail: result.detail, reportPath }, null, 2)}\n`);
     } else {
       printProposals(result.proposals);
-      process.stdout.write(`${result.detail}\nrun: ${result.runId}\nreport: ${args.mode === "dry-run" ? outPath : "-"}\n`);
+      process.stdout.write(`${result.detail}\nrun: ${result.runId}${reportPath ? `\nreport: ${reportPath}` : ""}\n`);
     }
     process.exitCode = 0;
   } finally {
@@ -148,12 +94,7 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
-  if (error instanceof CliError) {
-    process.stderr.write(`${error.message}\n`);
-    process.exitCode = error.exitCode;
-    return;
-  }
+if (process.argv[1]?.endsWith("research-opportunities.ts")) main().catch((error) => {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
+  process.exitCode = error instanceof ResearchCliError ? 2 : 1;
 });

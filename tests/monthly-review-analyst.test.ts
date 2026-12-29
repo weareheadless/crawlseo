@@ -8,6 +8,7 @@ import {
   type ToolSpend,
 } from "@/lib/reports/monthly-review-analyst";
 import { citationIndex } from "@/lib/reports/monthly-site-review-pack";
+import { competitiveScope } from "@/lib/dataforseo/competitive-requests";
 
 /**
  * The citation index the pack builds: dotted path to the exact number or string
@@ -542,6 +543,7 @@ describe("runTool budgets", () => {
         locale: "en:2840",
         requestedAt: new Date("2026-12-10T00:00:00Z"),
         deliveredAt: new Date("2026-12-10T00:00:00Z"),
+        createdAt: new Date("2026-12-10T00:00:00Z"),
         status: "succeeded",
         payload: { query: "example query", organic: [
           { domain: "competitor.example", url: "https://competitor.example/a", title: "A", rank: 1 },
@@ -583,6 +585,179 @@ describe("runTool budgets", () => {
     expect(budget).toEqual({ toolCalls: 2, paidCalls: 3, costMicros: 9_000 });
   });
 
+  it("pages both stored AI answer sources through the analyst tool using trusted site and cutoff, and reports failed evidence", async () => {
+    const cutoff = new Date("2026-12-17T00:00:00Z");
+    const date = (value: string) => new Date(value);
+    const makeEvidence = (input: {
+      id: string;
+      kind: string;
+      product: string;
+      status?: string;
+      observedAt?: string;
+      question?: string;
+      surface?: string;
+      searchedKeyword?: string;
+      payload: unknown;
+    }) => ({
+      id: input.id,
+      projectId: "project-1",
+      siteId: "site-1",
+      kind: input.kind,
+      observedAt: date(input.observedAt ?? "2026-12-10T00:00:00Z"),
+      createdAt: date(input.observedAt ?? "2026-12-10T00:00:00Z"),
+      rawResponseId: `raw-${input.id}`,
+      dimensions: input.kind === "ai_visibility_observation"
+        ? {
+            question: input.question ?? "example query",
+            locale: "en:2840",
+            device: "desktop",
+            surface: input.surface,
+            searchedKeyword: input.searchedKeyword,
+          }
+        : { query: "example query", locale: "en:2840", device: "desktop" },
+      metrics: {},
+      supersededById: null,
+      rawResponse: {
+        id: `raw-${input.id}`,
+        provider: "dataforseo",
+        product: input.product,
+        endpoint: "fixture",
+        locale: "en:2840",
+        requestedAt: date("2026-12-10T00:00:00Z"),
+        deliveredAt: date(input.observedAt ?? "2026-12-10T00:00:00Z"),
+        createdAt: date(input.observedAt ?? "2026-12-10T00:00:00Z"),
+        status: input.status ?? "succeeded",
+        payload: input.payload,
+      },
+    });
+    const rows = [
+      makeEvidence({
+        id: "serp-overview",
+        kind: "serp_snapshot",
+        product: "serp",
+        payload: {
+          query: "example query",
+          organic: [],
+          localPack: [],
+          aiOverviews: [{ text: "SERP AI overview", citations: ["https://source.example/page"] }],
+        },
+      }),
+      makeEvidence({
+        id: "stored-answer",
+        kind: "ai_visibility_observation",
+        product: "ai_visibility",
+        surface: "google_ai_overview",
+        searchedKeyword: "searched phrase",
+        payload: {
+          question: "example query",
+          answerText: "Stored AI answer",
+          citations: ["https://source.example/page"],
+        },
+      }),
+      makeEvidence({
+        id: "failed-answer",
+        kind: "ai_visibility_observation",
+        product: "ai_visibility",
+        status: "failed",
+        payload: { question: "example query", answerText: "Must not appear" },
+      }),
+      makeEvidence({
+        id: "after-cutoff",
+        kind: "ai_visibility_observation",
+        product: "ai_visibility",
+        observedAt: "2026-12-18T00:00:00Z",
+        payload: { question: "example query", answerText: "Future answer" },
+      }),
+    ];
+    const siteCalls: unknown[] = [];
+    const evidenceCalls: unknown[] = [];
+    const d = deps({
+      cutoff,
+      db: {
+        keyword: { findMany: async () => [] },
+        crawl: { findFirst: async () => null },
+        auditPage: { findMany: async () => [] },
+        opportunity: { findMany: async () => [] },
+        site: {
+          findFirst: async (args) => {
+            siteCalls.push(args);
+            return { id: "site-1", projectId: "project-1" };
+          },
+        },
+        evidenceRecord: {
+          findMany: async (args) => {
+            evidenceCalls.push(args);
+            return rows;
+          },
+        },
+      },
+    });
+    const budget = spend();
+    const first = JSON.parse(await runTool(
+      "competitive_observations",
+      {
+        query: "example query",
+        locale: "en:2840",
+        device: "desktop",
+        cursor: 0,
+        pageSize: 1,
+        projectId: "untrusted-project",
+        siteId: "untrusted-site",
+        cutoff: "2099-01-01",
+      },
+      d,
+      budget,
+    ));
+    expect(first.aiAnswers).toHaveLength(1);
+    expect(first.aiAnswers[0]).toMatchObject({
+      evidenceId: "serp-overview",
+      source: "dataforseo:serp",
+      surface: "google_ai_overview",
+      searchedKeyword: "example query",
+      text: "SERP AI overview",
+    });
+    expect(first.pagination).toMatchObject({ totalItems: 2, deferredItems: 1, nextCursor: 1 });
+
+    const second = JSON.parse(await runTool(
+      "competitive_observations",
+      { query: "example query", locale: "en:2840", device: "desktop", cursor: first.pagination.nextCursor, pageSize: 1 },
+      d,
+      budget,
+    ));
+    expect(second.aiAnswers).toEqual([
+      expect.objectContaining({
+        evidenceId: "stored-answer",
+        source: "dataforseo:ai_visibility",
+        surface: "google_ai_overview",
+        searchedKeyword: "searched phrase",
+        text: "Stored AI answer",
+      }),
+    ]);
+    expect(second.coverage).toMatchObject({
+      aiAnswers: "observed",
+      excluded: { unsuccessfulProvider: 1 },
+    });
+    expect(second.pagination).toMatchObject({ totalItems: 2, deferredItems: 0, nextCursor: null });
+    expect(siteCalls).toHaveLength(2);
+    expect(siteCalls[0]).toMatchObject({
+      where: { id: "site-1", projectId: "project-1" },
+    });
+    expect(siteCalls[1]).toMatchObject({
+      where: { id: "site-1", projectId: "project-1" },
+    });
+    expect(evidenceCalls[0]).toMatchObject({
+      where: {
+        projectId: "project-1",
+        siteId: "site-1",
+        observedAt: { lte: cutoff },
+        createdAt: { lte: cutoff },
+      },
+    });
+    expect(JSON.stringify([first, second])).not.toContain("Future answer");
+    expect(JSON.stringify([first, second])).not.toContain("Must not appear");
+    expect(budget).toEqual({ toolCalls: 2, paidCalls: 0, costMicros: 0 });
+  });
+
   it("reports invalid pagination and missing stored-observation wiring as JSON without spending", async () => {
     const budget = spend();
     const badCursor = JSON.parse(await runTool("competitive_observations", { cursor: -1 }, deps(), budget));
@@ -592,7 +767,148 @@ describe("runTool budgets", () => {
     expect(budget).toEqual({ toolCalls: 2, paidCalls: 0, costMicros: 0 });
   });
 
-  it("keeps oversized observation records reconstructable across continuation pages", async () => {
+  it("paginates dedicated competitive snapshots at section boundaries and reconstructs a large snapshot", async () => {
+    const cutoff = new Date("2026-12-17T00:00:00Z");
+    const longAddress = `/large/${"evidence".repeat(1_000)}`;
+    const request = {
+      kind: "relevant_pages",
+      target: "example.test",
+      languageCode: "en",
+      locationCode: 2840,
+      limit: 1,
+      offset: 0,
+    } as const;
+    const smallRequest = { ...request, offset: 1 };
+    const sourceEvidence = {
+      id: "source-serp",
+      projectId: "project-1",
+      siteId: "site-1",
+      kind: "serp_snapshot",
+      observedAt: new Date("2026-12-10T00:00:00Z"),
+      createdAt: new Date("2026-12-10T00:00:00Z"),
+      rawResponseId: "raw-source",
+      dimensions: { query: "large query", locale: "en:2840", device: "desktop" },
+      metrics: {},
+      supersededById: null,
+      rawResponse: {
+        id: "raw-source", provider: "dataforseo", product: "serp", endpoint: "fixture",
+        locale: "en:2840", requestedAt: new Date("2026-12-10T00:00:00Z"),
+        deliveredAt: new Date("2026-12-10T00:00:00Z"), status: "succeeded",
+        createdAt: new Date("2026-12-10T00:00:00Z"),
+        payload: {
+          query: "large query",
+          organic: [{ domain: "example.test", url: "https://example.test/", title: "Target", rank: 1 }],
+        },
+      },
+    };
+    const snapshot = {
+      id: "large-snapshot",
+      projectId: "project-1",
+      siteId: "site-1",
+      kind: "competitive_snapshot",
+      observedAt: new Date("2026-12-10T00:00:00Z"),
+      createdAt: new Date("2026-12-10T00:00:00Z"),
+      rawResponseId: "raw-large",
+      dimensions: {
+        requestJson: JSON.stringify(request),
+        requestKind: "relevant_pages",
+        scope: competitiveScope(request),
+        sourceEvidenceIds: ["source-serp"],
+        locale: "en:2840",
+      },
+      metrics: {},
+      supersededById: null,
+      rawResponse: {
+        id: "raw-large", provider: "dataforseo", product: "competitive",
+        endpoint: "/v3/dataforseo_labs/google/relevant_pages/live", locale: "en:2840",
+        requestedAt: new Date("2026-12-10T00:00:00Z"),
+        deliveredAt: new Date("2026-12-10T00:00:00Z"), status: "succeeded",
+        createdAt: new Date("2026-12-10T00:00:00Z"),
+        payload: {
+          status_code: 20000,
+          tasks: [{
+            status_code: 20000,
+            result: [{
+              target: "example.test",
+              language_code: "en",
+              location_code: 2840,
+              items: [{ page_address: longAddress, metrics: { organic: { etv: 12, count: 4 } } }],
+            }],
+          }],
+        },
+      },
+    };
+    const smallSnapshot = {
+      ...snapshot,
+      id: "small-snapshot",
+      rawResponseId: "raw-small",
+      dimensions: {
+        ...snapshot.dimensions,
+        requestJson: JSON.stringify(smallRequest),
+        scope: competitiveScope(smallRequest),
+      },
+      rawResponse: {
+        ...snapshot.rawResponse,
+        id: "raw-small",
+        payload: {
+          status_code: 20000,
+          tasks: [{
+            status_code: 20000,
+            result: [{
+              target: "example.test",
+              language_code: "en",
+              location_code: 2840,
+              items: [{ page_address: "/small", metrics: { organic: { etv: 3, count: 1 } } }],
+            }],
+          }],
+        },
+      },
+    };
+    const d = deps({
+      cutoff,
+      db: {
+        keyword: { findMany: async () => [] },
+        crawl: { findFirst: async () => null },
+        auditPage: { findMany: async () => [] },
+        opportunity: { findMany: async () => [] },
+        site: { findFirst: async () => ({ id: "site-1", projectId: "project-1" }) },
+        evidenceRecord: { findMany: async () => [sourceEvidence, smallSnapshot, snapshot] },
+      },
+    });
+    const budget = spend();
+    let cursor = 0;
+    const fragments: Array<{ itemIndex: number; fragmentIndex: number; fragmentCount: number; jsonFragment: string }> = [];
+    const snapshotIds: string[] = [];
+    const cursors = new Set<number>();
+    const observedPages: string[] = [];
+    while (true) {
+      const page = JSON.parse(await runTool("competitive_observations", { cursor, pageSize: 1 }, d, budget));
+      fragments.push(...page.oversizedItems);
+      observedPages.push(
+        ...page.organic.map((item: { evidenceId: string }) => `organic:${item.evidenceId}`),
+        ...page.competitiveSnapshots.map((item: { evidenceId: string }) => `snapshot:${item.evidenceId}`),
+        ...page.oversizedItems.map((item: { evidenceId: string }) => `fragment:${item.evidenceId}`),
+      );
+      snapshotIds.push(...page.competitiveSnapshots.map((item: { evidenceId: string }) => item.evidenceId));
+      expect(cursors.has(cursor)).toBe(false);
+      cursors.add(cursor);
+      if (page.pagination.nextCursor === null) break;
+      cursor = page.pagination.nextCursor;
+    }
+    expect(fragments.length).toBeGreaterThan(1);
+    expect(fragments.every((part) => part.fragmentCount === fragments.length)).toBe(true);
+    const restored = JSON.parse(fragments.sort((a, b) => a.fragmentIndex - b.fragmentIndex).map((part) => part.jsonFragment).join(""));
+    expect(restored.evidenceId).toBe("large-snapshot");
+    expect(restored.relevantPageItems[0].item.page_address).toBe(longAddress);
+    expect(fragments.every((part) => part.itemIndex === 2)).toBe(true);
+    expect(snapshotIds).toEqual(["small-snapshot"]);
+    expect(observedPages.slice(0, 2)).toEqual(["organic:source-serp", "snapshot:small-snapshot"]);
+    expect(observedPages.slice(2).every((item) => item === "fragment:large-snapshot")).toBe(true);
+    expect(cursors.size).toBe(fragments.length + 2);
+    expect(budget.paidCalls).toBe(0);
+  });
+
+  it("keeps oversized organic observation records reconstructable across continuation pages", async () => {
     const longTitle = "evidence ".repeat(700);
     const observation = {
       id: "large-evidence",
@@ -609,6 +925,7 @@ describe("runTool budgets", () => {
         id: "raw-large", provider: "dataforseo", product: "serp", endpoint: "fixture",
         locale: "en:2840", requestedAt: new Date("2026-12-10T00:00:00Z"),
         deliveredAt: new Date("2026-12-10T00:00:00Z"), status: "succeeded",
+        createdAt: new Date("2026-12-10T00:00:00Z"),
         payload: { query: "large query", organic: [
           { domain: "large.example", url: "https://large.example/", title: longTitle, rank: 1 },
         ] },

@@ -17,6 +17,8 @@ const state = vi.hoisted(() => ({
 
 vi.mock("@/lib/db", () => ({
   db: {
+    $transaction: async function (run: (tx: unknown) => Promise<unknown>) { return run(this); },
+    site: { findMany: vi.fn(async () => []) },
     researchAction: {
       findUnique: vi.fn(async () => ({
         id: "action-1",
@@ -33,7 +35,7 @@ vi.mock("@/lib/db", () => ({
         priority: 70,
         evidence: {},
         revision: 1,
-        site: { id: "site-1", domain: "example.com", connectorBinding: null },
+        site: { id: "site-1", projectId: "project-1", domain: "example.com", connectorBinding: null },
         finding: null,
         run: null,
       })),

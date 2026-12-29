@@ -1,15 +1,20 @@
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 
 import {
   critiqueProposals,
   dedupeProposals,
   renderProposalBoard,
   storeProposals,
+  validateProposal,
   type Proposal,
 } from "@/lib/research/opportunity-generation";
 import { opportunityOrder } from "@/lib/funnel/opportunity-order";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 import { draftProposals, proposalIdentity } from "@/lib/research/opportunity-drafting";
 import { topicMapKey, type TopicMap } from "@/lib/research/topic-map";
+import { consumesBundle, usableTopicMap } from "@/lib/research/map-staleness";
+import type { SiteOwner } from "@/lib/projects/site-ownership";
+import { bundleKey, matchesBundleDomain } from "@/lib/research/schedule";
 import {
   buildClusterEvidenceCatalogue,
   selectClusterEvidence,
@@ -31,7 +36,10 @@ export type OpportunitiesStageInput = {
   siteId: string;
   month: string;
   mode: "dry-run" | "execute";
-  expectedMap?: { runId: string; generatedAt: string; bundleRunId: string; bundleCompletedAt: string };
+  expectedMap?: MapRevision;
+  expectedSite?: SiteOwner;
+  /** Only an explicit decision to work with this incomplete receipt can allow drafting. */
+  allowPartial?: boolean;
   /** Required for execute, exactly as the CLI requires it. */
   approval?: string | null;
   ai?: boolean;
@@ -68,14 +76,39 @@ function foldQuery(value: string): string {
     .trim();
 }
 
+function emptyList(value: unknown) {
+  return Array.isArray(value) && value.length === 0;
+}
+
+function hasIdentity(value: unknown): value is Pick<Proposal, "dedupKey" | "title"> {
+  const row = value as Partial<Proposal> | null;
+  return typeof row?.dedupKey === "string" && !!row.dedupKey.trim() &&
+    typeof row.title === "string" && !!row.title.trim();
+}
+
+// JSON from an older or interrupted run is not a typed proposal. Check both
+// the containers used by consumers and the normal proposal contract.
+function reusableProposal(value: unknown, domain: string): value is Proposal {
+  if (!hasIdentity(value)) return false;
+  const row = value as Proposal;
+  return row.lane !== "timely" && typeof row.summary === "string" &&
+    typeof row.action === "string" && typeof row.expectedOutcome === "string" &&
+    (row.confidenceReason == null || typeof row.confidenceReason === "string") &&
+    typeof row.target?.newAsset === "boolean" && (row.target.url === null || typeof row.target.url === "string") &&
+    Array.isArray(row.sources) && row.sources.every((source) => typeof source?.url === "string") &&
+    Array.isArray(row.evidenceRefs) && row.evidenceRefs.every((id) => typeof id === "string" && !!id.trim()) &&
+    !validateProposal(row, { domain, evidenceIds: new Set(row.evidenceRefs) });
+}
+
 export async function runOpportunitiesStage(
   db: OpportunitiesStageDb,
   input: OpportunitiesStageInput
 ): Promise<OpportunitiesStageResult> {
   const note = input.onNote ?? (() => {});
+  const startedAt = new Date();
   const { month } = input;
   const site = await db.site.findUnique({
-    where: { id: input.siteId },
+    where: { id: input.siteId, ...input.expectedSite, project: { is: { retiredAt: null } } },
     select: { id: true, domain: true, projectId: true, retiredAt: true },
   });
   if (!site) return { status: "failed", runId: null, detail: `site ${input.siteId} not found`, proposals: [] };
@@ -88,7 +121,7 @@ export async function runOpportunitiesStage(
   // it is nothing to draft from, and saying so is the point of the pipeline
   // gate rather than a draft over no clusters.
   const topicRun = await db.researchRun.findFirst({
-    where: { siteId: site.id, projectId: site.projectId, idempotencyKey: topicMapKey(site.id, month) },
+    where: { siteId: site.id, projectId: site.projectId, kind: "SEO", idempotencyKey: topicMapKey(site.id, month) },
     orderBy: { createdAt: "desc" },
   });
   if (!topicRun) {
@@ -103,14 +136,8 @@ export async function runOpportunitiesStage(
   if (topicRun.status !== "COMPLETED") {
     return { status: "failed", runId: null, detail: `topic map run ${topicRun.id} is ${topicRun.status}; a completed map is required`, proposals: [] };
   }
-  if (
-    !map ||
-    !Array.isArray(map.clusters) ||
-    !map.clusters.every((cluster) => cluster && typeof cluster.slug === "string") ||
-    !map.inputs ||
-    map.siteId !== site.id ||
-    map.month !== month
-  ) {
+  const scope = { siteId: site.id, projectId: site.projectId, domain: site.domain, month };
+  if (!usableTopicMap(map, scope) || !map.inputs) {
     return { status: "failed", runId: null, detail: `topic map run ${topicRun.id} has no usable map for ${site.domain} ${month}`, proposals: [] };
   }
   const bundleRunId = map.inputs.bundleRunId;
@@ -127,15 +154,16 @@ export async function runOpportunitiesStage(
       id: bundleRunId,
       siteId: site.id,
       projectId: site.projectId,
-      idempotencyKey: `monthly:${site.id}:${month}:bundle`,
+      kind: "SEO",
+      idempotencyKey: bundleKey(site.id, month),
     },
-    select: { id: true, status: true, completedAt: true },
+    select: { id: true, status: true, completedAt: true, updatedAt: true, report: true, brief: true },
   });
   if (
-    !bundleRun ||
-    (bundleRun.status !== "COMPLETED" && bundleRun.status !== "PARTIAL") ||
+    !bundleRun || !matchesBundleDomain(bundleRun, site.domain) ||
+    (bundleRun.status !== "COMPLETED" && !(input.allowPartial && bundleRun.status === "PARTIAL")) ||
     !bundleRun.completedAt ||
-    bundleRun.completedAt.toISOString() !== bundleCompletedAt
+    !consumesBundle(map, { ...scope, bundleRunId: bundleRun.id, bundleCompletedAt: bundleRun.completedAt.toISOString() })
   ) {
     return { status: "failed", runId: null, detail: `topic map run ${topicRun.id} does not match a completed bundle input revision`, proposals: [] };
   }
@@ -156,20 +184,27 @@ export async function runOpportunitiesStage(
 
   const key = `opportunities:${site.id}:${month}`;
   const existing = await db.researchRun.findFirst({
-    where: { siteId: site.id, projectId: site.projectId, idempotencyKey: key },
+    where: { siteId: site.id, projectId: site.projectId, kind: "SEO", idempotencyKey: key },
   });
+  const existingReport = existing?.report as {
+    projectId?: string;
+    mapRevision?: MapRevision;
+    map?: { siteId?: string; month?: string; domain?: string };
+    drafting?: { errors?: unknown; undecided?: unknown; truncations?: unknown };
+    dropped?: unknown;
+    proposals?: unknown;
+  } | null;
+  const sameScope = existingReport?.projectId === site.projectId &&
+    existingReport.map?.siteId === site.id && existingReport.map.domain === site.domain &&
+    existingReport.map.month === month;
   if (input.mode === "execute" && existing?.status === "COMPLETED" && !input.refresh) {
-    const existingReport = existing.report as {
-      projectId?: string;
-      mapRevision?: MapRevision;
-      map?: { siteId?: string; month?: string };
-      proposals?: Proposal[];
-    } | null;
     const priorRevision = existingReport?.mapRevision;
     if (
-      existingReport?.projectId === site.projectId &&
-      existingReport?.map?.siteId === site.id &&
-      existingReport.map.month === month &&
+      sameScope &&
+      Array.isArray(existingReport.proposals) &&
+      existingReport.proposals.every((row) => reusableProposal(row, site.domain)) &&
+      emptyList(existingReport.dropped) && emptyList(existingReport.drafting?.errors) &&
+      emptyList(existingReport.drafting?.undecided) && emptyList(existingReport.drafting?.truncations) &&
       priorRevision?.runId === mapRevision.runId &&
       priorRevision.generatedAt === mapRevision.generatedAt &&
       priorRevision.bundleRunId === mapRevision.bundleRunId &&
@@ -179,25 +214,59 @@ export async function runOpportunitiesStage(
         status: "skipped",
         runId: existing.id,
         detail: `existing opportunity run ${existing.id} matches the current topic map revision and returned without re-drafting (pass refresh to rebuild)`,
-        proposals: existingReport.proposals ?? [],
+        proposals: existingReport.proposals,
       };
     }
   }
 
+  if (input.mode === "dry-run") {
+    return { status: "skipped", runId: topicRun.id, proposals: [],
+      detail: `dry run: ${map.clusters.length} topics available for drafting; no model calls or writes` };
+  }
   const approval = input.approval?.trim();
-  if (input.mode === "execute" && !approval) {
+  if (!approval) {
     return { status: "failed", runId: null, detail: "execute requires an approval reference", proposals: [] };
   }
 
+  // Inference may outlive ownership, a resumed receipt or a re-built map.
+  // Serialize writers on the map even when no opportunity report exists yet.
+  // Read the report again after acquiring that lock, never across inference.
+  const checkRevision = async (tx: Prisma.TransactionClient) => {
+    const current = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT m.id FROM "ResearchRun" m
+      JOIN "ResearchRun" b ON b."siteId" = m."siteId" AND b."projectId" = m."projectId"
+      JOIN "Site" s ON s.id = m."siteId" AND s."projectId" = m."projectId"
+      JOIN "Project" p ON p.id = s."projectId"
+      WHERE s.id = ${site.id} AND p.id = ${scope.projectId} AND s.domain = ${site.domain}
+        AND s."retiredAt" IS NULL AND p."retiredAt" IS NULL
+        AND m.id = ${topicRun.id} AND m.kind = 'SEO' AND m.status = 'COMPLETED'
+        AND m."idempotencyKey" = ${topicMapKey(site.id, month)} AND m."updatedAt" = ${topicRun.updatedAt}
+        AND b.id = ${bundleRun.id} AND b.kind = 'SEO' AND b.status::text = ${bundleRun.status}
+        AND b."updatedAt" = ${bundleRun.updatedAt}
+        AND b."idempotencyKey" = ${bundleKey(site.id, month)} AND b."completedAt" = ${bundleRun.completedAt}
+      FOR UPDATE OF m FOR SHARE OF b, s, p`;
+    if (current.length !== 1) throw new Error("Site, topic map or bundle changed during drafting");
+    const latest = await tx.researchRun.findFirst({
+      where: { siteId: site.id, projectId: scope.projectId, kind: "SEO", idempotencyKey: key },
+      select: { id: true, updatedAt: true },
+    });
+    if (latest?.id !== existing?.id || latest?.updatedAt.getTime() !== existing?.updatedAt.getTime()) {
+      throw new Error("Opportunity report changed during drafting");
+    }
+  };
   const [clusters, evidenceRows, knowledge, aeoRows] = await Promise.all([
     db.demandMapCluster.findMany({
-      where: { projectId: site.projectId, slug: { in: map.clusters.map((cluster) => cluster.slug) }, supersededAt: null },
+      where: {
+        projectId: site.projectId,
+        siteId: site.id,
+        slug: { in: map.clusters.map((cluster) => cluster.slug) },
+        supersededAt: null,
+      },
       select: { id: true, slug: true },
     }),
     db.evidenceRecord.findMany({
       where: {
-        projectId: site.projectId,
-        siteId: site.id,
+        ...activeSiteEvidence(site.projectId, site.id),
         // `competitor_rank` belongs here. A cluster whose queries were sampled
         // but whose competitors are not sent cannot produce a competitive
         // proposal.
@@ -215,14 +284,13 @@ export async function runOpportunitiesStage(
       select: { id: true, kind: true, dimensions: true, metrics: true, observedAt: true, producer: true },
     }),
     db.evidenceRecord.findMany({
-      where: { projectId: site.projectId, siteId: site.id, kind: "knowledge_fact", supersededById: null },
+      where: { ...activeSiteEvidence(site.projectId, site.id), kind: "knowledge_fact" },
       select: { id: true, dimensions: true },
-      take: 6,
+      orderBy: { id: "asc" },
     }),
     db.evidenceRecord.findMany({
       where: {
-        projectId: site.projectId,
-        siteId: site.id,
+        ...activeSiteEvidence(site.projectId, site.id),
         kind: "ai_visibility_observation",
         supersededById: null,
         dimensions: { path: ["surface"], equals: "google_ai_overview" },
@@ -253,23 +321,15 @@ export async function runOpportunitiesStage(
       competitorCited: Number(metrics?.["provider:competitorCitedCount"]?.value ?? 0),
     }];
   });
-  const news = bundleRun
-    ? await db.researchSource.findMany({
-        where: { runId: bundleRun.id },
-        select: { id: true, title: true, url: true, publishedAt: true, excerpt: true },
-        orderBy: { publishedAt: "desc" },
-        take: 20,
-      })
-    : [];
   const technical = await db.opportunity.findMany({
     where: {
       projectId: site.projectId,
+      siteId: site.id,
       type: { in: ["O7_technical_defect", "O8_structured_data_gap"] },
       status: { in: ["detected", "accepted", "in_progress"] },
     },
     select: { id: true, type: true, title: true, summary: true, scoreValue: true },
     orderBy: opportunityOrder(),
-    take: 5,
   });
 
   // Technical evidence comes from the crawl itself, not from detector rows.
@@ -281,29 +341,16 @@ export async function runOpportunitiesStage(
     orderBy: { finishedAt: "desc" },
     select: { id: true },
   });
-  const crawlRowTotal = latestCrawl
-    ? await db.evidenceRecord.count({
-        where: {
-          projectId: site.projectId,
-          siteId: site.id,
-          kind: "onpage_crawl",
-          supersededById: null,
-          dimensions: { path: ["crawlId"], equals: latestCrawl.id },
-        },
-      })
-    : 0;
   const crawlRows = latestCrawl
     ? await db.evidenceRecord.findMany({
         where: {
-          projectId: site.projectId,
-          siteId: site.id,
+          ...activeSiteEvidence(site.projectId, site.id),
           kind: "onpage_crawl",
           supersededById: null,
           dimensions: { path: ["crawlId"], equals: latestCrawl.id },
         },
         select: { id: true, kind: true, dimensions: true, observedAt: true },
         orderBy: { observedAt: "desc" },
-        take: 2000,
       })
     : [];
   // Group by defect: "duplicate description on 59 pages" is one delivery, and
@@ -327,7 +374,6 @@ export async function runOpportunitiesStage(
   }
   const technicalEvidence = [...byIssue.values()]
     .sort((a, b) => b.pages - a.pages)
-    .slice(0, 8)
     .map((entry) => ({
       id: entry.id,
       kind: entry.kind,
@@ -369,13 +415,9 @@ export async function runOpportunitiesStage(
       cited: row.cited,
       competitors: row.competitorCited,
     })),
-    news: news.map((row) => ({
-      id: row.id,
-      title: row.title ?? "",
-      url: row.url,
-      publishedAt: row.publishedAt?.toISOString() ?? null,
-      excerpt: row.excerpt,
-    })),
+    // Timely news is drafted by the weekly sweep. Monthly drafting uses the
+    // topic catalogue and latest crawl and does not consume news sources.
+    news: [],
     knowledgeEvidenceIds: knowledge.map((row) => row.id),
     existingPaths,
     knowledgeFacts: knowledge.map((row) => {
@@ -401,33 +443,6 @@ export async function runOpportunitiesStage(
   const proposals = dedupeProposals(
     draft.proposals.map((proposal) => ({ ...proposal, dedupKey: proposalIdentity(proposal) }))
   );
-
-  if (input.mode === "dry-run") {
-    if (input.reports) {
-      await input.reports.write(
-        `${site.domain}-opportunities-${month}.md`,
-        renderProposalBoard({
-          map,
-          proposals,
-          dropped: [],
-          critique: {
-            available: false,
-            model: draft.model,
-            summary: null,
-            error: draft.errors.length > 0 ? draft.errors.join("; ") : "dry run: no critique",
-          },
-          technical,
-          generatedAt: new Date().toISOString(),
-        })
-      );
-    }
-    return {
-      status: "completed",
-      runId: existing?.id ?? null,
-      detail: `dry run: ${proposals.length} proposals drafted, nothing stored`,
-      proposals,
-    };
-  }
 
   let critique: {
     available: boolean;
@@ -461,30 +476,34 @@ export async function runOpportunitiesStage(
     };
   });
 
-  const allEvidenceRows = await db.evidenceRecord.findMany({
-    where: { projectId: site.projectId, siteId: site.id },
-    select: { id: true },
-  });
-  const evidenceIds = new Set(allEvidenceRows.map((row) => row.id));
-  // "High confidence" has to rest on first-party data. Provider volume is a
-  // market estimate; the crawl and Search Console are the site. This covers
-  // every first-party row, including the crawl rows a technical proposal cites.
-  const firstPartyRows = await db.evidenceRecord.findMany({
-    where: {
-      projectId: site.projectId,
-      siteId: site.id,
-      producer: { in: ["search_console", "crawler"] },
-      supersededById: null,
-    },
-    select: { id: true },
-  });
-  const firstPartyEvidenceIds = new Set(firstPartyRows.map((row) => row.id));
+  const evidenceIds = new Set([
+    ...[...evidenceByCluster.values()].flat(),
+    ...evidenceSelection.unfiled.flatMap((row) => row.competitors.map((entry) => entry.evidenceId)),
+    ...knowledge.map((row) => row.id),
+    ...technicalEvidence.map((row) => row.id),
+    ...aeoEvidence.map((row) => row.id),
+  ]);
+  const firstPartyEvidenceIds = new Set([
+    ...evidenceRows.filter((row) => row.producer === "search_console" || row.producer === "crawler")
+      .map((row) => row.id),
+    ...technicalEvidence.map((row) => row.id),
+  ]);
+  const draftingTruncations = [
+    ...draft.truncations,
+    ...evidenceSelection.truncations,
+  ];
+  const draftingComplete = draft.errors.length === 0
+    && draft.rejected.length === 0
+    && draftingTruncations.length === 0
+    && draft.undecided.length === 0;
   const stored = await storeProposals(db, {
     projectId: site.projectId,
     siteId: site.id,
     domain: site.domain,
     map,
     topicMapRunId: topicRun.id,
+    checkRevision,
+    startedAt,
     proposals: kept,
     evidenceIds,
     firstPartyEvidenceIds,
@@ -497,44 +516,21 @@ export async function runOpportunitiesStage(
   dropped.push(...stored.dropped);
   const keptKeys = kept.map((proposal) => proposal.dedupKey);
 
-  // Proposals this run no longer makes are superseded, not deleted: the row and
-  // its evidence stay for audit.
-  const previousPhase3 = await db.opportunity.findMany({
-    where: { projectId: site.projectId, detectedBy: "phase3:topic-map", status: "detected" },
-    select: { id: true, dedupKey: true },
-  });
-  const keepSet = new Set(keptKeys);
-  const stale = previousPhase3.filter((row) => !keepSet.has(row.dedupKey));
-  if (stale.length > 0) {
-    await db.opportunity.updateMany({
-      where: { id: { in: stale.map((row) => row.id) } },
-      data: { status: "parked", parkReason: "superseded by refreshed proposal" },
-    });
-  }
-  if (keptKeys.length > 0) {
-    // A proposal the AI previously recommended dropping but now keeps comes
-    // back; a human rejection or an expired item does not.
-    await db.opportunity.updateMany({
-      where: {
-        projectId: site.projectId,
-        dedupKey: { in: keptKeys },
-        status: "closed",
-        parkReason: "dropped by critique",
-      },
-      data: { status: "detected", parkReason: null },
-    });
-  }
+  const complete = draftingComplete && dropped.length === 0;
 
   // Churn is the thing to watch on a re-run: the same asset keeps its row, but a
   // new asset for the same job looks like a fresh recommendation.
-  const previousProposals = ((existing?.report as { proposals?: Array<{ dedupKey: string; title: string }> } | null)?.proposals ?? []);
+  const previousProposals = sameScope && Array.isArray(existingReport.proposals)
+    ? existingReport.proposals.filter(hasIdentity) : [];
   const previousKeys = new Set(previousProposals.map((proposal) => proposal.dedupKey));
   const currentKeys = new Set(kept.map((proposal) => proposal.dedupKey));
   const changes = {
     updated: kept.filter((proposal) => previousKeys.has(proposal.dedupKey)).length,
     added: kept.filter((proposal) => !previousKeys.has(proposal.dedupKey)).map((proposal) => proposal.title),
     // Not re-proposed this run, not verified fixed. Closure has its own state.
-    noLongerProposed: previousProposals.filter((proposal) => !currentKeys.has(proposal.dedupKey)).map((proposal) => proposal.title),
+    noLongerProposed: complete
+      ? previousProposals.filter((proposal) => !currentKeys.has(proposal.dedupKey)).map((proposal) => proposal.title)
+      : [],
   };
 
   const report = {
@@ -549,16 +545,9 @@ export async function runOpportunitiesStage(
       model: draft.model,
       summary: draft.summary,
       errors: draft.errors,
-      truncations: [
-        ...draft.truncations,
-        // The competitor-context bounds drop queries by design. Say how many,
-        // per cluster, so a bound never reads as "there was nothing there".
-        ...evidenceSelection.truncations,
-        // The crawl read is bounded by a constant; say so when it binds.
-        ...(crawlRowTotal > crawlRows.length
-          ? [`${crawlRowTotal - crawlRows.length} crawl findings were not sent to the drafting call`]
-          : []),
-      ],
+      truncations: draftingTruncations,
+      notes: evidenceSelection.notes,
+      undecided: draft.undecided,
     },
     critique: {
       available: critique.available,
@@ -586,25 +575,45 @@ export async function runOpportunitiesStage(
     projectId: site.projectId,
     kind: "SEO" as const,
     trigger: "MANUAL" as const,
-    status: "COMPLETED" as const,
+    status: complete ? "COMPLETED" as const : draft.errors.length && !kept.length ? "FAILED" as const : "PARTIAL" as const,
     title: `Opportunity proposals — ${month}`,
     brief: { month, topicMapRunId: topicRun.id, approvalReference: approval, ai: Boolean(input.ai) } as never,
-    topics: kept.map((proposal) => proposal.title).slice(0, 12) as never,
+    topics: kept.map((proposal) => proposal.title),
     recencyDays: 31,
     promptVersion: "opportunities-v1",
     idempotencyKey: key,
     requestedBy: "research-pipeline",
-    startedAt: new Date(),
+    startedAt,
     completedAt: new Date(),
     report: report as never,
-    sourceCount: news.length,
+    sourceCount: 0,
     findingCount: 0,
     actionCount: 0,
     costMicros: 0,
   };
-  const runId = existing
-    ? (await db.researchRun.update({ where: { id: existing.id }, data: runData, select: { id: true } })).id
-    : (await db.researchRun.create({ data: runData, select: { id: true } })).id;
+  const runId = await db.$transaction(async (tx) => {
+    await checkRevision(tx);
+    const run = existing
+      ? await tx.researchRun.update({
+          where: { id: existing.id, siteId: site.id, projectId: scope.projectId,
+            kind: "SEO", idempotencyKey: key, updatedAt: existing.updatedAt },
+          data: runData, select: { id: true },
+        })
+      : await tx.researchRun.create({ data: runData, select: { id: true } });
+    // Absence from a partial pass says nothing about pending work. Newer edits
+    // and human decisions also survive a complete refresh.
+    if (complete) {
+      await tx.opportunity.updateMany({
+        where: {
+          projectId: scope.projectId, siteId: site.id, detectedBy: "phase3:topic-map",
+          status: "detected", updatedAt: { lt: startedAt },
+          ...(keptKeys.length ? { dedupKey: { notIn: keptKeys } } : {}),
+        },
+        data: { status: "parked", parkReason: "superseded by refreshed proposal" },
+      });
+    }
+    return run.id;
+  });
 
   if (input.reports) {
     await input.reports.write(
@@ -623,6 +632,13 @@ export async function runOpportunitiesStage(
     );
   }
 
+  if (!complete) {
+    return {
+      status: "failed", runId,
+      detail: `incomplete opportunity draft: ${draft.errors.length} errors, ${draftingTruncations.length} truncations, ${draft.undecided.length} undecided, ${dropped.length} dropped`,
+      proposals: kept,
+    };
+  }
   return {
     status: "completed",
     runId,

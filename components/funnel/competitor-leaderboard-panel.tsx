@@ -31,7 +31,7 @@ export function CompetitorLeaderboardPanel({ board }: { board: CompetitorLeaderb
             <tr className="border-b border-border text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
               <th className="px-4 py-2 font-medium">Domain</th>
               <th className="px-2 py-2 text-right font-medium">Queries</th>
-              <th className="px-2 py-2 text-right font-medium">Avg</th>
+              <th className="px-2 py-2 text-right font-medium">Avg. best rank</th>
               <th className="px-2 py-2 text-right font-medium">Best</th>
               <th className="px-2 py-2 text-right font-medium">1–3</th>
               <th className="px-2 py-2 text-right font-medium">4–10</th>
@@ -74,7 +74,7 @@ export function CompetitorLeaderboardPanel({ board }: { board: CompetitorLeaderb
         {board.queriesWithoutSample > 0
           ? ` · ${board.queriesWithoutSample} of this cluster's queries have no sample yet`
           : ""}
-        . A domain seen once is shown with one query; the sample count is stated rather than hidden.
+        . Average rank uses each domain’s best observed position per query; it is not a time-matched comparison.
       </p>
     </div>
   );

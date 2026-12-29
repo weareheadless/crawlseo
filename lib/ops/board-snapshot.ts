@@ -89,6 +89,7 @@ export async function takeBoardSnapshot(
   const sites = await db.site.findMany({
     where: {
       retiredAt: null,
+      project: { retiredAt: null },
       projectId: { not: null },
       ...(scope.projectId ? { projectId: scope.projectId } : {}),
       ...(scope.siteId ? { id: scope.siteId } : {}),
@@ -107,7 +108,7 @@ export async function takeBoardSnapshot(
   };
   for (const site of sites) {
     const opportunities = await db.opportunity.findMany({
-      where: { projectId: site.projectId! },
+      where: { projectId: site.projectId!, siteId: site.id },
       select: {
         id: true, dedupKey: true, type: true, title: true, summary: true, scoreValue: true,
         scoreInputs: true, recommendationDecision: true, recommendationVersion: true,
@@ -117,7 +118,7 @@ export async function takeBoardSnapshot(
       },
     });
     const evidence = await db.evidenceRecord.findMany({
-      where: { projectId: site.projectId!, kind: "research_finding" },
+      where: { projectId: site.projectId!, siteId: site.id, kind: "research_finding" },
       select: { id: true, supersededById: true, observedAt: true, createdAt: true, updatedAt: true },
     });
     snapshot.sites.push({
@@ -176,11 +177,11 @@ export async function restoreBoardSnapshot(
   if (checksumOf(snapshot) !== snapshot.checksum) {
     throw new Error("snapshot checksum does not match its contents");
   }
-  const transaction = db.$transaction;
-  if (!transaction) throw new Error("board restore requires a transaction-capable database client");
+  if (!db.$transaction) throw new Error("board restore requires a transaction-capable database client");
 
   const snapshotScope = snapshot.scope ?? { all: true };
   const explicitScope = Boolean(opts.projectId || opts.siteId);
+  if (opts.all && explicitScope) throw new Error("restore cannot combine all with a project/site scope");
   if (!opts.all && !explicitScope) {
     throw new Error("restore requires an explicit project/site scope or all: true");
   }
@@ -206,31 +207,51 @@ export async function restoreBoardSnapshot(
     .map((site) => `${site.domain}: outside the requested restore scope and left unchanged`);
 
   const takenAt = new Date(snapshot.takenAt).getTime();
-  return transaction(async (tx) => {
+  return db.$transaction(async (tx) => {
     let restored = 0;
     const conflicts: string[] = [];
     for (const site of inScope) {
+      if (!site.projectId || !site.siteId || !(await tx.site.findUnique({
+        where: { id: site.siteId, projectId: site.projectId, retiredAt: null, project: { retiredAt: null } },
+        select: { id: true },
+      }))) {
+        skipped.push(`${site.domain}: site is no longer active in the snapshot project`);
+        continue;
+      }
+      const owner = { projectId: site.projectId, siteId: site.siteId };
+      const evidenceScope = { ...owner, kind: "research_finding" as const };
+      // Older snapshots copied the whole project's rows under each site. Check
+      // both ends of links before restoring any evidence or using it as an anchor.
+      const citedIds = site.opportunities.flatMap((row) => row.recommendationEvidenceId ? [row.recommendationEvidenceId] : []);
+      const ownedEvidence = new Map((await tx.evidenceRecord.findMany({
+        where: { ...owner, OR: [{ kind: "research_finding" }, { id: { in: citedIds } }] },
+        select: { id: true, kind: true },
+      })).map((row) => [row.id, row.kind]));
+      const evidence = site.evidence.filter((row) => ownedEvidence.get(row.id) === "research_finding");
       const preservedEvidence = new Set<string>();
 
       for (const row of site.opportunities) {
         const current = await tx.opportunity.findUnique({
-          where: { id: row.id },
+          where: { id: row.id, ...owner },
           select: { decidedAt: true, updatedAt: true, status: true, recommendationEvidenceId: true },
         });
         if (!current) continue;
         const decidedAfter = current.decidedAt ? current.decidedAt.getTime() > takenAt : false;
-        const humanProgressed =
-          (current.status === "accepted" || current.status === "in_progress") &&
-          row.status !== current.status;
+        const humanProgressed = ["accepted", "in_progress", "delivered", "closed", "rejected"].includes(current.status)
+          && row.status !== current.status;
         if (decidedAfter || humanProgressed) {
           conflicts.push(`${site.domain}: ${row.dedupKey} was decided after the snapshot and was preserved`);
           if (current.recommendationEvidenceId) preservedEvidence.add(current.recommendationEvidenceId);
           continue;
         }
+        if (row.recommendationEvidenceId && !ownedEvidence.has(row.recommendationEvidenceId)) {
+          conflicts.push(`${site.domain}: ${row.dedupKey} has no matching site evidence`);
+          continue;
+        }
         // Compare-and-swap: a row changed between the read and this write is a
         // concurrent edit, not a row to overwrite.
         const updated = await tx.opportunity.updateMany({
-          where: { id: row.id, updatedAt: current.updatedAt },
+          where: { id: row.id, ...owner, updatedAt: current.updatedAt },
           data: {
             title: row.title,
             summary: row.summary,
@@ -254,21 +275,16 @@ export async function restoreBoardSnapshot(
       }
 
       // A row created after the snapshot was not part of the reviewed state. Park it
-      // unless a human has already accepted or progressed it. Older snapshots have no
-      // projectId; refuse to guess rather than park another project's rows.
-      if (!site.projectId) {
-        conflicts.push(`${site.domain}: snapshot has no project id, so new rows were not reconciled`);
-        continue;
-      }
+      // unless a human has already accepted or progressed it.
       const snapshotIds = new Set(site.opportunities.map((row) => row.id));
       const createdAfter = await tx.opportunity.findMany({
-        where: { projectId: site.projectId, status: "detected" },
-        select: { id: true, dedupKey: true },
+        where: { ...owner, status: "detected", createdAt: { gte: new Date(takenAt) } },
+        select: { id: true, dedupKey: true, updatedAt: true },
       });
       for (const row of createdAfter) {
         if (snapshotIds.has(row.id)) continue;
         const parked = await tx.opportunity.updateMany({
-          where: { id: row.id, status: "detected" },
+          where: { id: row.id, ...owner, status: "detected", updatedAt: row.updatedAt },
           data: { status: "parked", parkReason: "rollback_new_row", decidedBy: "board-restore", decidedAt: new Date() },
         });
         if (parked.count === 0) {
@@ -284,10 +300,10 @@ export async function restoreBoardSnapshot(
       // keeps its evidence active even when the opportunity was created later.
       const humanWork = await tx.opportunity.findMany({
         where: {
-          projectId: site.projectId,
+          ...owner,
           OR: [
             { decidedAt: { gt: new Date(takenAt) } },
-            { status: { in: ["accepted", "in_progress"] } },
+            { status: { in: ["accepted", "in_progress", "delivered", "closed"] } },
           ],
         },
         select: { recommendationEvidenceId: true },
@@ -296,13 +312,16 @@ export async function restoreBoardSnapshot(
         if (row.recommendationEvidenceId) preservedEvidence.add(row.recommendationEvidenceId);
       }
 
-      const snapshotEvidenceIds = new Set(site.evidence.map((row) => row.id));
-      const activeAnchor =
-        site.evidence.find((row) => row.supersededById == null)?.id ?? site.evidence[0]?.id ?? null;
+      const snapshotEvidenceIds = new Set(evidence.map((row) => row.id));
+      let activeAnchor: string | undefined;
 
-      for (const row of site.evidence ?? []) {
+      for (const row of evidence) {
+        if (row.supersededById && !snapshotEvidenceIds.has(row.supersededById)) {
+          conflicts.push(`${site.domain}: evidence ${row.id} has no matching site replacement`);
+          continue;
+        }
         const current = await tx.evidenceRecord.findUnique({
-          where: { id: row.id },
+          where: { id: row.id, ...evidenceScope },
           select: { updatedAt: true, createdAt: true, supersededById: true },
         });
         if (!current) {
@@ -314,19 +333,20 @@ export async function restoreBoardSnapshot(
           continue;
         }
         const updated = await tx.evidenceRecord.updateMany({
-          where: { id: row.id, updatedAt: current.updatedAt },
+          where: { id: row.id, ...evidenceScope, updatedAt: current.updatedAt },
           data: { supersededById: row.supersededById ?? null },
         });
         if (updated.count === 0) {
           conflicts.push(`${site.domain}: evidence ${row.id} changed concurrently`);
+        } else if (!row.supersededById) {
+          activeAnchor ??= row.id;
         }
       }
 
       const postSnapshot = await tx.evidenceRecord.findMany({
         where: {
-          projectId: site.projectId,
-          kind: "research_finding",
-          createdAt: { gt: new Date(takenAt) },
+          ...evidenceScope,
+          createdAt: { gte: new Date(takenAt) },
         },
         select: { id: true, observedAt: true, createdAt: true, supersededById: true },
       });
@@ -342,7 +362,7 @@ export async function restoreBoardSnapshot(
           continue;
         }
         const deactivated = await tx.evidenceRecord.updateMany({
-          where: { id: row.id, supersededById: null },
+          where: { id: row.id, ...evidenceScope, supersededById: null },
           data: { supersededById: activeAnchor },
         });
         if (deactivated.count === 0) {
@@ -353,5 +373,5 @@ export async function restoreBoardSnapshot(
       }
     }
     return { restored, conflicts, skipped };
-  });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 }

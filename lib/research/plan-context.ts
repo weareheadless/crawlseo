@@ -5,7 +5,11 @@ import { getTopKeywords, getTopPages } from "@/lib/seo-metrics";
 import { db } from "@/lib/db";
 import { readFirstPartyVoice } from "@/lib/research/first-party-voice";
 import { readDemandTrends } from "@/lib/research/trend-delta";
+import { readPlanSearchObservations } from "@/lib/research/search-observations";
 import type { BuildResearchPlanInput } from "@/lib/research/plan";
+
+// Search Console ranks by clicks, then impressions. Prior findings are newest first.
+const PLAN_SIGNAL_LIMITS = { days: 28, queries: 20, pages: 10, findings: 10 };
 
 /**
  * Everything a plan needs, read from the tenant's own data.
@@ -19,37 +23,46 @@ export async function loadResearchPlanInput(
   options: { brief?: SiteBrief; requiredQuestions?: string[] } = {},
 ): Promise<BuildResearchPlanInput> {
   const brief = options.brief ?? await buildSiteBrief(db, siteId);
+  if (brief.siteId !== siteId) throw new Error("RESEARCH_PLAN_SITE_MISMATCH");
+  const now = new Date();
+  const start = new Date(now);
+  start.setUTCHours(0, 0, 0, 0);
+  start.setUTCDate(start.getUTCDate() - PLAN_SIGNAL_LIMITS.days + 1);
+  const range = { start, end: now };
+  const metricsWhere = { siteId, date: { gte: start, lte: now } };
+  const projectId = brief.projectId;
+  const priorWhere = {
+    run: { siteId, projectId, site: { projectId, retiredAt: null }, project: { retiredAt: null } },
+    createdAt: { lte: now },
+  };
 
-  const [context, policy, profile, topQueries, topPages, crawl, priorFindings, demandTrends, firstPartyVoice] = await Promise.all([
+  const [context, policy, profile, topQueries, topPages, crawl, priorFindings, priorFindingCount,
+    demandTrends, firstPartyVoice, searchObservations, queryTotal, pageTotal] = await Promise.all([
     resolveSiteContext(db, siteId),
     db.researchPolicy.findUnique({
       where: { siteId },
       select: { cadence: true, goals: true, exclusions: true, recencyDays: true, monthlyBudget: true },
     }),
     db.siteProfile.findUnique({ where: { siteId }, select: { competitors: true } }),
-    getTopKeywords(siteId, 28, 20),
-    getTopPages(siteId, 28, 10),
+    getTopKeywords(siteId, PLAN_SIGNAL_LIMITS.days, PLAN_SIGNAL_LIMITS.queries, range),
+    getTopPages(siteId, PLAN_SIGNAL_LIMITS.days, PLAN_SIGNAL_LIMITS.pages, range),
     db.crawl.findFirst({
       where: { siteId, status: "COMPLETED" },
       orderBy: { finishedAt: "desc" },
       select: { pagesFound: true, issuesFound: true, healthScore: true, finishedAt: true },
     }),
-    db.researchFinding.findMany({
-      where: { run: { siteId } },
-      orderBy: { createdAt: "desc" },
-      take: 10,
+    projectId ? db.researchFinding.findMany({
+      where: priorWhere,
+      orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+      take: PLAN_SIGNAL_LIMITS.findings,
       select: { type: true, theme: true, summary: true, createdAt: true },
-    }),
-    // The plan reads demand movement and the site's own customer words from what
-    // the system already holds: the monthly keyword evidence and the last crawl.
-    // Neither costs a provider call, and each reports its own bounds.
-    readDemandTrends(db, { siteId, projectId: brief.projectId, includeAll: true }),
+    }) : [],
+    projectId ? db.researchFinding.count({ where: priorWhere }) : 0,
+    readDemandTrends(db, { siteId, projectId, cutoff: now, includeAll: true }),
     readFirstPartyVoice(db, { siteId }),
-  ]);
-
-  const [queryTotal, pageTotal] = await Promise.all([
-    db.keyword.groupBy({ by: ["query"], where: { siteId }, _count: { query: true } }),
-    db.page.groupBy({ by: ["url"], where: { siteId }, _count: { url: true } }),
+    readPlanSearchObservations(db, { siteId, projectId, cutoff: now }),
+    db.keyword.groupBy({ by: ["query"], where: metricsWhere }),
+    db.page.groupBy({ by: ["url"], where: metricsWhere }),
   ]);
 
   return {
@@ -89,6 +102,7 @@ export async function loadResearchPlanInput(
           }
         : null,
       competitors: strings(profile?.competitors),
+      priorFindingCount,
       priorFindings: priorFindings.map((finding) => ({
         type: finding.type,
         theme: finding.theme,
@@ -97,7 +111,8 @@ export async function loadResearchPlanInput(
       })),
       demandTrends,
       firstPartyVoice,
-      now: new Date(),
+      searchObservations,
+      now,
     },
     requiredQuestions: options.requiredQuestions,
   };

@@ -49,8 +49,8 @@ async function main(): Promise<void> {
 
   const db = new PrismaClient();
   try {
-    const site = await db.site.findUnique({
-      where: { id: args.siteId },
+    const site = await db.site.findFirst({
+      where: { id: args.siteId, retiredAt: null, project: { retiredAt: null } },
       select: { id: true, domain: true, projectId: true },
     });
     if (!site || !site.projectId) throw new Error(`no site with a project for ${args.siteId}`);
@@ -72,7 +72,7 @@ async function main(): Promise<void> {
     let unobserved = 0;
 
     for (const cluster of clusters) {
-      const weeks = await observedWeeks(db, { projectId: site.projectId, clusterSlug: cluster.slug });
+      const weeks = await observedWeeks(db, { projectId: site.projectId, siteId: site.id, clusterSlug: cluster.slug });
       if (weeks.length === 0) {
         unobserved += 1;
         process.stdout.write(`${cluster.slug.padEnd(32)} unobserved — no sample\n`);
@@ -84,6 +84,7 @@ async function main(): Promise<void> {
       for (const week of weeks) {
         const sample = await shareOfVoice(db, {
           projectId: site.projectId,
+          siteId: site.id,
           clusterSlug: cluster.slug,
           week,
           domain: site.domain,

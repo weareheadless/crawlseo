@@ -249,6 +249,21 @@ describe("chatJson through the AI Gateway", () => {
     expect(new Headers(calls[3]!.headers).get("commandcode-session-id")).toBeNull();
   });
 
+  it("awaits local authority on account fallback and never retries a rejected guard", async () => {
+    gatewayEnv();
+    vi.resetModules();
+    const { chatJson } = await import("@/lib/ai/chat");
+    const calls = vi.fn().mockResolvedValueOnce(new Response("insufficient_quota", { status: 402 }));
+    vi.stubGlobal("fetch", calls);
+    const beforeAttempt = vi.fn().mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error("lease verification timeout"));
+    await expect(chatJson({
+      chain: analystLlmChainConfigs(), system: "s", user: "u", beforeAttempt,
+    })).rejects.toThrow("lease verification timeout");
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect(beforeAttempt).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     [402, "insufficient_quota", 503, "unavailable"],
     [429, "OpenCode Go usage limit reached", 401, "unauthorized"],

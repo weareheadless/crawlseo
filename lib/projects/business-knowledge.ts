@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { Prisma } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import type { ServicePrincipalContext } from "@/lib/auth/service-credentials";
+import { lockActiveSite } from "@/lib/projects/site-ownership";
+import { lockResearchDispatch, type ResearchDispatch } from "@/lib/research/dispatch-authority";
 
 const identifier = z.string().min(1).max(120).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const rfc3339DateTime = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/).refine((value) => !Number.isNaN(Date.parse(value)), "Invalid RFC3339 timestamp");
@@ -22,6 +24,21 @@ const provenance = z.object({
 }).strict();
 const textFact = z.object({ value: z.string().max(2000), provenance, publicationUse: z.enum(["approved", "internal_only", "prohibited", "unknown"]), locale: z.string().min(2).max(35).optional(), validFrom: rfc3339DateTime.nullable().optional(), validUntil: rfc3339DateTime.nullable().optional() }).strict();
 const listFact = z.object({ value: z.array(z.string().min(1).max(500)).min(1).max(30), provenance, publicationUse: z.enum(["approved", "internal_only", "prohibited", "unknown"]), locale: z.string().min(2).max(35).optional(), validFrom: rfc3339DateTime.nullable().optional(), validUntil: rfc3339DateTime.nullable().optional() }).strict();
+// Project documents can serve several sites. A measurement point is explicit
+// authority for one site, never a geocoding of a business address.
+export const mapsPointsFact = listFact.extend({
+  value: z.array(z.object({
+    siteId: identifier,
+    id: identifier,
+    label: z.string().trim().min(1).max(500),
+    latitude: z.number().finite().min(-90).max(90),
+    longitude: z.number().finite().min(-180).max(180),
+    zoom: z.number().finite().positive().max(21),
+  }).strict()).min(1).refine(
+    (points) => new Set(points.map(({ siteId, id }) => JSON.stringify([siteId, id]))).size === points.length,
+    "Maps point IDs must be unique within a site",
+  ),
+});
 const brandscriptProblem = z.object({
   external: z.string().min(1).max(500),
   internal: z.string().min(1).max(500),
@@ -57,6 +74,7 @@ export const businessKnowledgeFieldsSchema = z.object({
   // to plan a measured bundle. `location` is a place to name; `market` is where
   // the business operates; `audienceMarket` is where its buyers are.
   market: textFact.optional(), audienceMarket: textFact.optional(),
+  mapsPoints: mapsPointsFact.optional(),
   audienceMarkets: listFact.optional(), audienceLanguages: listFact.optional(),
   // The owner's own statements, verbatim, and the StoryBrand story the owner
   // accepts. Nobody writes them from research yet; the platform and the later
@@ -86,6 +104,7 @@ export const BUSINESS_KNOWLEDGE_FIELD_MEANINGS: Record<keyof BusinessKnowledgeFi
   voice: "How the business sounds in its own writing: tone, person and style.",
   prohibitedClaims: "Claims the business must never make.",
   market: "The market where the business operates.",
+  mapsPoints: "Explicit site-specific Google Maps measurement points confirmed by the owner or administrator. Never infer coordinates.",
   audienceMarket: "The market where its customers search and buy.",
   audienceMarkets: "Every market the business sells into, primary first.",
   audienceLanguages: "The languages the audience searches in.",
@@ -168,31 +187,68 @@ export async function readBusinessKnowledgeCorrectionImpact(
     affectedActionsHaveMore: stored.affectedActionsHaveMore };
 }
 
+/** Hold the site and project until the observation and its event commit together. */
+export async function lockKnowledgeSource(
+  tx: Prisma.TransactionClient,
+  projectId: string,
+  siteId: string,
+  domain: string,
+) {
+  if (!await lockActiveSite(tx, siteId, { projectId, domain })) {
+    throw new BusinessKnowledgeError("NOT_FOUND", "Knowledge source site changed or retired");
+  }
+}
+
 export async function writeBusinessKnowledge(input: {
   workspaceId: string; projectId: string; documentId: string; expectedRevision: number; idempotencyKey: string;
   reason: string; changes: unknown; acknowledgeOwnerOverride?: true;
-}, principal: ServicePrincipalContext, corrector?: { type: "owner" | "workspace_admin"; id: string }) {
+}, principal: ServicePrincipalContext, corrector?: { type: "owner" | "workspace_admin"; id: string },
+ source?: { client: PrismaClient; siteId: string; domain: string; dispatch?: ResearchDispatch }) {
   if (!principal.scopes.includes("document:write")) throw new BusinessKnowledgeError("FORBIDDEN", "Document write permission is required");
   if (input.projectId !== principal.projectId || input.workspaceId !== principal.workspaceId) throw new BusinessKnowledgeError("NOT_FOUND", "Document not found");
   const fields = businessKnowledgeFieldsSchema.parse(input.changes);
   if (!input.idempotencyKey || input.idempotencyKey.length > 240 || !input.reason.trim() || input.reason.length > 1000) throw new BusinessKnowledgeError("VALIDATION_FAILED", "Invalid write metadata");
-  const requestHash = hash({ ...input, changes: fields, corrector });
+  const client = source?.client ?? db;
+  const requestHash = hash({ ...input, changes: fields, corrector, sourceSiteId: source?.siteId, sourceDomain: source?.domain });
   try {
-    return await db.$transaction(async (tx) => {
+    return await client.$transaction(async (tx) => {
+      if (source) await lockKnowledgeSource(tx, input.projectId, source.siteId, source.domain);
+      if (source?.dispatch) {
+        if (source.dispatch.projectId !== input.projectId || source.dispatch.siteId !== source.siteId) {
+          throw new BusinessKnowledgeError("NOT_FOUND", "Document not found");
+        }
+        await lockResearchDispatch(tx, source.dispatch.runId, source.dispatch);
+      }
       const prior = await tx.businessKnowledgeReceipt.findUnique({ where: { projectId_operation_idempotencyKey: { projectId: input.projectId, operation: receiptOp, idempotencyKey: input.idempotencyKey } } });
       if (prior) {
         if (prior.requestHash !== requestHash) throw new BusinessKnowledgeError("IDEMPOTENCY_CONFLICT", "Idempotency key was reused with different content");
         return prior.result as unknown as BusinessKnowledgeDocument;
       }
-      const project = await tx.project.findFirst({ where: { id: input.projectId, workspaceId: input.workspaceId }, select: { id: true, workspaceId: true, sites: { take: 1, orderBy: { createdAt: "asc" }, select: { id: true } } } });
+      const project = await tx.project.findFirst({
+        where: { id: input.projectId, workspaceId: input.workspaceId, retiredAt: null },
+        select: { id: true, workspaceId: true, sites: {
+          where: { retiredAt: null, ...(source ? { id: source.siteId } : {}) },
+          take: 1, orderBy: { createdAt: "asc" }, select: { id: true },
+        } },
+      });
       if (!project) throw new BusinessKnowledgeError("NOT_FOUND", "Document not found");
       const head = await tx.businessKnowledgeDocument.findUnique({ where: { projectId: input.projectId } });
       if (head && head.logicalId !== input.documentId) throw new BusinessKnowledgeError("NOT_FOUND", "Document not found");
       const current = head?.revision ?? 0;
       if (input.expectedRevision !== current) throw new BusinessKnowledgeError("REVISION_CONFLICT", "Document revision changed", current);
       const oldFields = head ? await tx.businessKnowledgeRevision.findUnique({ where: { documentId_revision: { documentId: head.id, revision: current } } }) : null;
+      if (head && !oldFields) throw new BusinessKnowledgeError("NOT_FOUND", "Current document revision is missing");
       const previousFields = oldFields?.fields as Record<string, unknown> | undefined ?? {};
+      // Acceptance can advance during inference without changing the working revision.
+      const accepted = source && head?.acceptedRevision != null
+        ? await tx.businessKnowledgeRevision.findUniqueOrThrow({
+          where: { documentId_revision: { documentId: head.id, revision: head.acceptedRevision } },
+          select: { fields: true },
+        }) : null;
       const corrected = Object.fromEntries(Object.entries(fields).map(([name, fact]) => {
+        if (accepted && Object.hasOwn(accepted.fields as object, name)) {
+          throw new BusinessKnowledgeError("REVISION_CONFLICT", `An owner accepted ${name}`, current);
+        }
         const previous = previousFields[name] as { provenance?: { status?: string } } | undefined;
         if (previous?.provenance?.status === "disputed" || previous?.provenance?.status === "deferred") {
           throw new BusinessKnowledgeError("VALIDATION_FAILED", `Cannot correct ${name} while its existing status is ${previous.provenance.status}`);
@@ -210,7 +266,7 @@ export async function writeBusinessKnowledge(input: {
       const validated = businessKnowledgeFieldsSchema.parse(merged);
       const changedFields = (Object.keys(corrected) as Array<keyof BusinessKnowledgeFields>).filter((field) => JSON.stringify(previousFields[field]) !== JSON.stringify(corrected[field]));
       const affectedActions = current > 0 && changedFields.length > 0
-        ? await tx.researchAction.findMany({ where: { projectId: input.projectId, status: { in: ["PROPOSED", "DRAFTING", "DRAFT_READY"] } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 101, select: { id: true, siteId: true } })
+        ? await tx.researchAction.findMany({ where: { projectId: input.projectId, site: { projectId: input.projectId, retiredAt: null }, status: { in: ["PROPOSED", "DRAFTING", "DRAFT_READY"] } }, orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 101, select: { id: true, siteId: true } })
         : [];
       const affectedActionsHaveMore = affectedActions.length > 100;
       const boundedActions = affectedActions.slice(0, 100);
@@ -244,12 +300,12 @@ export async function writeBusinessKnowledge(input: {
     if (error instanceof BusinessKnowledgeError) throw error;
     if (error instanceof z.ZodError) throw new BusinessKnowledgeError("VALIDATION_FAILED", error.issues[0]?.message ?? "Invalid business knowledge");
     if ((error as { code?: string }).code === "P2002" || (error as { code?: string }).code === "P2034") {
-      const prior = await db.businessKnowledgeReceipt.findUnique({ where: { projectId_operation_idempotencyKey: { projectId: input.projectId, operation: receiptOp, idempotencyKey: input.idempotencyKey } } });
+      const prior = await client.businessKnowledgeReceipt.findUnique({ where: { projectId_operation_idempotencyKey: { projectId: input.projectId, operation: receiptOp, idempotencyKey: input.idempotencyKey } } });
       if (prior) {
         if (prior.requestHash !== requestHash) throw new BusinessKnowledgeError("IDEMPOTENCY_CONFLICT", "Idempotency key was reused with different content");
         return prior.result as unknown as BusinessKnowledgeDocument;
       }
-      const head = await db.businessKnowledgeDocument.findUnique({ where: { projectId: input.projectId } });
+      const head = await client.businessKnowledgeDocument.findUnique({ where: { projectId: input.projectId } });
       throw new BusinessKnowledgeError("REVISION_CONFLICT", "Concurrent document write; retry against the current revision", head?.revision ?? 0);
     }
     throw error;

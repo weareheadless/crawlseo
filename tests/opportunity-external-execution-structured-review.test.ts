@@ -156,6 +156,7 @@ function initiativeDb(options: {
   const opportunityLookups: Row[] = [];
 
   const db = {
+    $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
     opportunity: {
       findFirst: async (args: Row) => {
         opportunityLookups.push(args);
@@ -617,6 +618,7 @@ describe("direct delivery baseline capture", () => {
       recommendationDecision: null,
     };
     const db = {
+      $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
       opportunity: {
         findFirst: async (args: { where: { id: string; projectId: string } }) =>
           args.where.id === opportunityRow.id && args.where.projectId === PROJECT
@@ -718,7 +720,7 @@ describe("direct delivery baseline capture", () => {
     });
     // Domain resolved by the actual site id within the project, not the project's first site.
     expect(siteLookups).toEqual([
-      { where: { id: SITE, projectId: PROJECT }, select: { domain: true } },
+      { where: { id: SITE, projectId: PROJECT, retiredAt: null }, select: { domain: true } },
     ]);
 
     const second = await reportOpportunityWork(db, PROJECT, input);

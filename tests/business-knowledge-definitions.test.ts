@@ -13,6 +13,7 @@ const EXPECTED_FIELDS = [
   "conversionGoals",
   "differentiators",
   "location",
+  "mapsPoints",
   "market",
   "ownerStatements",
   "prohibitedClaims",

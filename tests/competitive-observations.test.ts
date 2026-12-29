@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { lookupCompetitiveObservations } from "@/lib/research/competitive-observations";
+import {
+  buildCompetitiveRequest, competitiveLocale, competitiveScope, type CompetitiveRequest,
+} from "@/lib/dataforseo/competitive-requests";
 
 const cutoff = new Date("2026-12-01T00:00:00.000Z");
 const date = (value: string) => new Date(value);
@@ -35,15 +38,7 @@ function dbWith(rows: ReturnType<typeof evidence>[], validSite = true) {
   const db = {
     site: { findFirst: vi.fn(async () => validSite ? site : null) },
     evidenceRecord: {
-      findMany: vi.fn(async (args: { skip?: number; take?: number; where?: { id?: { in?: string[] } } }) => {
-        if (args.where?.id?.in) return rows
-          .filter((row) => args.where?.id?.in?.includes(row.id))
-          .filter((row) => row.projectId === "project-1" && row.siteId === "site-1")
-          .filter((row) => row.observedAt <= cutoff && row.createdAt <= cutoff)
-          .filter((row) => !row.rawResponse || (
-            row.rawResponse.deliveredAt <= cutoff && row.rawResponse.createdAt <= cutoff
-          ))
-          .map(({ id }) => ({ id }));
+      findMany: vi.fn(async (args: { skip?: number; take?: number }) => {
         return rows.slice(args.skip ?? 0, (args.skip ?? 0) + (args.take ?? rows.length));
       }),
     },
@@ -57,6 +52,9 @@ describe("read-only competitive observations", () => {
     await expect(lookupCompetitiveObservations(db as never, {
       projectId: "project-1", siteId: "site-1", cutoff,
     })).rejects.toThrow("does not belong");
+    expect(db.site.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "site-1", projectId: "project-1", retiredAt: null },
+    }));
     expect(db.evidenceRecord.findMany).not.toHaveBeenCalled();
     await expect(lookupCompetitiveObservations(db as never, {
       projectId: "", siteId: "site-1", cutoff,
@@ -90,7 +88,7 @@ describe("read-only competitive observations", () => {
       locale: "en:2840", device: "desktop", domain: "competitor.example",
       url: "https://competitor.example/page?x=1", rank: 9, rankAbsolute: 12,
     })]);
-    expect(db.evidenceRecord.findMany).toHaveBeenCalledTimes(4);
+    expect(db.evidenceRecord.findMany).toHaveBeenCalledTimes(3);
     expect(db.evidenceRecord.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({
       where: expect.objectContaining({
         projectId: "project-1", siteId: "site-1",
@@ -156,7 +154,7 @@ describe("read-only competitive observations", () => {
     expect(answer.aiAnswers[0].mentions).not.toContain("cited.example");
   });
 
-  it("keeps local-pack rows separate and reports unknown coverage and unavailable dedicated Maps", async () => {
+  it("keeps local-pack rows separate from unknown dedicated Maps coverage", async () => {
     const db = dbWith([evidence({ id: "pack", payload: { query: "query one", organic: [], localPack: [
       { title: "A place", url: "https://place.example/", rating: 4.8, rank: 2, rankAbsolute: 4, reviewCount: 20, placeId: "place-1" },
       { title: "URL omitted listing", url: "", rating: 4.2, rank: 3, rankAbsolute: 6, reviewCount: 8, placeId: "place-2" },
@@ -173,7 +171,7 @@ describe("read-only competitive observations", () => {
       reviewCount: 8, placeId: "place-2", url: null, domain: null,
     })]);
     expect(result.coverage).toMatchObject({
-      organic: "observed", localPack: "observed", aiAnswers: "unknown", dedicatedMaps: "unavailable",
+      organic: "observed", localPack: "observed", aiAnswers: "unknown", dedicatedMaps: "unknown",
     });
   });
 
@@ -182,7 +180,7 @@ describe("read-only competitive observations", () => {
       projectId: "project-1", siteId: "site-1", cutoff,
     });
     expect(result.coverage).toMatchObject({
-      organic: "unknown", localPack: "unknown", aiAnswers: "unknown", dedicatedMaps: "unavailable",
+      organic: "unknown", localPack: "unknown", aiAnswers: "unknown", dedicatedMaps: "unknown", competitiveLabs: "unknown",
     });
   });
 
@@ -211,6 +209,11 @@ describe("read-only competitive observations", () => {
       },
     });
     const duplicate = { ...storedAnswer, id: "duplicate-ai" };
+    const onlySerp = await lookupCompetitiveObservations(dbWith([serp]) as never, {
+      projectId: "project-1", siteId: "site-1", cutoff,
+    });
+    expect(onlySerp.coverage.aiAnswers).toBe("observed");
+    expect(onlySerp.aiAnswers).toHaveLength(1);
     const db = dbWith([serp, storedAnswer, duplicate]);
 
     const exactAndDomain = await lookupCompetitiveObservations(db as never, {
@@ -247,7 +250,7 @@ describe("read-only competitive observations", () => {
       projectId: "project-1", siteId: "site-1", cutoff,
     });
     expect(result.coverage.excluded).toEqual({
-      unsuccessfulProvider: 1, queryConflict: 1, localeConflict: 1,
+      unsuccessfulProvider: 1, queryConflict: 1, localeConflict: 1, competitiveSnapshotConflict: 0,
     });
     expect(result.coverage.organic).toBe("observed");
   });
@@ -279,7 +282,127 @@ describe("read-only competitive observations", () => {
       evidenceId: "in-scope", supersededById: null, availableAt: "2026-11-20T00:00:00.000Z",
     })]);
     expect(result.coverage.excluded).toEqual({
-      unsuccessfulProvider: 0, queryConflict: 0, localeConflict: 0,
+      unsuccessfulProvider: 0, queryConflict: 0, localeConflict: 0, competitiveSnapshotConflict: 0,
     });
+  });
+});
+
+describe("dedicated competitive history", () => {
+  const context = { projectId: site.projectId, siteId: site.id, cutoff, pageSize: 1 };
+  const target = "rival.example";
+  const url = `https://${target}/guide`;
+  const source = evidence({ id: "source", payload: { organic: [{ url, rank: 5 }] } });
+  const labs = {
+    kind: "ranked_keywords", target, languageCode: "en", locationCode: 2840, limit: 10, offset: 10,
+  } as const;
+  const maps = {
+    kind: "maps", keyword: "query one", device: "mobile", languageCode: "en",
+    latitude: 30, longitude: 4, zoom: 12, depth: 20,
+  } as const;
+  function snapshot(id: string, request: CompetitiveRequest, items: unknown[], ids = ["source"]) {
+    const { path, task } = buildCompetitiveRequest(request);
+    const locale = competitiveLocale(request);
+    const row = evidence({
+      id, kind: "competitive_snapshot", product: "competitive",
+      observedAt: "2026-11-23T00:00:00Z", deliveredAt: "2026-11-23T00:00:00Z",
+      createdAt: "2026-11-24T00:00:00Z", rawCreatedAt: "2026-11-25T00:00:00Z",
+      dimensions: {
+        requestKind: request.kind, requestJson: JSON.stringify(request), scope: competitiveScope(request),
+        locale, sourceEvidenceIds: ids, ...(request.kind === "maps" ? { pointId: "point" } : {}),
+      },
+      payload: { status_code: 20000, tasks: [{ status_code: 20000, data: task, result: [{
+        ...(request.kind === "maps" ? { datetime: "2026-11-22 23:59:59 +00:00" } : { total_count: 19 }), items,
+      }] }] },
+    });
+    return { ...row, rawResponse: { ...row.rawResponse!, endpoint: path, locale } };
+  }
+
+  it("retains original Labs offsets, provider omissions and history through combined page and query filters", async () => {
+    const items = [
+      null, { keyword_data: { keyword: "something else" } },
+      { keyword_data: { keyword: "new query" }, ranked_serp_element: { serp_item: { url, rank_group: 2 } } },
+    ];
+    const old = snapshot("old", labs, items);
+    old.supersededById = "current";
+    const current = snapshot("current", labs, items);
+    current.supersededById = "future";
+    const future = snapshot("future", labs, items);
+    future.rawResponse.createdAt = date("2026-12-02");
+    const db = dbWith([old, source, current, future]);
+    const result = await lookupCompetitiveObservations(db as never, {
+      ...context, query: "NEW  query", url, domain: target, locale: "en:2840",
+    });
+    expect(result.organic).toEqual([]);
+    expect(result.competitiveSnapshots).toMatchObject([
+      {
+        evidenceId: "old", supersededById: "current", availableAt: "2026-11-25T00:00:00.000Z",
+        omissions: { offset: 10, returnedItems: 3, unparseableEntries: 1, notReturnedCount: 6 },
+        rankedKeywordItems: [{ itemIndex: 2, sourceEvidenceIds: ["source"], item: { keyword: "new query", url } }],
+      },
+      { evidenceId: "current", supersededById: null },
+    ]);
+    for (const filter of [{ device: "desktop" }, { query: "unknown" }, { domain: "other.example" }]) {
+      const missing = await lookupCompetitiveObservations(db as never, { ...context, ...filter });
+      expect(missing.coverage.competitiveLabs).toBe("unknown");
+      expect(missing.competitiveSnapshots).toEqual([]);
+    }
+  });
+
+  it("follows an earlier Labs discovery to a later Maps request before applying the device and location filters", async () => {
+    const discovery = snapshot("discovery", labs, [{ keyword_data: { keyword: "new query" } }]);
+    const request = { ...maps, keyword: "new query" };
+    const row = snapshot("maps", request, [{ title: " " }, { title: "Other" }, { place_id: "place", url }], ["discovery"]);
+    row.rawResponse.requestedAt = date("2026-11-26");
+    row.observedAt = row.rawResponse.deliveredAt = date("2026-11-27");
+    const result = await lookupCompetitiveObservations(dbWith([row, discovery, source]) as never, {
+      ...context, device: "mobile", locale: competitiveLocale(request), url, query: "new query",
+    });
+    expect(result.coverage).toMatchObject({ dedicatedMaps: "observed", localPack: "unknown", competitiveLabs: "unknown" });
+    expect(result.competitiveSnapshots).toMatchObject([{
+      request, pointId: "point", providerDatetime: "2026-11-22 23:59:59 +00:00",
+      omissions: { returnedItems: 3, unparseableEntries: 1 },
+      mapsItems: [{ itemIndex: 2, sourceEvidenceIds: ["discovery"], item: { place_id: "place", url } }],
+    }]);
+  });
+
+  it("keeps measured empty Maps responses and preserves the raw relevant-page index", async () => {
+    const db = dbWith([source, snapshot("empty", maps, []),
+      snapshot("pages", { ...labs, kind: "relevant_pages" }, [{ page_address: " " }, { page_address: url }])]);
+    const history = await lookupCompetitiveObservations(db as never, context);
+    expect(history.competitiveSnapshots).toMatchObject([
+      { status: "empty", mapsItems: [] },
+      { relevantPageItems: [{ itemIndex: 1, item: { page_address: url } }] },
+    ]);
+    expect(history.coverage).toMatchObject({ dedicatedMaps: "observed", competitiveLabs: "observed" });
+    const filtered = await lookupCompetitiveObservations(db as never, { ...context, query: maps.keyword, domain: target });
+    expect(filtered.competitiveSnapshots).toEqual([]);
+  });
+
+  it("excludes missing, circular, late, unattributed and foreign references, including mixed source lists", async () => {
+    const other = { ...source, id: "foreign", siteId: "sibling" };
+    const late = { ...source, id: "late", createdAt: date("2026-11-24") };
+    const invalid = [
+      snapshot("none", labs, [], []), snapshot("missing", labs, [], ["missing-id"]),
+      snapshot("mixed", labs, [], ["source", "foreign"]), snapshot("after", labs, [], ["late"]),
+      snapshot("cycle", labs, [], ["source", "cycle"]), snapshot("wrong", { ...labs, target: "other.example" }, []),
+      snapshot("unobserved", { ...maps, keyword: "unknown" }, []),
+    ];
+    const result = await lookupCompetitiveObservations(dbWith([source, other, late, ...invalid]) as never, context);
+    expect(result.competitiveSnapshots).toEqual([]);
+    expect(result.coverage.excluded.competitiveSnapshotConflict).toBe(invalid.length);
+  });
+
+  it("rejects contradictory scope, geography, raw metadata and malformed envelopes", async () => {
+    const invalid = Array.from({ length: 7 }, (_, i) => snapshot(`invalid-${i}`, maps, []));
+    Object.assign(invalid[0].dimensions, { scope: "other" });
+    Object.assign(invalid[1].dimensions, { pointId: "" });
+    invalid[2].rawResponse.locale = "en:2840";
+    invalid[3].rawResponse.endpoint = "other";
+    invalid[4].rawResponse.product = "serp";
+    invalid[5].rawResponse.payload = { status_code: 20000, tasks: [] };
+    invalid[6].rawResponse.requestedAt = date("2026-11-30");
+    const result = await lookupCompetitiveObservations(dbWith([source, ...invalid]) as never, context);
+    expect(result.competitiveSnapshots).toEqual([]);
+    expect(result.coverage.excluded.competitiveSnapshotConflict).toBe(invalid.length);
   });
 });

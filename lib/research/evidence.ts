@@ -1,3 +1,9 @@
+// Fresh saves and worker takeovers must show the analyst the same observations.
+export const synthesisSourceSelect = {
+  id: true, provider: true, url: true, title: true, community: true, publishedAt: true,
+  excerpt: true, contentHash: true, metadata: true,
+} as const;
+
 export type ResearchEvidenceSource = {
   id: string;
   provider: string;

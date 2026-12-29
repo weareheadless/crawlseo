@@ -54,7 +54,7 @@ export default async function EvidencePage({ params, searchParams }: Props) {
 
   const query = await searchParams;
   const filter = KIND_FILTERS.find((entry) => entry.key === (query.kind ?? "all")) ?? KIND_FILTERS[0];
-  const rows = await listEvidence(db, { projectId: site.projectId, kinds: filter.kinds, limit: 200 });
+  const rows = await listEvidence(db, { projectId: site.projectId, siteId, kinds: filter.kinds, limit: 200 });
 
   return (
     <div>

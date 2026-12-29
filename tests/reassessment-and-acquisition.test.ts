@@ -57,13 +57,14 @@ describe("reassessment", () => {
   const findingRow = (id: string, dimensions: Record<string, string | null>) => ({
     id,
     observedAt: new Date("2026-10-01T00:00:00.000Z"),
-    dimensions: { findingId: id, ...dimensions },
+    dimensions: { findingId: id, runId: "run-s", ...dimensions },
     metrics: {},
   });
 
   function mockDb(findings: Array<ReturnType<typeof findingRow>>) {
     const superseded: Array<{ id: string; dimensions: Record<string, unknown> }> = [];
     const db = {
+      site: { findFirst: vi.fn(async (): Promise<{ id: string } | null> => ({ id: "s" })) },
       crawl: { findFirst: vi.fn(async () => ({ id: "c1", pagesFound: 40, maxPages: 500 })) },
       auditPage: {
         findMany: vi.fn(async () => [
@@ -73,8 +74,14 @@ describe("reassessment", () => {
           { url: "https://site.test/property/a", title: "A development", contentText: "A named development in Tulum.", statusCode: 200 },
         ]),
       },
-      researchFinding: { findMany: vi.fn() },
-      evidenceRecord: {
+      researchFinding: { findMany: vi.fn(), findFirst: vi.fn(async (args: { where: { id: string } }): Promise<{
+        id: string; theme: string; summary: string; implication: null; verification: null;
+      } | null> => ({
+        id: args.where.id, theme: "City pages missing", summary: "City pages are absent.", implication: null, verification: null,
+      })) },
+      evidenceRecord: { findUnique: vi.fn(async (args: { where?: { id?: string } }) =>
+        args.where?.id ? { projectId: "p", siteId: "s" } : null
+      ),
         findMany: vi.fn(async () => findings),
         upsert: vi.fn(async () => ({ id: "new", kind: "research_finding", projectId: "p", siteId: "s", observedAt: new Date(), observationHash: "h", supersededById: null })),
         update: vi.fn(async (args: { where: { id: string } }) => {
@@ -103,6 +110,62 @@ describe("reassessment", () => {
     ]);
     const result = await reassessLegacyFindings(db as never, { projectId: "p", siteId: "s" });
     expect(result.updated).toBe(0);
+  });
+
+  it("scopes active evidence and its underlying finding to the requested project and site", async () => {
+    const { db } = mockDb([
+      findingRow("f1", { theme: "City pages missing", gapSummary: "The site does not articulate a city-level entry point." }),
+    ]);
+    await reassessLegacyFindings(db as never, { projectId: "p", siteId: "s" });
+    expect(db.site.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "s", projectId: "p", retiredAt: null, project: { retiredAt: null } },
+    }));
+    expect(db.crawl.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { siteId: "s", status: "COMPLETED" },
+    }));
+    expect(db.evidenceRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { projectId: "p", siteId: "s", kind: "research_finding", supersededById: null },
+    }));
+    expect(db.researchFinding.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "f1", runId: "run-s", run: { projectId: "p", siteId: "s" } },
+    }));
+  });
+
+  it.each<Record<string, string | null>>([
+    { recommendationDecisionJson: "not valid json" },
+    { recommendationPacketJson: "broken packet" },
+    { recommendationFinalPacketJson: null },
+  ])("preserves canonical archive fields even when the archive is broken: %o", async (archive) => {
+    const { db, superseded } = mockDb([
+      findingRow("f1", { theme: "City pages missing", ...archive }),
+    ]);
+    const result = await reassessLegacyFindings(db as never, { projectId: "p", siteId: "s" });
+    expect(result.findings).toBe(0);
+    expect(result.updated).toBe(0);
+    expect(superseded).toHaveLength(0);
+    expect(db.researchFinding.findFirst).not.toHaveBeenCalled();
+  });
+
+  it("does not assess or supersede a finding whose run is outside the requested site", async () => {
+    const { db, superseded } = mockDb([
+      findingRow("f1", { theme: "City pages missing" }),
+    ]);
+    db.researchFinding.findFirst.mockResolvedValueOnce(null);
+    const result = await reassessLegacyFindings(db as never, { projectId: "p", siteId: "s" });
+    expect(result.findings).toBe(0);
+    expect(superseded).toHaveLength(0);
+  });
+
+  it("does not query research evidence for an inactive site", async () => {
+    const { db, superseded } = mockDb([
+      findingRow("f1", { theme: "City pages missing" }),
+    ]);
+    db.site.findFirst.mockResolvedValueOnce(null);
+    const result = await reassessLegacyFindings(db as never, { projectId: "p", siteId: "s" });
+    expect(result.findings).toBe(0);
+    expect(db.crawl.findFirst).not.toHaveBeenCalled();
+    expect(db.evidenceRecord.findMany).not.toHaveBeenCalled();
+    expect(superseded).toHaveLength(0);
   });
 });
 
@@ -136,7 +199,16 @@ describe("acquisition fairness", () => {
 
 describe("measurement cache identity", () => {
   const db = (rows: Array<{ dimensions: Record<string, unknown>; observedAt: Date }>) => ({
-    evidenceRecord: { findMany: async () => rows },
+    evidenceRecord: { findUnique: vi.fn(async () => null), findMany: vi.fn(async () => rows) },
+  });
+
+  it.each(["s1", null])("never widens cache scope for site %s", async (siteId) => {
+    const { measuredQueries } = await import("@/lib/funnel/acquisition");
+    const client = db([]);
+    await measuredQueries(client as never, "p1", siteId);
+    expect(client.evidenceRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ projectId: "p1", siteId, kind: "keyword_metrics", supersededById: null }),
+    }));
   });
 
   it("does not reuse a measurement bought for another market", async () => {
@@ -144,6 +216,7 @@ describe("measurement cache identity", () => {
     const cache = await measuredQueries(
       db([{ dimensions: { query: "abat-jour sur mesure", locale: "fr:2250" }, observedAt: new Date() }]) as never,
       "p1",
+      "s1",
       new Date(),
       "en:2840"
     );
@@ -155,6 +228,7 @@ describe("measurement cache identity", () => {
     const cache = await measuredQueries(
       db([{ dimensions: { query: "abat-jour sur mesure", locale: "fr:2250" }, observedAt: new Date() }]) as never,
       "p1",
+      "s1",
       new Date(),
       "fr:2250"
     );
@@ -167,6 +241,7 @@ describe("measurement cache identity", () => {
     const cache = await measuredQueries(
       db([{ dimensions: { query: "q", locale: "en:2840" }, observedAt: old }]) as never,
       "p1",
+      "s1",
       new Date(),
       "en:2840"
     );

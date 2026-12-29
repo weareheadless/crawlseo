@@ -46,6 +46,7 @@ export type MapsLiveResult = {
   se_results_count: number | null;
   items_count: number | null;
   items: MapsResultItem[];
+  itemIndices: number[];
   unparseableEntries: number;
 };
 
@@ -79,6 +80,7 @@ export type RankedKeywordsResult = {
   total_count: number | null;
   items_count: number | null;
   items: RankedKeywordItem[];
+  itemIndices: number[];
   unparseableEntries: number;
 };
 
@@ -116,6 +118,7 @@ export type RelevantPagesResult = {
   total_count: number | null;
   items_count: number | null;
   items: RelevantPageItem[];
+  itemIndices: number[];
   unparseableEntries: number;
 };
 
@@ -135,9 +138,18 @@ function number(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function statusFor(items: unknown[], parsedCount: number): ParsedResultStatus {
-  if (items.length === 0) return "empty";
-  return parsedCount === 0 ? "malformed" : "ok";
+/** Keep raw array offsets so a citation survives malformed entries and later filters. */
+function parseItems<T>(raw: unknown[], parse: (item: unknown) => T | null) {
+  const items: T[] = [];
+  const itemIndices: number[] = [];
+  raw.forEach((value, index) => {
+    const item = parse(value);
+    if (item === null) return;
+    items.push(item);
+    itemIndices.push(index);
+  });
+  const status: ParsedResultStatus = !raw.length ? "empty" : items.length ? "ok" : "malformed";
+  return { items, itemIndices, status, unparseableEntries: raw.length - items.length };
 }
 
 function resultItems(result: unknown): { value: JsonObject | null; items: unknown[] | null } {
@@ -156,7 +168,7 @@ function parseMapsItem(value: unknown): MapsResultItem | null {
     text(item.cid), text(item.phone), text(item.address), number(item.latitude),
     number(item.longitude), number(rating?.value), number(rating?.votes_count),
   ].filter((field) => field !== null && (typeof field !== "string" || field.trim() !== ""));
-  if (fields.every((field) => field === null)) return null;
+  if (!fields.length) return null;
   return {
     type: text(item.type),
     rank_group: number(item.rank_group),
@@ -190,13 +202,11 @@ export function parseMapsLiveResult(result: unknown): MapsLiveResult {
       status: "malformed", keyword: null, type: null, se_domain: null,
       location_code: null, language_code: null, check_url: null, datetime: null,
       location_coordinate: null, se_results_count: null, items_count: null,
-      items: [], unparseableEntries: 0,
+      items: [], itemIndices: [], unparseableEntries: 0,
     };
   }
-  const parsed = items.map(parseMapsItem);
-  const validItems = parsed.filter((item): item is MapsResultItem => item !== null);
   return {
-    status: statusFor(items, validItems.length),
+    ...parseItems(items, parseMapsItem),
     keyword: text(value.keyword),
     type: text(value.type),
     se_domain: text(value.se_domain),
@@ -207,8 +217,6 @@ export function parseMapsLiveResult(result: unknown): MapsLiveResult {
     datetime: text(value.datetime),
     se_results_count: number(value.se_results_count),
     items_count: number(value.items_count),
-    items: validItems,
-    unparseableEntries: items.length - validItems.length,
   };
 }
 
@@ -256,20 +264,16 @@ export function parseRankedKeywordsResult(result: unknown): RankedKeywordsResult
   if (!value || !items) {
     return {
       status: "malformed", target: null, location_code: null, language_code: null,
-      total_count: null, items_count: null, items: [], unparseableEntries: 0,
+      total_count: null, items_count: null, items: [], itemIndices: [], unparseableEntries: 0,
     };
   }
-  const parsed = items.map(parseRankedKeywordItem);
-  const validItems = parsed.filter((item): item is RankedKeywordItem => item !== null);
   return {
-    status: statusFor(items, validItems.length),
+    ...parseItems(items, parseRankedKeywordItem),
     target: text(value.target),
     location_code: number(value.location_code),
     language_code: text(value.language_code),
     total_count: number(value.total_count),
     items_count: number(value.items_count),
-    items: validItems,
-    unparseableEntries: items.length - validItems.length,
   };
 }
 
@@ -286,7 +290,7 @@ function parseRelevantPageItem(value: unknown): RelevantPageItem | null {
   const observationValues = organic
     ? observationKeys.map((key) => organic[key])
     : [];
-  if (typeof item.page_address !== "string"
+  if (!text(item.page_address)?.trim()
     && !observationValues.some((entry) => number(entry) !== null)) return null;
   return {
     page_address: text(item.page_address),
@@ -318,19 +322,15 @@ export function parseRelevantPagesResult(result: unknown): RelevantPagesResult {
   if (!value || !items) {
     return {
       status: "malformed", target: null, location_code: null, language_code: null,
-      total_count: null, items_count: null, items: [], unparseableEntries: 0,
+      total_count: null, items_count: null, items: [], itemIndices: [], unparseableEntries: 0,
     };
   }
-  const parsed = items.map(parseRelevantPageItem);
-  const validItems = parsed.filter((item): item is RelevantPageItem => item !== null);
   return {
-    status: statusFor(items, validItems.length),
+    ...parseItems(items, parseRelevantPageItem),
     target: text(value.target),
     location_code: number(value.location_code),
     language_code: text(value.language_code),
     total_count: number(value.total_count),
     items_count: number(value.items_count),
-    items: validItems,
-    unparseableEntries: items.length - validItems.length,
   };
 }

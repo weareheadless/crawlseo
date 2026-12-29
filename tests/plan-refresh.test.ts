@@ -155,9 +155,22 @@ function item(overrides: Partial<StoredItem> & { id: string; key: string }): Sto
   };
 }
 
-function fakePlanDb(items: StoredItem[]) {
+function fakePlanDb(
+  items: StoredItem[],
+  site: {
+    id: string;
+    projectId: string | null;
+    domain?: string;
+    retiredAt?: Date | null;
+    project?: { retiredAt: Date | null } | null;
+  } = { id: "site-1", projectId: "project-1" }
+) {
   const rows = [...items];
-  const findMany = vi.fn(async () => [...rows]);
+  const findMany = vi.fn(async ({ where }: { where: { projectId?: string; siteId: string } }) =>
+    rows.filter((row) =>
+      row.siteId === where.siteId && (!where.projectId || row.projectId === where.projectId)
+    )
+  );
   const create = vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
     const row = {
       id: `new-${rows.length + 1}`,
@@ -185,14 +198,24 @@ function fakePlanDb(items: StoredItem[]) {
     rows.push(row);
     return row;
   });
-  const update = vi.fn(async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
-    const row = rows.find((entry) => entry.id === where.id);
+  const update = vi.fn(async ({
+    where,
+    data,
+  }: {
+    where: { id: string; projectId: string; siteId: string };
+    data: Record<string, unknown>;
+  }) => {
+    const row = rows.find((entry) =>
+      entry.id === where.id && entry.projectId === where.projectId && entry.siteId === where.siteId
+    );
     if (!row) throw new Error("missing row");
     Object.assign(row, data);
     return row;
   });
-  const remove = vi.fn(async ({ where }: { where: { id: string } }) => {
-    const index = rows.findIndex((entry) => entry.id === where.id);
+  const remove = vi.fn(async ({ where }: { where: { id: string; projectId: string; siteId: string } }) => {
+    const index = rows.findIndex((entry) =>
+      entry.id === where.id && entry.projectId === where.projectId && entry.siteId === where.siteId
+    );
     if (index === -1) throw new Error("missing row");
     const [row] = rows.splice(index, 1);
     return row;
@@ -200,7 +223,7 @@ function fakePlanDb(items: StoredItem[]) {
   return {
     db: {
       site: {
-        findUnique: vi.fn(async () => ({ id: "site-1", projectId: "project-1" })),
+        findUnique: vi.fn(async () => site),
       },
       planItem: { findMany, create, update, delete: remove },
     } as never,
@@ -289,11 +312,14 @@ describe("plan refresh", () => {
     expect(fake.rows.find((row) => row.id === "z")!.status).toBe("proposed");
     expect(fake.rows.find((row) => row.id === "r")!.status).toBe("proposed");
     expect(fake.update).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: "g" }, data: { status: "done" } })
+      expect.objectContaining({
+        where: { id: "g", projectId: "project-1", siteId: "site-1" },
+        data: { status: "done" },
+      })
     );
     expect(fake.update).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: "z" },
+        where: { id: "z", projectId: "project-1", siteId: "site-1" },
         data: expect.objectContaining({ status: "proposed", decidedBy: null, decidedAt: null }),
       })
     );
@@ -511,7 +537,9 @@ describe("plan refresh", () => {
     ]);
     const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T12:00:00Z") });
     expect(result.status).toBe("refreshed");
-    expect(fake.remove).toHaveBeenCalledWith({ where: { id: "successor" } });
+    expect(fake.remove).toHaveBeenCalledWith({
+      where: { id: "successor", projectId: "project-1", siteId: "site-1" },
+    });
     expect(fake.rows.some((row) => row.id === "successor")).toBe(false);
     const sameKey = fake.rows.filter((row) => row.key === "not_ranking:job:job-b");
     expect(sameKey).toHaveLength(1);
@@ -552,7 +580,9 @@ describe("plan refresh", () => {
     ]);
     const result = await refreshPlanForSite(fake.db, "site-1", { now: new Date("2026-12-24T12:00:00Z") });
     expect(result.status).toBe("refreshed");
-    expect(fake.remove).toHaveBeenCalledWith({ where: { id: "retired" } });
+    expect(fake.remove).toHaveBeenCalledWith({
+      where: { id: "retired", projectId: "project-1", siteId: "site-1" },
+    });
     expect(fake.rows.some((row) => row.id === "retired")).toBe(false);
     const sameKey = fake.rows.filter((row) => row.key === "not_ranking:job:job-b");
     expect(sameKey).toHaveLength(1);
@@ -622,6 +652,51 @@ describe("plan refresh", () => {
     expect(fake.findMany).not.toHaveBeenCalled();
     expect(fake.create).not.toHaveBeenCalled();
     expect(fake.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects a scheduled refresh when the site is inactive or no longer has its expected owner and domain", async () => {
+    const expectedSite = { projectId: "project-1", domain: "example.test" };
+    for (const site of [
+      { id: "site-1", projectId: "project-1", domain: "example.test", retiredAt: new Date(), project: { retiredAt: null } },
+      { id: "site-1", projectId: "project-1", domain: "example.test", retiredAt: null, project: { retiredAt: new Date() } },
+      { id: "site-1", projectId: "project-1", domain: "example.test", retiredAt: null, project: null },
+      { id: "site-1", projectId: "project-2", domain: "example.test", retiredAt: null, project: { retiredAt: null } },
+      { id: "site-1", projectId: "project-1", domain: "other.test", retiredAt: null, project: { retiredAt: null } },
+    ]) {
+      const fake = fakePlanDb([], site);
+      await expect(refreshPlanForSite(fake.db, "site-1", { expectedSite })).rejects.toThrow(
+        /inactive or no longer matches/
+      );
+      expect(mocks.loadPlanContext).not.toHaveBeenCalled();
+      expect(fake.findMany).not.toHaveBeenCalled();
+      expect(fake.create).not.toHaveBeenCalled();
+      expect(fake.update).not.toHaveBeenCalled();
+      expect(fake.remove).not.toHaveBeenCalled();
+    }
+  });
+
+  it("scopes scheduled plan reads and mutations to the active project and site", async () => {
+    const fake = fakePlanDb([
+      item({ id: "owned", key: "not_ranking:job:job-a", status: "accepted", projectId: "project-1" }),
+      item({ id: "foreign", key: "not_ranking:job:job-a", status: "accepted", projectId: "project-2" }),
+    ], {
+      id: "site-1",
+      projectId: "project-1",
+      domain: "example.test",
+      retiredAt: null,
+      project: { retiredAt: null },
+    });
+
+    const result = await refreshPlanForSite(fake.db, "site-1", {
+      expectedSite: { projectId: "project-1", domain: "example.test" },
+    });
+
+    expect(result.status).toBe("refreshed");
+    expect(fake.findMany).toHaveBeenCalledWith({ where: { projectId: "project-1", siteId: "site-1" } });
+    for (const [args] of fake.update.mock.calls) {
+      expect(args.where).toMatchObject({ projectId: "project-1", siteId: "site-1" });
+    }
+    expect(fake.rows.find((row) => row.id === "foreign")?.status).toBe("accepted");
   });
 });
 

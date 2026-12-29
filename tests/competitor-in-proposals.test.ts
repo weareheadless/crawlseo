@@ -386,7 +386,8 @@ describe("CMP-003 an accented query and its unaccented spelling are one query", 
     );
     expect(selection.unfiled.map((entry) => entry.query)).toEqual(["restauration de sièges"]);
     // And the exclusion is stated, so it does not look like the SERP found nothing.
-    expect(selection.truncations.join(" ")).toContain("topic review already excluded");
+    expect(selection.notes.join(" ")).toContain("topic review already excluded");
+    expect(selection.truncations).toEqual([]);
   });
 
   it("carries a truly unfiled query as data, not only as a sentence in the report", () => {
@@ -405,7 +406,8 @@ describe("CMP-003 an accented query and its unaccented spelling are one query", 
     // No recorded position: we do not rank, which is the largest gap there is.
     expect(unfiled?.ourPosition).toBeNull();
     // It is still named in the report, so the count is never silent.
-    expect(selection.truncations.join(" ")).toContain("no topic to file it under");
+    expect(selection.notes.join(" ")).toContain("no topic to file it under");
+    expect(selection.truncations).toEqual([]);
   });
 });
 

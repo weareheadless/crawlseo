@@ -1,7 +1,10 @@
+import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { createAgentTaskForAction } from "@/lib/agent-tasks/service";
 import { isWixBlogTarget } from "@/lib/agent-tasks/targets";
+import { decisionExecutable, taskTarget } from "@/lib/opportunities/decision-view";
 import { ResearchServiceError } from "@/lib/research/service";
+import { EXTERNAL_EXECUTION_MESSAGE, resolveSiteAuthority } from "@/lib/research/execution-authority";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -15,6 +18,93 @@ export type PreparedOpportunityTask = {
   status: string;
   route: string | null;
 };
+
+async function localSite(siteId: string) {
+  const site = await db.site.findUnique({
+    where: { id: siteId, retiredAt: null },
+    select: {
+      id: true, projectId: true, domain: true,
+      connectorBinding: { select: { executor: true, status: true } },
+    },
+  });
+  if (!site?.projectId) throw new ResearchServiceError("Active site not found", 404);
+  if ((await resolveSiteAuthority(site)).managed) throw new ResearchServiceError(EXTERNAL_EXECUTION_MESSAGE, 409);
+  return { id: site.id, projectId: site.projectId, domain: site.domain };
+}
+
+/** Revalidate after dispatch and on recovery, including when the task is already linked. */
+export async function linkedTask(
+  id: string, siteId: string, projectId: string, dedupeKey: string,
+  client: Pick<typeof db, "agentTask" | "site"> = db, funnelTaskId?: string | null,
+) {
+  const task = await client.agentTask.findUnique({
+    where: {
+      id, siteId, site: { projectId, retiredAt: null },
+      action: { siteId, projectId, dedupeKey, source: dedupeKey.startsWith("opportunity:") ? "opportunity" : "monthly_review" },
+    },
+    select: {
+      id: true, kind: true, status: true, route: true, actionRevision: true,
+      site: { select: { id: true, projectId: true, domain: true, connectorBinding: { select: { executor: true, status: true } } } },
+      action: { select: { revision: true, status: true, preparationStatus: true, preparationRequestId: true, evidence: true } },
+    },
+  });
+  if (!task) throw new ResearchServiceError("The linked agent task does not belong to this opportunity or initiative", 409);
+  if (!task.action || task.action.revision !== task.actionRevision) {
+    throw new ResearchServiceError("The linked agent task does not match the current action revision", 409);
+  }
+  const originalTaskId = record(task.action.evidence).funnelTaskId;
+  if (originalTaskId != null && originalTaskId !== funnelTaskId) {
+    throw new ResearchServiceError("The linked agent task belongs to a different accepted brief", 409);
+  }
+  if (["FAILED", "CANCELLED"].includes(task.status) || ["FAILED", "DISMISSED"].includes(task.action.status) ||
+      task.action.preparationStatus === "CANCELLED") {
+    throw new ResearchServiceError("The previous task cannot be reused; review it before retrying", 409);
+  }
+  if (task.action.preparationRequestId != null || (await resolveSiteAuthority(task.site, client)).managed) {
+    throw new ResearchServiceError(EXTERNAL_EXECUTION_MESSAGE, 409);
+  }
+  return { id: task.id, kind: task.kind, status: task.status, route: task.route };
+}
+
+/** A retry can finish linking the original action, but cannot rewrite its brief or reset its state. */
+async function prepareAcceptedAction(input: {
+  siteId: string;
+  projectId: string;
+  source: "opportunity" | "monthly_review";
+  dedupeKey: string;
+  title: string;
+  targetUrl: string | null;
+  recommendation: string;
+  priority: number;
+  evidence: Prisma.InputJsonObject;
+  lane: "page" | "article" | "component";
+  route: string | null;
+  instructions: string;
+}) {
+  const { lane, route, instructions, evidence, priority, ...identity } = input;
+  const fields = {
+    ...identity,
+    kind: lane === "article" ? "create_article" : "improve_page",
+    format: lane === "article" ? "article" : "page_update",
+  };
+  await db.researchAction.createMany({
+    data: [{ ...fields, priority, evidence, status: "APPROVED", preparationStatus: "QUEUED", automationMode: "ASSISTED" }],
+    skipDuplicates: true,
+  });
+  const action = await db.researchAction.findFirst({
+    where: {
+      ...fields, site: { projectId: input.projectId, retiredAt: null },
+      evidence: { equals: evidence },
+    },
+    select: { id: true, revision: true },
+  });
+  if (!action) throw new ResearchServiceError("The existing action belongs to a different accepted brief", 409);
+  const previous = await db.agentTask.findUnique({
+    where: { actionId_actionRevision: { actionId: action.id, actionRevision: action.revision } },
+    select: { id: true },
+  });
+  return previous ?? createAgentTaskForAction(action.id, instructions, { lane, route, expectedRevision: action.revision });
+}
 
 /** A site-relative path for a page an initiative names, or null when it names none. */
 function routeFromPage(page: string): string | null {
@@ -56,37 +146,35 @@ export async function prepareOpportunityWithAgent(
   siteId: string,
   options: { route?: string | null; operatorInstructions?: string } = {},
 ): Promise<PreparedOpportunityTask> {
-  const site = await db.site.findUnique({
-    where: { id: siteId },
-    select: { id: true, projectId: true, domain: true },
-  });
-  if (!site) throw new ResearchServiceError("Site not found", 404);
+  const site = await localSite(siteId);
+  const owner = { siteId, projectId: site.projectId, site: { projectId: site.projectId, retiredAt: null } };
   const opportunity = await db.opportunity.findUnique({
-    where: { id: opportunityId },
+    where: { id: opportunityId, ...owner },
     include: { tasks: { orderBy: { createdAt: "desc" }, take: 1 } },
   });
   if (!opportunity) throw new ResearchServiceError("Opportunity not found", 404);
-  if (opportunity.projectId !== site.projectId) {
-    throw new ResearchServiceError("This opportunity does not belong to the site's project", 409);
-  }
   const funnelTask = opportunity.tasks[0];
-  if (!funnelTask) {
+  if (!funnelTask || !["accepted", "in_progress"].includes(opportunity.status) ||
+      !["todo", "in_progress", "awaiting_human"].includes(funnelTask.status)) {
     throw new ResearchServiceError("Accept the opportunity before preparing it", 409);
   }
 
+  const dedupeKey = `opportunity:${opportunity.id}`;
   const plan = record(funnelTask.plan);
-  if (typeof plan.agentTaskId === "string") {
-    const existing = await db.agentTask.findUnique({
-      where: { id: plan.agentTaskId },
-      select: { id: true, kind: true, status: true, route: true },
-    });
-    if (existing) return existing;
+  // A later assessment may differ from the work the owner actually accepted.
+  const hasSnapshot = plan.kind === "implementation" || plan.kind === "legacy" || plan.kind === "investigation";
+  const recommendation = hasSnapshot ? plan : record(opportunity.recommendationDecision);
+  if (!decisionExecutable(plan) || (!hasSnapshot && !decisionExecutable(recommendation, opportunity.scoreInputs))) {
+    throw new ResearchServiceError("An investigation or non-executable decision cannot be prepared as a page or article", 409);
   }
-
-  const recommendation = record(opportunity.recommendationDecision);
-  const target = record(recommendation.target);
-  const targetUrl = typeof target.url === "string" && target.url.trim() ? target.url.trim() : null;
-  const newAsset = target.newAsset === true;
+  if (typeof plan.agentTaskId === "string") {
+    return linkedTask(plan.agentTaskId, siteId, site.projectId, dedupeKey, db, funnelTask.id);
+  }
+  const { pageUrl, newAsset } = taskTarget(recommendation);
+  const targetUrl = pageUrl === "/" ? `https://${site.domain}/` : pageUrl ? absolutePageUrl(pageUrl, site.domain) : null;
+  if (!targetUrl && (pageUrl || recommendation.intervention === "update_page" || recommendation.intervention === "improve_journey")) {
+    throw new ResearchServiceError("The accepted page has no usable target URL", 409);
+  }
   const lane: "page" | "article" | "component" = targetUrl && isWixBlogTarget(targetUrl)
     ? "article"
     : newAsset || !targetUrl
@@ -97,77 +185,58 @@ export async function prepareOpportunityWithAgent(
   // correction wins over the route the model proposed.
   let route: string | null = options.route?.trim() || null;
   if (!route && lane === "page" && targetUrl) {
-    try {
-      route = new URL(targetUrl).pathname.replace(/\/+$/, "") || null;
-    } catch {
-      route = null;
-    }
+    route = routeFromPage(targetUrl);
   }
   const effectiveTargetUrl = route
     ? `https://${site.domain.replace(/^https?:\/\//i, "").replace(/\/+$/, "")}${route}`
     : targetUrl;
 
-  const dedupeKey = `opportunity:${opportunity.id}`;
   const recommendationText = typeof recommendation.action === "string" && recommendation.action.trim()
     ? recommendation.action
-    : opportunity.summary;
+    : typeof recommendation.change === "string" && recommendation.change.trim()
+      ? recommendation.change : hasSnapshot ? funnelTask.title : opportunity.summary;
   const evidence = {
     opportunityId: opportunity.id,
-    opportunityTitle: opportunity.title,
+    funnelTaskId: funnelTask.id,
+    opportunityTitle: funnelTask.title,
     recommendationDecision: recommendation,
-    scoreInputs: opportunity.scoreInputs,
+    ...(!hasSnapshot ? { scoreInputs: opportunity.scoreInputs } : {}),
   };
 
-  const action = await db.researchAction.upsert({
-    where: { siteId_dedupeKey: { siteId: site.id, dedupeKey } },
-    create: {
-      siteId: site.id,
-      projectId: opportunity.projectId,
-      source: "opportunity",
-      kind: lane === "article" ? "create_article" : "improve_page",
-      format: lane === "article" ? "article" : "page_update",
-      title: opportunity.title,
-      recommendation: recommendationText,
-      targetUrl: effectiveTargetUrl,
-      priority: Math.max(1, Math.min(100, opportunity.scoreValue ?? 50)),
-      evidence: evidence as never,
-      status: "APPROVED",
-      preparationStatus: "QUEUED",
-      automationMode: "ASSISTED",
-      dedupeKey,
-    },
-    update: {
-      status: "APPROVED",
-      preparationStatus: "QUEUED",
-      targetUrl: effectiveTargetUrl,
-      recommendation: recommendationText,
-      priority: Math.max(1, Math.min(100, opportunity.scoreValue ?? 50)),
-      evidence: evidence as never,
-    },
-  });
-
-  const agentTask = await createAgentTaskForAction(
-    action.id,
-    options.operatorInstructions?.trim()
+  const agentTask = await prepareAcceptedAction({
+    siteId, projectId: site.projectId, source: "opportunity", dedupeKey, lane, route,
+    title: funnelTask.title, recommendation: recommendationText, targetUrl: effectiveTargetUrl,
+    priority: Math.max(1, Math.min(100, opportunity.scoreValue ?? 50)),
+    evidence: evidence as Prisma.InputJsonObject,
+    instructions: options.operatorInstructions?.trim()
       || "Prepared from the accepted opportunity. Review the deliverable, then confirm delivery once.",
-    { lane, route },
-  );
-
-  await db.task.update({
-    where: { id: funnelTask.id },
-    data: {
-      status: "in_progress",
-      plan: {
-        ...plan,
-        agentTaskId: agentTask.id,
-        agentTaskKind: agentTask.kind,
-        agentTaskStatus: agentTask.status,
-        preparedAt: new Date().toISOString(),
-      } as never,
-    },
   });
 
-  return { id: agentTask.id, kind: agentTask.kind, status: agentTask.status, route: agentTask.route };
+  // Draft generation can take minutes. Check both versions after it finishes.
+  return db.$transaction(async (tx) => {
+    const prepared = await linkedTask(agentTask.id, siteId, site.projectId, dedupeKey, tx, funnelTask.id);
+    await tx.task.update({
+      where: {
+        id: funnelTask.id, opportunityId, opportunity: owner,
+        status: funnelTask.status, updatedAt: funnelTask.updatedAt,
+      },
+      data: {
+        status: "in_progress",
+        plan: {
+          ...plan,
+          agentTaskId: prepared.id,
+          agentTaskKind: prepared.kind,
+          agentTaskStatus: prepared.status,
+          preparedAt: new Date().toISOString(),
+        } as never,
+      },
+    });
+    await tx.opportunity.update({
+      where: { id: opportunityId, ...owner, status: opportunity.status, updatedAt: opportunity.updatedAt },
+      data: { status: "in_progress" },
+    });
+    return prepared;
+  }, { isolationLevel: "Serializable" });
 }
 
 /**
@@ -194,65 +263,44 @@ export async function prepareInitiativeWithAgent(input: {
   };
   operatorInstructions?: string;
 }): Promise<PreparedOpportunityTask> {
-  const site = await db.site.findUnique({
-    where: { id: input.siteId },
-    select: { id: true, projectId: true, domain: true },
-  });
-  if (!site) throw new ResearchServiceError("Site not found", 404);
+  const site = await localSite(input.siteId);
   if (site.projectId !== input.projectId) {
     throw new ResearchServiceError("This initiative does not belong to the site's project", 409);
   }
 
-  const page = input.initiative.pages.map((entry) => entry.trim()).find(Boolean) ?? null;
+  const initiative = await db.monthlyInitiative.findUnique({
+    where: {
+      id: input.initiative.id, decision: "accepted",
+      review: { siteId: site.id, projectId: site.projectId, status: "valid", site: { projectId: site.projectId, retiredAt: null } },
+    },
+  });
+  if (!initiative) throw new ResearchServiceError("Accepted initiative not found for this site", 404);
+  const dedupeKey = `monthly-initiative:${initiative.id}`;
+  if (initiative.agentTaskId) return linkedTask(initiative.agentTaskId, site.id, site.projectId, dedupeKey);
+  const pages = Array.isArray(initiative.pages) ? initiative.pages.filter((p): p is string => typeof p === "string") : [];
+  const page = pages.map((entry) => entry.trim()).find(Boolean) ?? null;
   const route = page ? routeFromPage(page) : null;
   const targetUrl = page ? absolutePageUrl(page, site.domain) : null;
   const lane: "page" | "article" = targetUrl && isWixBlogTarget(targetUrl) ? "article" : "page";
-  const dedupeKey = `monthly-initiative:${input.initiative.id}`;
 
-  const action = await db.researchAction.upsert({
-    where: { siteId_dedupeKey: { siteId: site.id, dedupeKey } },
-    create: {
-      siteId: site.id,
-      projectId: input.projectId,
-      source: "monthly_review",
-      kind: lane === "article" ? "create_article" : "improve_page",
-      format: lane === "article" ? "article" : "page_update",
-      title: input.initiative.title,
-      recommendation: input.initiative.outcome,
-      targetUrl,
-      priority: 50,
-      evidence: {
-        initiativeId: input.initiative.id,
-        initiativeTitle: input.initiative.title,
-        outcome: input.initiative.outcome,
-        pages: input.initiative.pages,
-        doneWhen: input.initiative.doneWhen,
-        successMeasure: input.initiative.successMeasure,
-        reviewDate: new Date(input.initiative.reviewDate).toISOString(),
-        size: input.initiative.size,
-      } as never,
-      status: "APPROVED",
-      preparationStatus: "QUEUED",
-      automationMode: "ASSISTED",
-      dedupeKey,
+  const agentTask = await prepareAcceptedAction({
+    siteId: site.id, projectId: site.projectId, source: "monthly_review", dedupeKey, lane, route,
+    title: initiative.title, recommendation: initiative.outcome, targetUrl, priority: 50,
+    evidence: {
+      initiativeId: initiative.id,
+      initiativeTitle: initiative.title,
+      outcome: initiative.outcome,
+      pages,
+      doneWhen: initiative.doneWhen,
+      successMeasure: initiative.successMeasure,
+      reviewDate: initiative.reviewDate.toISOString(),
+      size: initiative.size,
     },
-    update: {
-      status: "APPROVED",
-      preparationStatus: "QUEUED",
-      targetUrl,
-      recommendation: input.initiative.outcome,
-      title: input.initiative.title,
-    },
+    instructions: input.operatorInstructions?.trim()
+      || "Prepared from the accepted monthly initiative. Review the deliverable, then confirm delivery once.",
   });
 
-  const agentTask = await createAgentTaskForAction(
-    action.id,
-    input.operatorInstructions?.trim()
-      || "Prepared from the accepted monthly initiative. Review the deliverable, then confirm delivery once.",
-    { lane, route },
-  );
-
-  return { id: agentTask.id, kind: agentTask.kind, status: agentTask.status, route: agentTask.route };
+  return linkedTask(agentTask.id, site.id, site.projectId, dedupeKey);
 }
 
 /**
@@ -261,22 +309,42 @@ export async function prepareInitiativeWithAgent(input: {
  * is not used when an agent task exists.
  */
 export async function markOpportunityTaskDelivered(agentTaskId: string, confirmedBy: string | null) {
-  const tasks = await db.task.findMany({
-    where: { plan: { path: ["agentTaskId"], equals: agentTaskId } },
-    select: { id: true, opportunityId: true },
-  });
-  if (tasks.length === 0) return;
-  await db.task.updateMany({
-    where: { id: { in: tasks.map((task) => task.id) } },
-    data: {
-      status: "delivered",
-      humanConfirmedBy: confirmedBy,
-      humanConfirmedAt: new Date(),
-    },
-  });
-  // Delivered work is no longer a to-do: it moves out of the open list.
-  await db.opportunity.updateMany({
-    where: { id: { in: [...new Set(tasks.map((task) => task.opportunityId))] }, status: { in: ["accepted", "in_progress"] } },
-    data: { status: "delivered" },
-  });
+  await db.$transaction(async (tx) => {
+    const agent = await tx.agentTask.findUnique({
+      where: { id: agentTaskId, site: { retiredAt: null } },
+      select: {
+        siteId: true, actionRevision: true, kind: true, status: true, publishedUrl: true,
+        site: { select: { id: true, projectId: true, domain: true, connectorBinding: { select: { status: true, executor: true } } } },
+        action: { select: { siteId: true, projectId: true, source: true, dedupeKey: true, revision: true, status: true, targetUrl: true, evidence: true } },
+      },
+    });
+    const action = agent?.action;
+    if (!action?.projectId || action.source !== "opportunity" || !action.dedupeKey.startsWith("opportunity:") ||
+        action.siteId !== agent?.siteId || action.revision !== agent.actionRevision ||
+        agent.site.projectId !== action.projectId || (await resolveSiteAuthority(agent.site, tx)).managed) return;
+    if (["wix_page", "wix_article"].includes(agent.kind) &&
+        (agent.status !== "PUBLISHED" || !agent.publishedUrl || action.status !== "VERIFIED" ||
+          action.targetUrl !== agent.publishedUrl || !confirmedBy)) return;
+    const opportunityId = action.dedupeKey.slice("opportunity:".length);
+    const owner = { projectId: action.projectId, siteId: action.siteId, site: { projectId: action.projectId, retiredAt: null } };
+    const where = { opportunityId, opportunity: owner, plan: { path: ["agentTaskId"], equals: agentTaskId } };
+    const tasks = await tx.task.findMany({
+      where,
+      select: { id: true, status: true, updatedAt: true, opportunity: { select: { status: true, updatedAt: true } } },
+    });
+    if (tasks.length !== 1) return;
+    const [task] = tasks;
+    const originalTaskId = record(action.evidence).funnelTaskId;
+    if (originalTaskId != null && originalTaskId !== task.id) return;
+    if (!["in_progress", "awaiting_human"].includes(task.status) ||
+        !["accepted", "in_progress"].includes(task.opportunity.status)) return;
+    await tx.task.update({
+      where: { id: task.id, ...where, status: task.status, updatedAt: task.updatedAt },
+      data: { status: "delivered", humanConfirmedBy: confirmedBy, humanConfirmedAt: new Date() },
+    });
+    await tx.opportunity.update({
+      where: { id: opportunityId, ...owner, status: task.opportunity.status, updatedAt: task.opportunity.updatedAt },
+      data: { status: "delivered" },
+    });
+  }, { isolationLevel: "Serializable" });
 }

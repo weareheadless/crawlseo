@@ -16,9 +16,8 @@ import {
   decisionFingerprint,
   hashPacket,
   hashValue,
-  parsePersistedDecision,
   parsePersistedDependencyManifest,
-  parsePersistedPacket,
+  readDecisionArchive,
   validateDecision,
   validateEvidenceRequest,
   type AssessmentAttempt,
@@ -32,9 +31,12 @@ import {
   buildEvidencePacket,
   expandEvidencePacket,
   inventoryRowsForPacket,
+  packetSearchScope,
+  packetSourceScope,
   type PacketDb,
 } from "@/lib/recommendation/packet";
 import { publishDecision } from "@/lib/recommendation/publish";
+import { lockResearchDispatch, requireResearchDispatch, type ResearchDispatch } from "@/lib/research/dispatch-authority";
 
 /**
  * Assess one research finding and publish its decision through the existing spine.
@@ -47,7 +49,34 @@ import { publishDecision } from "@/lib/recommendation/publish";
  */
 
 export type AssessmentRunDb = PacketDb &
+  Partial<Pick<PrismaClient, "$transaction" | "researchRun">> &
   Pick<PrismaClient, "opportunity" | "evidenceRecord" | "rawProviderResponse" | "evidenceEdge">;
+
+// Reassessment may read an older run's finding. Its writer is the current
+// research run, which must still own the same project and site at commit time.
+export function assessmentDispatch(
+  db: AssessmentRunDb,
+  scope: { projectId: string; siteId?: string | null; runId?: string; dispatch?: ResearchDispatch },
+) {
+  const { dispatch } = scope;
+  if (dispatch && (dispatch.projectId !== scope.projectId || dispatch.siteId !== scope.siteId ||
+      (scope.runId !== undefined && scope.runId !== dispatch.runId))) {
+    throw new Error("RESEARCH_RUN_DISPATCH_MISMATCH");
+  }
+  const beforeDispatch = dispatch ? async () => {
+    if (!db.researchRun) throw new Error("Research dispatch requires a run delegate");
+    await requireResearchDispatch({ researchRun: db.researchRun }, dispatch);
+  } : undefined;
+  async function write<T>(persist: (client: AssessmentRunDb) => Promise<T>): Promise<T> {
+    if (!dispatch) return persist(db);
+    if (!db.$transaction) throw new Error("Research dispatch requires a transaction");
+    return db.$transaction(async (tx) => {
+      await lockResearchDispatch(tx, dispatch.runId, dispatch);
+      return persist(tx);
+    });
+  }
+  return { beforeDispatch, write };
+}
 
 export type FindingForAssessment = {
   id: string;
@@ -181,7 +210,7 @@ async function dependenciesStillMatch(
   const sourceIds = manifest.sources.map((source) => source.id.replace(/^source:/, ""));
   const storedSources = sourceIds.length
     ? await db.researchSource.findMany({
-        where: { id: { in: sourceIds } },
+        where: { id: { in: sourceIds }, ...packetSourceScope(packet, packet.candidate.findingId) },
         select: { id: true, excerpt: true, retrievedAt: true },
       })
     : [];
@@ -204,7 +233,7 @@ async function dependenciesStillMatch(
   const searchIds = manifest.searchIds.map((id) => id.replace(/^search:/, ""));
   if (searchIds.length > 0) {
     const found = await db.evidenceRecord.findMany({
-      where: { id: { in: searchIds } },
+      where: { id: { in: searchIds }, ...packetSearchScope(packet) },
       select: { id: true },
     });
     if (found.length !== searchIds.length) return false;
@@ -219,8 +248,16 @@ export async function findReusableDecision(
   model: string | null,
   opts: { now?: Date } = {}
 ): Promise<{ decision: RecommendationDecision; packet: EvidencePacket } | null> {
-  const decision = parsePersistedDecision(dimensions?.recommendationDecisionJson);
-  if (!decision) return null;
+  if (!dimensions?.recommendationFinalPacketJson || dimensions.recommendationInitialPacketHash !== initialPacket.packetHash ||
+      hashPacket(initialPacket) !== initialPacket.packetHash) return null;
+  const archive = readDecisionArchive(dimensions, {
+    projectId: initialPacket.projectId,
+    siteId: initialPacket.siteId,
+    findingId: initialPacket.candidate.findingId,
+    dedupKey: initialPacket.candidate.dedupKey,
+  });
+  if (!archive) return null;
+  const { decision, packet: finalPacket } = archive;
   if (decision.promptVersion !== RECOMMENDATION_PROMPT_VERSION) return null;
   if (decision.policyVersion !== RECOMMENDATION_POLICY_VERSION) return null;
   if (model && decision.model !== model) return null;
@@ -231,30 +268,11 @@ export async function findReusableDecision(
   const ageMs = now.getTime() - assessedAt;
   if (ageMs < 0 || ageMs > ANALYSIS_RESOURCE_POLICY.reuseMaxAgeDays * 24 * 60 * 60_000) return null;
 
-  // The exact initial selection is mandatory. Without it an archive cannot be
-  // bound to the current project, site or candidate.
-  const initialHash = dimensions?.recommendationInitialPacketHash;
-  if (typeof initialHash !== "string" || initialHash !== initialPacket.packetHash) return null;
-  if (hashPacket(initialPacket) !== initialPacket.packetHash) return null;
-
-  const finalPacket = parsePersistedPacket(dimensions?.recommendationFinalPacketJson);
-  if (!finalPacket) return null;
-
-  // Archived content must still match its own hash. A mutable JSON blob is not
-  // evidence until that is verified.
-  if (hashPacket(finalPacket) !== finalPacket.packetHash) return null;
-  if (decision.packetHash !== finalPacket.packetHash) return null;
-
-  if (
-    finalPacket.projectId !== initialPacket.projectId ||
-    finalPacket.siteId !== initialPacket.siteId ||
-    finalPacket.candidate.findingId !== initialPacket.candidate.findingId ||
-    finalPacket.candidate.dedupKey !== initialPacket.candidate.dedupKey
-  ) {
-    return null;
+  // Retrieval can expand pages and links. These selections must remain exactly
+  // as they were when the scoped packet was assembled.
+  for (const key of ["candidate", "businessFacts", "context", "inventory", "sources", "search"] as const) {
+    if (hashValue(finalPacket[key]) !== hashValue(initialPacket[key])) return null;
   }
-
-  if (!validateDecision(decision, finalPacket).ok) return null;
 
   const storedManifest = parsePersistedDependencyManifest(dimensions?.recommendationDependenciesJson);
   if (!storedManifest) return null;
@@ -272,6 +290,7 @@ export async function assessFinding(
     projectId: string;
     siteId: string;
     finding: FindingForAssessment;
+    dispatch?: ResearchDispatch;
     assessor?: typeof assessRecommendation;
     maxAttempts?: number;
     /** False for read-only evaluation: assess but do not write evidence or publish. */
@@ -284,9 +303,26 @@ export async function assessFinding(
     ledger?: AnalysisLedger;
   }
 ): Promise<FindingAssessmentResult> {
+  const { beforeDispatch, write } = assessmentDispatch(db, input);
+  await beforeDispatch?.();
   const ledger = input.ledger ?? new AnalysisLedger();
-  const site = await db.site.findUnique({ where: { id: input.siteId }, select: { domain: true } });
-  const siteDomain = site?.domain ?? "";
+  const site = await db.site.findUnique({
+    where: { id: input.siteId, projectId: input.projectId, retiredAt: null, project: { retiredAt: null } },
+    select: { domain: true },
+  });
+  if (!site) throw new Error("assessment requires an active site in this project");
+  const siteDomain = site.domain;
+  // Read-only evaluation may use a synthetic candidate. A persisted assessment
+  // must originate in the specified site's own research run.
+  if (input.persist !== false) {
+    const stored = await db.researchFinding.findUnique({
+      where: { id: input.finding.id, runId: input.finding.runId, run: { projectId: input.projectId, siteId: input.siteId } },
+      select: { type: true },
+    });
+    if (!stored || stored.type !== input.finding.type || input.finding.dimensions.findingId !== input.finding.id) {
+      throw new Error("finding does not belong to the assessment run and site");
+    }
+  }
 
   const initialPacket = await buildEvidencePacket(db, {
     projectId: input.projectId,
@@ -310,7 +346,7 @@ export async function assessFinding(
   let packet = initialPacket;
 
   const active = await db.evidenceRecord.findMany({
-    where: { projectId: input.projectId, kind: "research_finding", supersededById: null },
+    where: { projectId: input.projectId, siteId: input.siteId, kind: "research_finding", supersededById: null },
     select: { id: true, dimensions: true },
   });
   const previous = active.find((row) => (row.dimensions as { findingId?: unknown } | null)?.findingId === input.finding.id);
@@ -354,7 +390,9 @@ export async function assessFinding(
       failure = ["analysis model-call budget exhausted before a final decision"];
       break;
     }
+    if (input.assessor) await beforeDispatch?.();
     const outcome = await assessor(packet, {
+      beforeDispatch,
       maxAttempts: input.maxAttempts,
       ledger,
       round,
@@ -421,7 +459,8 @@ export async function assessFinding(
       siteDomain,
       maxLiveFetches: ledger.remainingLiveFetches(),
       round: round + 1,
-      beforeFetch: () => {
+      beforeFetch: async () => {
+        await beforeDispatch?.();
         if (!ledger.canFetch()) throw new Error("analysis fetch budget exhausted before dispatch");
         ledger.chargeFetchAttempt();
       },
@@ -466,7 +505,7 @@ export async function assessFinding(
     // A model failure is not a rejection of the customer need. Preserve the
     // previous valid decision and record the failed attempt separately.
     if (previous) {
-      const archived = await recordAnalysisFailure(db, {
+      const archived = await write((tx) => recordAnalysisFailure(tx, {
         projectId: input.projectId,
         siteId: input.siteId,
         findingId: input.finding.id,
@@ -479,7 +518,7 @@ export async function assessFinding(
         requests: requestOutcomes,
         trace,
         dependencies,
-      });
+      }));
       return {
         findingId: input.finding.id,
         status: "failed",
@@ -493,7 +532,7 @@ export async function assessFinding(
         ledger: ledger.snapshot(),
       };
     }
-    const stored = await storeEvidenceRecord(db, {
+    const stored = await write((tx) => storeEvidenceRecord(tx, {
       projectId: input.projectId,
       siteId: input.siteId,
       kind: "research_finding",
@@ -514,7 +553,7 @@ export async function assessFinding(
         recommendationAnalysisJson: JSON.stringify(ledger.snapshot()),
       },
       metrics: {},
-    });
+    }));
     return {
       findingId: input.finding.id,
       status: "failed",
@@ -535,7 +574,7 @@ export async function assessFinding(
     // decision merely because a custom assessor skipped that check.
     let errors = validation.errors;
     if (input.persist !== false) {
-      const archived = await recordAnalysisFailure(db, {
+      const archived = await write((tx) => recordAnalysisFailure(tx, {
         projectId: input.projectId,
         siteId: input.siteId,
         findingId: input.finding.id,
@@ -548,7 +587,7 @@ export async function assessFinding(
         requests: requestOutcomes,
         trace,
         dependencies: buildDependencyManifest(packet),
-      });
+      }));
       if (!archived.ok) errors = [...errors, archived.error ?? "analysis failure archive could not be written"];
     }
     return {
@@ -615,30 +654,26 @@ export async function assessFinding(
     dimensions,
     metrics: {},
   };
-  const hash = computeObservationHash(payload);
-  let evidenceId: string;
-  if (previous) {
-    const same = computeObservationHash({
-      ...payload,
-      dimensions: (previous.dimensions ?? {}) as never,
-    });
-    if (same === hash) {
-      evidenceId = previous.id;
+  const finalDecision = decision;
+  const evidenceId = await write(async (tx) => {
+    let storedId: string;
+    if (previous) {
+      const same = computeObservationHash({ ...payload, dimensions: (previous.dimensions ?? {}) as never });
+      storedId = same === computeObservationHash(payload)
+        ? previous.id
+        : (await supersedeEvidenceRecord(tx, previous.id, payload)).id;
     } else {
-      const stored = await supersedeEvidenceRecord(db, previous.id, payload);
-      evidenceId = stored.id;
+      storedId = (await storeEvidenceRecord(tx, payload)).id;
     }
-  } else {
-    const stored = await storeEvidenceRecord(db, payload);
-    evidenceId = stored.id;
-  }
-
-  await publishDecision(db, {
-    projectId: input.projectId,
-    decision,
-    findingType: input.finding.type,
-    evidenceId,
-    previousEvidenceId: previous?.id ?? null,
+    await publishDecision(tx, {
+      projectId: input.projectId,
+      siteId: input.siteId,
+      decision: finalDecision,
+      findingType: input.finding.type,
+      evidenceId: storedId,
+      previousEvidenceId: previous?.id ?? null,
+    });
+    return storedId;
   });
 
   return {

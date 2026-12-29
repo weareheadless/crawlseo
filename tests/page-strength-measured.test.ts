@@ -42,11 +42,11 @@ function mockDb(seed: SeedRow[]) {
     demandMapCluster: { findMany: vi.fn().mockResolvedValue([{ id: "c1", slug: "local", name: "Local" }]) },
     opportunity: {
       findMany: vi.fn(async () => [...byDedup.values()].map((r) => ({ id: r.id, status: r.status, scoreValue: 0 }))),
-      findUnique: vi.fn(async (args: { where: { projectId_dedupKey: { dedupKey: string } } }) => byDedup.get(args.where.projectId_dedupKey.dedupKey) ?? null),
+      findUnique: vi.fn(async (args: { where: { projectId_siteId_dedupKey: { projectId: string; siteId: string | null; dedupKey: string } } }) => byDedup.get(`${args.where.projectId_siteId_dedupKey.projectId}:${args.where.projectId_siteId_dedupKey.siteId}:${args.where.projectId_siteId_dedupKey.dedupKey}`) ?? null),
       create: vi.fn(async (args: { data: Record<string, unknown> & { dedupKey: string } }) => {
         counter += 1;
         const record = { id: `op-${counter}`, status: "detected", ...args.data };
-        byDedup.set(args.data.dedupKey, { id: record.id, status: "detected" });
+        byDedup.set(`${args.data.projectId}:${args.data.siteId}:${args.data.dedupKey}`, { id: record.id, status: "detected" });
         created.push(record);
         return record;
       }),
@@ -74,7 +74,7 @@ const rankRow = (id: string, query: string, position: number, impressions: numbe
 
 async function firstCandidate(seed: SeedRow[], type: string) {
   const { db } = mockDb(seed);
-  const result = await runDetectors(db as never, "p1", { now: NOW, dryRun: true });
+  const result = await runDetectors(db as never, "p1", { siteId: "site-one", now: NOW, dryRun: true });
   const found = (result.candidates ?? []).find((candidate) => candidate.type === type);
   if (!found) throw new Error(`${type} did not fire`);
   return (found.scoreInputs as { winProbability: Record<string, number | null> }).winProbability;
@@ -96,7 +96,7 @@ describe("CMP-006 page strength is never the literal 0.5", () => {
     // With the literal 0.5 the mean was dragged toward a number nobody observed.
     // A null is dropped, so the score reflects the factors that were measured.
     const { db, created } = mockDb([rankRow("o1", "winnable", 7, 300, 0.01)]);
-    await runDetectors(db as never, "p1", { now: NOW });
+    await runDetectors(db as never, "p1", { siteId: "site-one", now: NOW });
     const opportunity = created.find((row) => row.type === "O1_winnable_rank");
     const win = (opportunity?.scoreInputs as { winProbability: { pageStrength: number | null } }).winProbability;
     expect(win.pageStrength).toBeNull();
@@ -105,7 +105,7 @@ describe("CMP-006 page strength is never the literal 0.5", () => {
   it("a measured factor still wins when it is supplied", async () => {
     // The comparison does produce a real number; supplying it must override null.
     const { db, created } = mockDb([rankRow("o1", "winnable", 7, 300, 0.01)]);
-    await runDetectors(db as never, "p1", { now: NOW });
+    await runDetectors(db as never, "p1", { siteId: "site-one", now: NOW });
     // The detector does not supply one yet (the gap brief is attached at the
     // opportunity, not inside the detector), so the contract here is only that the
     // default is null and not a fabricated mid-point.

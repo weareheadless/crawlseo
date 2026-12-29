@@ -1,6 +1,8 @@
 import type { ContentAction } from "@/lib/ai-seo/action-plan";
 import { classifySearchIntent } from "@/lib/ai-seo/action-plan";
 import { db } from "@/lib/db";
+import { ResearchServiceError } from "@/lib/research/service";
+import { lockResearchDispatch, type ResearchDispatch } from "@/lib/research/dispatch-authority";
 import {
   deterministicEditorialReview,
   type EditorialCandidatePage,
@@ -24,7 +26,6 @@ export async function getDurableLandingPages(siteId: string): Promise<EditorialC
   const pages = await db.auditPage.findMany({
     where: { crawlId: latestCrawl.id, statusCode: 200 },
     orderBy: { contentScore: "desc" },
-    take: 200,
     select: { url: true, title: true },
   });
   return pages
@@ -69,18 +70,23 @@ function editorialEvidence(current: unknown, review: EditorialReview): Record<st
 
 export async function reclassifyUnstableActionTargets(
   siteId: string,
-  options: { runId?: string } = {},
+  options: { runId?: string; dispatch?: ResearchDispatch } = {},
 ) {
+  const dispatch = options.dispatch;
+  if (dispatch && (dispatch.siteId !== siteId || (options.runId !== undefined && dispatch.runId !== options.runId))) {
+    throw new ResearchServiceError("Research dispatch does not match the requested run and site", 409);
+  }
   const landingPages = await getDurableLandingPages(siteId);
   const actions = await db.researchAction.findMany({
     where: {
       siteId,
       status: { in: ["PROPOSED", "DRAFT_READY"] },
       targetUrl: { not: null },
-      ...(options.runId ? { runId: options.runId } : {}),
+      ...((dispatch?.runId ?? options.runId) ? { runId: dispatch?.runId ?? options.runId } : {}),
     },
     select: {
       id: true,
+      runId: true,
       kind: true,
       format: true,
       title: true,
@@ -90,6 +96,8 @@ export async function reclassifyUnstableActionTargets(
       priority: true,
       evidence: true,
       status: true,
+      revision: true,
+      updatedAt: true,
     },
   });
 
@@ -102,31 +110,51 @@ export async function reclassifyUnstableActionTargets(
 
     const review = deterministicEditorialReview(asContentAction(action), { landingPages });
     if (review.decision === "dismiss") {
-      await db.researchAction.update({
-        where: { id: action.id },
-        data: {
-          status: "DISMISSED",
-          evidence: editorialEvidence(action.evidence, review) as never,
-        },
+      const result = await db.$transaction(async (tx) => {
+        if (dispatch) await lockResearchDispatch(tx, dispatch.runId, dispatch);
+        return tx.researchAction.updateMany({
+          where: {
+            id: action.id,
+            siteId,
+            runId: action.runId,
+            revision: action.revision,
+            updatedAt: action.updatedAt,
+            status: action.status,
+          },
+          data: {
+            status: "DISMISSED",
+            evidence: editorialEvidence(action.evidence, review) as never,
+          },
+        });
       });
-      dismissed += 1;
+      if (result.count) dismissed += 1;
       continue;
     }
 
     const targetUrl = review.decision === "new_article" ? null : review.targetUrl;
     if (!targetUrl || targetUrl === action.targetUrl) continue;
-    await db.researchAction.update({
-      where: { id: action.id },
-      data: {
-        title: review.title,
-        kind: review.decision === "new_article" ? "create_article" : "add_section",
-        format: review.decision === "new_article" ? "article" : "page_update",
-        targetUrl,
-        recommendation: review.scope,
-        evidence: editorialEvidence(action.evidence, review) as never,
-      },
+    const result = await db.$transaction(async (tx) => {
+      if (dispatch) await lockResearchDispatch(tx, dispatch.runId, dispatch);
+      return tx.researchAction.updateMany({
+        where: {
+          id: action.id,
+          siteId,
+          runId: action.runId,
+          revision: action.revision,
+          updatedAt: action.updatedAt,
+          status: action.status,
+        },
+        data: {
+          title: review.title,
+          kind: review.decision === "new_article" ? "create_article" : "add_section",
+          format: review.decision === "new_article" ? "article" : "page_update",
+          targetUrl,
+          recommendation: review.scope,
+          evidence: editorialEvidence(action.evidence, review) as never,
+        },
+      });
     });
-    updated += 1;
+    if (result.count) updated += 1;
   }
 
   return { scanned: actions.length, updated, dismissed, landingPages: landingPages.length };

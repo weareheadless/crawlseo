@@ -18,6 +18,7 @@ import {
   executeDataForSeoOrganicSerp,
   executeDataForSeoRelatedKeywords,
   getDataForSeoLocaleCatalog,
+  resolveDataForSeoLocale,
   parseDataForSeoLocaleCatalog,
 } from "@/lib/dataforseo/client";
 
@@ -210,6 +211,48 @@ describe("DataForSEO grant resolution", () => {
     expect(mockDb.projectApiKeyGrant.update).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: "grant-1" } })
     );
+  });
+
+  it("awaits beforeDispatch immediately before the locale catalog request", async () => {
+    mockDb.projectApiKeyGrant.findFirst.mockResolvedValue({
+      id: "grant-dispatch-check",
+      apiKey: null,
+      providerCredential: {
+        status: "ACTIVE",
+        encryptedLogin: "platform-login-ciphertext",
+        encryptedPassword: "platform-password-ciphertext",
+      },
+    });
+    const order: string[] = [];
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      order.push("fetch");
+      return {
+        ok: true,
+        json: async () => ({
+          status_code: 20000,
+          tasks: [{
+            status_code: 20000,
+            result: [{
+              location_code: 2840,
+              location_type: "Country",
+              country_iso_code: "US",
+              available_languages: [{ language_code: "en", available_sources: ["google"] }],
+            }],
+          }],
+        }),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const beforeDispatch = vi.fn(async () => {
+      await Promise.resolve();
+      order.push("guard");
+    });
+
+    await expect(resolveDataForSeoLocale("project-1", "en", "US", beforeDispatch))
+      .resolves.toMatchObject({ languageCode: "en", country: "US", locationCode: 2840 });
+
+    expect(order).toEqual(["guard", "fetch"]);
+    expect(beforeDispatch).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a task-level provider error even when the envelope is successful", async () => {

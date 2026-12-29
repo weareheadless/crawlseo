@@ -3,6 +3,12 @@ import type { ResearchProviderSource } from "@/lib/research/providers/types";
 
 const GOOGLE_NEWS_RSS = "https://news.google.com/rss/search";
 const DEFAULT_USER_AGENT = "CrawlSEO/0.1 read-only research";
+const MAX_FEED_CHARS = 2_000_000;
+const MAX_RESULTS = 50;
+const MAX_EXCERPT_CHARS = 2_000;
+
+export type GoogleNewsTruncationKind = "newsResultsOmitted" | "newsExcerptsShortened" | "newsFeedCharsOmitted";
+export type GoogleNewsTruncation = (kind: GoogleNewsTruncationKind, count: number) => void;
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&",
@@ -39,10 +45,11 @@ function isoDate(value: string): string | undefined {
   return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
 
-export function parseGoogleNewsRss(xml: string): ResearchProviderSource[] {
+export function parseGoogleNewsRss(xml: string, onTruncation?: GoogleNewsTruncation): ResearchProviderSource[] {
   if (!xml.trim()) return [];
   const sources: ResearchProviderSource[] = [];
   const seen = new Set<string>();
+  let excerptCharsOmitted = 0;
 
   for (const match of xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi)) {
     const item = match[1] ?? "";
@@ -51,7 +58,9 @@ export function parseGoogleNewsRss(xml: string): ResearchProviderSource[] {
     seen.add(url);
     const title = stripMarkup(firstTag(item, "title"));
     if (!title) continue;
-    const excerpt = stripMarkup(firstTag(item, "description")).slice(0, 2_000);
+    const rawExcerpt = stripMarkup(firstTag(item, "description"));
+    const excerpt = rawExcerpt.slice(0, MAX_EXCERPT_CHARS);
+    excerptCharsOmitted += Math.max(0, rawExcerpt.length - excerpt.length);
     const publisher = stripMarkup(firstTag(item, "source")) || undefined;
     const publishedAt = isoDate(firstTag(item, "pubDate"));
     const contentHash = createHash("sha256")
@@ -69,6 +78,7 @@ export function parseGoogleNewsRss(xml: string): ResearchProviderSource[] {
     });
   }
 
+  if (excerptCharsOmitted > 0) onTruncation?.("newsExcerptsShortened", excerptCharsOmitted);
   return sources;
 }
 
@@ -77,6 +87,7 @@ export async function fetchGoogleNewsRssSearch(input: {
   limit?: number;
   language?: string;
   country?: string;
+  onTruncation?: GoogleNewsTruncation;
   /** Ask the source for recent items only, so a "timely" sweep is not fed
    *  decade-old pages that merely mention the place. */
   recencyDays?: number;
@@ -103,6 +114,11 @@ export async function fetchGoogleNewsRssSearch(input: {
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) throw new Error(`Google News RSS returned HTTP ${response.status}`);
-  const xml = (await response.text()).slice(0, 2_000_000);
-  return parseGoogleNewsRss(xml).slice(0, Math.max(1, Math.min(Math.floor(input.limit ?? 20), 50)));
+  const rawXml = await response.text();
+  const xml = rawXml.slice(0, MAX_FEED_CHARS);
+  if (rawXml.length > xml.length) input.onTruncation?.("newsFeedCharsOmitted", rawXml.length - xml.length);
+  const parsed = parseGoogleNewsRss(xml, input.onTruncation);
+  const limit = Math.max(1, Math.min(Math.floor(input.limit ?? 20), MAX_RESULTS));
+  if (parsed.length > limit) input.onTruncation?.("newsResultsOmitted", parsed.length - limit);
+  return parsed.slice(0, limit);
 }

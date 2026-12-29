@@ -98,6 +98,7 @@ async function observationsFor(
   db: ShareOfVoiceDb,
   input: {
     projectId: string;
+    siteId: string;
     clusterSlug: string;
     week: string;
     domain: string;
@@ -107,11 +108,11 @@ async function observationsFor(
 ): Promise<{ observations: Observation[]; ourObserved: boolean; sampledAt: Date | null }> {
   const [competitors, snapshots] = await Promise.all([
     db.evidenceRecord.findMany({
-      where: { projectId: input.projectId, kind: "competitor_rank", supersededById: null },
+      where: { projectId: input.projectId, siteId: input.siteId, kind: "competitor_rank", supersededById: null },
       select: { dimensions: true, metrics: true, observedAt: true },
     }),
     db.evidenceRecord.findMany({
-      where: { projectId: input.projectId, kind: "serp_snapshot", supersededById: null },
+      where: { projectId: input.projectId, siteId: input.siteId, kind: "serp_snapshot", supersededById: null },
       select: { dimensions: true, metrics: true, observedAt: true },
     }),
   ]);
@@ -210,10 +211,10 @@ async function observationsFor(
 /** Every ISO week that has at least one observation for this cluster. */
 export async function observedWeeks(
   db: ShareOfVoiceDb,
-  input: { projectId: string; clusterSlug: string }
+  input: { projectId: string; siteId: string; clusterSlug: string }
 ): Promise<string[]> {
   const rows = await db.evidenceRecord.findMany({
-    where: { projectId: input.projectId, kind: "competitor_rank", supersededById: null },
+    where: { projectId: input.projectId, siteId: input.siteId, kind: "competitor_rank", supersededById: null },
     select: { dimensions: true, observedAt: true },
   });
   const weeks = new Set<string>();
@@ -304,7 +305,7 @@ export function computeShareOfVoice(input: {
  */
 export async function shareOfVoice(
   db: ShareOfVoiceDb,
-  input: { projectId: string; clusterSlug: string; week: string; domain: string }
+  input: { projectId: string; siteId: string; clusterSlug: string; week: string; domain: string }
 ): Promise<ClusterShareOfVoice> {
   const { observations, ourObserved, sampledAt } = await observationsFor(db, { ...input });
   return computeShareOfVoice({
@@ -445,7 +446,7 @@ export function clusterStatus(input: {
  */
 export async function storeShareOfVoice(
   db: ShareOfVoiceDb & { evidenceRecord: Pick<PrismaClient, "evidenceRecord">["evidenceRecord"] },
-  input: { projectId: string; siteId: string | null; sample: ClusterShareOfVoice }
+  input: { projectId: string; siteId: string; sample: ClusterShareOfVoice }
 ): Promise<{ written: number; sample: ClusterShareOfVoice }> {
   const { sample } = input;
   if (sample.unobserved || sample.domains.length === 0) return { written: 0, sample };
@@ -511,15 +512,16 @@ export type ClusterScoreboard = {
  */
 export async function clusterScoreboard(
   db: ShareOfVoiceDb,
-  input: { projectId: string; clusterSlug: string; domain: string; weeks?: number }
+  input: { projectId: string; siteId: string; clusterSlug: string; domain: string; weeks?: number }
 ): Promise<ClusterScoreboard> {
-  const allWeeks = await observedWeeks(db, { projectId: input.projectId, clusterSlug: input.clusterSlug });
+  const allWeeks = await observedWeeks(db, { projectId: input.projectId, siteId: input.siteId, clusterSlug: input.clusterSlug });
   const weeks = input.weeks ? allWeeks.slice(-input.weeks) : allWeeks;
   const samples: ClusterShareOfVoice[] = [];
   for (const week of weeks) {
     samples.push(
       await shareOfVoice(db, {
         projectId: input.projectId,
+        siteId: input.siteId,
         clusterSlug: input.clusterSlug,
         week,
         domain: input.domain,
@@ -534,6 +536,7 @@ export async function clusterScoreboard(
   if (latest && !latest.unobserved) {
     const observations = await observationsFor(db, {
       projectId: input.projectId,
+      siteId: input.siteId,
       clusterSlug: input.clusterSlug,
       week: latest.week,
       domain: input.domain,

@@ -2,9 +2,10 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 
 import { chromeExecutable } from "@/lib/agent-tasks/screenshots";
+import { rethrowDispatchLoss } from "@/lib/research/dispatch-authority";
 import {
   documentMarkup,
   fetchPublicDocument,
@@ -72,7 +73,7 @@ export type PacketOptions = {
   businessFacts?: EvidencePacket["businessFacts"];
   maxLiveFetches?: number;
   /** Called before each network fetch; throw to stop before dispatch. */
-  beforeFetch?: () => void;
+  beforeFetch?: () => void | Promise<void>;
   /** Reports the bytes actually read for budget accounting. */
   onBytes?: (bytes: number) => void;
   /** Remaining aggregate byte allowance, read before each fetch. */
@@ -245,15 +246,15 @@ const SHELL_MARKERS = /enable javascript|javascript is required|access denied|ju
  */
 async function renderClientPage(
   url: string,
-  opts: { deadlineAt?: number; maxBytes?: number; beforeRender?: () => void } = {}
+  opts: { deadlineAt?: number; maxBytes?: number; beforeRender?: () => void | Promise<void> } = {}
 ): Promise<{ html: string; text: string; title: string | null; bytes: number; truncated: boolean } | null> {
   const chrome = await chromeExecutable();
   if (!chrome) return null;
   const remaining = opts.deadlineAt ? Math.max(1, opts.deadlineAt - Date.now()) : 20_000;
   const timeout = Math.max(1, Math.min(20_000, remaining));
   const maxBuffer = Math.max(64 * 1024, Math.min(opts.maxBytes ?? 2 * 1024 * 1024, 4 * 1024 * 1024));
+  await opts.beforeRender?.();
   try {
-    opts.beforeRender?.();
     const { stdout } = await execFileAsync(
       chrome,
       [
@@ -288,7 +289,7 @@ export async function retrievePage(
   url: string,
   siteDomain: string,
   opts: {
-    beforeHop?: (url: string) => void;
+    beforeHop?: (url: string) => void | Promise<void>;
     maxBytes?: number;
     deadlineAt?: number;
     transport?: PublicDocumentTransport;
@@ -366,6 +367,7 @@ export async function retrievePage(
       return { ...unavailable(`HTTP ${doc.statusCode}`, doc.statusCode, doc.bytes, finalUrl), title, html, truncated, truncation };
     }
     if ((SHELL_MARKERS.test(html) && text.length < 1_500) || text.length < 80) {
+      if (opts.render) await opts.beforeHop?.(finalUrl);
       const rendered = opts.render
         ? await opts.render(finalUrl)
         : await renderClientPage(finalUrl, {
@@ -414,6 +416,7 @@ export async function retrievePage(
       truncation,
     };
   } catch (error) {
+    rethrowDispatchLoss(error);
     return unavailable(error instanceof Error ? error.message.slice(0, 300) : "retrieval failed");
   }
 }
@@ -641,6 +644,21 @@ function rankRows(rows: InventoryRow[], terms: string[]): Array<{ row: Inventory
     .sort((a, b) => b.score - a.score || a.row.url.length - b.row.url.length);
 }
 
+// Revalidate the same ownership on packet creation and reuse. Source ids on
+// old findings are JSON, with no database constraint tying them to the run.
+export function packetSourceScope(owner: { projectId: string; siteId: string }, findingId: string) {
+  return { run: { projectId: owner.projectId, siteId: owner.siteId, findings: { some: { id: findingId } } } };
+}
+
+export function packetSearchScope(owner: { projectId: string; siteId: string }): Prisma.EvidenceRecordWhereInput {
+  return {
+    projectId: owner.projectId,
+    siteId: owner.siteId,
+    kind: { in: ["gsc_query", "gsc_page", "keyword_metrics"] },
+    supersededById: null,
+  };
+}
+
 export async function buildEvidencePacket(db: PacketDb, opts: PacketOptions): Promise<EvidencePacket> {
   const maxPages = Math.max(1, Math.min(opts.maxPages ?? DEFAULT_MAX_PAGES, 10));
   const maxChars = Math.max(800, Math.min(opts.maxCharsPerPage ?? DEFAULT_MAX_CHARS, 8_000));
@@ -651,7 +669,7 @@ export async function buildEvidencePacket(db: PacketDb, opts: PacketOptions): Pr
   const requests: EvidencePacket["requests"] = [];
 
   const site = await db.site.findUnique({
-    where: { id: opts.siteId },
+    where: { id: opts.siteId, retiredAt: null, project: { retiredAt: null } },
     select: { id: true, domain: true, projectId: true },
   });
   if (!site || site.projectId !== opts.projectId) throw new Error("packet site does not belong to the project");
@@ -762,6 +780,7 @@ export async function buildEvidencePacket(db: PacketDb, opts: PacketOptions): Pr
             maxBytes: Math.min(2 * 1024 * 1024, remaining),
           });
         } catch (error) {
+          rethrowDispatchLoss(error);
           note = "fetch budget exhausted";
           limitations.push(`page text for ${row.url} was not retrieved: ${error instanceof Error ? error.message.slice(0, 200) : "budget exhausted"}`);
         }
@@ -795,20 +814,32 @@ export async function buildEvidencePacket(db: PacketDb, opts: PacketOptions): Pr
   }
   if (pages.length === 0) limitations.push("no relevant page text was selected for assessment");
 
-  const sourceRows = opts.candidate.sourceIds.length
+  const citedIds = [...new Set(opts.candidate.sourceIds)];
+  const sourceRows = citedIds.length
     ? await db.researchSource.findMany({
-        where: { id: { in: opts.candidate.sourceIds.slice(0, maxSources) } },
+        where: { id: { in: citedIds }, ...packetSourceScope(opts, opts.candidate.findingId) },
         select: { id: true, url: true, title: true, provider: true, excerpt: true, retrievedAt: true, language: true },
+        orderBy: [{ retrievedAt: "desc" }, { id: "asc" }],
+        take: maxSources,
       })
     : [];
+  if (sourceRows.length < citedIds.length) {
+    limitations.push(`${citedIds.length - sourceRows.length} cited sources were unavailable for this run or outside the ${maxSources} most recent sources`);
+  }
   if (sourceRows.length === 0) limitations.push("the candidate has no research source text; need support is unknown");
 
+  // Recent observations give the assessment a dated snapshot of search demand.
+  const searchScope = packetSearchScope(opts);
   const searchRows = await db.evidenceRecord.findMany({
-    where: { projectId: opts.projectId, kind: { in: ["gsc_query", "gsc_page", "keyword_metrics"] }, supersededById: null },
+    where: searchScope,
     select: { id: true, kind: true, dimensions: true, metrics: true },
-    orderBy: { observedAt: "desc" },
+    orderBy: [{ observedAt: "desc" }, { id: "asc" }],
     take: MAX_SEARCH,
   });
+  if (searchRows.length === MAX_SEARCH) {
+    const total = await db.evidenceRecord.count({ where: searchScope });
+    if (total > MAX_SEARCH) limitations.push(`${total - MAX_SEARCH} older search observations were omitted`);
+  }
   const effectiveFacts = opts.businessFacts ?? businessFacts;
   const search: EvidencePacket["search"] = searchRows.map((row) => ({
     id: searchId(row.id),
@@ -855,7 +886,7 @@ export async function buildEvidencePacket(db: PacketDb, opts: PacketOptions): Pr
         premise: opts.candidate.premise,
         observedAt: opts.candidate.observedAt.toISOString(),
         dedupKey: opts.candidate.dedupKey,
-        sourceIds: opts.candidate.sourceIds,
+        sourceIds: sourceRows.map((row) => row.id),
       },
       businessFacts: effectiveFacts,
       context: {
@@ -927,7 +958,7 @@ export async function expandEvidencePacket(
     siteDomain: string;
     maxLiveFetches?: number;
     round?: number;
-    beforeFetch?: () => void;
+    beforeFetch?: () => void | Promise<void>;
     onBytes?: (bytes: number) => void;
     /** Remaining aggregate byte allowance, read before each fetch. */
     remainingBytes?: () => number;
@@ -1057,6 +1088,7 @@ export async function expandEvidencePacket(
         maxBytes: Math.min(2 * 1024 * 1024, remaining),
       });
     } catch (error) {
+      rethrowDispatchLoss(error);
       failed += 1;
       const detail = error instanceof Error ? error.message.slice(0, 200) : "fetch budget exhausted";
       pushLimitation(`evidence request for ${url} was not retrieved: ${detail}`);
@@ -1226,7 +1258,8 @@ export async function expandEvidencePacket(
         resolve: opts.resolve,
         maxBytes: Math.min(2 * 1024 * 1024, remaining),
       });
-    } catch {
+    } catch (error) {
+      rethrowDispatchLoss(error);
       failed += 1;
       requests.push({ type: "journey_links", target: request.target, key: request.key, status: "budget_exhausted", detail: "fetch budget exhausted" });
       continue;

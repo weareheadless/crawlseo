@@ -231,6 +231,7 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
     const otherCard = await db.opportunity.create({
       data: {
         projectId: otherProject.id,
+        siteId: otherSite.id,
         type: "O7_technical_defect",
         dimension: "technical",
         title: "Other project raw signal",
@@ -247,6 +248,7 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
     const rawA = await db.opportunity.create({
       data: {
         projectId: project.id,
+        siteId: site.id,
         type: "O7_technical_defect",
         dimension: "technical",
         title: "Raw duplicate-title signal",
@@ -260,6 +262,7 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
     const rawB = await db.opportunity.create({
       data: {
         projectId: project.id,
+        siteId: site.id,
         type: "O3_content_gap",
         dimension: "content",
         title: "Raw content-gap signal",
@@ -477,7 +480,7 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
         byType: { O1_winnable_rank: 1, O3_content_gap: 1, O7_technical_defect: 1 },
       });
 
-      const brief = await readWorkBrief(db, project.id, card.id);
+      const brief = await readWorkBrief(db, project.id, site.id, card.id);
       expect(brief).toMatchObject({
         opportunityId: card.id,
         status: "detected",
@@ -508,7 +511,7 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
       const otherListBody = (await otherList.json()) as { total: number; items: Array<{ id: string }> };
       expect(otherListBody.total).toBe(1);
       expect(otherListBody.items.map((row) => row.id)).toEqual([otherCard.id]);
-      await expect(readWorkBrief(db, otherProject.id, card.id)).rejects.toMatchObject({ status: 404 });
+      await expect(readWorkBrief(db, otherProject.id, otherSite.id, card.id)).rejects.toMatchObject({ status: 404 });
     } finally {
       if (originalToken === undefined) delete process.env.PLATFORM_INTERNAL_TOKEN;
       else process.env.PLATFORM_INTERNAL_TOKEN = originalToken;
@@ -676,7 +679,8 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
 
     // --- Outcome eligibility: day 10 stays waiting ---------------------------
     const day10 = new Date(deliveredAt.getTime() + 10 * DAY_MS);
-    const inside = await previewDeliveredOutcomes(db, { projectId: project.id, now: day10 });
+    const owner = { projectId: project.id, siteId: site.id };
+    const inside = await previewDeliveredOutcomes(db, { ...owner, now: day10 });
     expect(inside).toEqual({ delivered: 1, alreadyMeasured: 0, withinWindow: 1, due: [] });
 
     const judgeCalls: Array<Parameters<JudgeFn>[0]> = [];
@@ -691,7 +695,7 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
       };
     };
     const waitingSweep = await sweepDeliveredOutcomes(db, {
-      projectId: project.id,
+      ...owner,
       now: day10,
       judge: deterministicJudge,
     });
@@ -716,7 +720,17 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
     expect(await db.outcomeObservation.count({ where: { taskId: task.id } })).toBe(0);
 
     // --- Outcome eligibility: day 29 actually measures through the judge -----
-    const due = await previewDeliveredOutcomes(db, { projectId: project.id, now: dueAt });
+    const sibling = await db.site.create({
+      data: { projectId: project.id, domain: "sibling.example" },
+    });
+    const siblingOwner = { projectId: project.id, siteId: sibling.id };
+    await seedPageEvidence({
+      ...siblingOwner, url: pageUrl, observedAt: dueAt, position: 1, impressions: 80_000, clicks: 7_000,
+    });
+    expect(await previewDeliveredOutcomes(db, { ...siblingOwner, now: dueAt })).toMatchObject({ delivered: 0, due: [] });
+    expect(await sweepDeliveredOutcomes(db, { ...siblingOwner, now: dueAt, judge: deterministicJudge }))
+      .toMatchObject({ measured: 0, tasks: [] });
+    const due = await previewDeliveredOutcomes(db, { ...owner, now: dueAt });
     expect(due).toEqual({
       delivered: 1,
       alreadyMeasured: 0,
@@ -731,7 +745,7 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
     });
 
     const sweep = await sweepDeliveredOutcomes(db, {
-      projectId: project.id,
+      ...owner,
       now: dueAt,
       judge: deterministicJudge,
     });
@@ -820,14 +834,14 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
     });
 
     // --- Retry is idempotent ------------------------------------------------
-    expect(await previewDeliveredOutcomes(db, { projectId: project.id, now: dueAt })).toEqual({
+    expect(await previewDeliveredOutcomes(db, { ...owner, now: dueAt })).toEqual({
       delivered: 1,
       alreadyMeasured: 1,
       withinWindow: 0,
       due: [],
     });
     const retry = await sweepDeliveredOutcomes(db, {
-      projectId: project.id,
+      ...owner,
       now: dueAt,
       judge: deterministicJudge,
     });
@@ -946,6 +960,7 @@ dbDescribe("monthly intervention integrated handoff on a disposable PostgreSQL d
     let judgeCalls = 0;
     const sweep = await sweepDeliveredOutcomes(db, {
       projectId: project.id,
+      siteId: site.id,
       now: new Date(deliveredTask.updatedAt.getTime() + (OUTCOME_MIN_DAYS + 1) * DAY_MS),
       judge: async () => {
         judgeCalls += 1;

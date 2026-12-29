@@ -14,7 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
-import type { PrismaClient } from "@prisma/client";
+import type { MonthlyInitiativeDecision, PrismaClient } from "@prisma/client";
 import { db as defaultDb } from "@/lib/db";
 import type { MonthlyReviewRunResult } from "@/lib/reports/monthly-review-analyst";
 import type { MonthlyIntervention } from "@/lib/reports/monthly-interventions";
@@ -106,6 +106,13 @@ async function saveMonthlyReviewWithClient(
 ) {
   const review = input.run.review;
   const valid = input.run.status === "valid" && review !== null;
+  const prior = await client.monthlySiteReview.findUnique({
+    where: { siteId_cutoff: { siteId: input.siteId, cutoff: input.cutoff } },
+    select: { id: true, projectId: true, siteId: true },
+  });
+  if (prior && (prior.projectId !== input.projectId || prior.siteId !== input.siteId)) {
+    throw new Error("monthly review cutoff belongs to a different project or site");
+  }
   // A failed attempt is useful run history when no review exists yet, but it
   // must never replace the last good review for this cutoff. In particular,
   // a provider-wide refusal is not evidence that its initiatives disappeared.
@@ -156,7 +163,7 @@ async function saveMonthlyReviewWithClient(
 
   // --- Initiatives: update or create by key, never delete a decision --------
   const existing = (await client.monthlyInitiative.findMany({
-    where: { reviewId: stored.id },
+    where: { reviewId: stored.id, review: { projectId: input.projectId, siteId: input.siteId } },
     select: { id: true, key: true, decision: true },
   })) as Array<{ id: string; key: string; decision: string }>;
   const idByKey = new Map(existing.map((entry) => [entry.key, entry.id]));
@@ -172,8 +179,16 @@ async function saveMonthlyReviewWithClient(
         decisionById.get(id) === "withdrawn"
           ? { decision: "pending" as const, decidedAt: null, decidedBy: null, decisionReason: null }
           : {};
-      await client.monthlyInitiative.update({ where: { id }, data: { ...fields, ...restore } });
-      kept.push(id);
+      const written = await client.monthlyInitiative.updateMany({
+        where: {
+          id,
+          reviewId: stored.id,
+          review: { projectId: input.projectId, siteId: input.siteId },
+          decision: decisionById.get(id) as MonthlyInitiativeDecision,
+        },
+        data: { ...fields, ...restore },
+      });
+      if (written.count === 1) kept.push(id);
     } else {
       const created = (await client.monthlyInitiative.create({
         data: { ...fields, reviewId: stored.id, key: initiative.key },
@@ -191,19 +206,30 @@ async function saveMonthlyReviewWithClient(
     .map((entry) => entry.id);
   if (absent.length > 0) {
     await client.opportunity.updateMany({
-      where: { projectId: input.projectId, initiativeId: { in: absent }, status: "detected" },
+      where: {
+        projectId: input.projectId,
+        siteId: input.siteId,
+        initiativeId: { in: absent },
+        status: "detected",
+      },
       data: { initiativeId: null },
     });
     await client.monthlyInitiative.deleteMany({
       where: {
         reviewId: stored.id,
+        review: { projectId: input.projectId, siteId: input.siteId },
         id: { in: absent },
         decision: "pending",
         opportunities: { none: {} },
       },
     });
     await client.monthlyInitiative.updateMany({
-      where: { reviewId: stored.id, id: { in: absent }, decision: "pending" },
+      where: {
+        reviewId: stored.id,
+        review: { projectId: input.projectId, siteId: input.siteId },
+        id: { in: absent },
+        decision: "pending",
+      },
       data: {
         decision: "withdrawn",
         decidedAt: new Date(),
@@ -217,7 +243,12 @@ async function saveMonthlyReviewWithClient(
   const result: PlacementResult = { attached: 0, closed: 0, kept: 0, skipped: 0, unplaced: 0 };
   const decidedAt = new Date();
   for (const placement of review.card_placements) {
-    const scope = { id: placement.card_id, projectId: input.projectId, status: "detected" as const };
+    const scope = {
+      id: placement.card_id,
+      projectId: input.projectId,
+      siteId: input.siteId,
+      status: "detected" as const,
+    };
     const initiativeId = placement.initiative_key ? idByKey.get(placement.initiative_key) : undefined;
     if (placement.placement === "attached") {
       if (!initiativeId) {
@@ -272,6 +303,7 @@ async function saveMonthlyReviewWithClient(
     const protectedCards = (await client.opportunity.findMany({
       where: {
         projectId: input.projectId,
+        siteId: input.siteId,
         id: { in: closedCardIds },
         status: { in: ["accepted", "in_progress"] },
       },

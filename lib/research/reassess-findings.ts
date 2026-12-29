@@ -67,7 +67,7 @@ export function deriveClaimFromFinding(
   };
 }
 
-export type ReassessDb = EvidenceDb & Pick<PrismaClient, "crawl" | "auditPage" | "researchFinding" | "evidenceRecord">;
+export type ReassessDb = EvidenceDb & Pick<PrismaClient, "site" | "crawl" | "auditPage" | "researchFinding" | "evidenceRecord">;
 
 export type ReassessResult = {
   findings: number;
@@ -100,8 +100,19 @@ export async function reassessLegacyFindings(
     outcomes: [],
   };
 
+  const owner = await db.site.findFirst({
+    where: {
+      id: input.siteId,
+      projectId: input.projectId,
+      retiredAt: null,
+      project: { retiredAt: null },
+    },
+    select: { id: true },
+  });
+  if (!owner) return result;
+
   const crawl = await db.crawl.findFirst({
-    where: { siteId: input.siteId, status: "COMPLETED" },
+    where: { siteId: owner.id, status: "COMPLETED" },
     orderBy: { finishedAt: "desc" },
     select: { id: true, pagesFound: true, maxPages: true },
   });
@@ -125,13 +136,32 @@ export async function reassessLegacyFindings(
   result.coverageComplete = !capped && blocked === 0 && result.pagesWithText > 0;
 
   const findings = await db.evidenceRecord.findMany({
-    where: { projectId: input.projectId, kind: "research_finding", supersededById: null },
+    where: { projectId: input.projectId, siteId: input.siteId, kind: "research_finding", supersededById: null },
     select: { id: true, dimensions: true, metrics: true, observedAt: true },
   });
 
   for (const finding of findings) {
-    const dimensions = (finding.dimensions ?? {}) as Record<string, string | null>;
-    if (dimensions.verification) continue;
+    const dimensions = (finding.dimensions ?? {}) as Record<string, unknown>;
+    // Archive presence is protection even when its payload is malformed. This
+    // reassessor may not replace a canonical decision or its packet.
+    if (
+      "recommendationDecisionJson" in dimensions ||
+      "recommendationPacketJson" in dimensions ||
+      "recommendationFinalPacketJson" in dimensions ||
+      dimensions.verification
+    ) continue;
+    const findingId = typeof dimensions.findingId === "string" ? dimensions.findingId : null;
+    const runId = typeof dimensions.runId === "string" ? dimensions.runId : null;
+    if (!findingId || !runId) continue;
+    const underlying = await db.researchFinding.findFirst({
+      where: {
+        id: findingId,
+        runId,
+        run: { projectId: input.projectId, siteId: input.siteId },
+      },
+      select: { id: true, verification: true },
+    });
+    if (!underlying || underlying.verification) continue;
     result.findings += 1;
 
     const text = [dimensions.theme, dimensions.painPointSummary, dimensions.gapSummary]
@@ -157,7 +187,7 @@ export async function reassessLegacyFindings(
     if (verification.status === "contradicted") result.contradicted += 1;
     if (derived.sourcesUnusable) result.rejectedQuality += 1;
     result.outcomes.push({
-      theme: dimensions.theme ?? "(no theme)",
+      theme: typeof dimensions.theme === "string" ? dimensions.theme : "(no theme)",
       status: verification.status,
       reason: verification.reason,
     });
@@ -170,7 +200,7 @@ export async function reassessLegacyFindings(
       observedAt: finding.observedAt,
       producer: "legacy-diagnostic",
       dimensions: {
-        ...dimensions,
+        ...dimensions as Record<string, string | number | boolean | string[] | null>,
         verification: verification.status,
         verificationReason: verification.reason,
         coverageState: coverage[0]?.state ?? null,

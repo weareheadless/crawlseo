@@ -996,7 +996,7 @@ Tools (read-only; call at most ${ANALYST_MAX_TOOL_CALLS} in total):
 - {"tool":"gsc_page_queries","args":{"url":"https://…"}} — our GSC queries for one page, last 90 days against the 90 before (live; says when it fell back to stored rows).
 - {"tool":"gsc_query_pages","args":{"query":"…"}} — our pages ranking for one query, last 90 days (live; same fallback).
 - {"tool":"ga4_events","args":{"days":90}} — landing page × event rows with key events from GA4, ending at the cutoff.
-- {"tool":"competitive_observations","args":{"query":"…","domain":"…","url":"…","locale":"…","device":"…","cursor":0,"pageSize":8}} — optional, read-only stored organic/local-pack/AI-answer observations. Filters may be combined; pagination returns total/deferred counts and a continuation cursor. This reads only observations available by the review cutoff; it never fetches live data.
+- {"tool":"competitive_observations","args":{"query":"…","domain":"…","url":"…","locale":"…","device":"…","cursor":0,"pageSize":8}} — optional, read-only stored organic results, local-pack observations, AI answers, and dedicated competitive snapshots. Local-pack results are not dedicated Google Maps coverage; Maps snapshots are labeled separately. Labs snapshots contain ranked keywords or relevant pages. Filters may be combined; pagination returns total/deferred counts and a continuation cursor, including fragment units for large snapshots. This tool only reads stored observations available by the review cutoff; it never purchases data or makes provider calls.
 `;
 
 function toolNote(name: string, result: unknown): string {
@@ -1312,7 +1312,7 @@ const COMPETITIVE_PAGE_MAX_CHARS = 14_000;
 const COMPETITIVE_FRAGMENT_CHARS = 4_000;
 
 type CompetitivePageUnit = {
-  section: "organic" | "localPack" | "aiAnswers";
+  section: "organic" | "localPack" | "aiAnswers" | "competitiveSnapshots";
   itemIndex: number;
   evidenceId: string;
   value?: unknown;
@@ -1327,7 +1327,7 @@ function competitivePage(
   result: CompetitiveObservationResult,
   input: { cursor: number; pageSize: number }
 ): string {
-  const sections = ["organic", "localPack", "aiAnswers"] as const;
+  const sections = ["organic", "localPack", "aiAnswers", "competitiveSnapshots"] as const;
   const units: CompetitivePageUnit[] = [];
   const itemLastUnit: number[] = [];
   let itemIndex = 0;
@@ -1401,6 +1401,7 @@ function competitivePageEnvelope(
   const organic: unknown[] = [];
   const localPack: unknown[] = [];
   const aiAnswers: unknown[] = [];
+  const competitiveSnapshots: unknown[] = [];
   const oversizedItems: Array<{
     section: CompetitivePageUnit["section"];
     itemIndex: number;
@@ -1420,7 +1421,7 @@ function competitivePageEnvelope(
         jsonFragment: unit.fragment.json,
       });
     } else {
-      ({ organic, localPack, aiAnswers }[unit.section] as unknown[]).push(unit.value);
+      ({ organic, localPack, aiAnswers, competitiveSnapshots }[unit.section] as unknown[]).push(unit.value);
     }
   }
   const completed = itemLastUnit.filter((lastUnit) => lastUnit < nextCursor).length;
@@ -1428,6 +1429,7 @@ function competitivePageEnvelope(
     organic,
     localPack,
     aiAnswers,
+    competitiveSnapshots,
     coverage: result.coverage,
     oversizedItems,
     pagination: {

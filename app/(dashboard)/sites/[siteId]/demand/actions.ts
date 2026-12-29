@@ -21,9 +21,9 @@ import { declareTrackedGrid } from "@/lib/funnel/tracked-grid";
 async function requireSiteProject(siteId: string) {
   const userId = await getUserIdFromCookies();
   if (!userId) redirect("/login");
-  const site = await db.site.findUnique({ where: { id: siteId }, select: { userId: true, projectId: true } });
+  const site = await db.site.findUnique({ where: { id: siteId, retiredAt: null, project: { retiredAt: null } }, select: { userId: true, projectId: true } });
   if (!site || !site.projectId || !canAccessSite(userId, site)) redirect("/sites");
-  return { projectId: site.projectId };
+  return { projectId: site.projectId, siteId };
 }
 
 /**
@@ -39,7 +39,7 @@ export async function declareTrackedGridAction(
 ): Promise<{ ok: true; tracked: string[]; untracked: number } | { ok: false; error: string }> {
   const { projectId } = await requireSiteProject(siteId);
   try {
-    const result = await declareTrackedGrid(db, { projectId, clusterSlug, queries });
+    const result = await declareTrackedGrid(db, { projectId, siteId, clusterSlug, queries });
     revalidatePath(`/sites/${siteId}/demand`);
     revalidatePath(`/sites/${siteId}/demand/${clusterSlug}`);
     return { ok: true, tracked: result.tracked, untracked: result.untracked.length };
@@ -61,7 +61,7 @@ export async function declareAllTrackedGridsAction(
   const { projectId } = await requireSiteProject(siteId);
   try {
     const clusters = await db.demandMapCluster.findMany({
-      where: { projectId, supersededAt: null },
+      where: { projectId, siteId, supersededAt: null },
       select: { slug: true },
       orderBy: { slug: "asc" },
     });
@@ -69,7 +69,7 @@ export async function declareAllTrackedGridsAction(
     let empty = 0;
     let queries = 0;
     for (const cluster of clusters) {
-      const result = await declareTrackedGrid(db, { projectId, clusterSlug: cluster.slug });
+      const result = await declareTrackedGrid(db, { projectId, siteId, clusterSlug: cluster.slug });
       if (result.empty) empty += 1;
       else declared += 1;
       queries += result.tracked.length;

@@ -4,6 +4,14 @@ import { countRicosImages, markdownToRicos, proposesNewAsset } from "@/lib/deliv
 describe("Wix Blog delivery target", () => {
   it("tells a proposed new post from an existing one", () => {
     expect(proposesNewAsset({ recommendationDecision: { target: { url: "https://x/post/new", newAsset: true } } })).toBe(true);
+    expect(proposesNewAsset({ recommendationDecision: { targets: [
+      { role: "link_from", pageUrl: "https://x/post/source" },
+      { role: "new_asset", pageUrl: "https://x/post/new" },
+    ] } })).toBe(true);
+    expect(proposesNewAsset({ recommendationDecision: { targets: [
+      { role: "link_from", pageUrl: "https://x/post/source" },
+      { role: "update", pageUrl: "https://x/post/existing" },
+    ] } })).toBe(false);
     expect(proposesNewAsset({ recommendationDecision: { target: { url: "https://x/post/old", newAsset: false } } })).toBe(false);
     expect(proposesNewAsset({})).toBe(false);
     expect(proposesNewAsset(null)).toBe(false);

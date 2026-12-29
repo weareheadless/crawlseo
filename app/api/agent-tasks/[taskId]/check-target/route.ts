@@ -16,7 +16,7 @@ export async function POST(
   }
   try {
     const result = await resumeWixPageDelivery(taskId);
-    return Response.json(result);
+    return Response.json(result, { status: result.status === "failed" ? 502 : result.status === "awaiting_target" ? 202 : 200 });
   } catch (error) {
     if (error instanceof ResearchServiceError) {
       return Response.json({ error: error.message }, { status: error.status });

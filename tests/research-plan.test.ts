@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildResearchPlanPrompt,
   parseResearchPlan,
+  planSignalTruncations,
   RESEARCH_LENS_CATALOG,
   ResearchPlanError,
   type ResearchQuestion,
@@ -453,5 +454,125 @@ describe("research plan prompt", () => {
     expect(prompt).toContain("0 → 60 searches/month · change unknown");
     expect(prompt).toContain("2025-07..2025-09: 0 searches/month (change unknown)");
     expect(prompt).toContain("evidence evidence-a, evidence-b");
+  });
+
+  it("renders PAA and AI Overview evidence, citations, and exact individual measurement lines", () => {
+    const observation = {
+      query: "emergency plumber austin",
+      locale: "en:2840",
+      volume: 0,
+      evidenceId: "measurement-evidence",
+      rawResponseId: "measurement-response",
+      observedAt: "2026-12-20T00:00:00.000Z",
+      producer: "dataforseo",
+      product: "keyword_overview",
+    };
+    const paa = {
+      evidenceId: "paa-evidence",
+      rawResponseId: "paa-response",
+      observedAt: "2026-12-19T00:00:00.000Z",
+      locale: "en:2840",
+      device: "desktop",
+      query: "emergency plumber austin",
+      surface: "people_also_ask" as const,
+      question: "How quickly can an emergency plumber arrive?",
+      url: "https://example.com/faq",
+    };
+    const overview = {
+      evidenceId: "overview-evidence",
+      rawResponseId: "overview-response",
+      observedAt: "2026-12-18T00:00:00.000Z",
+      locale: "en:2840",
+      device: "desktop",
+      query: "emergency plumber austin",
+      surface: "google_ai_overview" as const,
+      searchedKeyword: "emergency plumber",
+      answer: "Availability depends on location and time.",
+      citations: ["https://example.com/emergency", "https://source.example/article"],
+    };
+    const signals = promptSignals({
+      demandTrends: {
+        rising: [], flat: [], falling: [], measured: 1, withoutHistory: 0,
+        omitted: 0, evidenceRowsOmitted: 0, notes: [], observations: [observation],
+      },
+      searchObservations: {
+        items: [paa, overview],
+        coverage: {
+          rows: 2, excludedRows: 0, invalidItems: 0,
+          omitted: { people_also_ask: 0, google_ai_overview: 0 },
+          unavailable: false,
+        },
+      },
+    });
+    const prompt = promptFor(signals);
+
+    expect(prompt.split(/\r?\n/)).toContain(JSON.stringify(observation));
+    expect(prompt.split(/\r?\n/)).toContain(JSON.stringify(paa));
+    expect(prompt.split(/\r?\n/)).toContain(JSON.stringify(overview));
+    expect(prompt).toContain("https://example.com/faq");
+    expect(prompt).toContain("https://example.com/emergency");
+    expect(prompt).toContain("https://source.example/article");
+  });
+
+  it("does not clip long business facts or first-party passages", () => {
+    const factValue = `Verified detail ${"owner-confirmed term ".repeat(100)}last fact marker.`;
+    const passageText = `"I can recommend this service because ${"the team explained every step ".repeat(100)}we knew what to expect."`;
+    const longBrief: SiteBrief = {
+      ...brief,
+      facts: [{ ...brief.facts[0], value: factValue }],
+    };
+    const prompt = buildResearchPlanPrompt({
+      brief: longBrief,
+      context: { location: "Austin", audienceCountries: ["US"], audienceLanguages: ["en"] },
+      policy: { cadence: "weekly", goals: [], exclusions: [], recencyDays: 90, monthlyBudget: 9 },
+      signals: promptSignals({
+        firstPartyVoice: {
+          passages: [{ text: passageText, url: "https://example.com/reviews" }],
+          pagesScanned: 1, pagesOmitted: 0, passagesOmitted: 0, notes: [],
+        },
+      }),
+    }).user;
+
+    expect(prompt).toContain(factValue);
+    expect(prompt).toContain(`- "${passageText}" — https://example.com/reviews`);
+  });
+
+  it("reports every omitted planner input under its matching truncation key", () => {
+    const truncations = planSignalTruncations(promptSignals({
+      topQueries: [{ query: "kept", clicks: 1, impressions: 2, position: 1 }],
+      topQueryCount: 4,
+      topPages: [{ url: "/kept", clicks: 1, impressions: 2 }],
+      topPageCount: 3,
+      priorFindings: [{ type: "NOTE", theme: "kept", summary: "one", createdAt: "2026-12-01" }],
+      priorFindingCount: 5,
+      demandTrends: {
+        rising: [], flat: [], falling: [], measured: 3, withoutHistory: 0,
+        omitted: 2, evidenceRowsOmitted: 6, notes: [],
+      },
+      firstPartyVoice: {
+        passages: [{ text: "kept", url: "https://example.com" }],
+        pagesScanned: 2, pagesOmitted: 4, passagesOmitted: 3, notes: [],
+      },
+      searchObservations: {
+        items: [],
+        coverage: {
+          rows: 4, excludedRows: 0, invalidItems: 0,
+          omitted: { people_also_ask: 7, google_ai_overview: 8 },
+          unavailable: false,
+        },
+      },
+    }));
+
+    expect(truncations).toEqual({
+      plan_queries: 3,
+      plan_pages: 2,
+      plan_findings: 4,
+      plan_keyword_rows: 6,
+      plan_trends: 2,
+      plan_voice_pages: 4,
+      plan_voice_passages: 3,
+      plan_people_also_ask: 7,
+      plan_ai_overviews: 8,
+    });
   });
 });

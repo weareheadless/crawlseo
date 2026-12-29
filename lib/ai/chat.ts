@@ -13,6 +13,7 @@
  * requests at once.
  */
 import { llmChainConfigs, gatewayModelName, openKodoFallback, withOutputCeiling } from "@/lib/ai/provider-chain";
+import { ChatDispatchError } from "@/lib/ai/dispatch-error";
 import { assembleSse, gatewayHeaders, isGatewayCreditExhausted, isGatewayExhausted } from "@/lib/ai/gateway";
 
 export type ChatConfig = {
@@ -92,7 +93,7 @@ export type ChatJsonInput = {
    * queue. Throw to stop before dispatch; the caller uses this to charge a shared
    * budget per actual request.
    */
-  beforeAttempt?: () => void;
+  beforeAttempt?: () => void | Promise<void>;
   /** Observes every transport attempt, including failures and malformed output. */
   onAttempt?: (record: ChatAttemptRecord) => void;
   /**
@@ -231,7 +232,14 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
         if (deadlineAt != null && Date.now() >= deadlineAt) {
           throw new ChatError("The analysis deadline was exceeded before the request could be dispatched");
         }
-        input.beforeAttempt?.();
+        try {
+          await input.beforeAttempt?.();
+        } catch (error) {
+          throw new ChatDispatchError(error);
+        }
+        if (deadlineAt != null && Date.now() >= deadlineAt) {
+          throw new ChatDispatchError("The analysis deadline was exceeded before dispatch");
+        }
         const remaining = deadlineAt != null ? Math.max(1, deadlineAt - Date.now()) : (input.timeoutMs ?? 120_000);
         const timeoutMs = Math.max(1, Math.min(input.timeoutMs ?? 120_000, remaining));
         const messages = input.messages ?? [
@@ -536,6 +544,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
         }
       }, deadlineAt);
     } catch (error) {
+      if (error instanceof ChatDispatchError) throw error;
       const failure = error instanceof Error ? error : new ChatError(String(error));
       if (!attemptRecorded) {
         record({ attempt: attempt + 1, status: "error", error: failure.message });

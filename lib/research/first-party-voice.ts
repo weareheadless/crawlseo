@@ -45,6 +45,8 @@ export type FirstPartyVoice = {
   passages: FirstPartyVoicePassage[];
   /** Crawled pages whose text was read. */
   pagesScanned: number;
+  pagesOmitted?: number;
+  passagesOmitted?: number;
   notes: string[];
 };
 
@@ -177,5 +179,9 @@ export async function readFirstPartyVoice(
     );
   }
 
-  return { passages, pagesScanned: pages.length, notes };
+  return {
+    passages, pagesScanned: pages.length, notes,
+    pagesOmitted: Math.max(0, crawl.pagesFound - pages.length),
+    passagesOmitted: candidates.length - passages.length,
+  };
 }

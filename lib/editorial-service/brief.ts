@@ -110,10 +110,11 @@ function textList(value: unknown): string[] {
 export async function buildEditorialBrief(input: {
   actionId: string;
   operatorInstructions?: string;
-  fresh?: boolean;
+  expectedRevision?: number;
+  retryOf?: Date;
 }): Promise<{ brief: EditorialBrief; tenant: string; locale: string; postUrl: string | null }> {
   const action = await db.researchAction.findUnique({
-    where: { id: input.actionId },
+    where: { id: input.actionId, revision: input.expectedRevision, site: { retiredAt: null } },
     include: {
       site: {
         select: {
@@ -300,7 +301,8 @@ export async function buildEditorialBrief(input: {
       on_unverified: "hold",
       deadline_seconds: 900,
     },
-    idempotency_key: `crawlseo:action:${action.id}:rev:${action.revision}${input.fresh ? `:retry:${Date.now()}` : ""}`,
+    // A failed local commit must recover the same remote post on the next attempt.
+    idempotency_key: `crawlseo:action:${action.id}:rev:${action.revision}${input.retryOf ? `:retry:${input.retryOf.getTime()}` : ""}`,
     metadata: {
       trigger: { source: "crawlseo", kind: "opportunity", ref: action.id, actor: "crawlseo" },
       site_id: action.site.id,

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockDb = vi.hoisted(() => ({
   project: { findUnique: vi.fn() },
-  site: { findFirst: vi.fn() },
+  site: { findFirst: vi.fn(), findMany: vi.fn() },
   monthlySiteReview: { findFirst: vi.fn() },
   monthlyInitiative: { findMany: vi.fn(), findFirst: vi.fn() },
   opportunity: { findMany: vi.fn(), findFirst: vi.fn() },
@@ -130,6 +130,7 @@ describe("platform opportunity decision-ready filtering", () => {
     process.env.PLATFORM_INTERNAL_TOKEN = TOKEN;
     mockDb.project.findUnique.mockResolvedValue({ id: PROJECT });
     mockDb.site.findFirst.mockResolvedValue({ id: SITE, domain: "example.test" });
+    mockDb.site.findMany.mockResolvedValue([{ id: SITE, domain: "example.test" }]);
     mockDb.monthlySiteReview.findFirst.mockResolvedValue(null);
     mockDb.monthlyInitiative.findMany.mockResolvedValue([VALID_REVIEW_INITIATIVE]);
     mockDb.monthlyInitiative.findFirst.mockResolvedValue(null);

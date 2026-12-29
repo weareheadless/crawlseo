@@ -793,6 +793,10 @@ describe("monthly review input serialization", () => {
     expect(loaded.openCards[0]?.priorExecution?.executions?.[0]?.id).toBe("exec-new");
     expect(JSON.stringify(loaded.openCards[0])).not.toContain("null");
 
+    expect(record(findManyArgs?.where)).toMatchObject({
+      projectId: "project-1",
+      siteId: "site-1",
+    });
     const select = record(findManyArgs?.select);
     expect(record(select.opportunityExecutions)).toMatchObject({
       take: MONTHLY_CARD_EXECUTION_LIMIT,

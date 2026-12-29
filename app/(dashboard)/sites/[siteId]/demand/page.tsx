@@ -36,7 +36,7 @@ export default async function DemandMapPage({ params }: Props) {
   const { siteId } = await params;
   if (!userId) redirect("/login");
 
-  const site = await db.site.findUnique({ where: { id: siteId }, select: { userId: true, domain: true, projectId: true } });
+  const site = await db.site.findUnique({ where: { id: siteId, retiredAt: null, OR: [{ projectId: null }, { project: { retiredAt: null } }] }, select: { userId: true, domain: true, projectId: true } });
   if (!site) redirect("/sites");
 
   if (!site.projectId) {
@@ -53,7 +53,7 @@ export default async function DemandMapPage({ params }: Props) {
     );
   }
 
-  const clusters = await listDemandClusters(db, site.projectId);
+  const clusters = await listDemandClusters(db, site.projectId, siteId);
   // Demand research observed, in the buyer's words, before any of it is bought.
   // The same reader the monthly bundle uses, so this list cannot disagree with
   // what the plan will measure.
@@ -65,7 +65,7 @@ export default async function DemandMapPage({ params }: Props) {
       since: demandCandidateSince(new Date()),
       taxonomy,
     }),
-    measuredQueries(db, site.projectId),
+    measuredQueries(db, site.projectId, siteId),
   ]);
   const phraseKey = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
   const unmeasuredResearch = research.candidates.filter((query) => !measured.fresh.has(phraseKey(query)));

@@ -89,8 +89,7 @@ function investigationDecision(): RecommendationDecision {
   });
 }
 
-function rejectedDecision(): RecommendationDecision {
-  const p = packet();
+function rejectedDecision(p = packet()): RecommendationDecision {
   return finaliseDecision({
     model: model({
       readiness: "rejected",
@@ -105,7 +104,7 @@ function rejectedDecision(): RecommendationDecision {
   });
 }
 
-function acceptanceDb(options: { projectId?: string; status?: string; decision?: RecommendationDecision } = {}) {
+function acceptanceDb(options: { projectId?: string; opportunitySiteId?: string | null; status?: string; decision?: RecommendationDecision } = {}) {
   const decision = options.decision ?? investigationDecision();
   const store = {
     status: options.status ?? "detected",
@@ -116,17 +115,29 @@ function acceptanceDb(options: { projectId?: string; status?: string; decision?:
   };
   const db = {
     site: { findUnique: vi.fn(async () => ({ projectId: "p1" })) },
+    evidenceRecord: {
+      findUnique: vi.fn(async (): Promise<{ dimensions: Record<string, unknown> } | null> => ({
+        dimensions: {
+          findingId: decision.candidateId,
+          recommendationDecisionJson: JSON.stringify(decision),
+          recommendationFinalPacketJson: JSON.stringify({ ...packet(), packetId: decision.packetId }),
+        },
+      })),
+    },
     opportunity: {
       findUnique: vi.fn(async (args: { where: { id?: string } }) =>
         args.where.id
           ? {
               id: "op1",
               projectId: store.projectId,
+              siteId: options.opportunitySiteId === undefined ? "s1" : options.opportunitySiteId,
               status: store.status,
               type: "O13_user_pain_point",
               title: "Documents",
               summary: "Which documents?",
               scoreInputs: {},
+              dedupKey: decision.dedupKey,
+              recommendationEvidenceId: "e1",
               recommendationDecision: store.recommendationDecision,
               recommendationFingerprint: store.recommendationFingerprint,
             }
@@ -183,6 +194,22 @@ describe("R7 investigation acceptance", () => {
     ).rejects.toThrow(/changed since this page was loaded/);
   });
 
+  it.each(["missing", "invalid"])("refuses a %s finding archive before creating work", async (problem) => {
+    const decision = investigationDecision();
+    const { db, store } = acceptanceDb({ decision });
+    db.evidenceRecord.findUnique.mockResolvedValueOnce(problem === "missing" ? null : {
+      dimensions: { findingId: decision.candidateId, recommendationDecisionJson: JSON.stringify(decision) },
+    });
+    await expect(acceptOpportunityForSite(db as never, {
+      siteId: "s1", opportunityId: "op1", assignedTo: "dana", expectedDecisionId: decision.decisionId,
+    })).rejects.toThrow(/active finding archive/);
+    expect(db.evidenceRecord.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: "e1", projectId: "p1", siteId: "s1", kind: "research_finding", supersededById: null }),
+    }));
+    expect(db.opportunity.updateMany).not.toHaveBeenCalled();
+    expect(store.tasks).toHaveLength(0);
+  });
+
   it("refuses an opportunity from another project", async () => {
     const decision = investigationDecision();
     const { db } = acceptanceDb({ decision, projectId: "p2" });
@@ -194,6 +221,17 @@ describe("R7 investigation acceptance", () => {
         expectedDecisionId: decision.decisionId,
       })
     ).rejects.toThrow(/does not belong to the site's project/);
+  });
+
+  it.each(["sibling-site", null])("refuses an opportunity assigned to %s", async (opportunitySiteId) => {
+    const { db } = acceptanceDb({ opportunitySiteId });
+    await expect(acceptOpportunityForSite(db as never, {
+      siteId: "s1",
+      opportunityId: "op1",
+      assignedTo: "Sam",
+      expectedDecisionId: "decision-1",
+    })).rejects.toThrow(/does not belong to the site's project/);
+    expect(db.task.create).not.toHaveBeenCalled();
   });
 
   it("refuses a duplicate click after the first acceptance", async () => {
@@ -234,9 +272,13 @@ describe("R7 investigation acceptance", () => {
 
 describe("R7 changed premise on accepted work", () => {
   it("records a rejected assessment on an accepted row without changing its status", async () => {
-    const decision = rejectedDecision();
+    const archived = packet();
+    const decision = rejectedDecision(archived);
     const updates: Array<Record<string, unknown>> = [];
     const db = {
+      evidenceRecord: { findUnique: async () => ({ dimensions: {
+        findingId: "f1", recommendationDecisionJson: JSON.stringify(decision), recommendationFinalPacketJson: JSON.stringify(archived),
+      } }) },
       opportunity: {
         findUnique: vi.fn(async () => ({ id: "op1", status: "accepted" })),
         update: vi.fn(async (args: { data: Record<string, unknown> }) => {
@@ -248,6 +290,7 @@ describe("R7 changed premise on accepted work", () => {
     } as never;
     await publishDecision(db, {
       projectId: "p1",
+      siteId: "s1",
       decision,
       findingType: "CONCERN",
       evidenceId: "e1",
@@ -260,7 +303,12 @@ describe("R7 changed premise on accepted work", () => {
 
 
 describe("R8 shadow compares full decisions and preserves accepted work", () => {
-  function shadowDb(current: RecommendationDecision, status = "detected") {
+  function shadowDb(current: RecommendationDecision, archived: EvidencePacket, status = "detected", changes: Record<string, unknown> | null = {}) {
+    const dimensions = {
+      findingId: "f1", painPoint: "true", theme: "documents", recommendationDedupKey: current.dedupKey,
+      recommendationDecisionJson: JSON.stringify(current), recommendationPacketJson: JSON.stringify(archived),
+      recommendationFinalPacketJson: JSON.stringify(archived),
+    };
     return {
       site: { findUnique: vi.fn(async () => ({ id: "s1", projectId: "p1", domain: "site.test" })) },
       siteProfile: { findUnique: vi.fn(async () => null) },
@@ -286,29 +334,24 @@ describe("R8 shadow compares full decisions and preserves accepted work", () => 
           return [
             {
               id: "e1",
-              dimensions: {
-                findingId: "f1",
-                painPoint: "true",
-                theme: "documents",
-                recommendationDedupKey: "O13:f1",
-                recommendationFinalPacketJson: JSON.stringify(packet()),
-              },
+              dimensions,
               observedAt: at,
             },
           ];
         }),
-        findUnique: vi.fn(async () => null),
+        findUnique: vi.fn(async () => changes === null ? null : { dimensions: { ...dimensions, ...changes } }),
       },
       opportunity: {
         findMany: vi.fn(async () => [
           {
-            dedupKey: "O13:f1",
+            id: "op1",
+            dedupKey: current.dedupKey,
             status,
             title: "Documents",
             summary: "Which documents?",
             scoreInputs: {},
             recommendationDecision: current,
-            recommendationEvidenceId: "e1",
+            recommendationEvidenceId: "historical",
           },
         ]),
         findUnique: vi.fn(async () => null),
@@ -317,11 +360,11 @@ describe("R8 shadow compares full decisions and preserves accepted work", () => 
       },
       evidenceEdge: { findMany: vi.fn(async () => []) },
       rawProviderResponse: { findUnique: vi.fn(async () => null) },
-      task: { findMany: vi.fn(async () => []) },
+      task: { findMany: vi.fn(async () => status === "accepted" ? [{ id: "task1", status: "open", plan: { decisionId: current.decisionId } }] : []) },
     } as never;
   }
 
-  function currentDecision(): RecommendationDecision {
+  function currentDecision(archived: EvidencePacket): RecommendationDecision {
     return finaliseDecision({
       model: model({
         readiness: "needs_investigation",
@@ -337,7 +380,8 @@ describe("R8 shadow compares full decisions and preserves accepted work", () => 
         reviews: [],
         reasons: ["A private requirement is unresolved."],
       }),
-      packet: packet(),
+      packet: archived,
+      now: at,
       modelName: "fixture-model",
       promptVersion: "recommendation-prompt/2",
     });
@@ -367,9 +411,10 @@ describe("R8 shadow compares full decisions and preserves accepted work", () => 
   }
 
   it("reports a changed legal-review requirement, not unchanged", async () => {
-    const current = currentDecision();
+    const archived = packet();
+    const current = currentDecision(archived);
     let proposed: RecommendationDecision | null = null;
-    const db = shadowDb(current);
+    const db = shadowDb(current, archived);
     const report = await shadowRecommendations(db, {
       projectId: "p1",
       siteId: "s1",
@@ -383,15 +428,17 @@ describe("R8 shadow compares full decisions and preserves accepted work", () => 
     expect(report.entries[0].currentDecision?.reviews).toEqual([]);
     expect(report.entries[0].proposedDecision?.reviews[0]?.requirement).toBe("legal");
     expect(report.entries[0].currentProjection).not.toBeNull();
-    expect(report.entries[0].currentPacket).not.toBeNull();
+    expect(report.entries[0].currentPacket).toEqual(archived);
+    expect(report.entries[0].proposedPacket?.packetHash).not.toEqual(archived.packetHash);
     expect(report.entries[0].proposedPacket).not.toBeNull();
     expect(report.entries[0].proposedProjection?.recommendationDecision.reviews[0]?.requirement).toBe("legal");
   });
 
   it("shows a rejected proposal for accepted work as changed and preserved", async () => {
-    const current = currentDecision();
+    const archived = packet();
+    const current = currentDecision(archived);
     let proposed: RecommendationDecision | null = null;
-    const db = shadowDb(current, "accepted");
+    const db = shadowDb(current, archived, "accepted");
     const report = await shadowRecommendations(db, {
       projectId: "p1",
       siteId: "s1",
@@ -410,5 +457,30 @@ describe("R8 shadow compares full decisions and preserves accepted work", () => 
     expect(report.entries[0].status).toBe("changed");
     expect(report.entries[0].preservedHumanWork).toBe(true);
     expect(report.entries[0].reason).toContain("preserved");
+    expect(report.entries[0].preservedTasks[0]?.decisionId).toBe(current.decisionId);
   });
+
+  it.each(["missing", "malformed", "other packet", "other decision", "foreign site", "foreign finding", "altered body"])(
+    "blocks a %s archive even with valid fallback evidence", async (problem) => {
+      const original = packet();
+      const archived = problem === "foreign site" ? sealPacket({ ...original, siteId: "s2" }) : original;
+      const current = currentDecision(archived);
+      const changes = problem === "missing" ? null :
+        problem === "malformed" ? { recommendationFinalPacketJson: "{" } :
+        problem === "other packet" ? { recommendationFinalPacketJson: JSON.stringify(packet()) } :
+        problem === "other decision" ? { recommendationDecisionJson: JSON.stringify(currentDecision(archived)) } :
+        problem === "foreign finding" ? { findingId: "f2" } :
+        problem === "altered body" ? { recommendationFinalPacketJson: JSON.stringify({ ...archived, limitations: ["changed"] }) } : {};
+      const assessor = vi.fn();
+      const report = await shadowRecommendations(shadowDb(current, archived, "accepted", changes), {
+        projectId: "p1", siteId: "s1", assessor: assessor as never,
+      });
+      expect(assessor).not.toHaveBeenCalled();
+      expect(report).toMatchObject({ complete: false, assessedCount: 0, notAssessedCount: 1, budget: { reason: null } });
+      expect(report.entries[0]).toMatchObject({
+        status: "blocked", currentPacket: null, currentDecision: null, proposedDecision: null, preservedHumanWork: true,
+        preservedTasks: [{ decisionId: current.decisionId }], reason: expect.stringContaining("archive"),
+      });
+    }
+  );
 });

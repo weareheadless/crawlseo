@@ -6,6 +6,7 @@ import {
   type PageEvidence,
 } from "@/lib/ai-seo/action-plan";
 import { generateContentDraft, slugify, validateGeneratedDraft } from "@/lib/ai-seo/writer";
+import { ChatDispatchError } from "@/lib/ai/dispatch-error";
 
 const page: PageEvidence = {
   url: "https://example.com/freediving",
@@ -245,6 +246,20 @@ describe("writer provider", () => {
       action: metadataAction,
     })).rejects.toThrow("rate-limited");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates dispatch guard loss without issuing or repairing a model request", async () => {
+    vi.stubEnv("CONTENT_LLM_API_KEY", "test-key");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(generateContentDraft({
+      domain: "example.com",
+      action: metadataAction,
+      beforeAttempt: async () => { throw new Error("dispatch lost"); },
+    })).rejects.toBeInstanceOf(ChatDispatchError);
+
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("repairs a draft whose markdown contains literal newlines", async () => {

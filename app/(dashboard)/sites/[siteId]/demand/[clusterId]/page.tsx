@@ -44,12 +44,12 @@ export default async function ClusterPage({ params }: Props) {
   const { siteId, clusterId } = await params;
   if (!userId) redirect("/login");
 
-  const site = await db.site.findUnique({ where: { id: siteId }, select: { userId: true, domain: true, projectId: true } });
+  const site = await db.site.findUnique({ where: { id: siteId, retiredAt: null, project: { retiredAt: null } }, select: { userId: true, domain: true, projectId: true } });
   if (!site) redirect("/sites");
   if (!site.projectId) redirect(`/sites/${siteId}/demand`);
 
   const cluster = await db.demandMapCluster.findFirst({
-    where: { id: clusterId, projectId: site.projectId },
+    where: { id: clusterId, projectId: site.projectId, siteId },
     select: {
       id: true,
       slug: true,
@@ -79,6 +79,7 @@ export default async function ClusterPage({ params }: Props) {
     SELECT "dimensions"->>'query' AS query
     FROM "EvidenceRecord"
     WHERE "projectId" = ${site.projectId}
+      AND "siteId" = ${siteId}
       AND kind = 'keyword_universe_membership'
       AND "supersededById" IS NULL
       AND "dimensions"->>'cluster' = ${cluster.slug}
@@ -91,6 +92,7 @@ export default async function ClusterPage({ params }: Props) {
     SELECT "dimensions", "metrics"
     FROM "EvidenceRecord"
     WHERE "projectId" = ${site.projectId}
+      AND "siteId" = ${siteId}
       AND kind = 'keyword_universe_membership'
       AND "supersededById" IS NULL
       AND "dimensions"->>'cluster' = ${cluster.slug}
@@ -125,6 +127,7 @@ export default async function ClusterPage({ params }: Props) {
                ) AS position
         FROM "EvidenceRecord"
         WHERE "projectId" = ${site.projectId}
+          AND "siteId" = ${siteId}
           AND kind = 'keyword_rank'
           AND "supersededById" IS NULL
           AND "dimensions"->>'query' = ANY(${members})
@@ -143,6 +146,7 @@ export default async function ClusterPage({ params }: Props) {
   // current opportunity list.
   const opportunities = (await listOpportunities(db, {
     projectId: site.projectId,
+    siteId,
     statuses: ["detected", "accepted", "in_progress"],
   })).filter(
     (row) => row.clusterSlug === cluster.slug
@@ -159,6 +163,7 @@ export default async function ClusterPage({ params }: Props) {
   const combined = combineWeeklySeries(weeklySeries);
   const sampled = await sampledRankSeries(db, {
     projectId: site.projectId,
+    siteId,
     queries: trendQueries,
     weeks: 26,
   });
@@ -173,6 +178,7 @@ export default async function ClusterPage({ params }: Props) {
     : [];
   const leaderboard = await clusterCompetitors(db, {
     projectId: site.projectId,
+    siteId,
     clusterSlug: cluster.slug,
     declared: declaredCompetitors,
   });
@@ -181,6 +187,7 @@ export default async function ClusterPage({ params }: Props) {
   // only — the weekly series is written by the pass, not by a page view.
   const scoreboard = await clusterScoreboard(db, {
     projectId: site.projectId,
+    siteId,
     clusterSlug: cluster.slug,
     domain: site.domain,
   });

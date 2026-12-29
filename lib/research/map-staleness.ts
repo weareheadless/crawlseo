@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 
-import { bundleKey } from "@/lib/research/monthly-bundle";
+import { bundleKey, matchesBundleDomain } from "@/lib/research/schedule";
 import type { TopicMap } from "@/lib/research/topic-map";
 
 /**
@@ -31,6 +31,8 @@ export type MapStaleness = "current" | "stale" | "no-bundle";
 export type StalenessInput = {
   /** The bundle run the map consumed, as recorded on the map. Null on maps written before this contract. */
   mapBundleRunId: string | null;
+  /** A resumed bundle keeps its id. Its completion time identifies the revision. */
+  mapBundleCompletedAt?: string | null;
   /**
    * The latest bundle that stored anything for the same site and month.
    *
@@ -102,7 +104,14 @@ export function readBundleCompleteness(report: unknown): BundleCompleteness | nu
 
 export function mapStaleness(input: StalenessInput): MapStaleness {
   if (!input.latestBundleRunId) return "no-bundle";
-  if (input.mapBundleRunId) return input.mapBundleRunId === input.latestBundleRunId ? "current" : "stale";
+  if (input.mapBundleRunId) {
+    return input.mapBundleRunId === input.latestBundleRunId &&
+      input.mapBundleCompletedAt && Date.parse(input.mapBundleCompletedAt) === input.latestBundleCompletedAt?.getTime()
+      ? "current" : "stale";
+  }
+  // An explicit null means the map read no bundle. Only older reports without
+  // any provenance can use creation time for the historical board.
+  if (input.mapBundleCompletedAt !== undefined) return "stale";
 
   // Legacy map: no recorded input, so the id cannot prove anything. Time can. A
   // map that finished after the newest bundle cannot have missed it, and calling
@@ -142,25 +151,48 @@ export type TopicMapStaleness = {
   detail: string;
 };
 
-/**
- * Read the staleness of a site's stored map for one month.
- *
- * Returns null when there is no map at all: "no map" is the pipeline gate's
- * business, and reporting it as a staleness state would conflate a missing
- * stage with an out-of-date one.
- */
+type SiteMapScope = { siteId: string; projectId: string; domain: string };
+type MapScope = SiteMapScope & { month: string };
+
+export function matchesMapScope(
+  map: TopicMap | null | undefined,
+  input: MapScope,
+): map is TopicMap {
+  return !!map && map.siteId === input.siteId && map.projectId === input.projectId &&
+    map.domain === input.domain && map.month === input.month;
+}
+
+/** Empty query/page lists can be real observations; an empty projection cannot be used for drafting. */
+export function usableTopicMap(map: TopicMap | null | undefined, input: MapScope): map is TopicMap {
+  return matchesMapScope(map, input) &&
+    Array.isArray(map.clusters) && map.clusters.length > 0 &&
+    map.clusters.every((cluster) => typeof cluster?.slug === "string" && !!cluster.slug.trim() &&
+      Array.isArray(cluster.queries) && Array.isArray(cluster.pages));
+}
+
+/** Historical reports can be displayed without proof of revision. New work needs the exact input. */
+export function consumesBundle(
+  map: TopicMap | null | undefined,
+  input: { siteId: string; projectId: string; domain: string; month: string; bundleRunId: string; bundleCompletedAt: string }
+): map is TopicMap {
+  return usableTopicMap(map, input) && Number.isFinite(Date.parse(map.generatedAt)) &&
+    map.inputs?.bundleRunId === input.bundleRunId &&
+    map.inputs.bundleCompletedAt === input.bundleCompletedAt;
+}
+
 export async function readTopicMapStaleness(
   db: PrismaClient,
-  input: { siteId: string; month: string }
+  input: MapScope
 ): Promise<TopicMapStaleness | null> {
   const topicMapRun = await db.researchRun.findFirst({
-    where: { siteId: input.siteId, idempotencyKey: `topic-map:${input.siteId}:${input.month}` },
+    where: { siteId: input.siteId, projectId: input.projectId, idempotencyKey: `topic-map:${input.siteId}:${input.month}` },
     orderBy: { createdAt: "desc" },
-    select: { id: true, report: true, createdAt: true },
+    select: { id: true, report: true, createdAt: true, status: true },
   });
-  if (!topicMapRun) return null;
+  if (topicMapRun?.status !== "COMPLETED") return null;
 
   const map = (topicMapRun.report as { map?: TopicMap } | null)?.map ?? null;
+  if (!usableTopicMap(map, input)) return null;
   const mapBundleRunId = map?.inputs?.bundleRunId ?? null;
 
   /**
@@ -174,16 +206,19 @@ export async function readTopicMapStaleness(
   const latestBundle = await db.researchRun.findFirst({
     where: {
       siteId: input.siteId,
+      projectId: input.projectId,
       idempotencyKey: bundleKey(input.siteId, input.month),
       status: { in: ["COMPLETED", "PARTIAL"] },
     },
     orderBy: { createdAt: "desc" },
-    select: { id: true, completedAt: true, status: true, report: true },
+    select: { id: true, completedAt: true, status: true, report: true, brief: true },
   });
+  if (latestBundle && !matchesBundleDomain(latestBundle, input.domain)) return null;
 
   const completeness = readBundleCompleteness(latestBundle?.report);
   const state = mapStaleness({
     mapBundleRunId,
+    mapBundleCompletedAt: map.inputs?.bundleCompletedAt,
     latestBundleRunId: latestBundle?.id ?? null,
     mapCreatedAt: topicMapRun.createdAt,
     latestBundleCompletedAt: latestBundle?.completedAt ?? null,
@@ -211,19 +246,27 @@ export async function readTopicMapStaleness(
  */
 export async function readLatestTopicMapStaleness(
   db: PrismaClient,
-  siteId: string
+  input: SiteMapScope
 ): Promise<(TopicMapStaleness & { month: string }) | null> {
   const latest = await db.researchRun.findFirst({
-    where: { siteId, idempotencyKey: { startsWith: `topic-map:${siteId}:` } },
+    where: {
+      siteId: input.siteId,
+      projectId: input.projectId,
+      idempotencyKey: { startsWith: `topic-map:${input.siteId}:` },
+    },
     orderBy: { createdAt: "desc" },
-    select: { idempotencyKey: true, brief: true },
+    select: { idempotencyKey: true, brief: true, report: true },
   });
+  if (!latest) return null;
   const month =
-    (latest?.brief as { month?: string } | null)?.month ??
-    latest?.idempotencyKey?.slice(`topic-map:${siteId}:`.length) ??
+    (latest.brief as { month?: string } | null)?.month ??
+    latest.idempotencyKey?.slice(`topic-map:${input.siteId}:`.length) ??
     null;
   if (!month) return null;
-  const staleness = await readTopicMapStaleness(db, { siteId, month });
+  if (!matchesMapScope((latest.report as { map?: TopicMap } | null)?.map, { ...input, month })) {
+    return null;
+  }
+  const staleness = await readTopicMapStaleness(db, { ...input, month });
   return staleness ? { ...staleness, month } : null;
 }
 
@@ -256,6 +299,9 @@ function describe(
           : completeness
             ? ` (that bundle is partial: ${completeness.stored} of ${completeness.planned} sections collected${completeness.short.length ? `; short on ${completeness.short.join(", ")}` : ""})`
             : " (that bundle is partial: not every section was collected)";
+      if (mapBundleRunId && mapBundleRunId === latestBundleRunId) {
+        return `the map cannot confirm the latest revision of bundle ${latestBundleRunId}${partial}; rebuild the map`;
+      }
       return mapBundleRunId
         ? `built from bundle ${mapBundleRunId}, but ${latestBundleRunId} is the latest one${partial}; rebuild the map to include it`
         : `built before ${latestBundleRunId} finished${partial}; rebuild the map to include it`;

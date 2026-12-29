@@ -17,17 +17,18 @@ type Confirmation = Pick<TaskConfirmation, "siteId" | "generation" | "idempotenc
 export async function listConnectorOpportunities(principal: ServicePrincipalContext, options: z.input<typeof opportunityListSchema>) {
   const input = opportunityListSchema.parse(options);
   await requireConnectorSite(principal, input.siteId);
-  if (input.cursor && !await db.opportunity.findFirst({ where: { id: input.cursor, projectId: principal.projectId }, select: { id: true } })) {
+  if (input.cursor && !await db.opportunity.findFirst({ where: { id: input.cursor, projectId: principal.projectId, siteId: input.siteId }, select: { id: true } })) {
     throw new ConnectorError("Opportunity cursor does not belong to this project", 400);
   }
-  const rows = await db.opportunity.findMany({ where: { projectId: principal.projectId,
+  const scope = { projectId: principal.projectId, siteId: input.siteId };
+  const rows = await db.opportunity.findMany({ where: { ...scope,
     ...(input.status ? { status: input.status } : {}) },
     include: { tasks: { orderBy: { id: "asc" } } }, orderBy: { id: "asc" }, take: input.limit + 1,
     ...(input.cursor ? { cursor: { id: input.cursor }, skip: 1 } : {}) });
   // The pipeline counts describe the whole project, not the filtered page, so a
   // client can show "13 to decide / 138 parked" without reading every page.
   const counts = input.cursor ? undefined : await db.opportunity.groupBy({
-    by: ["status"], where: { projectId: principal.projectId }, _count: { _all: true } });
+    by: ["status"], where: scope, _count: { _all: true } });
   const page = rows.slice(0, input.limit);
   return { schemaVersion: "1.0", projectId: principal.projectId, siteId: input.siteId,
     opportunities: page.map(withOpportunityAnchor),
@@ -40,7 +41,7 @@ export async function listConnectorOpportunities(principal: ServicePrincipalCont
 
 export async function getConnectorTask(principal: ServicePrincipalContext, siteId: string, taskId: string) {
   await requireConnectorSite(principal, siteId);
-  const task = await db.task.findFirst({ where: { id: taskId, opportunity: { projectId: principal.projectId } },
+  const task = await db.task.findFirst({ where: { id: taskId, opportunity: { projectId: principal.projectId, siteId } },
     include: { opportunity: true } });
   if (!task) throw new ConnectorError("Task not found in this project", 404);
   return { schemaVersion: "1.0", projectId: principal.projectId, siteId,
@@ -92,7 +93,9 @@ async function mutate(
 export async function operateOnOpportunity(principal: ServicePrincipalContext, opportunityId: string, input: OpportunityOperation) {
   input = opportunityOperationSchema.parse(input);
   return mutate(principal, `opportunity:${opportunityId}`, "opportunity.decide", input, input, async (tx) => {
-    const opportunity = await tx.opportunity.findFirst({ where: { id: opportunityId, projectId: principal.projectId } });
+    const opportunity = await tx.opportunity.findFirst({
+      where: { id: opportunityId, projectId: principal.projectId, siteId: input.siteId },
+    });
     if (!opportunity) throw new ConnectorError("Opportunity not found in this project", 404);
     if (opportunity.updatedAt.toISOString() !== input.expectedUpdatedAt) throw new ConnectorError("Opportunity changed; review it again", 409);
     if (!["detected", "parked"].includes(opportunity.status)) throw new ConnectorError("Active or closed work cannot be accepted, parked or rejected", 409);
@@ -102,6 +105,7 @@ export async function operateOnOpportunity(principal: ServicePrincipalContext, o
         taskId = await acceptOpportunityIntoTaskInTransaction(tx, opportunity.id, {
           title: opportunity.title, assignedTo: input.confirmedBy, expectedProjectId: principal.projectId,
           expectedDecisionId: input.expectedDecisionId,
+          expectedSiteId: input.siteId,
         });
       } catch (error) {
         throw new ConnectorError(error instanceof Error ? error.message : "Opportunity acceptance failed", 409);
@@ -111,7 +115,7 @@ export async function operateOnOpportunity(principal: ServicePrincipalContext, o
     const status = input.operation === "park" ? "parked" : "rejected";
     try {
       await decideOpportunity(tx, opportunityId, status, input.confirmedBy, input.reason,
-        { projectId: principal.projectId, expectedUpdatedAt: opportunity.updatedAt });
+        { projectId: principal.projectId, siteId: input.siteId, expectedUpdatedAt: opportunity.updatedAt });
     } catch (error) {
       throw new ConnectorError(error instanceof Error ? error.message : "Opportunity decision failed", 409);
     }
@@ -123,7 +127,8 @@ export async function confirmConnectorTask(principal: ServicePrincipalContext, t
   input = taskConfirmationSchema.parse(input);
   return mutate(principal, `task:${taskId}`, "task.confirm", input, input, async (tx) => {
     await confirmHumanStepInTransaction(tx, taskId, { status: input.status, confirmedBy: input.confirmedBy,
-      opportunityId: input.opportunityId, expectedProjectId: principal.projectId, expectedStatus: input.expectedStatus });
+      opportunityId: input.opportunityId, expectedProjectId: principal.projectId, expectedSiteId: input.siteId,
+      expectedStatus: input.expectedStatus });
     return { taskId, opportunityId: input.opportunityId, status: input.status };
   });
 }

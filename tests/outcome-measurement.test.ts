@@ -25,6 +25,8 @@ import {
 
 const NOW = new Date("2026-12-30T00:00:00Z");
 const DELIVERED = new Date("2026-11-01T00:00:00Z");
+const owner = { projectId: "p1", siteId: "s1" };
+const site = { domain: "oursite.com" };
 
 /**
  * A judge that answers with the arithmetic it was given.
@@ -105,11 +107,11 @@ function mockDb(input: {
           plan: input.plan ?? null,
           opportunity: {
             dedupKey: "O2:condos for sale:https://oursite.com/x",
-            projectId: "p1",
+            ...owner,
             title: "Condos for sale page",
             summary: "Make the condos page answer the query",
             recommendationDecision: null,
-            project: { sites: [{ domain: "oursite.com" }] },
+            site,
           },
           baselines: input.baseline
             ? [{ metrics: input.baseline, observedAt: new Date("2026-11-01T00:00:00Z") }]
@@ -154,7 +156,7 @@ describe("CMP-009 the baseline is read at acceptance", () => {
       competitors: [competitor("condos for sale", "rival.com", 4), competitor("condos for sale", "below.com", 20)],
     });
     const baseline = await readBaseline(db as never, {
-      projectId: "p1",
+      ...owner,
       dedupKey: "O2:condos for sale:https://oursite.com/x",
       siteDomain: "oursite.com",
     });
@@ -171,7 +173,7 @@ describe("CMP-009 the baseline is read at acceptance", () => {
       competitors: [competitor("condos for sale", "below.com", 9)],
     });
     const baseline = await readBaseline(db as never, {
-      projectId: "p1",
+      ...owner,
       dedupKey: "O2:condos for sale:https://oursite.com/x",
       siteDomain: "oursite.com",
     });
@@ -183,7 +185,7 @@ describe("CMP-009 the baseline is read at acceptance", () => {
   it("records unobserved with a reason when no sample names the query", async () => {
     const { db } = mockDb({ ranks: [], competitors: [] });
     const baseline = await readBaseline(db as never, {
-      projectId: "p1",
+      ...owner,
       dedupKey: "O2:unmeasured query:https://oursite.com/x",
       siteDomain: "oursite.com",
     });
@@ -195,7 +197,7 @@ describe("CMP-009 the baseline is read at acceptance", () => {
   it("records unobserved when the opportunity names no query", async () => {
     const { db } = mockDb({});
     const baseline = await readBaseline(db as never, {
-      projectId: "p1",
+      ...owner,
       dedupKey: "phase3:content_business:abc123",
       siteDomain: "oursite.com",
     });
@@ -215,7 +217,7 @@ describe("CMP-009 the baseline is read at acceptance", () => {
       ],
     });
     const baseline = await readBaseline(db as never, {
-      projectId: "p1",
+      ...owner,
       dedupKey: "O1:condos for sale:https://oursite.com/x",
       siteDomain: "oursite.com",
     });
@@ -233,7 +235,7 @@ describe("CMP-009 the baseline is read at acceptance", () => {
       ],
     });
     const baseline = await readBaseline(db as never, {
-      projectId: "p1",
+      ...owner,
       dedupKey: "O1:condos for sale:https://oursite.com/x",
       siteDomain: "oursite.com",
     });
@@ -253,7 +255,7 @@ describe("CMP-009 the baseline is read at acceptance", () => {
       ] as never,
     });
     const baseline = await readBaseline(db as never, {
-      projectId: "p1",
+      ...owner,
       dedupKey: "O1:condos for sale:https://oursite.com/x",
       siteDomain: "oursite.com",
     });
@@ -287,7 +289,7 @@ describe("CMP-009 verdicts are the judgement's, with the arithmetic shown to it"
     });
     return measureOutcome(db as never, {
       taskId: "t1",
-      projectId: "p1",
+      ...owner,
       deliveredAt: DELIVERED,
       now: NOW,
       judge: echoJudge as never,
@@ -334,7 +336,7 @@ describe("CMP-009 the arithmetic is shown to the judge, and the bar is enforced"
     });
     const result = await measureOutcome(db as never, {
       taskId: "t1",
-      projectId: "p1",
+      ...owner,
       deliveredAt: DELIVERED,
       now: NOW,
       judge: (async (input: unknown) => {
@@ -361,7 +363,7 @@ describe("CMP-009 the arithmetic is shown to the judge, and the bar is enforced"
     });
     const result = await measureOutcome(db as never, {
       taskId: "t1",
-      projectId: "p1",
+      ...owner,
       deliveredAt: DELIVERED,
       now: NOW,
       judge: (async (input: { retryReason?: string }) => {
@@ -392,7 +394,7 @@ describe("CMP-009 the arithmetic is shown to the judge, and the bar is enforced"
     });
     const result = await measureOutcome(db as never, {
       taskId: "t1",
-      projectId: "p1",
+      ...owner,
       deliveredAt: DELIVERED,
       now: NOW,
       judge: (async () => ({
@@ -416,7 +418,7 @@ describe("CMP-009 the competitor comparison is filled, or left null", () => {
       ranks: [rank("condos for sale", 2, new Date("2026-12-15T00:00:00Z"))],
       competitors: [competitor("condos for sale", "rival.com", 5, new Date("2026-12-15T00:00:00Z"))],
     });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    const result = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.passedCompetitor).toBe(true);
     expect(result.competitorAfterPosition).toBe(5);
     // They went 4 -> 5, one place worse.
@@ -429,7 +431,7 @@ describe("CMP-009 the competitor comparison is filled, or left null", () => {
       ranks: [rank("condos for sale", 2, new Date("2026-12-15T00:00:00Z"))],
       competitors: [],
     });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    const result = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.competitorAfterPosition).toBeNull();
     expect(result.passedCompetitor).toBeNull();
     // Our own change is still measured.
@@ -442,7 +444,7 @@ describe("CMP-009 unmeasurable is not unchanged", () => {
     const { db } = mockDb({ baseline: measuredBaseline, ranks: [rank("condos for sale", 2)] });
     const result = await measureOutcome(db as never, {
       taskId: "t1",
-      projectId: "p1",
+      ...owner,
       deliveredAt: DELIVERED,
       now: new Date(DELIVERED.getTime() + (OUTCOME_MIN_DAYS - 1) * 86_400_000),
     });
@@ -453,7 +455,7 @@ describe("CMP-009 unmeasurable is not unchanged", () => {
 
   it("is unmeasurable when the query has no sample after delivery", async () => {
     const { db } = mockDb({ baseline: measuredBaseline, ranks: [] });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    const result = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.verdict).toBe("unmeasurable");
     expect(result.reason).toContain("No sample");
     expect(result.positionDelta).toBeNull();
@@ -473,7 +475,7 @@ describe("CMP-009 unmeasurable is not unchanged", () => {
     });
     const result = await measureOutcome(db as never, {
       taskId: "t1",
-      projectId: "p1",
+      ...owner,
       deliveredAt: new Date("2026-10-01T00:00:00Z"),
       now: NOW,
     });
@@ -492,7 +494,7 @@ describe("CMP-009 unmeasurable is not unchanged", () => {
         rank("condos for sale", 4, new Date("2026-12-15T00:00:00Z")),
       ],
     });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    const result = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.verdict).toBe("improved");
     expect(result.afterPosition).toBe(4);
     expect(result.positionDelta).toBe(8);
@@ -509,7 +511,7 @@ describe("CMP-009 unmeasurable is not unchanged", () => {
         rank("condos for sale", 8, new Date("2026-12-15T00:00:00Z")),
       ],
     });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    const result = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.baseline.position).toBe(20);
     expect(result.baseline.scope).toBe("query");
     expect(result.reason).not.toContain("No baseline");
@@ -523,15 +525,15 @@ describe("CMP-009 unmeasurable is not unchanged", () => {
       plan: null,
       opportunity: {
         dedupKey: "O8_structured_data_gap:site:identity",
-        projectId: "p1",
+        ...owner,
         title: "Missing structured data",
         summary: "Add schema",
         recommendationDecision: null,
-        project: { sites: [{ domain: "oursite.com" }] },
+        site,
       },
       baselines: [],
     });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    const result = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
     expect(result.verdict).toBe("unmeasurable");
     // Either wording says the same thing: there is nothing here to measure.
     expect(result.reason).toMatch(/does not name a query or a page|neither a query nor a page/);
@@ -539,8 +541,8 @@ describe("CMP-009 unmeasurable is not unchanged", () => {
 
   it("writes no OutcomeObservation row for unmeasurable work", async () => {
     const { db, stored } = mockDb({ baseline: measuredBaseline, ranks: [] });
-    const result = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
-    const write = await storeOutcome(db as never, { measurement: result, deliveredAt: DELIVERED });
+    const result = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    const write = await storeOutcome(db as never, { ...owner, measurement: result, deliveredAt: DELIVERED });
     expect(write.created).toBe(false);
     expect(stored).toEqual([]);
   });
@@ -553,11 +555,15 @@ describe("CMP-009 one observation per task per window", () => {
       ranks: [rank("condos for sale", 4, new Date("2026-12-15T00:00:00Z"))],
       competitors: [competitor("condos for sale", "rival.com", 6, new Date("2026-12-15T00:00:00Z"))],
     });
-    const measurement = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
-    const write = await storeOutcome(db as never, { measurement, deliveredAt: DELIVERED });
+    const measurement = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    const write = await storeOutcome(db as never, { ...owner, measurement, deliveredAt: DELIVERED });
     expect(write.created).toBe(true);
     expect(stored).toHaveLength(1);
     const row = stored[0];
+    expect(row.task).toEqual({ connect: {
+      id: "t1", updatedAt: DELIVERED, status: "delivered",
+      opportunity: { ...owner, site: { projectId: owner.projectId, retiredAt: null } },
+    } });
     // The model that judged is recorded, so a later reader can see who made the call.
     expect(String(row.measuredBy)).toMatch(/^judge/);
     const after = row.afterMetrics as Record<string, unknown>;
@@ -575,8 +581,8 @@ describe("CMP-009 one observation per task per window", () => {
       ranks: [rank("condos for sale", 4, new Date("2026-12-15T00:00:00Z"))],
     });
     (db.outcomeObservation.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "existing" });
-    const measurement = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
-    const write = await storeOutcome(db as never, { measurement, deliveredAt: DELIVERED });
+    const measurement = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    const write = await storeOutcome(db as never, { ...owner, measurement, deliveredAt: DELIVERED });
     expect(write.created).toBe(false);
     expect(write.id).toBe("existing");
     expect(stored).toEqual([]);
@@ -584,7 +590,7 @@ describe("CMP-009 one observation per task per window", () => {
 
   it("sweeps waiting, unmeasurable and already-measured separately", async () => {
     const { db } = mockDb({ baseline: measuredBaseline, ranks: [], taskUpdatedAt: DELIVERED });
-    const sweep = await sweepDeliveredOutcomes(db as never, { projectId: "p1", now: NOW, judge: echoJudge as never });
+    const sweep = await sweepDeliveredOutcomes(db as never, { ...owner, now: NOW, judge: echoJudge as never });
     // The query has no sample after delivery, and the window has closed.
     expect(sweep.unmeasurable).toBe(1);
     expect(sweep.waiting).toBe(0);
@@ -597,7 +603,7 @@ describe("CMP-009 one observation per task per window", () => {
     // window, so the two states must not be merged into one counter.
     const { db } = mockDb({ baseline: measuredBaseline, ranks: [rank("condos for sale", 4)], taskUpdatedAt: DELIVERED });
     const sweep = await sweepDeliveredOutcomes(db as never, {
-      projectId: "p1",
+      ...owner,
       now: new Date(DELIVERED.getTime() + 5 * 86_400_000),
       judge: echoJudge as never,
     });
@@ -639,18 +645,18 @@ describe("CMP-009 one observation per task per window", () => {
       plan: { target: { url: "https://oursite.com/condos", newAsset: false } },
       opportunity: {
         dedupKey: "phase3:content_business:abc123",
-        projectId: "p1",
+        ...owner,
         title: "Rewrite the condos page",
         summary: "Answer the condo queries",
         recommendationDecision: null,
-        project: { sites: [{ domain: "oursite.com" }] },
+        site,
       },
       baselines: [],
     });
 
     const result = await measureOutcome(db as never, {
       taskId: "t1",
-      projectId: "p1",
+      ...owner,
       deliveredAt: DELIVERED,
       now: NOW,
       judge: echoJudge as never,
@@ -685,17 +691,17 @@ describe("CMP-009 one observation per task per window", () => {
       plan: { targetPages: ["http://www.oursite.com/Condos/"] },
       opportunity: {
         dedupKey: "phase3:content_business:abc123",
-        projectId: "p1",
+        ...owner,
         title: "Rewrite the condos page",
         summary: "Answer the condo queries",
         recommendationDecision: null,
-        project: { sites: [{ domain: "oursite.com" }] },
+        site,
       },
       baselines: [],
     });
     const result = await measureOutcome(db as never, {
       taskId: "t1",
-      projectId: "p1",
+      ...owner,
       deliveredAt: DELIVERED,
       now: NOW,
       judge: echoJudge as never,
@@ -714,15 +720,15 @@ describe("CMP-009 one observation per task per window", () => {
       plan: null,
       opportunity: {
         dedupKey: "O8_structured_data_gap:site:identity",
-        projectId: "p1",
+        ...owner,
         title: "Missing structured data",
         summary: "Add schema",
         recommendationDecision: null,
-        project: { sites: [{ domain: "oursite.com" }] },
+        site,
       },
       baselines: [],
     });
-    const sweep = await sweepDeliveredOutcomes(db as never, { projectId: "p1", now: NOW, judge: echoJudge as never });
+    const sweep = await sweepDeliveredOutcomes(db as never, { ...owner, now: NOW, judge: echoJudge as never });
     expect(sweep.unbaselined).toBe(1);
     expect(sweep.waiting).toBe(0);
     expect(sweep.unmeasurable).toBe(0);
@@ -736,10 +742,10 @@ describe("CMP-009 one observation per task per window", () => {
     (db.task.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
       id: "t1",
       updatedAt: DELIVERED,
-      opportunity: { dedupKey: "phase3:content_business:52ac11fcf047c488", projectId: "p1" },
+      opportunity: { dedupKey: "phase3:content_business:52ac11fcf047c488", ...owner, site },
       baselines: [],
     });
-    const sweep = await sweepDeliveredOutcomes(db as never, { projectId: "p1", now: NOW, judge: echoJudge as never });
+    const sweep = await sweepDeliveredOutcomes(db as never, { ...owner, now: NOW, judge: echoJudge as never });
     expect(sweep.unbaselined).toBe(1);
     // Not "waiting": a lane slug is not a query, so there is nothing to wait for.
     expect(sweep.tasks[0].reason).toContain("does not name a query");
@@ -753,8 +759,8 @@ describe("CMP-009 only a person records a win", () => {
       ranks: [rank("condos for sale", 1, new Date("2026-12-15T00:00:00Z"))],
       competitors: [competitor("condos for sale", "rival.com", 2, new Date("2026-12-15T00:00:00Z"))],
     });
-    const measurement = await measureOutcome(db as never, { taskId: "t1", projectId: "p1", deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
-    await storeOutcome(db as never, { measurement, deliveredAt: DELIVERED });
+    const measurement = await measureOutcome(db as never, { taskId: "t1", ...owner, deliveredAt: DELIVERED, now: NOW, judge: echoJudge as never });
+    await storeOutcome(db as never, { ...owner, measurement, deliveredAt: DELIVERED });
     // Even a dramatic improvement with the competitor passed is not a win the system
     // can declare.
     expect(measurement.passedCompetitor).toBe(true);
@@ -768,7 +774,7 @@ describe("CMP-009 only a person records a win", () => {
       verdict: "no_effect",
       afterMetrics: { position: 3 },
     });
-    const result = await confirmOutcomeWin(db as never, { taskId: "t1", confirmedBy: "dana" });
+    const result = await confirmOutcomeWin(db as never, { ...owner, taskId: "t1", confirmedBy: "dana" });
     expect(result.id).toBe("o1");
     const update = (db.outcomeObservation.update as ReturnType<typeof vi.fn>).mock.calls[0][0] as {
       data: { verdict: string; afterMetrics: Record<string, unknown> };
@@ -780,14 +786,14 @@ describe("CMP-009 only a person records a win", () => {
   it("refuses to confirm a win on a task with no measured outcome", async () => {
     const { db } = mockDb({ baseline: null });
     (db.outcomeObservation.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(null);
-    await expect(confirmOutcomeWin(db as never, { taskId: "t1", confirmedBy: "dana" })).rejects.toThrow(
+    await expect(confirmOutcomeWin(db as never, { ...owner, taskId: "t1", confirmedBy: "dana" })).rejects.toThrow(
       /no measured outcome/
     );
   });
 
   it("requires a name on the confirmation", async () => {
     const { db } = mockDb({ baseline: measuredBaseline });
-    await expect(confirmOutcomeWin(db as never, { taskId: "t1", confirmedBy: "  " })).rejects.toThrow(/person who verified/);
+    await expect(confirmOutcomeWin(db as never, { ...owner, taskId: "t1", confirmedBy: "  " })).rejects.toThrow(/person who verified/);
   });
 });
 
@@ -813,7 +819,7 @@ describe("CMP-009 the baseline describes acceptance, not today", () => {
       },
     };
     const baseline = await readBaseline(db as never, {
-      projectId: "p1",
+      ...owner,
       dedupKey: "O1:condos for sale:https://oursite.com/x",
       siteDomain: "oursite.com",
       at: new Date("2026-11-01T00:00:00Z"),
@@ -836,7 +842,7 @@ describe("CMP-009 the baseline describes acceptance, not today", () => {
       },
     };
     const baseline = await readBaseline(db as never, {
-      projectId: "p1",
+      ...owner,
       dedupKey: "O1:condos for sale:https://oursite.com/x",
       siteDomain: "oursite.com",
       at: new Date("2026-11-01T00:00:00Z"),

@@ -1,5 +1,8 @@
 import type { PrismaClient } from "@prisma/client";
 import { attributableHost, isAttributableResult, resolveRankedResult } from "@/lib/dataforseo/serp-attribution";
+import { buildCompetitiveRequest, competitiveLocale, competitiveScope, type CompetitiveRequest } from "@/lib/dataforseo/competitive-requests";
+import { parseCompetitiveResponse } from "@/lib/dataforseo/competitive-response";
+import { measurementSources, type Source } from "./competitive-sources";
 
 type JsonRecord = Record<string, unknown>;
 type EvidenceRow = {
@@ -96,18 +99,50 @@ export type CompetitiveObservationResult = {
     supersededById: string | null;
   }>;
   aiAnswers: CompetitiveAiAnswer[];
+  competitiveSnapshots: CompetitiveSnapshot[];
   coverage: {
     organic: "observed" | "unknown";
     localPack: "observed" | "unknown";
     aiAnswers: "observed" | "unknown";
-    dedicatedMaps: "unavailable";
+    dedicatedMaps: "observed" | "unknown";
+    competitiveLabs: "observed" | "unknown";
     excluded: {
       unsuccessfulProvider: number;
       queryConflict: number;
       localeConflict: number;
+      competitiveSnapshotConflict: number;
     };
     notes: string[];
   };
+};
+
+export type CompetitiveSnapshot = {
+  evidenceId: string;
+  rawResponseId: string | null;
+  sourceEvidenceIds: string[];
+  pointId: string | null;
+  scope: string;
+  requestKind: CompetitiveRequest["kind"];
+  requestJson: string;
+  request: CompetitiveRequest;
+  observedAt: string;
+  availableAt: string;
+  supersededById: string | null;
+  providerDatetime: string | null;
+  requestedAt: string;
+  respondedAt: string;
+  status: "ok" | "empty";
+  depth: number | null;
+  totalCount: number | null;
+  omissions: {
+    returnedItems: number;
+    unparseableEntries: number;
+    notReturnedCount: number | null;
+    offset: number;
+  };
+  mapsItems: Array<{ itemIndex: number; sourceEvidenceIds: string[]; item: unknown }>;
+  rankedKeywordItems: Array<{ itemIndex: number; sourceEvidenceIds: string[]; item: unknown }>;
+  relevantPageItems: Array<{ itemIndex: number; sourceEvidenceIds: string[]; item: unknown }>;
 };
 
 type CompetitiveDb = Pick<PrismaClient, "site" | "evidenceRecord">;
@@ -156,6 +191,132 @@ function payloadRecord(row: EvidenceRow): JsonRecord | null {
   return record(row.rawResponse?.payload);
 }
 
+function availableAt(row: EvidenceRow): Date {
+  return new Date(Math.max(+row.createdAt, +(row.rawResponse?.createdAt ?? 0), +(row.rawResponse?.deliveredAt ?? 0)));
+}
+
+function validRequest(value: unknown): CompetitiveRequest | null {
+  const candidate = record(value);
+  if (!candidate || !["maps", "ranked_keywords", "relevant_pages"].includes(String(candidate.kind))) return null;
+  try {
+    const request = candidate as unknown as CompetitiveRequest;
+    buildCompetitiveRequest(request);
+    return request;
+  } catch {
+    return null;
+  }
+}
+
+function competitiveSnapshot(row: EvidenceRow, supersededById: string | null): CompetitiveSnapshot | null {
+  const dimensions = record(row.dimensions);
+  const raw = row.rawResponse;
+  const requestJson = text(dimensions?.requestJson);
+  const scope = text(dimensions?.scope);
+  const requestKind = text(dimensions?.requestKind);
+  if (!dimensions || !raw || !requestJson || !scope || raw.requestedAt > raw.deliveredAt) return null;
+  let decoded: unknown;
+  try { decoded = JSON.parse(requestJson); } catch { return null; }
+  const request = validRequest(decoded);
+  if (!request || request.kind !== requestKind || raw.product !== "competitive") return null;
+  const built = buildCompetitiveRequest(request);
+  const locale = competitiveLocale(request);
+  if (raw.endpoint !== built.path || dimensions.locale !== locale || raw.locale !== locale
+    || scope !== competitiveScope(request)) return null;
+  const pointId = text(dimensions.pointId);
+  if (request.kind === "maps" && !pointId) return null;
+  const sourceEvidenceIds = strings(dimensions.sourceEvidenceIds);
+  if (!Array.isArray(dimensions.sourceEvidenceIds)
+    || !sourceEvidenceIds.length || sourceEvidenceIds.some((id) => !id.trim())
+    || sourceEvidenceIds.length !== dimensions.sourceEvidenceIds.length) return null;
+  const response = parseCompetitiveResponse(request, raw.payload);
+  if (response.status === "malformed" || !response.parsed) return null;
+  const parsed = response.parsed;
+  const totalCount = "total_count" in parsed ? parsed.total_count : parsed.se_results_count;
+  const offset = request.kind === "maps" ? 0 : request.offset;
+  const returnedItems = parsed.items.length + parsed.unparseableEntries;
+  const entries = parsed.items.map((item, index) => ({
+    itemIndex: parsed.itemIndices[index], sourceEvidenceIds, item,
+  }));
+  return {
+    evidenceId: row.id,
+    rawResponseId: row.rawResponseId,
+    sourceEvidenceIds,
+    pointId,
+    scope,
+    requestKind: request.kind,
+    requestJson,
+    request,
+    observedAt: row.observedAt.toISOString(),
+    availableAt: availableAt(row).toISOString(),
+    supersededById,
+    providerDatetime: "datetime" in parsed ? parsed.datetime : null,
+    requestedAt: raw.requestedAt.toISOString(),
+    respondedAt: raw.deliveredAt.toISOString(),
+    status: response.status,
+    depth: request.kind === "maps"
+      ? Number(built.task.depth)
+      : Number(built.task.limit),
+    totalCount,
+    omissions: {
+      returnedItems,
+      unparseableEntries: parsed.unparseableEntries,
+      notReturnedCount: totalCount === null ? null : Math.max(0, totalCount - offset - returnedItems),
+      offset,
+    },
+    mapsItems: request.kind === "maps" ? entries : [],
+    rankedKeywordItems: request.kind === "ranked_keywords" ? entries : [],
+    relevantPageItems: request.kind === "relevant_pages" ? entries : [],
+  };
+}
+
+/** Resolve from original observations outwards, before applying analyst filters.
+ * A Labs page can itself lead to a later query. Cycles and missing parents never
+ * become sources, even when an investigator cites a second, valid reference. */
+function attributableSnapshots(
+  observations: Omit<CompetitiveObservationResult, "coverage">,
+  visible: Map<string, EvidenceRow>,
+): CompetitiveSnapshot[] {
+  const snapshots = observations.competitiveSnapshots;
+  if (!snapshots.length) return [];
+  const cited = new Set(snapshots.flatMap((snapshot) => snapshot.sourceEvidenceIds));
+  const index = new Map<string, Source[]>();
+  function addSources(rows: Source[]) {
+    for (const row of rows) {
+      if (!cited.has(row.evidenceId)) continue;
+      const entries = index.get(row.evidenceId) ?? [];
+      entries.push(row);
+      index.set(row.evidenceId, entries);
+    }
+  }
+  addSources(measurementSources({ ...observations, competitiveSnapshots: [] }));
+  const accepted = new Set<string>();
+  let pending = snapshots;
+  while (pending.length) {
+    const deferred: CompetitiveSnapshot[] = [];
+    for (const snapshot of pending) {
+      const { request, sourceEvidenceIds, requestedAt } = snapshot;
+      if (!sourceEvidenceIds.every((id) => index.has(id))) {
+        deferred.push(snapshot);
+        continue;
+      }
+      const at = Date.parse(requestedAt);
+      if (!sourceEvidenceIds.every((id) => {
+        const source = visible.get(id);
+        return source && +source.observedAt <= at && +availableAt(source) <= at;
+      })) continue;
+      if (!sourceEvidenceIds.some((id) => index.get(id)?.some((row) => request.kind === "maps"
+        ? row.queries.includes(request.keyword) : row.targets.includes(request.target)))) continue;
+      accepted.add(snapshot.evidenceId);
+      if (cited.has(snapshot.evidenceId)) {
+        addSources(measurementSources({ organic: [], localPack: [], aiAnswers: [], competitiveSnapshots: [snapshot] }));
+      }
+    }
+    if (deferred.length === pending.length) break;
+    pending = deferred;
+  }
+  return snapshots.filter((snapshot) => accepted.has(snapshot.evidenceId));
+}
+
 /**
  * Read stored monthly SERP and AI answer evidence for exactly one validated site.
  * Historical superseded rows are retained; availability is bounded by evidence
@@ -168,7 +329,7 @@ export async function lookupCompetitiveObservations(
   if (!input.projectId.trim() || !input.siteId.trim()) throw new Error("projectId and siteId are required");
   if (!(input.cutoff instanceof Date) || !Number.isFinite(input.cutoff.getTime())) throw new Error("cutoff must be a valid Date");
   const site = await db.site.findFirst({
-    where: { id: input.siteId, projectId: input.projectId },
+    where: { id: input.siteId, projectId: input.projectId, retiredAt: null },
     select: { id: true, projectId: true },
   });
   if (!site || site.id !== input.siteId || site.projectId !== input.projectId) {
@@ -183,7 +344,7 @@ export async function lookupCompetitiveObservations(
       where: {
         projectId: input.projectId,
         siteId: input.siteId,
-        kind: { in: ["serp_snapshot", "ai_visibility_observation"] },
+        kind: { in: ["serp_snapshot", "ai_visibility_observation", "competitive_snapshot"] },
         observedAt: { lte: input.cutoff },
         createdAt: { lte: input.cutoff },
         OR: [
@@ -200,34 +361,24 @@ export async function lookupCompetitiveObservations(
     if (page.length < pageSize) break;
   }
 
-  const candidateSuccessors = [...new Set(rows.flatMap((row) => row.supersededById ? [row.supersededById] : []))];
-  const visibleSuccessors = new Set<string>();
-  for (let offset = 0; offset < candidateSuccessors.length; offset += pageSize) {
-    const ids = candidateSuccessors.slice(offset, offset + pageSize);
-    const successors = await db.evidenceRecord.findMany({
-      where: {
-        id: { in: ids },
-        projectId: input.projectId,
-        siteId: input.siteId,
-        observedAt: { lte: input.cutoff },
-        createdAt: { lte: input.cutoff },
-        OR: [
-          { rawResponseId: null },
-          { rawResponse: { is: { deliveredAt: { lte: input.cutoff }, createdAt: { lte: input.cutoff } } } },
-        ],
-      },
-      select: { id: true },
-    }) as Array<{ id: string }>;
-    for (const successor of successors) visibleSuccessors.add(successor.id);
-  }
+  // All pages are already present. An ID outside this set may belong to the
+  // future or a different site and cannot appear in a historical response.
+  const visible = new Map(rows.filter((row) => inScope(row, input.projectId, input.siteId, input.cutoff))
+    .map((row) => [row.id, row]));
   const supersededByAtCutoff = (row: EvidenceRow) =>
-    row.supersededById && visibleSuccessors.has(row.supersededById) ? row.supersededById : null;
+    row.supersededById && visible.get(row.supersededById)?.kind === row.kind ? row.supersededById : null;
 
   const organic: CompetitiveOrganicResult[] = [];
   const localPack: CompetitiveObservationResult["localPack"] = [];
   const aiAnswers: CompetitiveAiAnswer[] = [];
+  const candidates: CompetitiveSnapshot[] = [];
   const seenAi = new Set<string>();
-  const exclusions = { unsuccessfulProvider: 0, queryConflict: 0, localeConflict: 0 };
+  const exclusions = {
+    unsuccessfulProvider: 0,
+    queryConflict: 0,
+    localeConflict: 0,
+    competitiveSnapshotConflict: 0,
+  };
   let organicObserved = false;
   let localPackObserved = false;
   let aiAnswersObserved = false;
@@ -237,13 +388,27 @@ export async function lookupCompetitiveObservations(
   const localeFilter = input.locale;
   const deviceFilter = input.device;
 
-  for (const row of rows) {
-    if (!inScope(row, input.projectId, input.siteId, input.cutoff)) continue;
-    if (!row.rawResponse || row.rawResponse.status !== "succeeded" || row.rawResponse.provider !== "dataforseo") {
+  const matchesContext = ({ query, locale, device }: { query: string; locale: string | null; device: string | null }) =>
+    (queryFilter === null || normalizedQuery(query) === queryFilter) &&
+    (localeFilter === undefined || locale === localeFilter) &&
+    (deviceFilter === undefined || device === deviceFilter);
+  const matchesPage = (domain: string | null, url: string | null) =>
+    (domainFilter === null || domain === domainFilter) && (urlFilter === null || url === urlFilter);
+
+  for (const row of visible.values()) {
+    if (!row.rawResponse || row.rawResponse.id !== row.rawResponseId
+      || row.rawResponse.status !== "succeeded" || row.rawResponse.provider !== "dataforseo") {
       exclusions.unsuccessfulProvider += 1;
       continue;
     }
     const dimensions = record(row.dimensions) ?? {};
+    if (row.kind === "competitive_snapshot") {
+      const snapshot = competitiveSnapshot(row, supersededByAtCutoff(row));
+      if (snapshot) candidates.push(snapshot);
+      else exclusions.competitiveSnapshotConflict++;
+      continue;
+    }
+    if (row.kind !== "serp_snapshot" && row.kind !== "ai_visibility_observation") continue;
     const query = queryOf(dimensions, row.kind);
     const payload = payloadRecord(row);
     const serpPayload = row.kind === "serp_snapshot" ? record(payload?.result) ?? payload : null;
@@ -252,7 +417,7 @@ export async function lookupCompetitiveObservations(
       exclusions.queryConflict += 1;
       continue;
     }
-    if (!query || (queryFilter !== null && normalizedQuery(query) !== queryFilter)) continue;
+    if (!query) continue;
     const dimensionLocale = text(dimensions.locale);
     const providerLocale = row.rawResponse.locale;
     if (dimensionLocale && providerLocale && dimensionLocale !== providerLocale) {
@@ -261,18 +426,15 @@ export async function lookupCompetitiveObservations(
     }
     const locale = dimensionLocale ?? providerLocale ?? null;
     const device = text(dimensions.device);
-    if (localeFilter !== undefined && locale !== localeFilter) continue;
-    if (deviceFilter !== undefined && device !== deviceFilter) continue;
-    const availableAt = new Date(Math.max(
-      row.createdAt.getTime(), row.rawResponse.createdAt.getTime(), row.rawResponse.deliveredAt.getTime(),
-    ));
+    const selected = matchesContext({ query, locale, device });
+    const availability = availableAt(row).toISOString();
 
     if (row.kind === "ai_visibility_observation") {
       if (row.rawResponse.product !== "ai_visibility") {
         exclusions.unsuccessfulProvider += 1;
         continue;
       }
-      aiAnswersObserved = true;
+      if (selected) aiAnswersObserved = true;
       const answerPayload = payload ?? {};
       const answerText = text(answerPayload.answerText) ?? text(answerPayload.text);
       const citedLinks = [...new Set([
@@ -288,14 +450,6 @@ export async function lookupCompetitiveObservations(
       const brandPresent = typeof answerPayload.brandPresent === "boolean"
         ? answerPayload.brandPresent
         : typeof dimensions.brandPresent === "boolean" ? dimensions.brandPresent : null;
-      if (domainFilter !== null || urlFilter !== null) {
-        const matchesCitation = citedLinks.some((link) => {
-          const sameDomain = domainFilter === null || attributableHost(link) === domainFilter;
-          const samePage = urlFilter === null || link === urlFilter;
-          return sameDomain && samePage;
-        });
-        if (!matchesCitation) continue;
-      }
       const surface = text(dimensions.surface) ?? "unknown";
       const source = `${row.rawResponse.provider}:${row.rawResponse.product}`;
       const searchedKeyword = text(dimensions.searchedKeyword) ?? text(answerPayload.searchedKeyword);
@@ -308,7 +462,7 @@ export async function lookupCompetitiveObservations(
       aiAnswers.push({
         evidenceId: row.id, rawResponseId: row.rawResponseId,
         source, surface,
-        observedAt: row.observedAt.toISOString(), availableAt: availableAt.toISOString(),
+        observedAt: row.observedAt.toISOString(), availableAt: availability,
         query, searchedKeyword, locale, device, text: answerText, citedLinks, mentions, brandPresent,
         supersededById: supersededByAtCutoff(row),
       });
@@ -320,8 +474,8 @@ export async function lookupCompetitiveObservations(
       continue;
     }
     const serp = serpPayload;
-    if (Array.isArray(serp?.organic)) organicObserved = true;
-    if (Array.isArray(serp?.localPack)) localPackObserved = true;
+    if (selected && Array.isArray(serp?.organic)) organicObserved = true;
+    if (selected && Array.isArray(serp?.localPack)) localPackObserved = true;
     const organicItems = Array.isArray(serp?.organic) ? serp.organic : [];
     for (const rawItem of organicItems) {
       const item = record(rawItem);
@@ -329,17 +483,16 @@ export async function lookupCompetitiveObservations(
       const sourceUrl = text(item.url);
       const breadcrumb = text(item.breadcrumb);
       const resolved = resolveRankedResult({ url: sourceUrl, domain: text(item.domain), breadcrumb });
-      if (!resolved || (domainFilter !== null && resolved.domain !== domainFilter)) continue;
+      if (!resolved) continue;
       const directUrl = sourceUrl && isAttributableResult(sourceUrl) && attributableHost(sourceUrl) === resolved.domain
         ? sourceUrl : null;
       const breadcrumbHasTruncation = Boolean(breadcrumb?.split("›").some((part) => part.includes("...") || part.includes("…")));
       const breadcrumbUrl = !directUrl && breadcrumb && breadcrumb.includes("›") && !breadcrumbHasTruncation
         ? resolved.url : null;
       const url = directUrl ?? breadcrumbUrl;
-      if (urlFilter !== null && url !== urlFilter) continue;
       organic.push({
         evidenceId: row.id, rawResponseId: row.rawResponseId,
-        observedAt: row.observedAt.toISOString(), availableAt: availableAt.toISOString(),
+        observedAt: row.observedAt.toISOString(), availableAt: availability,
         query, locale, device, domain: resolved.domain, url,
         rank: number(item.rank), rankAbsolute: number(item.rankAbsolute),
         title: text(item.title) ?? "",
@@ -356,10 +509,9 @@ export async function lookupCompetitiveObservations(
       const url = text(item.url);
       const declaredDomain = text(item.domain);
       const host = declaredDomain ? normalizedHost(declaredDomain) : url ? normalizedHost(url) : null;
-      if ((domainFilter !== null && host !== domainFilter) || (urlFilter !== null && url !== urlFilter)) continue;
       localPack.push({
         evidenceId: row.id, rawResponseId: row.rawResponseId,
-        observedAt: row.observedAt.toISOString(), availableAt: availableAt.toISOString(),
+        observedAt: row.observedAt.toISOString(), availableAt: availability,
         query, locale, device, title: text(item.title) ?? "", domain: host, url,
         rating: number(item.rating), rank: number(item.rank), rankAbsolute: number(item.rankAbsolute),
         reviewCount: number(item.reviewCount), placeId: text(item.placeId),
@@ -368,17 +520,12 @@ export async function lookupCompetitiveObservations(
     }
 
     const overviewItems = Array.isArray(serp?.aiOverviews) ? serp.aiOverviews : [];
+    if (selected && Array.isArray(serp?.aiOverviews)) aiAnswersObserved = true;
     for (const rawOverview of overviewItems) {
       const overview = record(rawOverview);
       if (!overview) continue;
       const answerText = text(overview.text);
       const citedLinks = [...new Set(strings(overview.citations))];
-      if (domainFilter !== null || urlFilter !== null) {
-        const matchesCitation = citedLinks.some((link) =>
-          (domainFilter === null || attributableHost(link) === domainFilter) &&
-          (urlFilter === null || link === urlFilter));
-        if (!matchesCitation) continue;
-      }
       const source = `${row.rawResponse.provider}:${row.rawResponse.product}`;
       const surface = "google_ai_overview";
       const searchedKeyword = text(serp?.query);
@@ -390,30 +537,67 @@ export async function lookupCompetitiveObservations(
       seenAi.add(dedupeKey);
       aiAnswers.push({
         evidenceId: row.id, rawResponseId: row.rawResponseId, source, surface,
-        observedAt: row.observedAt.toISOString(), availableAt: availableAt.toISOString(),
+        observedAt: row.observedAt.toISOString(), availableAt: availability,
         query, searchedKeyword, locale, device, text: answerText, citedLinks,
         mentions: [], brandPresent: null, supersededById: supersededByAtCutoff(row),
       });
     }
   }
 
+  const verified = attributableSnapshots({ organic, localPack, aiAnswers, competitiveSnapshots: candidates }, visible);
+  exclusions.competitiveSnapshotConflict += candidates.length - verified.length;
+  const competitiveSnapshots: CompetitiveSnapshot[] = [];
+  for (const snapshot of verified) {
+    const { request } = snapshot;
+    const locale = competitiveLocale(request);
+    if (localeFilter !== undefined && locale !== localeFilter) continue;
+    if (request.kind === "maps") {
+      if (!matchesContext({ query: request.keyword, locale, device: request.device })) continue;
+    } else if (deviceFilter !== undefined || (queryFilter !== null && request.kind === "relevant_pages")) {
+      continue;
+    }
+    const matchesItem = ({ item }: { item: unknown }) => {
+      const fields = record(item);
+      const keyword = text(fields?.keyword);
+      if (request.kind === "ranked_keywords" && queryFilter !== null &&
+        (!keyword || normalizedQuery(keyword) !== queryFilter)) return false;
+      const url = text(fields?.url) ?? text(fields?.page_address);
+      const domain = attributableHost(url) || text(fields?.domain) || (request.kind === "maps" ? null : request.target);
+      return matchesPage(domain ? normalizedHost(domain) : null, url);
+    };
+    const mapsItems = snapshot.mapsItems.filter(matchesItem);
+    const rankedKeywordItems = snapshot.rankedKeywordItems.filter(matchesItem);
+    const relevantPageItems = snapshot.relevantPageItems.filter(matchesItem);
+    if (!mapsItems.length && !rankedKeywordItems.length && !relevantPageItems.length) {
+      // Keep measured empty responses only when their request itself matches.
+      if (request.kind === "maps" ? domainFilter !== null || urlFilter !== null
+        : queryFilter !== null || !matchesPage(normalizedHost(request.target), request.target)) continue;
+    }
+    competitiveSnapshots.push({ ...snapshot, mapsItems, rankedKeywordItems, relevantPageItems });
+  }
+
   const notes = [
     "No matching stored row means coverage is unknown, not a measured absence.",
     "Observed means a stored response was available; no matching rank does not prove absence outside that response's returned depth.",
-    "Local-pack evidence is not dedicated Google Maps coverage; Maps is unavailable in this lookup.",
+    "Local packs and dedicated Maps measurements have separate coverage. Compare Maps only at matching points, queries and devices.",
+    "Labs traffic and demand are provider estimates. Snapshot counts describe the original response before filters.",
     "AI answer citations and explicit mention fields are separate; cited URLs are never interpreted as mentions.",
     "Superseded observations remain in results as historical conflicting measurements.",
     "Evidence/provider query and locale conflicts are excluded; see exclusion counts.",
   ];
   return {
-    organic,
-    localPack,
-    aiAnswers,
+    organic: organic.filter((item) => matchesContext(item) && matchesPage(item.domain, item.url)),
+    localPack: localPack.filter((item) => matchesContext(item) && matchesPage(item.domain, item.url)),
+    aiAnswers: aiAnswers.filter((item) => matchesContext(item) && (
+      (domainFilter === null && urlFilter === null) || item.citedLinks.some((link) => matchesPage(attributableHost(link), link))
+    )),
+    competitiveSnapshots,
     coverage: {
       organic: organicObserved ? "observed" : "unknown",
       localPack: localPackObserved ? "observed" : "unknown",
       aiAnswers: aiAnswersObserved ? "observed" : "unknown",
-      dedicatedMaps: "unavailable",
+      dedicatedMaps: competitiveSnapshots.some((s) => s.requestKind === "maps") ? "observed" : "unknown",
+      competitiveLabs: competitiveSnapshots.some((s) => s.requestKind !== "maps") ? "observed" : "unknown",
       excluded: exclusions,
       notes,
     },

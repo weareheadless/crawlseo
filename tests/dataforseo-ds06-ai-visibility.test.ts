@@ -37,7 +37,7 @@ function fakeDb() {
       }),
       findUnique: vi.fn(async () => ({ costMicros: BigInt(500), status: "ok" })),
     },
-    evidenceRecord: {
+    evidenceRecord: { findUnique: vi.fn(async () => null),
       upsert: vi.fn(async (args: { create: Record<string, unknown> }) => {
         const row = { id: `ev-${evidence.length + 1}`, ...args.create };
         evidence.push(row);
@@ -174,10 +174,24 @@ describe("DS-06 read projection", () => {
 
   const db = (observations: unknown[], coverage: unknown[] = []) =>
     ({
-      evidenceRecord: {
+      evidenceRecord: { findUnique: vi.fn(async () => null),
         findMany: vi.fn(async (args: { where: { kind: string } }) => (args.where.kind === "question_coverage" ? coverage : observations)),
       },
     }) as never;
+
+  const scope = { projectId: "p1", siteId: "s1" };
+  it("reads observations and question coverage for the same active site", async () => {
+    const findMany = vi.fn(async () => []);
+    const client = { evidenceRecord: { findMany } } as never;
+    await getVisibilityProjection(client, scope);
+    for (const kind of ["ai_visibility_observation", "question_coverage"]) {
+      expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: { ...scope, kind, supersededById: null, site: { projectId: "p1", retiredAt: null, project: { retiredAt: null } } },
+      }));
+    }
+    await expect(getVisibilityProjection(client, { ...scope, siteId: "" })).rejects.toThrow(/siteId/);
+    expect(findMany).toHaveBeenCalledTimes(2);
+  });
 
   it("keeps cited, uncited and unobserved as three distinct states", async () => {
     const projection = await getVisibilityProjection(
@@ -185,7 +199,7 @@ describe("DS-06 read projection", () => {
         [row("q1", 1), row("q2", 0)],
         [{ dimensions: { question: "q3" } }]
       ),
-      { projectId: "p1" }
+      scope
     );
     expect(projection.questions.map((q) => [q.question, q.state])).toEqual([
       ["q1", "cited"],
@@ -198,7 +212,7 @@ describe("DS-06 read projection", () => {
   it("never sums across cohorts and says so", async () => {
     const projection = await getVisibilityProjection(
       db([row("q1", 1, "perplexity_api"), row("q1", 0, "google_ai_overview", "en-US", null)]),
-      { projectId: "p1" }
+      scope
     );
     expect(projection.cohorts).toHaveLength(2);
     expect(projection.mixedCohorts).toBe(true);
@@ -206,12 +220,12 @@ describe("DS-06 read projection", () => {
   });
 
   it("reports freshness per cohort", async () => {
-    const projection = await getVisibilityProjection(db([row("q1", 1)]), { projectId: "p1" });
+    const projection = await getVisibilityProjection(db([row("q1", 1)]), scope);
     expect(projection.cohorts[0].latestObservedAt).toEqual(new Date("2026-11-01T00:00:00.000Z"));
   });
 
   it("returns an empty projection when nothing was observed", async () => {
-    const projection = await getVisibilityProjection(db([]), { projectId: "p1" });
+    const projection = await getVisibilityProjection(db([]), scope);
     expect(projection.questions).toEqual([]);
     expect(projection.cohorts).toEqual([]);
     expect(projection.mixedCohorts).toBe(false);

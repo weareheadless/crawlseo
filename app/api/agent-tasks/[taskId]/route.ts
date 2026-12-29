@@ -13,6 +13,9 @@ export async function GET(
   const userId = await getUserIdFromCookies();
   if (!userId) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { taskId } = await params;
+  if (!(await userOwnsAgentTask(taskId, userId))) {
+    return Response.json({ error: "Agent task not found" }, { status: 404 });
+  }
   const task = await db.agentTask.findUnique({
     where: { id: taskId },
     select: {
@@ -54,7 +57,41 @@ export async function PATCH(
   if (!(await userOwnsAgentTask(taskId, userId))) return Response.json({ error: "Agent task not found" }, { status: 404 });
   try {
     const input = schema.parse(await req.json());
-    return Response.json({ task: await updateAgentTask(taskId, input) });
+    const current = await db.agentTask.findUnique({
+      where: { id: taskId },
+      select: { kind: true, status: true, updatedAt: true },
+    });
+    if (!current) return Response.json({ error: "Agent task not found" }, { status: 404 });
+    if (current.kind === "wix_page" || current.kind === "wix_article") {
+      const fields = Object.keys(input);
+      if (current.status === "PUBLISHING") {
+        throw new ResearchServiceError("A Wix task cannot be edited while publication is in progress", 409);
+      }
+      if (fields.length === 1 && fields[0] === "route") {
+        if (current.kind !== "wix_page" || current.status !== "AWAITING_REVIEW") {
+          throw new ResearchServiceError("Only a page awaiting review can have its route edited", 409);
+        }
+      } else if (fields.length === 1 && fields[0] === "status") {
+        const next = input.status;
+        const valid =
+          (next === "CHANGES_REQUESTED" && current.kind === "wix_page" && current.status === "AWAITING_REVIEW") ||
+          ((next === "READY" || next === "AWAITING_REVIEW") && current.status === "FAILED") ||
+          (next === "CLOSED" && current.status === "PUBLISHED") ||
+          (next === "CANCELLED" && ["READY", "RUNNING", "AWAITING_REVIEW", "AWAITING_TARGET", "CHANGES_REQUESTED"].includes(current.status));
+        if (!valid) {
+          throw new ResearchServiceError("That Wix task status change is not an available human review action", 409);
+        }
+      } else {
+        throw new ResearchServiceError("Wix task updates may only change a review route or an available human status", 409);
+      }
+    }
+    return Response.json({
+      task: await updateAgentTask(taskId, input, {
+        kind: current.kind,
+        status: current.status,
+        updatedAt: current.updatedAt,
+      }),
+    });
   } catch (error) {
     if (error instanceof ZodError) {
       return Response.json({ error: error.issues[0]?.message ?? "Invalid update" }, { status: 400 });

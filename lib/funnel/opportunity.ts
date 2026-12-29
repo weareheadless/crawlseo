@@ -9,7 +9,7 @@ import { ASSESSMENT_VERSION } from "@/lib/funnel/scoring";
  *
  * Invariants enforced here:
  *  - an opportunity requires at least one supporting evidence edge;
- *  - dedup by (projectId, dedupKey): the same keyword+URL across detectors is
+ *  - dedup by (projectId, siteId, dedupKey): the same keyword+URL across detectors is
  *    one opportunity — edges merge, no duplicates;
  *  - score components are stored, declared, recomputable;
  *  - acceptance/parking/rejection is a human decision, recorded;
@@ -19,8 +19,17 @@ import { ASSESSMENT_VERSION } from "@/lib/funnel/scoring";
 
 export type OpportunityDb = EdgeDb & Pick<PrismaClient, "opportunity">;
 
+// These producers own their own refresh and retirement, even for overlapping types.
+const INDEPENDENT_PRODUCERS = ["phase3:topic-map", "phase5:weekly", "monthly-review", "outcome-review"];
+
+export function detectorScope({ projectId, siteId }: { projectId: string; siteId: string }) {
+  if (!projectId || !siteId) throw new Error("Detector updates require a project and site");
+  return { projectId, siteId, detectedBy: { notIn: INDEPENDENT_PRODUCERS } };
+}
+
 export type UpsertOpportunityInput = {
   projectId: string;
+  siteId: string;
   type: OpportunityType;
   dimension: OpportunityDimension;
   title: string;
@@ -67,7 +76,8 @@ export function completenessLeg(whyCount: number, howCount: number): EvidenceLeg
 export async function upsertOpportunity(
   db: OpportunityDb,
   input: UpsertOpportunityInput
-): Promise<{ id: string; status: OpportunityStatus; created: boolean }> {
+): Promise<{ id: string; status: OpportunityStatus; created: boolean; unchanged?: boolean }> {
+  if (!input.siteId || !input.projectId) throw new Error("Opportunity writes require a project and site");
   if (!input.whyEvidenceIds.length && !input.howEvidenceIds.length) {
     throw new Error(`opportunity ${input.dedupKey} has no supporting evidence (invariant: no orphan opportunities)`);
   }
@@ -76,9 +86,27 @@ export async function upsertOpportunity(
   }
 
   const existing = await db.opportunity.findUnique({
-    where: { projectId_dedupKey: { projectId: input.projectId, dedupKey: input.dedupKey } },
-    select: { id: true, status: true, evidenceCompleteness: true },
+    where: {
+      projectId_siteId_dedupKey: {
+        projectId: input.projectId,
+        siteId: input.siteId,
+        dedupKey: input.dedupKey,
+      },
+    },
+    select: { id: true, status: true, parkReason: true, detectedBy: true, updatedAt: true, evidenceCompleteness: true },
   });
+  const independent = INDEPENDENT_PRODUCERS.includes(input.detectedBy);
+  const wasReplaced = existing?.status === "parked" &&
+    (existing.parkReason === "superseded" || existing.parkReason === "superseded by the topic-map pipeline");
+  if (existing) {
+    const otherProducer = (independent || INDEPENDENT_PRODUCERS.includes(existing.detectedBy)) &&
+      existing.detectedBy !== input.detectedBy;
+    const systemPark = existing.status === "parked" &&
+      (wasReplaced || RESTORABLE_PARK_REASONS.some((reason) => reason === existing.parkReason));
+    if (otherProducer || (existing.status !== "detected" && !systemPark)) {
+      return { id: existing.id, status: existing.status, created: false, unchanged: true };
+    }
+  }
 
   // A refresh re-detects one leg and knows nothing about the other: the detectors
   // pass `howEvidenceIds: []` because the how leg is attached later by the join
@@ -86,7 +114,7 @@ export async function upsertOpportunity(
   // opportunity back to why-only on the next research pass — 23 of them in one
   // refresh, with their join edges still in the graph. A leg, once attached, is
   // only removed deliberately, never by a refresh that did not look at it.
-  const heldLeg = existing?.evidenceCompleteness;
+  const heldLeg = independent ? null : existing?.evidenceCompleteness;
   const heldWhy = heldLeg === "both" || heldLeg === "why" ? 1 : 0;
   const heldHow = heldLeg === "both" || heldLeg === "how" ? 1 : 0;
   const leg = completenessLeg(
@@ -97,8 +125,12 @@ export async function upsertOpportunity(
 
   const record = existing
     ? await db.opportunity.update({
-        where: { id: existing.id },
+        where: {
+          id: existing.id, projectId: input.projectId, siteId: input.siteId,
+          status: existing.status, detectedBy: existing.detectedBy, updatedAt: existing.updatedAt,
+        },
         data: {
+          ...(wasReplaced ? { status: "detected", parkReason: null, decidedBy: null, decidedAt: null } : {}),
           title: input.title,
           summary: input.summary,
           clusterId: input.clusterId ?? undefined,
@@ -123,6 +155,7 @@ export async function upsertOpportunity(
     : await db.opportunity.create({
         data: {
           projectId: input.projectId,
+          siteId: input.siteId,
           type: input.type,
           dimension: TYPE_DIMENSION[input.type],
           title: input.title,
@@ -200,6 +233,7 @@ export async function applyHysteresis(
   db: OpportunityDb,
   opts: {
     projectId: string;
+    siteId: string;
     threshold: number;
     detectedBy: string;
     /**
@@ -215,14 +249,14 @@ export async function applyHysteresis(
     ownedTypes: OpportunityType[];
   }
 ): Promise<string[]> {
+  const owned = { ...detectorScope(opts), type: { in: opts.ownedTypes } };
   const drifting = await db.opportunity.findMany({
     where: {
-      projectId: opts.projectId,
+      ...owned,
       status: "detected",
-      type: { in: opts.ownedTypes },
       scoreValue: { lt: opts.threshold },
     },
-    select: { id: true, scoreInputs: true, recommendationDecision: true },
+    select: { id: true, updatedAt: true, scoreInputs: true, recommendationDecision: true },
   });
   // The compatibility index must not hide a classified recommendation. A supported
   // need with unquantified impact, an investigation or a backlog row is not a
@@ -240,23 +274,22 @@ export async function applyHysteresis(
   const parked = drifting.filter((row) => !actionable.includes(row));
   for (const row of parked) {
     await db.opportunity.update({
-      where: { id: row.id },
+      where: { id: row.id, ...owned, status: "detected", updatedAt: row.updatedAt },
       data: { status: "parked", parkReason: "score_below_threshold", decidedBy: opts.detectedBy, decidedAt: new Date() },
     });
   }
+  const recoverable = {
+    ...owned, status: "parked" as const,
+    parkReason: { in: RESTORABLE_PARK_REASONS },
+    scoreValue: { gte: opts.threshold },
+  };
   const recovered = await db.opportunity.findMany({
-    where: {
-      projectId: opts.projectId,
-      status: "parked",
-      type: { in: opts.ownedTypes },
-      parkReason: { in: RESTORABLE_PARK_REASONS },
-      scoreValue: { gte: opts.threshold },
-    },
+    where: recoverable,
     select: { id: true },
   });
   if (recovered.length > 0) {
     await db.opportunity.updateMany({
-      where: { id: { in: recovered.map((row) => row.id) } },
+      where: { ...recoverable, id: { in: recovered.map((row) => row.id) } },
       data: { status: "detected", parkReason: null, decidedBy: null, decidedAt: null },
     });
   }
@@ -272,13 +305,13 @@ export async function decideOpportunity(
   decision: HumanDecision,
   decidedBy: string,
   reason: string | undefined,
-  scope: { projectId: string; expectedUpdatedAt: Date },
+  scope: { projectId: string; siteId: string; expectedUpdatedAt: Date },
 ): Promise<void> {
   if (!["parked", "rejected"].includes(decision) || !decidedBy.trim() || !scope.projectId) {
     throw new Error("Invalid scoped human opportunity decision");
   }
   const updated = await db.opportunity.updateMany({
-    where: { id, projectId: scope.projectId, updatedAt: scope.expectedUpdatedAt, status: { in: ["detected", "parked"] } },
+    where: { id, projectId: scope.projectId, siteId: scope.siteId, updatedAt: scope.expectedUpdatedAt, status: { in: ["detected", "parked"] } },
     data: { status: decision, decidedBy, decidedAt: new Date(), parkReason: reason ?? null },
   });
   if (updated.count !== 1) throw new Error("Opportunity changed or does not belong to this project; refresh before deciding");

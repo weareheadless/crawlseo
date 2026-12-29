@@ -1258,6 +1258,9 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     select: { id: true, domain: true, projectId: true, gscProperty: true },
   })) as { id: string; domain: string; projectId: string | null; gscProperty: string | null } | null;
   if (!site) throw new Error("Site not found");
+  if (!site.projectId || site.projectId !== input.projectId) {
+    throw new Error("Site does not belong to the requested project");
+  }
 
   const taxonomy = await loadTopicTaxonomy(client as never, input.siteId);
   const rules: TopicPageTypeRule[] = taxonomy?.pageTypeRules ?? [];
@@ -1704,6 +1707,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   const monthStartDate = monthStart(monthKey(cutoff));
   const observations = (await client.evidenceRecord.findMany({
     where: {
+      projectId: input.projectId,
       siteId: input.siteId,
       kind: "ai_visibility_observation",
       observedAt: { gte: monthStartDate, lte: cutoff },
@@ -1762,7 +1766,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   // --- Existing market evidence: stored provider observations ------------
   const marketEvidence = await buildMonthlyMarketEvidence({
     db: client,
-    projectId: site.projectId ?? input.projectId,
+    projectId: site.projectId,
     siteId: input.siteId,
     windowStart,
     cutoff,
@@ -1904,9 +1908,23 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
   if (client.monthlySiteReview) {
     try {
       const previous = (await client.monthlySiteReview.findFirst({
-        where: { projectId: input.projectId, status: "valid", cutoff: { lt: monthStartDate } },
+        where: {
+          projectId: site.projectId,
+          siteId: site.id,
+          status: "valid",
+          cutoff: { lt: monthStartDate },
+        },
         orderBy: { cutoff: "desc" },
-        include: { initiatives: true },
+        include: {
+          initiatives: {
+            include: {
+              opportunities: {
+                where: { projectId: site.projectId, siteId: site.id },
+                select: { id: true, status: true, decidedAt: true },
+              },
+            },
+          },
+        },
       })) as
         | {
             cutoff: Date;
@@ -2030,7 +2048,7 @@ export async function buildMonthlyReviewPack(input: MonthlyReviewPackInput) {
     // Deterministic as of the cutoff: the same stored data gives the same pack
     // byte for byte, so two analyst runs read identical input.
     generated_at: cutoff.toISOString(),
-    site: { id: site.id, project_id: site.projectId ?? input.projectId, domain: site.domain, gsc_property: site.gscProperty },
+    site: { id: site.id, project_id: site.projectId, domain: site.domain, gsc_property: site.gscProperty },
     brandscript: {
       status: brandscriptStory.status,
       source: brandscriptStory.source,

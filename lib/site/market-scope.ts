@@ -38,14 +38,14 @@ function scopeLevel(value: unknown, fallback: MarketScopeLevel): MarketScopeLeve
     : fallback;
 }
 
-/** Parse and bound the JSON stored in `SiteProfile.constraints.marketScope`. */
+/** Read the full offer and market inventory from `SiteProfile.constraints.marketScope`. */
 export function parseMarketScope(value: unknown): MarketScopeConfig {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { ...DEFAULT_MARKET_SCOPE };
   const row = value as Record<string, unknown>;
   const defaultScope = scopeLevel(row.default, "local");
   const offers: OfferMarketScope[] = [];
   const seen = new Set<string>();
-  for (const raw of Array.isArray(row.offers) ? row.offers.slice(0, 24) : []) {
+  for (const raw of Array.isArray(row.offers) ? row.offers : []) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
     const entry = raw as Record<string, unknown>;
     const offer = text(entry.offer, 120);
@@ -57,7 +57,6 @@ export function parseMarketScope(value: unknown): MarketScopeConfig {
       ? entry.markets
           .filter((market): market is string => typeof market === "string" && market.trim().length > 0)
           .map((market) => market.trim().slice(0, 80))
-          .slice(0, 12)
       : [];
     offers.push({
       offer,

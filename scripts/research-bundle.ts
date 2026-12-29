@@ -3,7 +3,7 @@
  *
  *   npx tsx scripts/research-bundle.ts --site <siteId> --month 2026-11 --dry-run
  *   npx tsx scripts/research-bundle.ts --site <siteId> --month 2026-11 \
- *     --execute --approval <owner-reference>
+ *     --execute --approval <owner-reference> [--resume]
  *
  * Dry run is read-only: it selects the queries/questions, estimates the provider
  * calls and prints the storage plan. Execute is the only mode that can spend, and
@@ -21,69 +21,21 @@ import {
   type BundleResult,
 } from "@/lib/research/monthly-bundle";
 
-// `tsx` does not load `.env.local` the way Next.js does. The DataForSEO
-// credential is encrypted with CREDENTIAL_ENCRYPTION_KEY, which lives there.
-loadEnvConfig(process.cwd());
+import { researchArgs, ResearchCliError } from "./research-cli";
 
-type Args = {
-  siteId: string;
-  month?: string;
-  mode: "dry-run" | "execute";
-  approval?: string;
-  caps: {
-    keywordQueries?: number;
-    serpQueries?: number;
-    aeoQuestions?: number;
-    newsItems?: number;
-    capMicros?: number;
-  };
-  language?: string;
-  country?: string;
-  resume: boolean;
-  json: boolean;
-};
-
-function parseArgs(argv: string[]): Args {
-  const values = new Map<string, string>();
-  const flags = new Set<string>();
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (!arg.startsWith("--")) throw new BundleError(`unexpected argument ${arg}`, 2);
-    const equals = arg.indexOf("=");
-    if (equals !== -1) {
-      values.set(arg.slice(2, equals), arg.slice(equals + 1));
-      continue;
-    }
-    const name = arg.slice(2);
-    const next = argv[index + 1];
-    if (!next || next.startsWith("--")) {
-      flags.add(name);
-      continue;
-    }
-    values.set(name, next);
-    index += 1;
-  }
-
-  const siteId = values.get("site");
-  if (!siteId) throw new BundleError("--site <siteId> is required", 2);
-  const dryRun = flags.has("dry-run");
-  const execute = flags.has("execute");
-  if (dryRun === execute) throw new BundleError("choose exactly one of --dry-run or --execute", 2);
-
+function parseArgs(argv: string[]) {
+  const { common, flag, value } = researchArgs(argv, "bundle");
   const numberValue = (name: string): number | undefined => {
-    const raw = values.get(name);
+    const raw = value(name);
     if (raw === undefined) return undefined;
-    const value = Number(raw);
-    if (!Number.isFinite(value)) throw new BundleError(`--${name} must be a number`, 2);
-    return value;
+    const number = Number(raw);
+    if (!Number.isFinite(number)) throw new BundleError(`--${name} must be a number`, 2);
+    return number;
   };
 
   const capUsd = numberValue("cap-usd");
   return {
-    siteId,
-    month: values.get("month"),
-    mode: execute ? "execute" : "dry-run",
-    approval: values.get("approval"),
+    ...common,
     caps: {
       keywordQueries: numberValue("keyword-queries"),
       serpQueries: numberValue("serp-queries"),
@@ -91,15 +43,30 @@ function parseArgs(argv: string[]): Args {
       newsItems: numberValue("news-items"),
       capMicros: capUsd === undefined ? undefined : Math.round(capUsd * 1_000_000),
     },
-    language: values.get("language"),
-    country: values.get("country"),
-    resume: flags.has("resume"),
-    json: flags.has("json"),
+    resume: flag("resume"),
+    json: flag("json"),
   };
 }
 
 function usd(micros: number): string {
   return `$${(micros / 1_000_000).toFixed(6)}`;
+}
+
+function formatCost(input: {
+  actualMicros?: number | null;
+  committedMicros?: number;
+  uncertainMicros?: number;
+}): string {
+  const uncertainMicros = input.uncertainMicros ?? 0;
+  if (uncertainMicros > 0) {
+    const committedMicros = input.committedMicros ??
+      (input.actualMicros == null ? undefined : input.actualMicros + uncertainMicros);
+    return `actual unknown · committed ${committedMicros == null ? "unknown" : usd(committedMicros)} · uncertain ${usd(uncertainMicros)}`;
+  }
+  if (input.actualMicros == null) {
+    return `actual unknown · committed ${input.committedMicros == null ? "unknown" : usd(input.committedMicros)} · uncertain ${usd(uncertainMicros)}`;
+  }
+  return `actual ${input.actualMicros == null ? "unknown" : usd(input.actualMicros)}`;
 }
 
 function printPlan(plan: BundlePlan): void {
@@ -132,7 +99,7 @@ function printPlan(plan: BundlePlan): void {
   printList("news queries", plan.selected.newsQueries);
 
   process.stdout.write(
-    `reuse: keywords ${plan.reuse.keywordQueries.length} · serp ${plan.reuse.serpQueries.length} · aeo ${plan.reuse.aeoQuestions.length}\n`
+    `reuse: keywords ${plan.reuse.keywordQueries.length} · discovery products ${plan.reuse.discoverySources.length} · serp ${plan.reuse.serpQueries.length} · aeo ${plan.reuse.aeoQuestions.length}\n`
   );
   process.stdout.write("expected paid calls:\n");
   if (plan.paidCalls.length === 0) {
@@ -166,9 +133,16 @@ function printList(label: string, values: string[]): void {
 }
 
 type StoredReport = {
+  receiptSummary?: boolean;
+  completeReportRunId?: string;
+  omittedCount?: number;
+  omittedFieldCounts?: Record<string, number>;
+  omittedSections?: number;
   bundle?: {
     status?: string;
-    actualMicros?: number;
+    actualMicros?: number | null;
+    committedMicros?: number;
+    uncertainMicros?: number;
     paidCalls?: number;
     month?: string;
     approvalReference?: string;
@@ -179,6 +153,7 @@ type StoredReport = {
     stored: number;
     reused: number;
     costMicros: number;
+    uncertainMicros?: number;
     error?: string;
   }>;
   counts?: {
@@ -190,11 +165,18 @@ type StoredReport = {
 };
 
 function printStoredReport(report: StoredReport | undefined): void {
+  if (report?.receiptSummary) {
+    process.stdout.write(
+      `receipt summary: ${report.omittedCount ?? 0} field(s)/item(s) omitted; complete stored report is run ${report.completeReportRunId ?? "unknown"}\n`
+    );
+  }
   if (!report?.bundle) return;
   process.stdout.write(
-    `stored bundle: ${report.bundle.status ?? "unknown"} · month ${report.bundle.month ?? "?"} · cost ${usd(
-      report.bundle.actualMicros ?? 0
-    )} · paid calls ${report.bundle.paidCalls ?? 0}\n`
+    `stored bundle: ${report.bundle.status ?? "unknown"} · month ${report.bundle.month ?? "?"} · ${formatCost({
+      actualMicros: report.bundle.actualMicros,
+      committedMicros: report.bundle.committedMicros,
+      uncertainMicros: report.bundle.uncertainMicros,
+    })} · paid calls ${report.bundle.paidCalls ?? 0}\n`
   );
   if (report.bundle.approvalReference) {
     process.stdout.write(`approval: ${report.bundle.approvalReference}\n`);
@@ -202,10 +184,13 @@ function printStoredReport(report: StoredReport | undefined): void {
   if (report.sections) {
     process.stdout.write("stored sections:\n");
     for (const section of report.sections) {
-      const cost = section.costMicros > 0 ? ` · ${usd(section.costMicros)}` : "";
       const error = section.error ? ` · ${section.error}` : "";
       process.stdout.write(
-        `  ${section.name}: ${section.status} · stored ${section.stored} · reused ${section.reused}${cost}${error}\n`
+        `  ${section.name}: ${section.status} · stored ${section.stored} · reused ${section.reused} · ${formatCost({
+        actualMicros: section.costMicros,
+          committedMicros: section.costMicros,
+          uncertainMicros: section.uncertainMicros,
+        })}${error}\n`
       );
     }
   }
@@ -240,19 +225,16 @@ function printResult(result: BundleResult): void {
     return;
   }
 
-  process.stdout.write(
-    `cost: ${usd(result.totalCostMicros)} · paid calls: ${result.paidCalls}\n`
-  );
-  process.stdout.write("sections:\n");
-  for (const section of result.sections) {
-    const cost = section.costMicros > 0 ? ` · ${usd(section.costMicros)}` : "";
-    const error = section.error ? ` · ${section.error}` : "";
-    process.stdout.write(
-      `  ${section.name}: ${section.status} · stored ${section.stored} · reused ${section.reused}${cost}${error}\n`
-    );
-  }
   const report = result.receipt?.report as
     | {
+        receiptSummary?: boolean;
+        completeReportRunId?: string;
+        omittedCount?: number;
+        bundle?: {
+          actualMicros?: number | null;
+          committedMicros?: number;
+          uncertainMicros?: number;
+        };
         counts?: {
           evidenceByKind?: Record<string, number>;
           runEvidenceByKind?: Record<string, number>;
@@ -261,6 +243,33 @@ function printResult(result: BundleResult): void {
         };
       }
     | undefined;
+  if (report?.receiptSummary) {
+    process.stdout.write(
+      `receipt summary: ${report.omittedCount ?? 0} field(s)/item(s) omitted; complete stored report is run ${report.completeReportRunId ?? result.runId ?? "unknown"}\n`
+    );
+  }
+  const actualMicros = report?.bundle && Object.hasOwn(report.bundle, "actualMicros")
+    ? report.bundle.actualMicros
+    : result.totalCostMicros;
+  const committedMicros = report?.bundle?.committedMicros ?? result.totalCostMicros;
+  process.stdout.write(
+    `cost: ${formatCost({
+      actualMicros,
+      committedMicros,
+      uncertainMicros: report?.bundle?.uncertainMicros,
+    })} · paid calls: ${result.paidCalls}\n`
+  );
+  process.stdout.write("sections:\n");
+  for (const section of result.sections) {
+    const error = section.error ? ` · ${section.error}` : "";
+    process.stdout.write(
+      `  ${section.name}: ${section.status} · stored ${section.stored} · reused ${section.reused} · ${formatCost({
+        actualMicros: section.costMicros,
+        committedMicros: section.costMicros,
+        uncertainMicros: section.uncertainMicros,
+      })}${error}\n`
+    );
+  }
   if (report?.counts?.evidenceByKind) {
     process.stdout.write("evidence by kind (site total):\n");
     for (const [kind, count] of Object.entries(report.counts.evidenceByKind)) {
@@ -285,8 +294,9 @@ function printResult(result: BundleResult): void {
   if (result.error) process.stdout.write(`error: ${result.error}\n`);
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+export async function main(argv = process.argv.slice(2)): Promise<void> {
+  const args = parseArgs(argv);
+  loadEnvConfig(process.cwd());
   const db = new PrismaClient();
   try {
     const result = await runMonthlyBundle(db, {
@@ -312,12 +322,12 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
+if (process.argv[1]?.endsWith("research-bundle.ts")) main().catch((error) => {
   if (error instanceof BundleError) {
     process.stderr.write(`${error.message}\n`);
     process.exitCode = error.exitCode;
     return;
   }
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
+  process.exitCode = error instanceof ResearchCliError ? 2 : 1;
 });

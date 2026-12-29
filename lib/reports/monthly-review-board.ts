@@ -431,6 +431,7 @@ export async function loadMonthlyReviewBoard(
       ? ((await client.opportunity.findMany({
           where: {
             projectId: input.projectId,
+            siteId: input.siteId,
             detectedBy: MONTHLY_INTERVENTION_DETECTED_BY,
             initiativeId: { in: review.initiatives.map((initiative) => initiative.id) },
           },
@@ -448,7 +449,7 @@ export async function loadMonthlyReviewBoard(
   const supportingRows =
     supportingIds.length > 0
       ? ((await client.opportunity.findMany({
-          where: { id: { in: supportingIds }, projectId: input.projectId },
+          where: { id: { in: supportingIds }, projectId: input.projectId, siteId: input.siteId },
           select: { id: true, title: true, status: true },
         })) as Array<{ id: string; title: string; status: string }>)
       : [];
@@ -471,7 +472,10 @@ export async function loadMonthlyReviewBoard(
   if (standaloneAdviceRows.length > 0) {
     const targetIds = [...new Set(standaloneAdviceRows.map((entry) => entry.targetId))];
     const titles = (await client.monthlyInitiative.findMany({
-      where: { id: { in: targetIds } },
+      where: {
+        id: { in: targetIds },
+        review: { projectId: input.projectId, siteId: input.siteId },
+      },
       select: { id: true, title: true },
     })) as Array<{ id: string; title: string }>;
     const titleById = new Map((titles ?? []).map((row) => [row.id, row.title]));
@@ -540,7 +544,12 @@ export async function loadMonthlyReviewBoard(
   const closedIds = closedPlacements.map((placement) => placement.card_id);
   const closedRows = closedIds.length
     ? await client.opportunity.findMany({
-        where: { id: { in: closedIds }, status: "parked" },
+        where: {
+          id: { in: closedIds },
+          projectId: input.projectId,
+          siteId: input.siteId,
+          status: "parked",
+        },
         select: { id: true, title: true, summary: true, parkReason: true },
       })
     : [];

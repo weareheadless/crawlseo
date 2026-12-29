@@ -48,7 +48,7 @@ function fakeDb(sink: StoredRow[]) {
       // raw response that recorded its cost.
       findUnique: async () => ({ costMicros: BigInt(3_600), status: "succeeded" }),
     },
-    evidenceRecord: {
+    evidenceRecord: { findUnique: vi.fn(async () => null),
       upsert: async (input: { create: { dimensions: Record<string, unknown>; metrics: Record<string, { value: number }> } }) => {
         counter += 1;
         const id = `ev-${counter}`;

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 const mocks = vi.hoisted(() => ({
   db: {
     articleKeywordResearchRun: { findFirst: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn(), update: vi.fn() },
-    site: { findFirst: vi.fn() }, seoResearchPolicy: { findUnique: vi.fn() },
+    site: { findMany: vi.fn() }, seoResearchPolicy: { findUnique: vi.fn() },
     projectApiKeyGrant: { findFirst: vi.fn() },
     $transaction: vi.fn(),
   },
@@ -45,7 +45,7 @@ describe("paid article research budget lifecycle", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.db.articleKeywordResearchRun.findFirst.mockResolvedValue(run);
-    mocks.db.site.findFirst.mockResolvedValue({ id: "site-1" });
+    mocks.db.site.findMany.mockResolvedValue([{ id: "site-1" }]);
     mocks.db.seoResearchPolicy.findUnique.mockResolvedValue({ articleResearchEnabled: true, articleTaskLimitPerMonth: 5, articleMinIntervalDays: 0 });
     mocks.db.projectApiKeyGrant.findFirst.mockResolvedValue({ apiKeyId: "key-1", providerCredential: null });
     mocks.enqueueJob.mockResolvedValue({ id: "job-1" });

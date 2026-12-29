@@ -1,7 +1,8 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { renderTopicMapMarkdown, topicMapKey, type TopicMap } from "@/lib/research/topic-map";
-import { mapStaleness, readTopicMapStaleness } from "@/lib/research/map-staleness";
+import { mapStaleness, matchesMapScope, readTopicMapStaleness } from "@/lib/research/map-staleness";
+import type { SiteOwner } from "@/lib/projects/site-ownership";
 import { runTopicMap, TopicMapRunError } from "@/lib/research/topic-map-run";
 import type { JobMapRefreshGate } from "@/lib/research/job-map";
 
@@ -9,6 +10,7 @@ export type TopicMapStageDb = PrismaClient;
 
 export type TopicMapStageInput = {
   siteId: string;
+  expectedSite?: SiteOwner;
   month: string;
   mode: "dry-run" | "execute";
   /** Required for execute unless a completed run can be reused. */
@@ -33,9 +35,18 @@ export async function runTopicMapStage(
   input: TopicMapStageInput
 ): Promise<TopicMapStageResult> {
   const approval = input.approval?.trim() || null;
+  const site = await db.site.findUnique({
+    where: { id: input.siteId, retiredAt: null, project: { is: { retiredAt: null } } },
+    select: { projectId: true, domain: true },
+  });
+  if (!site?.projectId || (input.expectedSite &&
+      (input.expectedSite.projectId !== site.projectId || input.expectedSite.domain !== site.domain))) {
+    return { status: "failed", runId: null, map: null, detail: "topic map site changed or retired" };
+  }
+  const expectedSite = { projectId: site.projectId, domain: site.domain };
   const existing = input.mode === "execute" && !input.refresh
     ? await db.researchRun.findFirst({
-        where: { siteId: input.siteId, idempotencyKey: topicMapKey(input.siteId, input.month) },
+        where: { siteId: input.siteId, projectId: site.projectId, idempotencyKey: topicMapKey(input.siteId, input.month) },
         select: { id: true, status: true, report: true },
       })
     : null;
@@ -45,7 +56,11 @@ export async function runTopicMapStage(
   // adapter enforce approval before its execute path can write or call a model.
   if (existing?.status === "COMPLETED") {
     const map = (existing.report as { map?: TopicMap } | null)?.map ?? null;
-    const staleness = await readTopicMapStaleness(db, { siteId: input.siteId, month: input.month });
+    const scope = { ...expectedSite, siteId: input.siteId, month: input.month };
+    if (!matchesMapScope(map, scope)) {
+      return { status: "failed", runId: null, map: null, detail: "stored topic map does not match the active site" };
+    }
+    const staleness = await readTopicMapStaleness(db, scope);
     const state = staleness?.state ?? mapStaleness({
       mapBundleRunId: map?.inputs?.bundleRunId ?? null,
       latestBundleRunId: null,
@@ -67,6 +82,7 @@ export async function runTopicMapStage(
   try {
     const result = await runTopicMap(db, {
       siteId: input.siteId,
+      expectedSite,
       month: input.month,
       mode: input.mode,
       approval,
@@ -76,7 +92,7 @@ export async function runTopicMapStage(
       refresh: input.mode === "dry-run" ? true : input.refresh,
       refreshJobMap: input.refreshJobMap,
     });
-    const map = result.map;
+    const map = result.map ?? (result.report as { map?: TopicMap } | null)?.map ?? null;
     const notes = result.warnings;
     for (const warning of notes) input.onNote?.(warning);
     if (map && input.reports) {

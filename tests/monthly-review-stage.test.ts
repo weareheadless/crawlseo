@@ -44,6 +44,7 @@ function makeDb(options: {
   const jobs = options.jobs ?? {};
   return {
     site: {
+      findUnique: vi.fn(async () => ({ id: "s1" })),
       findMany: vi.fn(async () => [
         {
           id: "s1",
@@ -86,6 +87,7 @@ beforeEach(() => {
   store.enqueue.mockReset();
   store.createRun.mockReset();
   store.ensure.mockImplementation(async () => ({
+    siteId: "s1", domain: "new.example", projectId: "p1",
     steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }],
   }));
   store.enqueue.mockResolvedValue({});
@@ -221,6 +223,7 @@ describe("monthly site review stage", () => {
 
   it("blocks when knowledge is unusable", async () => {
     store.ensure.mockResolvedValue({
+      siteId: "s1", domain: "new.example", projectId: "p1",
       steps: [{ step: "business-knowledge", status: "failed", detail: "no page could be read" }],
     });
     const results = await runSiteCycle(makeDb() as never, { now: new Date("2027-01-02T12:00:00.000Z") });

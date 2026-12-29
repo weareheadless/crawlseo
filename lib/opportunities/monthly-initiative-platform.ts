@@ -115,16 +115,16 @@ function reviewCardIds(document: unknown, placements: string[]): Set<string> {
  */
 export async function readReviewCardOrder(
   db: InitiativeProjectionDb,
-  input: { projectId: string; siteId?: string },
+  input: { projectId: string; siteId: string },
 ): Promise<ReviewCardOrder> {
   const reader = (db as { monthlyInitiative?: { findMany?: unknown } }).monthlyInitiative;
-  if (!reader?.findMany) return emptyReviewCardOrder();
+  if (!input.siteId || !reader?.findMany) return emptyReviewCardOrder();
 
   const initiatives = await db.monthlyInitiative.findMany({
     where: {
       review: {
         projectId: input.projectId,
-        ...(input.siteId ? { siteId: input.siteId } : {}),
+        siteId: input.siteId,
         status: "valid",
       },
     },
@@ -136,7 +136,10 @@ export async function readReviewCardOrder(
       priority: true,
       createdAt: true,
       review: { select: { id: true, cutoff: true, review: true } },
-      opportunities: { select: { id: true, type: true, recommendationDecision: true } },
+      opportunities: {
+        where: { projectId: input.projectId, siteId: input.siteId },
+        select: { id: true, type: true, recommendationDecision: true },
+      },
     },
     orderBy: { createdAt: "asc" },
   });
@@ -195,15 +198,16 @@ export async function readReviewCardOrder(
 export async function readInitiativeWorkBrief(
   db: InitiativeProjectionDb,
   projectId: string,
+  siteId: string,
   initiativeId: string,
 ): Promise<WorkBrief | null> {
   const reader = (db as { monthlyInitiative?: { findFirst?: unknown } }).monthlyInitiative;
-  if (!reader?.findFirst) return null;
+  if (!siteId || !reader?.findFirst) return null;
   const initiative = await db.monthlyInitiative.findFirst({
     where: {
       id: initiativeId,
       decision: { in: ["pending", "accepted"] },
-      review: { projectId, status: "valid" },
+      review: { projectId, siteId, status: "valid" },
     },
     select: {
       id: true,
@@ -219,20 +223,22 @@ export async function readInitiativeWorkBrief(
       createdAt: true,
       review: { select: { siteId: true } },
       opportunities: {
+        where: { projectId, siteId },
         select: { id: true, title: true, status: true, type: true },
         orderBy: { id: "asc" },
       },
     },
   });
-  if (!initiative) return null;
+  if (!initiative || initiative.review.siteId !== siteId) return null;
 
   const site = db.site?.findFirst
     ? await db.site.findFirst({
-        where: { projectId, id: initiative.review.siteId },
+        where: { projectId, id: siteId, retiredAt: null },
         select: { id: true, domain: true },
       })
     : null;
-  const domain = site?.domain ?? "";
+  if (!site) return null;
+  const domain = site.domain;
   const pages = strings(initiative.pages);
   const pageUrl = firstPageUrl(pages, domain);
   const measured =
@@ -265,6 +271,7 @@ export async function readInitiativeWorkBrief(
       ? await listExecutionsForOpportunities(
           { opportunityExecution: db.opportunityExecution },
           projectId,
+          siteId,
           initiative.opportunities.map((card) => card.id),
         )
       : [];

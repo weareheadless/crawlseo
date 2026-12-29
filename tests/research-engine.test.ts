@@ -170,6 +170,7 @@ describe("research action to content action", () => {
     status: "APPROVED",
     preparationStatus: "NONE",
     preparationRequestId: null,
+    localPreparationUntil: null,
     automationMode: "MANUAL",
     dedupeKey: "dedupe-1",
     owner: null,

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   clusterByQuery,
@@ -46,19 +46,40 @@ describe("clusterByQuery", () => {
       [{ query: "tapisserie de siège", cluster: "restauration-siege-fauteuil" }],
       [{ id: "c1", slug: "restauration-siege-fauteuil" }]
     );
-    const map = await clusterByQuery(db as never, "p1");
+    const map = await clusterByQuery(db as never, "p1", "site-one");
     expect(map.get("tapisserie de siege")).toEqual({ clusterId: "c1", slug: "restauration-siege-fauteuil" });
+  });
+
+  it("scopes membership and live cluster reads to the explicit site", async () => {
+    const evidenceFindMany = vi.fn(async () => [
+      { dimensions: { query: "query one", cluster: "one" } },
+      { dimensions: { query: "query two", cluster: "two" } },
+    ]);
+    const clusterFindMany = vi.fn(async () => [{ id: "c1", slug: "one" }]);
+    const db = {
+      evidenceRecord: { findMany: evidenceFindMany },
+      demandMapCluster: { findMany: clusterFindMany },
+    };
+    const map = await clusterByQuery(db as never, "p1", "site-one");
+    expect(map.get("query one")?.clusterId).toBe("c1");
+    expect(map.has("query two")).toBe(false);
+    expect(evidenceFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ projectId: "p1", siteId: "site-one" }),
+    }));
+    expect(clusterFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ projectId: "p1", siteId: "site-one" }),
+    }));
   });
 
   it("drops a membership pointing at a cluster that no longer exists", async () => {
     const db = fakeDb([{ query: "gone topic", cluster: "deleted-slug" }], []);
-    const map = await clusterByQuery(db as never, "p1");
+    const map = await clusterByQuery(db as never, "p1", "site-one");
     expect(map.size).toBe(0);
   });
 
   it("ignores a membership with no query or no cluster", async () => {
     const db = fakeDb([{ query: "", cluster: "x" }, { query: "y", cluster: "" }], [{ id: "c1", slug: "x" }]);
-    const map = await clusterByQuery(db as never, "p1");
+    const map = await clusterByQuery(db as never, "p1", "site-one");
     expect(map.size).toBe(0);
   });
 });

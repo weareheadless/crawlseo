@@ -1,34 +1,25 @@
 import { describe, expect, it } from "vitest";
 
-import { placeToken } from "@/lib/tenants/analysis";
+import { researchSeeds } from "@/lib/tenants/analysis";
 
-/**
- * Casamigo's research topics were "property listings Calle Juan de la Barrera" and
- * "lead generation Calle Juan de la Barrera": an office street appended to every
- * service, producing queries nobody searches in a market the business does not
- * serve.
- */
-describe("research place token", () => {
-  it("rejects a street address", () => {
-    expect(placeToken("Calle Juan de la Barrera")).toBeNull();
-    expect(placeToken("12 Rue des Fleurs")).toBeNull();
-    expect(placeToken("221B Baker Street")).toBeNull();
-    expect(placeToken("Paseo de la Reforma 500")).toBeNull();
+describe("research brief seeds", () => {
+  it("preserves wording, punctuation, numbers and word order across languages", () => {
+    const phrases = ["12 Rue des Fleurs", "Playa del Carmen, Quintana Roo", "手作りの器", "lampe artisanale", "lampes artisanales"];
+    expect(researchSeeds(phrases)).toEqual({ topics: phrases, omitted: 0 });
   });
 
-  it("keeps a locality or region", () => {
-    expect(placeToken("Playa del Carmen")).toBe("Playa del Carmen");
-    expect(placeToken("Normandie")).toBe("Normandie");
-    expect(placeToken("Tulum, Quintana Roo")).toBe("Tulum");
+  it("deduplicates case and whitespace, retaining the first spelling", () => {
+    expect(researchSeeds(["", "  Café   Noir ", "café noir", "Noir café", "\t"])).toEqual({
+      topics: ["Café Noir", "Noir café"], omitted: 0,
+    });
   });
 
-  it("uses the first segment of a full address", () => {
-    expect(placeToken("Playa del Carmen, Quintana Roo, Mexico")).toBe("Playa del Carmen");
-  });
-
-  it("returns null for empty or implausible values", () => {
-    expect(placeToken(null)).toBeNull();
-    expect(placeToken("   ")).toBeNull();
-    expect(placeToken("a".repeat(60))).toBeNull();
+  it("counts unique phrases omitted by both brief limits without cutting a phrase", () => {
+    const limit = "a".repeat(120);
+    const tooLong = "b".repeat(121);
+    const rest = Array.from({ length: 13 }, (_, index) => `query ${index}`);
+    expect(researchSeeds([tooLong, tooLong, limit, ...rest])).toEqual({
+      topics: [limit, ...rest.slice(0, 11)], omitted: 3,
+    });
   });
 });

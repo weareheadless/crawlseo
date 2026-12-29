@@ -21,6 +21,7 @@ function db(overrides: { keywords?: unknown[]; language?: string } = {}) {
         revision: 1,
         acceptedRevision: 1,
         revisions: [{
+          revision: 1,
           fields: {
             businessName: { value: "Oceanic" },
             services: { value: ["freediving coaching"] },

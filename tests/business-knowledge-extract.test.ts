@@ -74,9 +74,48 @@ describe("business knowledge extraction site selection", () => {
 
     const project = (db as unknown as { project: { findUniqueOrThrow: ReturnType<typeof vi.fn> } }).project;
     const args = project.findUniqueOrThrow.mock.calls[0][0] as {
+      where: unknown;
       select: { sites: { where?: { id?: string } } };
     };
-    expect(args.select.sites.where?.id).toBe("site-canonical");
+    expect(args.where).toEqual({ id: "project-1", retiredAt: null });
+    expect(args.select).toMatchObject({
+      id: true,
+      workspaceId: true,
+      sites: { where: { id: "site-canonical", retiredAt: null }, select: { id: true, domain: true } },
+    });
+    const document = (db as unknown as { businessKnowledgeDocument: { findUnique: ReturnType<typeof vi.fn> } })
+      .businessKnowledgeDocument;
+    expect(document.findUnique).toHaveBeenCalledWith({
+      where: { projectId: "project-1" },
+      select: {
+        logicalId: true, revision: true,
+        revisions: { orderBy: { revision: "desc" }, take: 1, select: { revision: true, fields: true } },
+      },
+    });
+    expect(args.select.sites.where).toEqual({ id: "site-canonical", retiredAt: null });
+  });
+
+  it("refuses implicit and mismatched site selection before extraction", async () => {
+    const db = fakeDb("site-canonical");
+    await expect(extractBusinessKnowledgeFromSite(db, { projectId: "project-1", siteId: "", dryRun: true }))
+      .rejects.toThrow(/siteId/);
+    await expect(extractBusinessKnowledgeFromSite(db, { projectId: "project-1", siteId: "other", dryRun: true }))
+      .rejects.toThrow(/active site/);
+  });
+
+  it("rejects an inconsistent document revision snapshot before reading crawl content", async () => {
+    const db = fakeDb("site-canonical") as unknown as {
+      businessKnowledgeDocument: { findUnique: ReturnType<typeof vi.fn> };
+      crawl: { findFirst: ReturnType<typeof vi.fn> };
+    };
+    db.businessKnowledgeDocument.findUnique.mockResolvedValue({
+      logicalId: "business-project-1", revision: 9,
+      revisions: [{ revision: 8, fields: {} }],
+    });
+    await expect(extractBusinessKnowledgeFromSite(db as never, {
+      projectId: "project-1", siteId: "site-canonical", dryRun: true,
+    })).rejects.toThrow(/Current document revision is missing/);
+    expect(db.crawl.findFirst).not.toHaveBeenCalled();
   });
 
   it("reads the crawl's stored text instead of fetching pages over HTTP", async () => {
@@ -101,8 +140,8 @@ describe("business knowledge extraction site selection", () => {
     expect(fetched).not.toContain("https://canonical.test/about");
     expect(result.pagesRead).toBe(2);
     expect(result.pageUrls).toEqual([
-      "https://canonical.test/",
       "https://canonical.test/about",
+      "https://canonical.test/",
     ]);
     vi.unstubAllGlobals();
   });
@@ -114,8 +153,8 @@ describe("business knowledge extraction site selection", () => {
       siteId: "site-canonical",
       dryRun: true,
     });
-    // rcl's extractor reports provenance rather than a skipped count.
     expect(result.pagesFromCrawl).toBe(2);
+    expect(result.crawlPagesNotSent).toBe(0);
     expect(result.pagesFetched).toBe(0);
   });
 

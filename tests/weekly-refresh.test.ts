@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   fetchPlatformWeeklyMarketResearch,
   isoWeekKey,
+  renderWeeklyReport,
   runWeeklyRefresh,
   type WeeklyDeps,
 } from "@/lib/research/weekly-refresh";
@@ -63,9 +64,12 @@ function completedWeeklyRun(market?: Record<string, unknown>) {
     id: "weekly-run-1",
     status: "COMPLETED",
     report: {
+      projectId: "proj-1",
       version: 1,
       week: "2026-W45",
+      site: { id: "site-1", domain: "atelier-harmonie.example" },
       evidence: { crawl: 1, gsc: 2, knowledge: 3, questionCoverage: 4 },
+      evidenceSelection: { notes: [], truncations: [] },
       news: {
         fetched: 1,
         stored: 1,
@@ -81,7 +85,7 @@ function completedWeeklyRun(market?: Record<string, unknown>) {
       },
       ...(market ? { market } : {}),
       gaps: [],
-      timely: { proposals: [], stored: 0, dropped: [], rejected: [], expired: 0, reason: "existing run" },
+      timely: { proposals: [], stored: 0, dropped: [], rejected: [], errors: [], truncations: [], undecided: [], expired: 0, superseded: 0, reason: "existing run" },
     },
   };
 }
@@ -130,13 +134,24 @@ function mapReport() {
   };
 }
 
-function makeDb() {
+function makeDb(options: {
+  clusterRows?: Array<Record<string, unknown>>;
+  bumpUpdatedAtOnClaim?: boolean;
+  topicReport?: Record<string, unknown>;
+  mapRevisionValid?: boolean;
+} = {}) {
   const state = {
     created: 0,
     updated: 0,
     runs: [] as Array<Record<string, unknown>>,
     expired: [] as Array<Record<string, unknown>>,
     parked: [] as string[],
+    opportunityWhere: [] as Array<Record<string, unknown>>,
+    runWhere: [] as Array<Record<string, unknown>>,
+    runUpdateWhere: [] as Array<Record<string, unknown>>,
+    clusterWhere: [] as Array<Record<string, unknown>>,
+    retirementWhere: [] as Array<Record<string, unknown>>,
+    evidenceWhere: [] as Array<Record<string, unknown>>,
   };
   const db = {
     site: {
@@ -162,7 +177,18 @@ function makeDb() {
     },
     researchRun: {
       findFirst: async ({ where }: { where: { idempotencyKey?: string } }) => {
-        if (where.idempotencyKey?.startsWith("topic-map:")) return { id: "topic-run", report: mapReport() };
+        state.runWhere.push(where);
+        if (where.idempotencyKey?.startsWith("topic-map:")) {
+          return {
+            id: "topic-run",
+            status: "COMPLETED",
+            projectId: "proj-1",
+            siteId: "site-1",
+            kind: "SEO",
+            updatedAt: new Date(now.getTime()),
+            report: options.topicReport ?? mapReport(),
+          };
+        }
         if (where.idempotencyKey?.startsWith("weekly:")) return state.runs[0] ?? null;
         return null;
       },
@@ -178,24 +204,60 @@ function makeDb() {
         if (run) Object.assign(run, data);
         return run ?? { id: where.id, ...data };
       },
+      updateMany: async ({ where, data }: { where: { id: string; status?: unknown; updatedAt?: unknown }; data: Record<string, unknown> }) => {
+        state.updated += 1;
+        state.runUpdateWhere.push(where);
+        const run = state.runs.find((entry) => entry.id === where.id);
+        if (run && options.bumpUpdatedAtOnClaim && data.status === "RUNNING") {
+          run.updatedAt = new Date(now.getTime() + 1);
+        }
+        if (run && run.status !== where.status) return { count: 0 };
+        if (run && where.updatedAt !== undefined && run.updatedAt !== where.updatedAt) return { count: 0 };
+        if (run) Object.assign(run, data);
+        return { count: run ? 1 : 0 };
+      },
     },
     demandMapCluster: {
-      findMany: async () => [{ id: "cluster-1", slug: "local-normandie" }],
+      findMany: async ({ where }: { where: Record<string, unknown> }) => {
+        state.clusterWhere.push(where);
+        return [{ id: "cluster-1", slug: "local-normandie" }];
+      },
     },
     opportunity: {
-      findMany: async () => state.expired,
-      updateMany: async ({ where }: { where: { id: { in: string[] } } }) => {
-        state.parked.push(...where.id.in);
-        return { count: where.id.in.length };
+      findMany: async ({ where }: { where: Record<string, unknown> }) => {
+        state.opportunityWhere.push(where);
+        return state.expired;
+      },
+      updateMany: async ({ where }: { where: { id: { in: string[] } | string; [key: string]: unknown } }) => {
+        state.retirementWhere.push(where);
+        const ids = typeof where.id === "string" ? [where.id] : where.id.in;
+        state.parked.push(...ids);
+        return { count: ids.length };
       },
     },
     evidenceRecord: {
-      findMany: async ({ where }: { where: { kind?: string } }) => {
+      findMany: async ({ where }: { where: Record<string, unknown> & { kind?: unknown } }) => {
+        state.evidenceWhere.push(where);
         if (where.kind === "knowledge_fact") return [{ id: "knowledge-1" }, { id: "knowledge-2" }];
+        if (where.kind && typeof where.kind === "object") return options.clusterRows ?? [];
         if (where.kind === "keyword_universe_membership") return [{ id: "local-1" }];
         return [{ id: "knowledge-1" }, { id: "knowledge-2" }, { id: "local-1" }];
       },
     },
+    $transaction: async <T>(callback: (tx: Record<string, unknown>) => Promise<T>) => callback({
+      $queryRaw: async () => options.mapRevisionValid === false ? [] : [{ id: "topic-run" }],
+      opportunity: {
+        findMany: async ({ where }: { where: Record<string, unknown> }) => {
+          state.opportunityWhere.push(where);
+          return state.expired;
+        },
+        updateMany: async ({ where }: { where: { id: { in: string[] } } }) => {
+          state.retirementWhere.push(where);
+          state.parked.push(...where.id.in);
+          return { count: where.id.in.length };
+        },
+      },
+    }),
   };
   return { db, state };
 }
@@ -215,7 +277,10 @@ function makeDeps(overrides: Partial<WeeklyDeps> = {}): WeeklyDeps {
     fetchNews: async () => [recentNews()],
     fetchMarketResearch: async () => ({ ok: false, gap: "weekly market research feed unavailable in test" }),
     saveNews: async () => [{ id: "source-1" }],
-    storeProposals: async () => ({ stored: [{ id: "opp-1", dedupKey: "phase5:timely" }], dropped: [], reproposedClosed: [] }),
+    storeProposals: async (_db, input) => {
+      // The focused assertions inspect exactly the active evidence supplied by the draft path.
+      return { stored: [{ id: "opp-1", dedupKey: input.proposals[0]?.dedupKey ?? "phase5:timely" }], dropped: [], reproposedClosed: [] };
+    },
     // Test double for the drafting call: it keeps the 21-day rule the real
     // call is given, so the weekly flow is exercised without a model.
     draftTimely: async (input) => {
@@ -376,9 +441,10 @@ describe("weekly refresh", () => {
       { siteId: "site-1", mode: "execute", now },
       makeDeps({ fetchNews: async () => [recentNews(25)] })
     );
-    expect(result.status).toBe("completed");
+    expect(result.status).toBe("partial");
     expect(result.timely.proposals).toHaveLength(0);
     expect(result.timely.stored).toBe(0);
+    expect(result.timely.errors.length).toBeGreaterThan(0);
     expect(result.timely.reason).toMatch(/21 days/);
   });
 
@@ -412,9 +478,540 @@ describe("weekly refresh", () => {
     expect(state.parked).toContain("opp-old");
   });
 
+  it("scopes weekly clusters and retirement to the current project and site", async () => {
+    const { db, state } = makeDb();
+    state.expired.push({ id: "opp-stale", dedupKey: "old-weekly", recommendationDecision: {} });
+    const result = await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({
+        fetchMarketResearch: async () => ({
+          ok: true,
+          feed: {
+            runId: "market-run-1",
+            finishedAt: now.toISOString(),
+            status: "completed",
+            sources: [],
+            findings: [],
+            rejectedSources: 0,
+            rejectedFindings: 0,
+          },
+        }),
+        draftTimely: async () => ({
+          proposals: [],
+          errors: [],
+          rejected: [],
+          truncations: [],
+          summary: null,
+          model: "test-model",
+          pageDecisions: [],
+          undecided: [],
+        }),
+      })
+    );
+    expect(result.status).toBe("completed");
+    expect(state.clusterWhere[0]).toMatchObject({ projectId: "proj-1", siteId: "site-1" });
+    expect(state.opportunityWhere[0]).toMatchObject({ projectId: "proj-1", siteId: "site-1" });
+    expect(state.opportunityWhere[1]).toMatchObject({
+      projectId: "proj-1",
+      siteId: "site-1",
+      detectedBy: "phase5:weekly",
+      status: "detected",
+    });
+    expect(state.retirementWhere[0]).toMatchObject({
+      projectId: "proj-1",
+      siteId: "site-1",
+      detectedBy: "phase5:weekly",
+      status: "detected",
+      id: { in: ["opp-stale"] },
+      updatedAt: { lt: expect.any(Date) },
+      site: {
+        is: {
+          id: "site-1",
+          projectId: "proj-1",
+          domain: "atelier-harmonie.example",
+          retiredAt: null,
+          project: { is: { retiredAt: null } },
+        },
+      },
+    });
+    expect(result.timely.superseded).toBe(1);
+  });
+
+  it("uses active evidence only and gives storage only evidence supplied to drafting", async () => {
+    const { db, state } = makeDb();
+    let draftIds: string[] = [];
+    let storageIds: string[] = [];
+    const defaultDraft = makeDeps().draftTimely;
+    const result = await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({
+        draftTimely: async (input) => {
+          draftIds = [
+            ...input.knowledgeEvidenceIds,
+            ...(Object.values(input.evidenceByCluster) as Array<Array<{ id: string }>>).flatMap((items) => items.map((item: { id: string }) => item.id)),
+          ];
+          return defaultDraft(input);
+        },
+        storeProposals: async (_db, input) => {
+          storageIds = [...input.evidenceIds];
+          return { stored: [], dropped: [], reproposedClosed: [] };
+        },
+      })
+    );
+    expect(result.status).toBe("completed");
+    expect(state.runWhere).toContainEqual(expect.objectContaining({
+      projectId: "proj-1", siteId: "site-1", kind: "SEO", status: "COMPLETED",
+    }));
+    expect(state.evidenceWhere.every((where) => where.site && where.supersededById === null)).toBe(true);
+    expect(state.evidenceWhere.some((where) => Object.hasOwn(where, "take"))).toBe(false);
+    expect(storageIds).toEqual(draftIds);
+  });
+
+  it("does not supersede existing work when drafting has errors, rejections, truncation, or drops", async () => {
+    for (const partial of [
+      { errors: ["model partial"] },
+      { rejected: [{ title: "bad", reason: "invalid" }] },
+      { truncations: ["some evidence omitted"] },
+      { undecided: ["local-normandie"] },
+    ]) {
+      const { db, state } = makeDb();
+      state.expired.push({ id: "opp-stale", dedupKey: "old-weekly", recommendationDecision: {} });
+      const defaultDraft = makeDeps().draftTimely;
+      await runWeeklyRefresh(
+        db as never,
+        { siteId: "site-1", mode: "execute", now },
+        makeDeps({
+          draftTimely: async (input) => ({ ...await defaultDraft(input), ...partial }),
+        })
+      );
+      expect(state.retirementWhere).toHaveLength(0);
+    }
+
+    const { db, state } = makeDb();
+    state.expired.push({ id: "opp-stale", dedupKey: "old-weekly", recommendationDecision: {} });
+    const defaultDraft = makeDeps().draftTimely;
+    await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({
+        draftTimely: async (input) => defaultDraft(input),
+        storeProposals: async () => ({
+          stored: [],
+          dropped: [{ title: "proposal", reason: "invalid reference" }],
+          reproposedClosed: [],
+        }),
+      })
+    );
+    expect(state.retirementWhere).toHaveLength(0);
+  });
+
+  it("marks an empty-input drafting error partial", async () => {
+    const { db, state } = makeDb();
+    const result = await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({
+        fetchNews: async () => [],
+        fetchMarketResearch: async () => ({
+          ok: true,
+          feed: {
+            runId: "market-run-1",
+            finishedAt: now.toISOString(),
+            status: "completed",
+            sources: [],
+            findings: [],
+            rejectedSources: 0,
+            rejectedFindings: 0,
+          },
+        }),
+        draftTimely: async () => ({ ...emptyResult(), errors: ["draft failed"] }),
+      })
+    );
+    expect(result.status).toBe("partial");
+    expect(state.runs[0]).toMatchObject({ status: "PARTIAL" });
+  });
+
+  it("guards expiry and completion against owner edits and inactive site ownership", async () => {
+    const { db, state } = makeDb();
+    state.expired.push({
+      id: "opp-expired",
+      detectedBy: "phase5:weekly",
+      recommendationDecision: {
+        schemaVersion: "phase3-v1",
+        source: "phase3-topic-map",
+        readiness: "actionable",
+        lane: "timely",
+        kind: "article",
+        title: "Old timely item",
+        summary: "",
+        whyNow: "",
+        evidenceRefs: [],
+        target: { url: "/blog", newAsset: true, section: null },
+        action: "",
+        expectedOutcome: "",
+        effort: "small",
+        confidence: "low",
+        expiresAt: "2026-11-04T00:00:00.000Z",
+        topicSlug: "local-normandie",
+        sources: [],
+        critique: null,
+      },
+      updatedAt: new Date(now.getTime() - 1000),
+    });
+    await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps()
+    );
+    const expiryWhere = state.retirementWhere.find((where) => where.id === "opp-expired");
+    expect(expiryWhere?.updatedAt).toMatchObject({ lt: expect.any(Date) });
+    expect(expiryWhere?.site).toMatchObject({
+      is: {
+        id: "site-1",
+        projectId: "proj-1",
+        domain: "atelier-harmonie.example",
+        retiredAt: null,
+        project: { is: { retiredAt: null } },
+      },
+    });
+    expect(state.runUpdateWhere.at(-1)?.site).toMatchObject({
+      is: {
+        id: "site-1",
+        projectId: "proj-1",
+        domain: "atelier-harmonie.example",
+        retiredAt: null,
+        project: { is: { retiredAt: null } },
+      },
+    });
+  });
+
+  it("returns partial metadata, keeps usable proposals and does not automatically repeat the draft", async () => {
+    const { db, state } = makeDb();
+    const base = makeDeps().draftTimely;
+    let draftCalls = 0;
+    const result = await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({
+        draftTimely: async (input) => {
+          draftCalls += 1;
+          return {
+            ...await base(input),
+            errors: ["model batch failed"],
+            rejected: [{ title: "Bad proposal", reason: "invalid" }],
+            truncations: ["one cluster omitted"],
+            undecided: ["local-normandie"],
+          };
+        },
+      })
+    );
+
+    expect(result.status).toBe("partial");
+    expect(result.timely.proposals).toHaveLength(1);
+    expect(result.timely.errors).toEqual(["model batch failed"]);
+    expect(result.timely.rejected).toEqual([{ title: "Bad proposal", reason: "invalid" }]);
+    expect(result.timely.truncations).toEqual(["one cluster omitted"]);
+    expect(result.timely.undecided).toEqual(["local-normandie"]);
+    const markdown = renderWeeklyReport({
+      ...result,
+      evidenceSelection: { notes: ["review decision retained"], truncations: ["cluster evidence omitted"] },
+      timely: {
+        ...result.timely,
+        dropped: [{ title: "Dropped", reason: "invalid" }],
+      },
+    }, "site.example");
+    expect(markdown).toContain("review decision retained");
+    expect(markdown).toContain("cluster evidence omitted");
+    expect(markdown).toContain("model batch failed");
+    expect(markdown).toContain("Bad proposal — invalid");
+    expect(markdown).toContain("Dropped — invalid");
+    expect(markdown).toContain("Undecided topic: local-normandie");
+    expect(state.runs[0]).toMatchObject({
+      status: "PARTIAL",
+      report: {
+        timely: {
+          proposals: [{ dedupKey: "phase3:timely:abc" }],
+          errors: ["model batch failed"],
+          rejected: [{ title: "Bad proposal", reason: "invalid" }],
+          truncations: ["one cluster omitted"],
+          undecided: ["local-normandie"],
+        },
+      },
+    });
+    const before = state.updated;
+    const existing = await runWeeklyRefresh(db as never, { siteId: "site-1", mode: "execute", now }, makeDeps());
+    expect(existing.status).toBe("partial");
+    expect(existing.timely.errors).toEqual(["model batch failed"]);
+    expect(existing.timely.rejected).toEqual([{ title: "Bad proposal", reason: "invalid" }]);
+    expect(existing.timely.truncations).toEqual(["one cluster omitted"]);
+    expect(existing.timely.undecided).toEqual(["local-normandie"]);
+    expect(draftCalls).toBe(1);
+    expect(state.created).toBe(1);
+    expect(state.updated).toBe(before);
+  });
+
+  it("does not reclaim a RUNNING weekly run", async () => {
+    const { db, state } = makeDb();
+    state.runs.push({ id: "weekly-run-1", status: "RUNNING", report: null });
+
+    await expect(
+      runWeeklyRefresh(db as never, { siteId: "site-1", mode: "execute", now, refresh: true }, makeDeps())
+    ).rejects.toThrow(/already running/);
+    expect(state.updated).toBe(0);
+  });
+
+  it("requires the exact UTC-month topic map identity before drafting", async () => {
+    const { db, state } = makeDb();
+    let drafted = false;
+    await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now: new Date("2026-12-01T00:15:00Z") },
+      makeDeps({
+        draftTimely: async () => {
+          drafted = true;
+          return emptyResult();
+        },
+      })
+    );
+
+    expect(state.runWhere).toContainEqual(expect.objectContaining({
+      idempotencyKey: "topic-map:site-1:2026-12",
+      projectId: "proj-1",
+      siteId: "site-1",
+      kind: "SEO",
+      status: "COMPLETED",
+    }));
+    expect(drafted).toBe(false);
+  });
+
+  it("rejects a completed map for another domain before weekly drafting", async () => {
+    const topicReport = mapReport();
+    topicReport.map.domain = "other.example";
+    const { db } = makeDb({ topicReport });
+    let drafted = false;
+    await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({
+        draftTimely: async () => {
+          drafted = true;
+          return emptyResult();
+        },
+      })
+    );
+    expect(drafted).toBe(false);
+  });
+
+  it("revalidates map identity before storing or superseding after inference", async () => {
+    const options: { mapRevisionValid?: boolean } = { mapRevisionValid: true };
+    const { db, state } = makeDb(options);
+    const defaultDraft = makeDeps().draftTimely;
+    let storeCalls = 0;
+    await expect(
+      runWeeklyRefresh(
+        db as never,
+        { siteId: "site-1", mode: "execute", now },
+        makeDeps({
+          fetchMarketResearch: async () => ({
+            ok: true,
+            feed: {
+              runId: "market-run-1",
+              finishedAt: now.toISOString(),
+              status: "completed",
+              sources: [],
+              findings: [],
+              rejectedSources: 0,
+              rejectedFindings: 0,
+            },
+          }),
+          draftTimely: async (input) => {
+            const result = await defaultDraft(input);
+            options.mapRevisionValid = false;
+            return result;
+          },
+          storeProposals: async (_db, input) => {
+            storeCalls += 1;
+            await input.checkRevision?.({ $queryRaw: async () => [] } as never);
+            return { stored: [], dropped: [], reproposedClosed: [] };
+          },
+        })
+      )
+    ).rejects.toThrow(/topic map changed/);
+
+    expect(storeCalls).toBe(1);
+    expect(state.retirementWhere).toHaveLength(0);
+  });
+
+  it("revalidates map identity inside the supersession transaction", async () => {
+    const options: { mapRevisionValid?: boolean } = { mapRevisionValid: true };
+    const { db, state } = makeDb(options);
+    state.expired.push({ id: "opp-stale", dedupKey: "old-weekly", recommendationDecision: {} });
+    await expect(
+      runWeeklyRefresh(
+        db as never,
+        { siteId: "site-1", mode: "execute", now },
+        makeDeps({
+          fetchMarketResearch: async () => ({
+            ok: true,
+            feed: {
+              runId: "market-run-1",
+              finishedAt: now.toISOString(),
+              status: "completed",
+              sources: [],
+              findings: [],
+              rejectedSources: 0,
+              rejectedFindings: 0,
+            },
+          }),
+          draftTimely: async () => {
+            options.mapRevisionValid = false;
+            return emptyResult();
+          },
+        })
+      )
+    ).rejects.toThrow(/topic map changed/);
+    expect(state.retirementWhere).toHaveLength(0);
+  });
+
+  it("reports cluster-evidence omissions and persists the draft as partial", async () => {
+    const clusterRows = Array.from({ length: 13 }, (_, index) => ({
+      id: `competitor-${index}`,
+      kind: "competitor_rank",
+      dimensions: {
+        query: `query ${index}`,
+        cluster: "local-normandie",
+        domain: `competitor-${index}.example`,
+        rankAbsolute: index + 1,
+      },
+      metrics: {},
+      observedAt: now,
+    }));
+    const { db, state } = makeDb({ clusterRows });
+    const result = await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({ draftTimely: async () => emptyResult() })
+    );
+
+    expect(result.evidenceSelection.truncations).toContainEqual(
+      expect.stringMatching(/queries with competitor data were not sent/)
+    );
+    expect(result.gaps).not.toContainEqual(expect.stringMatching(/cluster evidence omitted/));
+    expect(state.runs[0]).toMatchObject({ status: "PARTIAL" });
+    expect(state.retirementWhere).toHaveLength(0);
+    expect((state.runs[0].report as { evidenceSelection: { truncations: string[] } }).evidenceSelection.truncations).toContainEqual(
+      expect.stringMatching(/queries with competitor data were not sent/)
+    );
+  });
+
+  it("renders every news item and one total stored count", () => {
+    const base = completedWeeklyRun();
+    const result = {
+      ...base,
+      status: "completed" as const,
+      week: "2026-W45",
+      queries: [],
+      evidence: { crawl: 0, gsc: 0, knowledge: 0, questionCoverage: 0 },
+      news: {
+        fetched: 20,
+        stored: 20,
+        omitted: 0,
+        items: Array.from({ length: 20 }, (_, index) => ({
+          provider: "rss",
+          title: `News item ${index + 1}`,
+          url: `https://example.test/${index + 1}`,
+          publishedAt: null,
+          excerpt: null,
+          contentHash: null,
+        })),
+      },
+      market: {
+        status: "skipped" as const,
+        runId: null,
+        finishedAt: null,
+        sourceCount: 0,
+        findingCount: 0,
+        usedSourceCount: 0,
+        usedFindingCount: 0,
+        gap: null,
+        findings: [],
+        notes: [],
+      },
+      gaps: [],
+      evidenceSelection: { notes: [], truncations: [] },
+      timely: {
+        proposals: [],
+        stored: 1,
+        dropped: [],
+        rejected: [],
+        errors: [],
+        truncations: [],
+        undecided: [],
+        expired: 0,
+        superseded: 0,
+        reason: null,
+      },
+      initiatives: { attached: 0, ambiguous: 0 },
+    } as never;
+    const markdown = renderWeeklyReport(result, "site.example");
+    expect(markdown).toContain("News item 20");
+    expect(markdown.match(/Stored proposals:/g)).toHaveLength(1);
+    expect(markdown).not.toContain("  - Stored:");
+  });
+
+  it("reports failed weekly source coverage and keeps pending work", async () => {
+    const { db, state } = makeDb();
+    state.expired.push({ id: "opp-stale", dedupKey: "old-weekly", recommendationDecision: {} });
+    let calls = 0;
+    const result = await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({
+        fetchNews: async () => {
+          calls += 1;
+          if (calls === 1) throw new Error("offline source");
+          return [recentNews()];
+        },
+      })
+    );
+    expect(result.status).toBe("completed");
+    expect(result.gaps).toContainEqual(expect.stringMatching(/weekly news queries failed; source coverage is incomplete/));
+    expect(state.retirementWhere).toHaveLength(0);
+    expect(result.timely.proposals).toHaveLength(1);
+  });
+
+  it("keeps a completed-with-gaps market collection visible and does not supersede", async () => {
+    const { db, state } = makeDb();
+    state.expired.push({ id: "opp-stale", dedupKey: "old-weekly", recommendationDecision: {} });
+    const result = await runWeeklyRefresh(
+      db as never,
+      { siteId: "site-1", mode: "execute", now },
+      makeDeps({
+        fetchMarketResearch: async () => ({
+          ok: true,
+          feed: {
+            runId: "market-run-1",
+            finishedAt: now.toISOString(),
+            status: "completed_with_gaps",
+            sources: [],
+            findings: [],
+            rejectedSources: 0,
+            rejectedFindings: 0,
+          },
+        }),
+      })
+    );
+    expect(result.gaps).toContainEqual(expect.stringMatching(/completed with gaps/));
+    expect(state.retirementWhere).toHaveLength(0);
+  });
+
   it("returns an existing weekly run without redoing the work", async () => {
     const { db, state } = makeDb();
-    state.runs.push({ id: "weekly-run-1", status: "COMPLETED", report: { evidence: { crawl: 1, gsc: 2, knowledge: 3, questionCoverage: 4 }, news: { fetched: 1, stored: 1, items: [] }, timely: { proposals: [], stored: 0, dropped: [], reason: "old" } } });
+    const cached = completedWeeklyRun();
+    const report = cached.report as Record<string, unknown>;
+    state.runs.push({ ...cached, report: { ...report, evidence: { crawl: 1, gsc: 2, knowledge: 3, questionCoverage: 4 }, timely: { proposals: [], stored: 0, dropped: [], rejected: [], errors: [], truncations: [], undecided: [], expired: 0, superseded: 0, reason: "old" } } });
     let backfills = 0;
     const result = await runWeeklyRefresh(
       db as never,
@@ -424,6 +1021,17 @@ describe("weekly refresh", () => {
     expect(result.status).toBe("existing");
     expect(backfills).toBe(0);
     expect(result.evidence.crawl).toBe(1);
+  });
+
+  it("refuses a refresh claim if updatedAt changed after the run was read", async () => {
+    const { db, state } = makeDb({ bumpUpdatedAtOnClaim: true });
+    const existing = { ...completedWeeklyRun(), updatedAt: new Date(now.getTime()) };
+    state.runs.push(existing);
+
+    await expect(
+      runWeeklyRefresh(db as never, { siteId: "site-1", mode: "execute", now, refresh: true }, makeDeps())
+    ).rejects.toThrow(/ownership or status changed/);
+    expect(state.runs[0].status).toBe("COMPLETED");
   });
 
   it("reads the platform weekly market feed with bearer auth, no redirects and a timeout, before RSS", async () => {

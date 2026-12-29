@@ -54,6 +54,7 @@ function storedOpportunity(overrides: Record<string, unknown> = {}) {
   return {
     id: "op1",
     projectId: "proj-1",
+    siteId: "site-1",
     status: "detected",
     type: "O1_winnable_rank",
     title: intervention.title,
@@ -228,6 +229,7 @@ describe("monthly-intervention/1 individual acceptance gate", () => {
       title: opportunity.title,
       assignedTo: "dana",
       expectedProjectId: "proj-1",
+        expectedSiteId: "site-1",
       recommendationDecision: reordered,
     });
     expect(taskId).toBe("task-1");
@@ -242,6 +244,7 @@ describe("monthly-intervention/1 individual acceptance gate", () => {
         title: opportunity.title,
         assignedTo: "dana",
         expectedProjectId: "proj-1",
+        expectedSiteId: "site-1",
         recommendationDecision: stale,
       })
     ).rejects.toThrow(/changed since this page was loaded/);
@@ -251,6 +254,7 @@ describe("monthly-intervention/1 individual acceptance gate", () => {
         title: opportunity.title,
         assignedTo: "dana",
         expectedProjectId: "proj-1",
+        expectedSiteId: "site-1",
         expectedDecisionId: "decision-stale",
       })
     ).rejects.toThrow(/changed since this page was loaded/);
@@ -293,6 +297,7 @@ describe("monthly-intervention/1 individual acceptance gate", () => {
           title: opportunity.title,
           assignedTo: "dana",
           expectedProjectId: "proj-1",
+        expectedSiteId: "site-1",
         })
       ).rejects.toThrow(/cannot be accepted/);
     }
@@ -306,6 +311,7 @@ describe("monthly-intervention/1 individual acceptance gate", () => {
         title: monitored.title,
         assignedTo: "dana",
         expectedProjectId: "proj-1",
+        expectedSiteId: "site-1",
       })
     ).rejects.toThrow(/disposition "monitor" cannot be accepted/);
   });
@@ -317,13 +323,15 @@ describe("monthly-intervention/1 individual acceptance gate", () => {
       acceptOpportunityIntoTaskInTransaction(db as never, "op1", {
         title: opportunity.title,
         assignedTo: "dana",
-      })
+        expectedSiteId: "site-1",
+      } as never)
     ).rejects.toThrow(/requires its project scope/);
     await expect(
       acceptOpportunityIntoTaskInTransaction(db as never, "op1", {
         title: opportunity.title,
         assignedTo: "dana",
         expectedProjectId: "proj-2",
+        expectedSiteId: "site-1",
       })
     ).rejects.toThrow(/does not belong to the site's project/);
     await expect(
@@ -331,6 +339,7 @@ describe("monthly-intervention/1 individual acceptance gate", () => {
         title: opportunity.title,
         assignedTo: " ",
         expectedProjectId: "proj-1",
+        expectedSiteId: "site-1",
       })
     ).rejects.toThrow(/human executor/);
     expect(store.get("op1")).toMatchObject({ status: "detected" });
@@ -410,6 +419,7 @@ describe("monthly-intervention/1 acceptance baseline capture", () => {
       title: opportunity.title,
       assignedTo: "dana",
       expectedProjectId: "proj-1",
+        expectedSiteId: "site-1",
     });
     expect(baselines).toHaveLength(1);
     expect(baselines[0]).toMatchObject({
@@ -435,6 +445,7 @@ describe("monthly-intervention/1 acceptance baseline capture", () => {
       title: opportunity.title,
       assignedTo: "dana",
       expectedProjectId: "proj-1",
+        expectedSiteId: "site-1",
     });
     expect(baselines).toHaveLength(1);
     expect(baselines[0]).toMatchObject({

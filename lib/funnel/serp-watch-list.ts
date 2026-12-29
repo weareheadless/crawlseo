@@ -2,6 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 
 import { queryFromDedupKey } from "@/lib/funnel/cluster-resolver";
 import { opportunityOrder } from "@/lib/funnel/opportunity-order";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 
 /**
  * CMP-004: the monthly SERP watch list.
@@ -113,24 +114,30 @@ export type WatchListDb = Pick<PrismaClient, "evidenceRecord" | "opportunity">;
  */
 export async function readWatchList(
   db: WatchListDb,
-  input: { projectId: string; monthStart: Date; perCallMicros: number; cap?: number }
+  input: { projectId: string; siteId: string; monthStart: Date; locale: string; perCallMicros: number; cap?: number }
 ): Promise<WatchList> {
+  const monthEnd = new Date(Date.UTC(input.monthStart.getUTCFullYear(), input.monthStart.getUTCMonth() + 1, 1));
   const [memberships, opportunities, samples] = await Promise.all([
     db.evidenceRecord.findMany({
-      where: { projectId: input.projectId, kind: "keyword_universe_membership", supersededById: null },
+      where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "keyword_universe_membership" },
       select: { dimensions: true },
     }),
     db.opportunity.findMany({
-      where: { projectId: input.projectId, status: { in: ["detected", "accepted", "in_progress"] } },
+      where: {
+        projectId: input.projectId,
+        siteId: input.siteId,
+        project: { retiredAt: null },
+        site: { projectId: input.projectId, retiredAt: null, project: { retiredAt: null } },
+        status: { in: ["detected", "accepted", "in_progress"] },
+      },
       select: { dedupKey: true, scoreValue: true, title: true },
       orderBy: opportunityOrder(),
     }),
     db.evidenceRecord.findMany({
       where: {
-        projectId: input.projectId,
+        ...activeSiteEvidence(input.projectId, input.siteId),
         kind: "serp_snapshot",
-        supersededById: null,
-        observedAt: { gte: input.monthStart },
+        observedAt: { gte: input.monthStart, lt: monthEnd },
       },
       select: { dimensions: true },
     }),
@@ -163,6 +170,7 @@ export async function readWatchList(
 
   const alreadySampled = new Set(
     samples
+      .filter((row) => (row.dimensions as { locale?: string })?.locale === input.locale)
       .map((row) => (row.dimensions as { query?: string })?.query)
       .filter((query): query is string => typeof query === "string")
       .map((query) => query.trim().toLowerCase())

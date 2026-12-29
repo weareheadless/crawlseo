@@ -12,7 +12,7 @@ const mockDb = vi.hoisted(() => ({
 
 vi.mock("@/lib/db", () => ({ db: mockDb }));
 
-import { ConnectorError, reserveConnectorBudget, reserveProjectConnectorBudget, projectConnectorBudget, settleConnectorBudget, updateConnectorBudgetPolicy } from "@/lib/connectors/service";
+import { claimConnectorBudget, ConnectorError, reserveConnectorBudget, reserveProjectConnectorBudget, projectConnectorBudget, settleConnectorBudget, updateConnectorBudgetPolicy } from "@/lib/connectors/service";
 
 const principal = { credentialId: "credential-1", servicePrincipalId: "principal-1", workspaceId: "workspace-1", projectId: "project-1", scopes: ["connector:read", "connector:write"] };
 const site = { id: "site-1", projectId: "project-1", domain: "example.com", project: { id: "project-1", externalProjectId: "external-1", workspaceId: "workspace-1" }, connectorBinding: { projectId: "project-1", status: "ACTIVE", generation: 1, executor: "weareheadless" } };
@@ -105,11 +105,49 @@ describe("project research budget ledger", () => {
     expect(mockDb.researchBudgetReservation.create).not.toHaveBeenCalled();
   });
 
+  it.each(["RESERVED", "SETTLED", "UNCERTAIN"])("does not dispatch again on a %s receipt", async (status) => {
+    const first = await claimConnectorBudget(principal, input());
+    expect(first.created).toBe(true);
+    mockDb.researchBudgetReservation.findUnique.mockResolvedValue({ ...first.reservation, status });
+    expect(await claimConnectorBudget(principal, input())).toMatchObject({ created: false, reservation: { status } });
+    expect(mockDb.researchBudgetReservation.create).toHaveBeenCalledTimes(1);
+  });
+
   it("does not reuse a released idempotency key for a new paid dispatch", async () => {
     mockDb.researchBudgetReservation.findUnique.mockResolvedValue({ id: "reservation-1", projectId: "project-1", siteId: "site-1",
       period: month(), policyRevision: 4, amountMicros: BigInt(25_000), currency: "USD", operation: "seo_monthly_research",
       detail: null, status: "RELEASED" });
     await expect(reserveConnectorBudget(principal, input())).rejects.toMatchObject({ status: 409 });
+    expect(mockDb.researchBudgetReservation.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["RESERVED", "UNCERTAIN", "SETTLED"])("stops at a %s successor after two pre-dispatch releases", async (status) => {
+    const rows = new Map<string, Record<string, unknown>>();
+    mockDb.researchBudgetReservation.findUnique.mockImplementation(({ where }) =>
+      rows.get(where.projectId_idempotencyKey.idempotencyKey) ?? null);
+    mockDb.researchBudgetReservation.create.mockImplementation(({ data }) => {
+      const row = { ...data, id: `reservation-${rows.size}` };
+      rows.set(data.idempotencyKey, row);
+      return row;
+    });
+    const claim = () => claimConnectorBudget(principal, input(), { retryReleased: true });
+    for (const state of ["RELEASED", "RELEASED", status]) {
+      const result = await claim();
+      expect(result.created).toBe(true);
+      Object.assign(result.reservation, { status: state });
+    }
+    expect(await claim()).toMatchObject({ created: false, reservation: { id: "reservation-2", status } });
+    expect(rows.size).toBe(3);
+    expect(mockDb.researchBudgetReservation.create).toHaveBeenCalledTimes(3);
+  });
+
+  it("rechecks the fingerprint on each released successor before allowing a new claim", async () => {
+    const first = { ...input(), id: "first", status: "RELEASED" };
+    mockDb.researchBudgetReservation.findUnique
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce({ ...first, id: "second", detail: { knowledgeRevision: 3 } });
+    await expect(claimConnectorBudget(principal, input(), { retryReleased: true }))
+      .rejects.toThrow(/different work/);
     expect(mockDb.researchBudgetReservation.create).not.toHaveBeenCalled();
   });
 

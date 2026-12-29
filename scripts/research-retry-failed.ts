@@ -32,21 +32,22 @@ async function main() {
   const key = value("--site");
   if (!key) throw new Error("Pass --site <domain-or-id>");
   const site = await db.site.findFirst({
-    where: { OR: [{ id: key }, { domain: key.replace(/^www\./, "") }] },
+    where: { retiredAt: null, project: { retiredAt: null }, OR: [{ id: key }, { domain: key.replace(/^www\./, "") }] },
     select: { id: true, domain: true, projectId: true },
   });
   if (!site) throw new Error(`No site for ${key}`);
   if (!site.projectId) throw new Error(`${site.domain} has no project`);
 
-  const runId = value("--run") ?? (await db.researchRun.findFirst({
-    where: { siteId: site.id, planVersion: { not: null } },
+  const requestedRun = value("--run");
+  const runId = (await db.researchRun.findFirst({
+    where: { projectId: site.projectId, siteId: site.id, ...(requestedRun ? { id: requestedRun } : { planVersion: { not: null } }) },
     orderBy: [{ completedAt: "desc" }, { id: "desc" }],
     select: { id: true },
   }))?.id;
   if (!runId) throw new Error(`${site.domain} has no plan run`);
 
   const evidence = await db.evidenceRecord.findMany({
-    where: { projectId: site.projectId, kind: "research_finding", supersededById: null },
+    where: { projectId: site.projectId, siteId: site.id, kind: "research_finding", supersededById: null },
     orderBy: { observedAt: "desc" },
     select: { id: true, dimensions: true },
   });

@@ -1,4 +1,5 @@
 import { chatJson } from "@/lib/ai/chat";
+import { ChatDispatchError } from "@/lib/ai/dispatch-error";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 
 /**
@@ -223,6 +224,7 @@ export function collectNewsTakeCandidates(input: {
  * not produce.
  */
 export async function synthesizeNewsTakes(input: {
+  beforeAttempt?: () => Promise<void>;
   context: {
     domain: string;
     language: string;
@@ -287,12 +289,14 @@ export async function synthesizeNewsTakes(input: {
   let decoded: unknown;
   try {
     decoded = await chatJson({
+      beforeAttempt: input.beforeAttempt,
       config,
       system: "You turn market news into one honest, owner-facing sentence per item, with a label from a fixed set.",
       user: prompt,
       attempts: 2,
     });
   } catch (error) {
+    if (error instanceof ChatDispatchError) throw error;
     throw new NewsTakeError(
       error instanceof Error ? error.message : "The news model could not be reached",
     );

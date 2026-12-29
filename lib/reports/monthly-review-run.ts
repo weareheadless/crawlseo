@@ -381,6 +381,7 @@ export async function loadMonthlyReviewInputs(input: {
   const cardRows = (await client.opportunity.findMany({
     where: {
       projectId: site.projectId,
+      siteId: site.id,
       status: { in: ["detected", "accepted", "in_progress"] },
       firstDetectedAt: { lte: input.cutoff },
     },

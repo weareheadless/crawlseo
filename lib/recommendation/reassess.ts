@@ -4,7 +4,8 @@ import { contentWriterConfigured } from "@/lib/ai-seo/writer";
 import { parsePersistedDecision } from "@/lib/recommendation/contracts";
 import { buildEvidencePacket } from "@/lib/recommendation/packet";
 import { fallbackDedupKey } from "@/lib/recommendation/projection";
-import { assessFinding, findReusableDecision, type AssessmentRunDb, type FindingForAssessment } from "@/lib/recommendation/run";
+import { assessFinding, assessmentDispatch, findReusableDecision, type AssessmentRunDb, type FindingForAssessment } from "@/lib/recommendation/run";
+import { rethrowDispatchLoss, type ResearchDispatch } from "@/lib/research/dispatch-authority";
 import { AnalysisLedger } from "@/lib/recommendation/ledger";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import type { assessRecommendation } from "@/lib/recommendation/assess";
@@ -74,12 +75,15 @@ export async function reassessProjectRecommendations(
     projectId: string;
     siteId: string;
     dryRun?: boolean;
+    dispatch?: ResearchDispatch;
     maxAssessments?: number;
     assessor?: typeof assessRecommendation;
     /** Shared across candidates so one run has one budget. */
     ledger?: AnalysisLedger;
   }
 ): Promise<ReassessResult> {
+  const { beforeDispatch, write } = assessmentDispatch(db, opts);
+  await beforeDispatch?.();
   const result: ReassessResult = {
     findings: 0,
     current: 0,
@@ -109,10 +113,15 @@ export async function reassessProjectRecommendations(
   // in the existing raw-response table, so a repeatedly failing early candidate
   // moves behind candidates that have not had a turn.
   const progressRows = await db.rawProviderResponse.findMany({
-    where: { provider: "recommendation-analysis", product: "candidate-progress" },
+    where: {
+      provider: "recommendation-analysis", product: "candidate-progress",
+      AND: [
+        { payload: { path: ["projectId"], equals: opts.projectId } },
+        { payload: { path: ["siteId"], equals: opts.siteId } },
+      ],
+    },
     select: { payload: true },
     orderBy: { requestedAt: "desc" },
-    take: 500,
   });
   const lastAttempt = new Map<string, number>();
   const lastOutcome = new Map<string, string>();
@@ -141,7 +150,7 @@ export async function reassessProjectRecommendations(
 
   const recordProgress = async (findingId: string, outcome: string): Promise<void> => {
     try {
-      await db.rawProviderResponse.create({
+      await write((tx) => tx.rawProviderResponse.create({
         data: {
           provider: "recommendation-analysis",
           product: "candidate-progress",
@@ -157,8 +166,10 @@ export async function reassessProjectRecommendations(
             outcome,
           } as never,
         },
-      });
+      }));
     } catch (error) {
+      rethrowDispatchLoss(error);
+      if (opts.dispatch) throw error;
       console.error("[recommendation] failed to record candidate progress", error);
     }
   };
@@ -173,7 +184,7 @@ export async function reassessProjectRecommendations(
       continue;
     }
     const stored = await db.researchFinding.findUnique({
-      where: { id: findingId },
+      where: { id: findingId, run: { projectId: opts.projectId, siteId: opts.siteId } },
       select: { id: true, runId: true, type: true, theme: true, summary: true, evidenceSourceIds: true, createdAt: true },
     });
     if (!stored) {
@@ -303,6 +314,7 @@ export async function reassessProjectRecommendations(
 
     attempts += 1;
     const assessed = await assessFinding(db, {
+      dispatch: opts.dispatch,
       projectId: opts.projectId,
       siteId: opts.siteId,
       finding: candidate,
