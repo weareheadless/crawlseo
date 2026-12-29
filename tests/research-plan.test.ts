@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildResearchPlanPrompt,
   parseResearchPlan,
+  readStoredResearchPlan,
   planSignalTruncations,
   RESEARCH_LENS_CATALOG,
   ResearchPlanError,
@@ -125,30 +126,22 @@ describe("research plan parsing", () => {
     expect(result.dropped).toHaveLength(2);
   });
 
-  it("requires at least three usable questions", () => {
-    expect(() => parseResearchPlan(rawPlan([question(), question({ id: "q2", lens: "voice" })]), meta())).toThrow(ResearchPlanError);
+  it("rejects an empty investigation", () => {
+    expect(() => parseResearchPlan(rawPlan([]), meta())).toThrow(ResearchPlanError);
   });
 
-  it("requires a buyer-voice question", () => {
-    expect(() =>
-      parseResearchPlan(
-        rawPlan([
-          question({ id: "q1", lens: "demand" }),
-          question({ id: "q2", lens: "competitor" }),
-          question({ id: "q3", lens: "market" }),
-        ]),
-        meta(),
-      ),
-    ).toThrow(/buyer-voice/);
+  it("round trips a single investigator-selected lens without requiring unrelated questions", () => {
+    const { plan } = parseResearchPlan(rawPlan([question({ lens: "competitor", sources: ["competitor"] })]), meta());
+    expect(readStoredResearchPlan(plan)?.questions).toMatchObject([{ lens: "competitor" }]);
   });
 
   it("refuses more than two paid demand questions", () => {
     expect(() =>
       parseResearchPlan(
         rawPlan([
-          question({ id: "q1", lens: "demand" }),
-          question({ id: "q2", lens: "demand" }),
-          question({ id: "q3", lens: "demand" }),
+          question({ id: "q1", lens: "market", sources: ["demand"] }),
+          question({ id: "q2", lens: "competitor", sources: ["demand"] }),
+          question({ id: "q3", lens: "local", sources: ["demand"] }),
           question({ id: "q4", lens: "voice" }),
         ]),
         meta(),

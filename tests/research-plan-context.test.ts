@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/db", () => ({
   db: {
+    site: { findFirst: vi.fn(async () => ({ id: "site-1", projectId: "project-1" })) },
     researchPolicy: { findUnique: vi.fn(async () => null) },
     siteProfile: { findUnique: vi.fn(async () => null) },
     crawl: { findFirst: vi.fn(async () => null) },

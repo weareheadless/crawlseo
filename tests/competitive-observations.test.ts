@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { lookupCompetitiveObservations } from "@/lib/research/competitive-observations";
+import { planCompetition } from "@/lib/research/plan-competition";
 import {
   buildCompetitiveRequest, competitiveLocale, competitiveScope, type CompetitiveRequest,
 } from "@/lib/dataforseo/competitive-requests";
@@ -47,13 +48,28 @@ function dbWith(rows: ReturnType<typeof evidence>[], validSite = true) {
 }
 
 describe("read-only competitive observations", () => {
+  it("counts oversized UTF-8 rows without hiding other results or losing access to the original", async () => {
+    const title = "界".repeat(5000);
+    const db = dbWith([evidence({ id: "deep", payload: { organic: [
+      { rank: 1, url: "https://rival.example/original", title },
+      { rank: 2, url: "https://other.example/article", title: "Other" },
+    ] } })]);
+    const scope = { projectId: site.projectId, siteId: site.id, cutoff };
+    const reader = db as unknown as Parameters<typeof lookupCompetitiveObservations>[0];
+    const prompt = planCompetition(await lookupCompetitiveObservations(reader, scope));
+    expect(prompt.omitted.organic).toBe(1);
+    expect(prompt.rows).toMatchObject([{ surface: "organic", observation: { rank: 2 } }]);
+    const original = await lookupCompetitiveObservations(reader, { ...scope, url: "https://rival.example/original" });
+    expect(original.organic).toMatchObject([{ title, evidenceId: "deep", rawResponseId: "raw-deep" }]);
+  });
+
   it("requires project and site and validates the project/site relationship before reading", async () => {
     const db = dbWith([], false);
     await expect(lookupCompetitiveObservations(db as never, {
       projectId: "project-1", siteId: "site-1", cutoff,
     })).rejects.toThrow("does not belong");
     expect(db.site.findFirst).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: "site-1", projectId: "project-1", retiredAt: null },
+      where: { id: "site-1", projectId: "project-1", retiredAt: null, project: { retiredAt: null } },
     }));
     expect(db.evidenceRecord.findMany).not.toHaveBeenCalled();
     await expect(lookupCompetitiveObservations(db as never, {

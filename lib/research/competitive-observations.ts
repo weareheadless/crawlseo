@@ -329,7 +329,7 @@ export async function lookupCompetitiveObservations(
   if (!input.projectId.trim() || !input.siteId.trim()) throw new Error("projectId and siteId are required");
   if (!(input.cutoff instanceof Date) || !Number.isFinite(input.cutoff.getTime())) throw new Error("cutoff must be a valid Date");
   const site = await db.site.findFirst({
-    where: { id: input.siteId, projectId: input.projectId, retiredAt: null },
+    where: { id: input.siteId, projectId: input.projectId, retiredAt: null, project: { retiredAt: null } },
     select: { id: true, projectId: true },
   });
   if (!site || site.id !== input.siteId || site.projectId !== input.projectId) {
@@ -344,6 +344,8 @@ export async function lookupCompetitiveObservations(
       where: {
         projectId: input.projectId,
         siteId: input.siteId,
+        site: { projectId: input.projectId, retiredAt: null },
+        project: { retiredAt: null },
         kind: { in: ["serp_snapshot", "ai_visibility_observation", "competitive_snapshot"] },
         observedAt: { lte: input.cutoff },
         createdAt: { lte: input.cutoff },

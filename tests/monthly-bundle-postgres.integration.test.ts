@@ -587,6 +587,15 @@ dbDescribe("monthly bundle on disposable PostgreSQL", () => {
       expect(history.coverage).toMatchObject({ dedicatedMaps: "observed", competitiveLabs: "observed" });
       expect(history.competitiveSnapshots.flatMap((row) => row.mapsItems)).toMatchObject([{ item: { place_id: "place-1" } }]);
       expect(history.competitiveSnapshots.flatMap((row) => row.relevantPageItems)).toMatchObject([{ item: { etv: 12 } }]);
+      const planning = await loadResearchPlanInput(site.id);
+      const prompt = buildResearchPlanPrompt(planning).user;
+      for (const snapshot of history.competitiveSnapshots) {
+        expect(prompt).toContain(snapshot.evidenceId);
+        expect(prompt).toContain(snapshot.rawResponseId!);
+      }
+      expect(prompt).toContain('"place_id":"place-1"');
+      expect(prompt).toContain('"etv":12');
+      expect(planning.signals.competition?.rows.some(row => row.surface === "organic")).toBe(true);
       expect(first.sections.find((section) => section.name === "competitive"))
         .toMatchObject({ status: "stored", stored: 2, costMicros: 14_120, paidCalls: 2 });
       expect(first.sections.find((section) => section.name === "keyword_discovery"))

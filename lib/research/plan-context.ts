@@ -6,6 +6,8 @@ import { db } from "@/lib/db";
 import { readFirstPartyVoice } from "@/lib/research/first-party-voice";
 import { readDemandTrends } from "@/lib/research/trend-delta";
 import { readPlanSearchObservations } from "@/lib/research/search-observations";
+import { lookupCompetitiveObservations } from "./competitive-observations";
+import { planCompetition } from "./plan-competition";
 import type { BuildResearchPlanInput } from "@/lib/research/plan";
 
 // Search Console ranks by clicks, then impressions. Prior findings are newest first.
@@ -37,7 +39,7 @@ export async function loadResearchPlanInput(
   };
 
   const [context, policy, profile, topQueries, topPages, crawl, priorFindings, priorFindingCount,
-    demandTrends, firstPartyVoice, searchObservations, queryTotal, pageTotal] = await Promise.all([
+    demandTrends, firstPartyVoice, searchObservations, queryTotal, pageTotal, competition] = await Promise.all([
     resolveSiteContext(db, siteId),
     db.researchPolicy.findUnique({
       where: { siteId },
@@ -63,6 +65,7 @@ export async function loadResearchPlanInput(
     readPlanSearchObservations(db, { siteId, projectId, cutoff: now }),
     db.keyword.groupBy({ by: ["query"], where: metricsWhere }),
     db.page.groupBy({ by: ["url"], where: metricsWhere }),
+    projectId ? lookupCompetitiveObservations(db, { siteId, projectId, cutoff: now }).then(planCompetition) : undefined,
   ]);
 
   return {
@@ -112,6 +115,7 @@ export async function loadResearchPlanInput(
       demandTrends,
       firstPartyVoice,
       searchObservations,
+      competition,
       now,
     },
     requiredQuestions: options.requiredQuestions,

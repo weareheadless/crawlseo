@@ -189,7 +189,12 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   comparisons; a lone measurement has no direction. It also receives attributed
   People Also Ask questions and Google AI Overview answers/citations from successful,
   scoped stored SERPs or AI-visibility evidence. Per-surface prompt bytes are bounded
-  and omitted, invalid and excluded evidence are counted. Planning makes no provider
+  and omitted, invalid and excluded evidence are counted. The planner can choose
+  one focused question without mandatory lenses. The two-question demand limit
+  counts requested sources. Stored organic, local pack, Maps, ranked keyword and
+  relevant page observations each have a separate 12 KiB prompt allowance,
+  newest first. The scoped history reader retains results outside the prompt.
+  Planning makes no provider
   purchase; these are stored observations, not fresh answers. Smoke charters:
   `npm run research:smoke` (`scripts/research-smoke.ts`).
 - **Recovery.** `lib/research/recovery.ts` reaps stuck runs every 10 minutes.

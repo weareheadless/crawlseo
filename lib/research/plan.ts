@@ -2,6 +2,7 @@ import { chatJson } from "@/lib/ai/chat";
 import { ChatDispatchError } from "@/lib/ai/dispatch-error";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import type { FirstPartyVoice } from "@/lib/research/first-party-voice";
+import type { planCompetition } from "./plan-competition";
 import { searchCoverageNote, type PlanSearchObservations } from "@/lib/research/search-observations";
 import type { DemandTrends } from "@/lib/research/trend-delta";
 import type { SiteBrief } from "@/lib/site/brief";
@@ -145,7 +146,7 @@ export const RESEARCH_LENS_CATALOG: ReadonlyArray<{
 ];
 
 export const RESEARCH_PLAN_MAX_QUESTIONS = 8;
-export const RESEARCH_PLAN_MIN_QUESTIONS = 3;
+export const RESEARCH_PLAN_MIN_QUESTIONS = 1;
 export const RESEARCH_PLAN_MAX_QUERIES = 12;
 export const RESEARCH_PLAN_MAX_QUERIES_PER_QUESTION = 5;
 /** A whyNow longer than this is cut at a sentence or word boundary, not rejected. */
@@ -218,6 +219,7 @@ export type ResearchPlanSignals = {
    */
   demandTrends?: DemandTrends;
   searchObservations?: PlanSearchObservations;
+  competition?: ReturnType<typeof planCompetition>;
   firstPartyVoice?: FirstPartyVoice;
   now: Date;
 };
@@ -225,6 +227,8 @@ export type ResearchPlanSignals = {
 /** Counts use the same selections the prompt renders, including reader-side limits. */
 export function planSignalTruncations(signals: ResearchPlanSignals) {
   const counts = {
+    ...Object.fromEntries(Object.entries(signals.competition?.omitted ?? {})
+      .map(([surface, count]) => [`plan_competition_${surface}`, count])),
     plan_queries: signals.topQueryCount - signals.topQueries.length,
     plan_pages: signals.topPageCount - signals.topPages.length,
     plan_findings: (signals.priorFindingCount ?? 0) - signals.priorFindings.length,
@@ -415,7 +419,13 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
     ...(signals.firstPartyVoice?.notes ?? []),
     "",
     "## Competitors",
-    signals.competitors.length ? signals.competitors.join(", ") : "None recorded. Do not invent competitors.",
+    signals.competitors.length ? signals.competitors.join(", ") : "None declared. Assess competitive relevance from evidence.",
+    ...(signals.competition ? [
+      "Stored results, newest first per surface. Only compare like queries, locales, devices, dates and Maps points across periods. Keep organic and absolute positions distinct. Visibility alone does not establish commercial relevance.",
+      `Coverage: ${JSON.stringify(signals.competition.coverage)}`,
+      `Observations omitted from this prompt: ${JSON.stringify(signals.competition.omitted)}`,
+      ...signals.competition.rows.map(row => JSON.stringify(row)),
+    ] : ["Competitive measurements unavailable."]),
     "",
     "## What earlier runs already found",
     `Latest findings: ${signals.priorFindings.length} of ${signals.priorFindingCount ?? signals.priorFindings.length}.`,
@@ -428,7 +438,7 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
     `The current month is ${month}. Plan for this tenant, in its language and market.`,
     `Produce between ${RESEARCH_PLAN_MIN_QUESTIONS} and ${RESEARCH_PLAN_MAX_QUESTIONS} questions.`,
     "Every question must inform a decision this business can actually make in the next cycle. State the decision and how success will be measured.",
-    "At least one question must use the demand lens and at least one must use the voice lens.",
+    "Choose the questions and lenses that matter here. A single focused question is sufficient.",
     "Prefer a specific tension (a segment, offer, place, season or competitor) over a broad topic.",
     "Do not ask what the site already answers; do not ask a question whose answer would not change any action.",
     "Do not invent facts, figures, sources, dates, events or competitors. If a fact is unknown, ask for it or leave it out.",
@@ -437,7 +447,6 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
     `At most ${RESEARCH_PLAN_MAX_QUERIES} queries in the whole plan.`,
     "Use only the sources listed for each lens. Use calendar for seasonality and events; use ai_answers only for AI visibility.",
     "The runner can collect news, community and competitor evidence. first_party uses the site's own crawl and facts. demand and ai_answers can use stored monthly measurements, including Google AI Overviews with citations where available. This run buys no additional answers. Calendar data is unavailable. Identify missing evidence.",
-    "At least one question per run must use news, community or competitor, so the run has collectable evidence.",
     "A why-now must name a real timing signal (season, event, regulation, competitor move, demand shift), not 'it is important'.",
     "",
     ...(input.requiredQuestions && input.requiredQuestions.length > 0
@@ -584,7 +593,6 @@ export function parseResearchPlan(
   const candidates: ResearchQuestion[] = [];
   const seenIds = new Set<string>();
   const seenQuestions = new Set<string>();
-  let demandQuestions = 0;
 
   for (const [index, entry] of decoded.questions.entries()) {
     const parsed = parseQuestion(entry, index);
@@ -603,7 +611,6 @@ export function parseResearchPlan(
       dropped.push(`${candidate.id}: duplicate question`);
       continue;
     }
-    if (candidate.lens === "demand") demandQuestions += 1;
     seenIds.add(candidate.id);
     seenQuestions.add(key);
     candidates.push(candidate);
@@ -644,11 +651,8 @@ export function parseResearchPlan(
       `The research plan had ${questions.length} usable question(s); ${RESEARCH_PLAN_MIN_QUESTIONS} are required. ${dropped.slice(0, 3).join("; ")}`,
     );
   }
-  if (demandQuestions > 2) {
+  if (questions.filter(question => question.sources.includes("demand")).length > 2) {
     throw new ResearchPlanError("The research plan asked for paid demand data on more than two questions");
-  }
-  if (!questions.some((question) => question.lens === "voice")) {
-    throw new ResearchPlanError("The research plan has no buyer-voice question");
   }
 
   const notes = clean((decoded as { notes?: unknown }).notes);
