@@ -97,7 +97,11 @@ describe("stored research plan", () => {
       ...valid,
       questions: [{ ...valid.questions[0], lens: "invented" }, valid.questions[1], valid.questions[2]],
     })).toBeNull();
-    // Fewer than the contract minimum is not a plan the contract accepts.
-    expect(readStoredResearchPlan({ ...valid, questions: valid.questions.slice(0, 2) })).toBeNull();
+    expect(readStoredResearchPlan({ ...valid, questions: [] })).toBeNull();
+  });
+
+  it("restores a focused two-question plan without adding another lens", () => {
+    const focused = plan([question({ id: "q1" }), question({ id: "q2" })]);
+    expect(readStoredResearchPlan(focused)).toEqual(focused);
   });
 });
