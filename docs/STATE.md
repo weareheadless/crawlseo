@@ -108,7 +108,7 @@ additional background model call for sites on other cadences.
 
 For private evaluation, `scripts/opportunity-evidence.ts <new-directory>`
 captures a read-only repeatable snapshot outside the checkout for every active
-site with a completed crawl: business brief, latest completed crawl, 56 complete
+site with a completed crawl: business brief, latest two distinct completed crawl times where available, 56 complete
 UTC days of GSC query rows and stored GA4 periods. New captures include exact
 query/page totals with observed days, impression-weighted position and links
 to every contributing row. Version 2 includes stored organic, local and AI
@@ -130,7 +130,8 @@ after discovery. After independent review, `finish` on the parent records all
 decisions, including holds and declined proposals. Missing reviews leave a
 failure receipt and can be retried. Later captures carry prior reviews by
 project and site. For a separate private Gateway ledger, `run` combines
-capture, Luna competition analysis, Astra discovery, independent Sol review and validation. It records
+capture, independent Luna investigations (competition, market, analytics,
+search and website), Astra discovery, Sol review and validation. It records
 attempts, reported usage and optional evidence reads (12 per session,
 12,000 UTF-16 units per read with remaining counts). Failed sites leave
 the cycle open. `opportunityChain` pins each role across Gateway accounts.
@@ -141,9 +142,16 @@ Keep completed cycles with their original numbered site directories. Later
 captures compare the latest reviewed snapshot for the same project and site.
 `changes.json` points to added or changed records; pages match by exact URL
 across crawl IDs. Absent counts can reflect coverage or rolling windows.
+`crawlChanges.json` compares adjacent completed crawls independently of review
+dates. `previousPages` contains the earlier originals for comparison and citation.
 Incompatible work schemas are reported separately. Work includes dated
 before/after search metrics where available. Observed movement alone does
 not establish attribution. Prior reviews are readable in full by pagination.
+
+The platform plan endpoint returns open and finished inventory separately
+from the latest valid site review. Legacy `thisMonth` stays empty. A customer
+reference alone cannot select between multiple active sites for reads or decisions.
+Private evaluation outputs never populate the owner board.
 
 The scheduler refreshes the taxonomy before purchase. Only the first claim of
 `cycle:<month>:bundle` can buy evidence automatically. The pipeline checks the

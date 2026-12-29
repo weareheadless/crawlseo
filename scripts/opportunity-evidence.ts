@@ -53,11 +53,20 @@ async function main() {
           where: { siteId: site.id, status: "COMPLETED", finishedAt: { lte: cutoff } },
           orderBy: [{ finishedAt: "desc" }, { id: "asc" }], select: { id: true, finishedAt: true },
         });
-        const pages = await tx.auditPage.findMany({
-          where: { crawlId: crawl.id }, orderBy: { url: "asc" },
+        const previousCrawl = await tx.crawl.findFirst({
+          where: { siteId: site.id, status: "COMPLETED", finishedAt: { lt: crawl.finishedAt! } },
+          orderBy: [{ finishedAt: "desc" }, { id: "asc" }], select: { id: true, finishedAt: true },
+        });
+        const readPages = (crawlId: string) => tx.auditPage.findMany({
+          where: { crawlId }, orderBy: { url: "asc" },
           select: { id: true, url: true, title: true, description: true, statusCode: true, canonical: true,
             indexable: true, h1s: true, contentText: true },
         });
+        const pages = await readPages(crawl.id);
+        const previousPages = previousCrawl ? await readPages(previousCrawl.id) : [];
+        const adjacent = compareCapture("pages", pages, previousCrawl ? previousPages : undefined);
+        save(`${key}/previousPages.json`, previousPages);
+        save(`${key}/crawlChanges.json`, adjacent.changes);
         const search = await tx.keyword.findMany({
           where: { siteId: site.id, date: { gte: start, lt: end } },
           orderBy: [{ impressions: "desc" }, { id: "asc" }],
@@ -85,6 +94,7 @@ async function main() {
         const last = priorReviews.at(-1);
         let priorDirectory: string | undefined;
         let previousWorkVersion: number | undefined;
+        let priorCounts: Record<string, number> = {};
         if (last) {
           for (const [index, rows] of previous.entries()) {
             const position = rows.findIndex((row: typeof last) => row.projectId === site.projectId &&
@@ -93,6 +103,7 @@ async function main() {
             priorDirectory = join(dirname(files[index]), String(position + 1).padStart(3, "0"));
             const old = JSON.parse(readFileSync(join(priorDirectory, "context.json"), "utf8"));
             previousWorkVersion = old.workVersion ?? 1;
+            priorCounts = old;
             if (old.cutoff !== last.cutoff || old.brief.siteId !== site.id || old.brief.projectId !== site.projectId) {
               throw new Error("Prior capture ownership mismatch");
             }
@@ -110,6 +121,9 @@ async function main() {
             continue;
           }
           const old = priorDirectory && JSON.parse(readFileSync(join(priorDirectory, `${source}.json`), "utf8"));
+          if (priorDirectory && (!Array.isArray(old) || old.length !== priorCounts[source])) {
+            throw new Error(`Incomplete previous ${source}`);
+          }
           const comparison = compareCapture(source, records[source], old);
           changes.push(...comparison.changes);
           absent[source] = comparison.absent;
@@ -127,7 +141,9 @@ async function main() {
           changeScope: "Captured fields only. Absence may reflect a moving window or crawl coverage. Changes are pointers, not evidence.",
           totals: totals.length, totalsScope: "Exact query and page across returned devices and countries; cite original search row IDs.",
           ga4: ga4.length, searchStart: start, searchEndExclusive: end,
-          limitations: "Latest completed crawl only. GSC report dates, import times unknown. Stored observations only; missing coverage is unknown. Work status alone cannot establish impact." });
+          previousCrawl, previousPages: previousPages.length, crawlChanges: adjacent.changes.length,
+          absentSincePreviousCrawl: previousCrawl ? adjacent.absent : null,
+          limitations: "Two latest distinct completed crawl times where available. Coverage can differ; crawl times do not date publication. GSC report dates, import times unknown. Stored observations only; missing coverage is unknown. Work status alone cannot establish impact." });
         for (const [name, rows] of Object.entries({ pages, search, ga4, totals, competition, work, research })) {
           save(`${key}/${name}.json`, rows);
         }

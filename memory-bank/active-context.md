@@ -35,3 +35,8 @@ Only two of the seven retained proposals were additional relative to both
 earlier passes. Compare by project and site; reviewed ideas can recur.
 All 634 derived rankings matched originals; 103 had no original absolute
 rank. Six historical measurements exist, none attributable to this evaluation.
+In a separate competition-informed pass, Sol retained seven of eight proposals;
+three were distinct, one revised and three repeated. New private captures
+include previousPages and crawlChanges. Gateway replay now runs five separate
+Luna investigations. For the platform companion see `../mi-wah`; the plan
+response carries the validated monthly review separately from inventory.

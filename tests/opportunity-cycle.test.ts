@@ -35,7 +35,7 @@ it("resumes incomplete reviews across UTC days and preserves a reviewed hold", (
   }
 }, 30000);
 
-it("runs both Gateway roles, retries only a failed reviewer and leaves completed days alone", () => {
+it("runs independent specialists, retries only a failed reviewer and leaves completed days alone", () => {
   const root = mkdtempSync(join(tmpdir(), "private-gateway-"));
   const cutoff = new Date().toISOString();
   const cycle = join(root, cutoff.slice(0, 10));
@@ -50,7 +50,9 @@ it("runs both Gateway roles, retries only a failed reviewer and leaves completed
     writeFileSync(join(cycle, "manifest.json"), JSON.stringify({ cutoff, sites: 1 }));
     writeFileSync(join(site, "context.json"), JSON.stringify({ formatVersion: 2, cutoff,
       brief: { projectId: "p", siteId: "s", domain: "example.invalid" },
-      pages: 0, search: 0, ga4: 0, work: 0, research: 0, competition: 0, totals: 0 }));
+      pages: 0, search: 0, ga4: 0, work: 0, research: 0, competition: 0, totals: 0, crawlChanges: 0 }));
+    const pointers = join(site, "crawlChanges.json");
+    writeFileSync(pointers, "[]");
     for (const k of ["pages", "search", "ga4", "work", "research", "competition", "totals"]) writeFileSync(join(site, k + ".json"), "[]");
     writeFileSync(mock, `
       global.fetch = async (_, init) => {
@@ -66,9 +68,14 @@ it("runs both Gateway roles, retries only a failed reviewer and leaves completed
     expect(run("1").status).toBe(1);
     expect(existsSync(join(site, "astra.json"))).toBe(true);
     expect(existsSync(join(cycle, "astra-history.json"))).toBe(false);
+    writeFileSync(pointers, "[ ]");
+    expect(run("0").status).toBe(1);
+    writeFileSync(pointers, "[]");
     expect(run("0").status).toBe(0);
     expect(run("0").status).toBe(0);
-    expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n").map(s => s.split("-").pop())).toEqual(["luna", "astra", "sol", "sol"]);
+    expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n").map(s => s.split("-").pop())).toEqual([
+      "luna", "luna", "luna", "luna", "luna", "astra", "sol", "sol",
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

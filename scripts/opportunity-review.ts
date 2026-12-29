@@ -37,10 +37,15 @@ for (let n = 1; n <= sites; n++) {
     };
     const context = input("context");
     if (context.cutoff !== cutoff) throw new Error("Snapshot mismatch");
-    if (context.changes !== undefined && input("changes").length !== context.changes) throw new Error("Incomplete changes");
+    for (const key of ["changes", "crawlChanges"]) {
+      if (context[key] === undefined) continue;
+      const rows = input(key);
+      if (!Array.isArray(rows) || rows.length !== context[key]) throw new Error(`Incomplete ${key}`);
+    }
     if (context.totals !== undefined && input("totals").length !== context.totals) throw new Error("Incomplete totals");
     const refs = new Set(["context"]);
     const sources = ["pages", "search", "ga4"];
+    if (context.previousPages !== undefined) sources.push("previousPages");
     const evidence = ["competition", "work", "research"];
     if (context.formatVersion === 2) {
       if (context.totals === undefined || evidence.some(source => context[source] === undefined)) {

@@ -1,7 +1,21 @@
 import { expect, it, vi, afterEach } from "vitest";
-import { excerpt, opportunitySession, type Snapshot } from "@/lib/research/opportunity-session";
+import { checkInvestigation, excerpt, opportunitySession, type Snapshot } from "@/lib/research/opportunity-session";
 
 afterEach(() => vi.unstubAllEnvs());
+it("paginates historical context but requires original site observations for specialist claims", () => {
+  const priorReviews = [{ notes: "A".repeat(15000) }, { notes: "B" }];
+  const input = { ...snapshot, context: { ...snapshot.context, priorReviews } };
+  const first = excerpt(input, { collection: "priorReviews", offset: 0 });
+  const next = excerpt(input, { collection: "priorReviews", offset: first.content.length });
+  expect(first.content + next.content).toBe(priorReviews.map(r => JSON.stringify(r)).join("\n"));
+  const finding = (source: string) => checkInvestigation({ notes: "History", findings: [
+    { observation: "Before", implication: "Unknown", uncertainty: "Sparse", sources: [source] },
+  ] }, new Set(["context", "previousPages:local"]));
+  expect(finding("previousPages:local").findings).toHaveLength(1);
+  for (const source of ["previousPages:sibling", "context", "crawlChanges:local", "priorReviews:local"]) {
+    expect(() => finding(source)).toThrow("Unknown observation");
+  }
+});
 it("retains the original defect and permits one contract correction", async () => {
   vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
   vi.stubEnv("AI_GATEWAY_TOKEN", "test");
@@ -16,6 +30,15 @@ const snapshot: Snapshot = {
   context: { pages: 1, search: 0, competition: 0, research: 0, work: 0, totals: 0, ga4: 0 },
   pages: [{ id: "p", text: "abc".repeat(5000) }], search: [], competition: [], research: [], work: [], totals: [], ga4: [],
 };
+it("rejects incomplete and ambiguous previous observations before inference", async () => {
+  const infer = vi.fn();
+  for (const previousPages of [undefined, [], [null], [{ id: 2 }], [{ id: " " }], [{ id: "a" }, { id: "a" }]]) {
+    const context = { ...snapshot.context, previousPages: previousPages?.length || 1 };
+    await expect(opportunitySession({ ...snapshot, context, previousPages }, undefined, vi.fn(), infer))
+      .rejects.toThrow(/(Invalid|Incomplete) previousPages/);
+  }
+  expect(infer).not.toHaveBeenCalled();
+});
 it("reconstructs the full original record across excerpt boundaries", () => {
   const first = excerpt(snapshot, { collection: "pages", contains: "ABC", offset: 0 });
   const second = excerpt(snapshot, { collection: "pages", contains: "ABC", offset: first.content.length });

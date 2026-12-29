@@ -2,7 +2,7 @@
 import { appendFileSync, existsSync, linkSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { join, relative, sep } from "node:path";
-import { collections, opportunitySession, type Snapshot } from "@/lib/research/opportunity-session";
+import { collections, opportunitySession, specialistJobs, type Snapshot } from "@/lib/research/opportunity-session";
 
 function publish(file: string, bytes: string) {
   const temp = `${file}.${randomUUID()}`;
@@ -30,20 +30,26 @@ async function main() {
         return [name, JSON.parse(bytes.toString("utf8"))];
       })) as Snapshot;
       if (snapshot.context.cutoff !== cutoff || snapshot.context.formatVersion !== 2) throw new Error("Snapshot mismatch");
-      if (snapshot.context.changes !== undefined) {
-        const bytes = readFileSync(join(dir, "changes.json"));
-        hash.update(`changes:${bytes.length}:`).update(bytes);
-        snapshot.changes = JSON.parse(bytes.toString("utf8"));
-        if (!Array.isArray(snapshot.changes) || snapshot.changes.length !== snapshot.context.changes) throw new Error("Incomplete changes");
+      for (const key of ["changes", "previousPages", "crawlChanges"] as const) {
+        if (snapshot.context[key] === undefined) continue;
+        const bytes = readFileSync(join(dir, `${key}.json`));
+        hash.update(`${key}:${bytes.length}:`).update(bytes);
+        const rows = JSON.parse(bytes.toString("utf8"));
+        if (!Array.isArray(rows) || rows.length !== snapshot.context[key]) throw new Error(`Incomplete ${key}`);
+        snapshot[key] = rows;
       }
       const digest = hash.digest("hex");
       let proposal: unknown;
-      let specialist: unknown;
-      for (const name of ["competition-luna", "astra", "astra-sol"]) {
-        const investigate = name === "competition-luna";
+      type Specialty = keyof typeof specialistJobs;
+      const specialists: Partial<Record<Specialty, unknown>> = {};
+      const jobs = Object.keys(specialistJobs) as Specialty[];
+      for (const stage of [...jobs, "astra", "astra-sol"] as const) {
+        const investigate = stage === "astra" || stage === "astra-sol" ? undefined : stage;
+        const name = investigate ? `${stage}-luna` : stage;
+        const options = investigate ? { investigate } : { specialists };
         const file = join(dir, `${name}.json`);
         const binding = join(dir, `${name}.input`);
-        const fingerprint = createHash("sha256").update(digest).update(JSON.stringify({ name, proposal, specialist })).digest("hex");
+        const fingerprint = createHash("sha256").update(digest).update(JSON.stringify({ name, proposal, options })).digest("hex");
         if (!existsSync(binding)) {
           if (existsSync(file)) throw new Error("Existing output from another evaluation");
           publish(binding, fingerprint);
@@ -51,11 +57,11 @@ async function main() {
         if (readFileSync(binding, "utf8") !== fingerprint) throw new Error("Changed inference input");
         if (!existsSync(file)) {
           record({ name, fingerprint });
-          const result = await opportunitySession(snapshot, proposal, record, undefined, { investigate, specialist });
+          const result = await opportunitySession(snapshot, proposal, record, undefined, options);
           publish(file, JSON.stringify(result, null, 2));
         }
         const output = JSON.parse(readFileSync(file, "utf8"));
-        if (investigate) specialist = output;
+        if (investigate) specialists[investigate] = output;
         else proposal = output;
       }
       console.log(key, "reviewed");

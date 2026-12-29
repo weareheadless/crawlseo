@@ -22,6 +22,8 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Compare Astra independently and verify version 2 capture against the legacy schema.
 - [x] Exercise private cycle resumption and reviewed holds; verify legacy and explicit site ownership in PostgreSQL.
 - [x] Reconcile carryover on a second capture and test the private Gateway cycle with simulated responses.
+- [x] Compare consecutive completed crawls, expose previous originals and separate historical measurements from delivery status.
+- [x] Separate monthly review priorities from plan inventory in the platform response.
 - [ ] Establish independent commercial support, continuity with existing work and outcome measurement.
 - [ ] Verify live inference and continuing progress beyond fresh research plans.
 - [ ] Record approved paid-provider, live delivery and unattended scheduler evidence separately.
