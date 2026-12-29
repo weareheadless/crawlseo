@@ -47,6 +47,8 @@ export async function GET(
     ? "failed" : incomplete ? "incomplete" : monthly?.reviewId ? "valid" : "unavailable";
   const review = monthly?.reviewId ? {
     reviewId: monthly.reviewId, cutoff: monthly.cutoff, legacy: monthly.legacy,
+    lastMonthVerdict: monthly.lastMonthVerdict,
+    notNow: monthly.notNow.map(({ idea, reason }) => ({ idea, reason })),
     diagnosis: monthly.diagnosis && { happened: monthly.diagnosis.happened, cause: monthly.diagnosis.cause },
     initiatives: monthly.initiatives.map(({ id, title, outcome, priority, doneWhen, successMeasure,
       reviewDate, legacy, decision, decisionReason, interventions }) => ({

@@ -67,6 +67,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   if (original === undefined) delete process.env.PLATFORM_INTERNAL_TOKEN;
   else process.env.PLATFORM_INTERNAL_TOKEN = original;
 });
@@ -102,6 +103,26 @@ describe("platform plan board route", () => {
       where: { siteId: "site_1", projectId: "p", status: "valid" },
     }));
     expect(body.board).toHaveProperty("review", null);
+  });
+
+  it("keeps a dated hold and deferral visible without a story until the next local deadline", async () => {
+    vi.useFakeTimers();
+    vi.mocked(readPlanForSite).mockResolvedValue(emptyPlan({ reasonCode: "no_trusted_story", reason: "No story" }));
+    mockDb.project.findUnique.mockResolvedValue({ researchBudgetTimeZone: "America/New_York" });
+    const cutoff = new Date("2026-12-31");
+    const deferred = { idea: "Expand", reason: "Wait for demand" };
+    const row = { id: "hold", cutoff, initiatives: [], review: {
+      initiatives: [], interventions: [], not_now: [{ ...deferred, card_ids: ["internal"] }],
+      last_month_verdict: "Unclear",
+    } };
+    for (const [hour, status] of [[4, "valid"], [5, "incomplete"]] as const) {
+      vi.setSystemTime(new Date(Date.UTC(2027, 1, 2, hour)));
+      mockDb.monthlySiteReview.findFirst.mockResolvedValueOnce(row).mockResolvedValueOnce({ cutoff, status: "valid" });
+      const { board } = await (await GET(get(), params)).json();
+      expect(board).toMatchObject({ reviewStatus: status, reasonCode: "no_trusted_story", thisMonth: [],
+        review: { reviewId: "hold", legacy: false, initiatives: [], lastMonthVerdict: "Unclear" } });
+      expect(board.review.notNow).toEqual([deferred]);
+    }
   });
 
   it("exposes a failed review separately from inventory", async () => {

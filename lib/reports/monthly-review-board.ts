@@ -401,7 +401,11 @@ export async function loadMonthlyReviewBoard(
   }
 
   const document = readReviewDocument(review.review);
-  const boardLegacy = document.interventions.length === 0;
+  const explicitHold = isRecord(review.review) &&
+    Array.isArray(review.review.initiatives) && review.review.initiatives.length === 0 &&
+    Array.isArray(review.review.interventions) && review.review.interventions.length === 0 &&
+    review.initiatives.length === 0;
+  const boardLegacy = !explicitHold && document.interventions.length === 0;
 
   // The review writes its initiatives in priority order; the row's `createdAt`
   // only records when the store wrote it. Sort by the document so the board
