@@ -1,11 +1,7 @@
 import { chatJson } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import type { FirstPartyVoice } from "@/lib/research/first-party-voice";
-import {
-  DEMAND_TREND_PROMPT_PER_DIRECTION,
-  DEMAND_TREND_THRESHOLD_PCT,
-  type DemandTrends,
-} from "@/lib/research/trend-delta";
+import type { DemandTrends } from "@/lib/research/trend-delta";
 import type { SiteBrief } from "@/lib/site/brief";
 
 /**
@@ -320,34 +316,20 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
   const prior = signals.priorFindings
     .map((finding) => `- [${finding.type}] ${finding.theme}: ${finding.summary.slice(0, 240)} (${finding.createdAt.slice(0, 10)})`)
     .join("\n");
-  // A trend line is arithmetic already done by `readDemandTrends`: a direction,
-  // a percentage and the two periods. The model reads it; it does not recompute it.
+  // These are all comparable forms returned by the bounded evidence read. Keep
+  // the reader's order and every direction; do not rank or select for the model.
   const demandTrends = signals.demandTrends;
-  // Both directions are shown, up to the same number of lines each. Listing
-  // rising forms first and then slicing would hide every falling form on a site
-  // with many rising ones, which is a selection the plan never asked for.
   const trendForms = [
-    ...[...(demandTrends?.rising ?? [])].sort((a, b) => Number(b.priorVolume === 0) - Number(a.priorVolume === 0)).slice(0, DEMAND_TREND_PROMPT_PER_DIRECTION),
-    ...(demandTrends?.falling ?? []).slice(0, DEMAND_TREND_PROMPT_PER_DIRECTION),
+    ...(demandTrends?.rising ?? []),
+    ...(demandTrends?.flat ?? []),
+    ...(demandTrends?.falling ?? []),
   ];
   const trendLines = trendForms
     .map((form) =>
-      `- ${form.direction} ${form.priorVolume === 0 ? "from zero (no percentage)" : trendChangeLabel(form.changePct)} · "${form.query}" · ${form.locale ?? "unknown locale"} · ${form.basis === "measurement_delta" ? "estimate revision" : "monthly estimate"} · ${form.priorPeriod ? `${form.priorPeriod} → ` : ""}${form.period ?? "period unknown"} · ${form.priorVolume ?? "?"} → ${form.recentVolume ?? "?"} searches/month · ${form.yearAgo ? `${form.yearAgo.period}: ${form.yearAgo.volume}` : "no year-ago comparison"}`);
-  const trendTrimmed =
-    (demandTrends?.rising.length ?? 0) > DEMAND_TREND_PROMPT_PER_DIRECTION ||
-    (demandTrends?.falling.length ?? 0) > DEMAND_TREND_PROMPT_PER_DIRECTION
-      ? `Showing the ${DEMAND_TREND_PROMPT_PER_DIRECTION} largest movements in each direction; the counts above name the rest.`
-      : null;
-  // "No comparable trend" must not be said when comparable forms were measured
-  // and simply moved inside the threshold: that is a fact, and it is not the
-  // same fact as "we have nothing to compare".
+      `- ${form.direction} · "${form.query}" · locale ${form.locale ?? "unknown"} · source ${form.producer ?? "unknown"}${form.product ? `/${form.product}` : ""} · observed ${form.observedAt ?? "unknown"} · ${form.basis} · ${form.priorPeriod ? `${form.priorPeriod} → ` : ""}${form.period ?? "period unknown"} · ${form.priorVolume === 0 ? "0 → " : `${form.priorVolume ?? "?"} → `}${form.recentVolume ?? "?"} searches/month · ${trendChangeLabel(form.changePct)} · year-ago ${form.yearAgo ? `${form.yearAgo.period}: ${form.yearAgo.volume} searches/month (${trendChangeLabel(form.yearAgo.changePct)})` : "not available"} · evidence ${form.evidenceIds?.join(", ") || "not recorded"}`);
   const trendBody = trendLines.length > 0
     ? trendLines
-    : (demandTrends?.flat.length ?? 0) > 0
-      ? [
-          `${demandTrends?.flat.length} comparable form(s) moved within ±${DEMAND_TREND_THRESHOLD_PCT}%. No rising or falling form was measured; do not claim a trend.`,
-        ]
-      : ["No comparable trend yet; do not claim a trend."];
+    : ["No comparable demand forms were returned."];
   const voicePassages = (signals.firstPartyVoice?.passages ?? []).slice(0, 5);
   const month = `${signals.now.getUTCFullYear()}-${String(signals.now.getUTCMonth() + 1).padStart(2, "0")}`;
   const catalogue = RESEARCH_LENS_CATALOG.map((lens) =>
@@ -391,8 +373,7 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
     "",
     "## Demand trend (paid keyword measurements)",
     ...trendBody,
-    ...(trendTrimmed ? [trendTrimmed] : []),
-    `Demand forms compared: ${demandTrends?.measured ?? 0}; with no comparable history: ${demandTrends?.withoutHistory ?? 0}.`,
+    `Demand forms compared: ${demandTrends?.measured ?? 0}; with no comparable history: ${demandTrends?.withoutHistory ?? 0}; omitted by the bounded evidence read: ${demandTrends?.omitted ?? 0}.`,
     ...(demandTrends?.notes ?? []),
     "",
     "## First-party voice",

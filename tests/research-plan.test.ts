@@ -330,17 +330,16 @@ describe("research plan prompt", () => {
     }));
 
     expect(prompt).toContain("## Demand trend (paid keyword measurements)");
-    expect(prompt).toContain('rising +50.0% · "lampe artisanale" · unknown locale · monthly estimate · 2026-10..2026-12 · 100 → 150 searches/month');
-    expect(prompt).toContain('falling -20.0% · "abat jour sur mesure" · unknown locale · estimate revision · 2026-09-01..2026-12-01');
-    expect(prompt).toContain("Demand forms compared: 4; with no comparable history: 2.");
-    expect(prompt).toContain("at most 12 rising, 12 falling and 8 flat are shown");
+    expect(prompt).toContain('rising · "lampe artisanale" · locale unknown · source unknown · observed unknown · monthly_series · 2026-10..2026-12 · 100 → 150 searches/month · +50.0%');
+    expect(prompt).toContain('falling · "abat jour sur mesure" · locale unknown · source unknown · observed unknown · measurement_delta · 2026-09-01..2026-12-01 · 100 → 80 searches/month · -20.0%');
+    expect(prompt).toContain("Demand forms compared: 4; with no comparable history: 2; omitted by the bounded evidence read: 1.");
     expect(prompt).toContain("## First-party voice");
     expect(prompt).toContain("They fixed the burst pipe in two hours");
     expect(prompt).toContain("https://example.com/reviews");
     expect(prompt).toContain("never attribute a business statement to a customer");
   });
 
-  it("shows both directions when one side would fill the prompt on its own", () => {
+  it("shows every returned form, including flat, without ranking or truncation", () => {
     const rising = Array.from({ length: 6 }, (_, index) => ({
       query: `rising form ${index + 1}`,
       direction: "rising" as const,
@@ -353,7 +352,15 @@ describe("research plan prompt", () => {
     const prompt = promptFor(promptSignals({
       demandTrends: {
         rising,
-        flat: [],
+        flat: [{
+          query: "flat form",
+          direction: "flat" as const,
+          changePct: 4,
+          recentVolume: 104,
+          priorVolume: 100,
+          period: "2026-10..2026-12",
+          basis: "monthly_series" as const,
+        }],
         falling: [{
           query: "falling form",
           direction: "falling",
@@ -363,25 +370,24 @@ describe("research plan prompt", () => {
           period: "2026-10..2026-12",
           basis: "monthly_series",
         }],
-        measured: 7,
+        measured: 8,
         withoutHistory: 0,
         omitted: 0,
         notes: [],
       },
     }));
 
-    expect(prompt).toContain("Showing the 4 largest movements in each direction");
-    // The falling side must survive a site with more rising forms than the cap.
-    expect(prompt).toContain('falling -30.0% · "falling form"');
-    expect(prompt).toContain('rising +40.0% · "rising form 1"');
-    expect(prompt).not.toContain('"rising form 5"');
+    expect(prompt).not.toContain("Showing the");
+    expect(prompt).toContain('falling · "falling form"');
+    expect(prompt).toContain('"rising form 6"');
+    expect(prompt).toContain('"flat form"');
   });
 
   it("forbids claiming a trend or a quote when the signals carry none", () => {
     const prompt = promptFor(promptSignals());
 
     expect(prompt).toContain("## Demand trend (paid keyword measurements)");
-    expect(prompt).toContain("No comparable trend yet; do not claim a trend.");
+    expect(prompt).toContain("No comparable demand forms were returned.");
     expect(prompt).toContain("## First-party voice");
     expect(prompt).toContain("No testimonial or review passage was found in the site's own pages. Do not invent one.");
   });
@@ -407,8 +413,7 @@ describe("research plan prompt", () => {
       },
     }));
 
-    expect(prompt).toContain("moved within ±10%");
-    expect(prompt).toContain("do not claim a trend");
+    expect(prompt).toContain('"lampe artisanale"');
     expect(prompt).not.toContain("No comparable trend yet");
   });
 });
