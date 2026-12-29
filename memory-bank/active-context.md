@@ -12,5 +12,9 @@ deferred originals, analytics and sibling isolation. Daily work depends on
 policy cadence and ordinary task allowance. GSC version times start at
 `20261229140000_gsc_version_time`; older unmodified rows have unknown availability.
 Current URL metadata and open leads remain in memory. `priorAnalytics` can
-recover cited snapshots from new receipts. Next: compare unattended investigators with the single
-analyst. Live provider, scheduled production and owner delivery proof remain open.
+recover cited snapshots from new receipts.
+
+For #301 use Luna, with Sol or Astra evaluating unedited proposals. See
+`docs/STATE.md` for the private replay commands and scope. The stateless
+endpoint returned ModelNotFoundError; agent sessions are a separate evaluation
+path. Production model routing, scheduled operation and owner delivery remain open.

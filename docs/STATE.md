@@ -106,6 +106,18 @@ URL inventory and open questions still occupy memory. Daily investigation
 uses a daily research policy and the ordinary task allowance; there is no
 additional background model call for sites on other cadences.
 
+For private evaluation, `scripts/opportunity-evidence.ts <new-directory>`
+captures a read-only repeatable snapshot outside the checkout for every active
+site with a completed crawl: business brief, latest completed crawl, 56 complete
+UTC days of GSC query rows and stored GA4 periods. Treat these files as customer
+data. `scripts/opportunity-review.ts <directory> check` checks Luna submissions
+against each site's source IDs. `corrections` validates one separate submission
+after a reference defect. After independent Sol review, `report` verifies
+unchanged inputs and collects selected original proposals. Append `astra`
+to each stage for the separate single-analyst comparison. Neither script
+invokes inference or writes to the application. The snapshot excludes work
+history and competitor observations. A citation check establishes identity only.
+
 The scheduler refreshes the taxonomy before purchase. Only the first claim of
 `cycle:<month>:bundle` can buy evidence automatically. The pipeline checks the
 receipt's site, project, month, status and completion time. It refreshes the map

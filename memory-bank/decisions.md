@@ -27,3 +27,7 @@ the decisions were documented here.
   syncs write identical values; advancing the timestamp on every update
   would hide unchanged observations from historical investigations. Leave
   legacy timestamps unknown because a report date cannot establish availability.
+- **D009 · 2026-12-29** — Use OpenAI Luna for opportunity development and
+  Sol or Astra for independent strategic review. Defer open-weight comparisons.
+  Completion requires real commercially useful results because successful
+  execution alone says nothing about the quality of advice.

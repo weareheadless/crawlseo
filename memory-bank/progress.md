@@ -17,6 +17,8 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Separate accepted task status, opportunity status and measurements in investigation reads.
 - [x] Dispatch a queued review retry after the next cycle opens, retaining its original cutoff.
 - [x] Check GSC investigation cutoffs on new imports and corrections; preserve unknown legacy times.
+- [x] Capture the eligible fleet in one read-only snapshot for private opportunity evaluation.
+- [ ] Establish independent commercial support, continuity with existing work and outcome measurement.
 - [ ] Verify live inference and continuing progress beyond fresh research plans.
 - [ ] Record approved paid-provider, live delivery and unattended scheduler evidence separately.
 

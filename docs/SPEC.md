@@ -156,8 +156,9 @@ distinguishable. A useful proposal explains the business case, the change
 and how the owner could tell whether it helped. Avoid duplicating open,
 accepted or delivered work.
 
-Use frontier or high-end open-weight inference for strategic challenge and
-oversight. Give it access to the underlying evidence and independent work.
+Use OpenAI Luna for opportunity development and Sol or Astra for strategic
+challenge and oversight. Evaluate open-weight alternatives later on the same
+evidence. Give the reviewer access to the underlying evidence and independent work.
 It judges priorities and trade-offs, revisits longer-term direction and
 learns from results. Preserve meaningful disagreement. The most useful
 decision may be to wait or to do nothing. An empty recommendation set is
@@ -205,6 +206,11 @@ failures and no-action results. Assess factual support against original
 sources, usefulness, commercial relevance and strategic coherence without
 predetermined answers, scores or recommendation quotas. Keep evaluation
 separate from the generation run.
+
+Completion requires actual opportunities that stand up to independent
+marketing and SEO review on real businesses. Passing checks or producing
+well-formed reports alone cannot establish that. Keep valid no-action
+decisions for individual sites.
 
 Record tested commits, local checks, CI, replay and live verification
 separately. A replay cannot prove a scheduler, paid integration or release.
