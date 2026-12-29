@@ -127,10 +127,27 @@ of visibility; a generated question is a candidate for measurement.
 Independent specialists share evidence and history. Their responsibilities
 give them room to follow different lines of enquiry:
 
-- **Market:** customers, competitors, external developments and shifts in demand.
+- **Market:** customers, external developments and shifts in demand.
+- **Competition:** understand the alternatives customers consider, why they might choose differently and what is changing for this business. Investigate weekly, including markets where the site has little or no visibility.
 - **Search:** visibility, unmet demand, search behaviour and the site's SEO performance.
 - **Website and customer experience:** how the website serves customers and the business, including weaknesses and changes across the site.
 - **Longitudinal analytics:** a dedicated monthly investigation of how the business has evolved over the available GSC and GA4 history, with dated website changes and comparable periods. Preserve seasonality, sparse history, tracking changes and uncertainty in the evidence available to the analyst.
+
+Owner-named rivals and domains appearing in search are leads. A publisher
+can outrank the business without competing for a sale; a substitute can win
+the customer without appearing in the same searches. Give the competition
+specialist original public pages, customer accounts and dated search evidence.
+From a search, compare organic pages, local packs, Google Maps listings and
+AI answers. From a domain or page, discover which articles and other pages
+rank, for what queries, including demand outside our keyword set.
+
+Keep positions, listing identities, reviews, answer text, mentions and cited
+URLs distinguishable. Record the exact page when known, date, market, language,
+device, geographic point where applicable, source and depth. Keep provider
+traffic estimates separate from measured visits. Preserve gaps and snapshots
+so later runs can tell changes in coverage from changes in offers or visibility.
+Findings inform research, monthly measurement, opportunities and strategy.
+New paid measurements share the monthly cap.
 
 Opportunity development is a separate job. It draws on accumulated
 intelligence, the offer, customer context and prior decisions to develop
@@ -173,7 +190,7 @@ to future investigations and strategy.
 | --- | --- | --- |
 | 1 | Unify scheduled SEO, research, trends, acquisition, mapping and opportunity production. Limit cleanup to conflicting or duplicate paths in this flow. | An unattended cycle respects policy, site ownership, evidence freshness, spend and retry limits. |
 | 2 | Shared evidence, persistent intelligence and incremental coverage. | Retrieve original sources beyond initial context and replay at a cutoff across large and shared projects. |
-| 3 | Independent market, search, website and monthly longitudinal investigations. | Unattended runs preserve the investigators' own findings, coverage and limitations, including sparse histories. |
+| 3 | Independent market, competition, search, website and monthly longitudinal investigations. | Unattended runs preserve the investigators' own findings, coverage and limitations, including sparse histories and an empty competitor list. |
 | 4 | Continuous opportunity development. | Trace proposed work to evidence and past decisions, including businesses with little search visibility. |
 | 5 | Strategic challenge, priorities, long-term planning and learning. | Compare unedited decisions and subsequent outcomes against the prior single-analyst baseline. |
 | 6 | WAH decisions, execution coordination and measurement. | Verify the shared contract from review through owner decision, confirmed delivery and follow-up. |

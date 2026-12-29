@@ -7,7 +7,10 @@ page.
 ## What it does
 
 CrawlSEO is the SEO service behind WeAreHeadless (WAH). The current
-implementation uses one monthly analyst. Independent investigations,
+implementation uses one monthly analyst. It has competitor rankings, a
+leaderboard and page comparisons for existing opportunities. The market
+planner gets the site's declared competitors. Independent investigation of
+customer alternatives and changes in competing offers ([#311](https://github.com/weareheadless/crawlseo/issues/311)),
 continuous opportunity development and strategic review are planned in
 [SPEC.md](SPEC.md). For connected sites the service:
 
@@ -129,6 +132,11 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   delta (from the bundle) and first-party voice. Smoke charters:
   `npm run research:smoke` (`scripts/research-smoke.ts`).
 - **Recovery.** `lib/research/recovery.ts` reaps stuck runs every 10 minutes.
+- **Competitive evidence.** Organic snapshots can include local packs. Separate
+  Google AI Overview observations carry answers and citations. The competitor
+  rank rows cover results ahead of the site. Dedicated Maps measurements and
+  discovery of ranking pages and queries starting from a rival domain remain
+  open in [#313](https://github.com/weareheadless/crawlseo/issues/313).
 - **Job map** (`lib/research/job-map.ts`, stored in
   `SiteProfile.constraints.jobMap`): the model proposes jobs (who, stage `research` /
   `compare` / `buy` / `after_sale`, market, business fit, one topic per job, the
