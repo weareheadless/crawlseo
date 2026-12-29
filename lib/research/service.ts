@@ -15,6 +15,7 @@ import { emitConnectorEvent } from "@/lib/connectors/events";
 import { isExternallyManaged, isSupersededByExternalAuthority } from "@/lib/research/execution-authority";
 import { normalizeResearchSourceUrl, researchSourceId } from "@/lib/research/evidence";
 import { observationWithinRecencyWindow } from "@/lib/research/quality";
+import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
 
 export class ResearchServiceError extends Error {
   constructor(
@@ -399,29 +400,56 @@ export async function saveResearchSources(
   });
 }
 
-export async function reusableResearchSources(input: { projectId: string; provider: string; queries: string[]; recencyDays: number; excludedDomains: string[] }) {
-  const identities = await db.researchSourceIdentity.findMany({
-    where: { projectId: input.projectId, provider: input.provider, currentHash: { not: null } },
-    include: { observations: { where: { contentHash: { not: null } }, orderBy: { retrievedAt: "desc" }, take: 1 } },
+export async function reusableResearchSources(input: {
+  projectId: string; siteId: string; provider: string; queries: string[]; recencyDays: number; excludedDomains: string[];
+}) {
+  const now = Date.now();
+  const recencyDays = Math.max(1, Math.min(Math.floor(input.recencyDays), 730));
+  const sources = await db.researchSource.findMany({
+    // An identity merges sightings project-wide. Neither its current hash nor
+    // its union of query keys says what this particular site observed.
+    where: {
+      run: { projectId: input.projectId, siteId: input.siteId },
+      provider: input.provider, contentHash: { not: null },
+      retrievedAt: { gte: new Date(now - recencyDays * 86_400_000) },
+    },
+    orderBy: [{ retrievedAt: "desc" }, { id: "asc" }],
+    select: { provider: true, url: true, title: true, publishedAt: true, excerpt: true, contentHash: true, language: true, metadata: true, retrievedAt: true },
   });
-  return identities.flatMap((identity) => identity.observations.flatMap((source) => {
-    const keys = Array.isArray(identity.queryKeys) ? identity.queryKeys.filter((item): item is string => typeof item === "string") : [];
-    const metadata = source.metadata && typeof source.metadata === "object" && !Array.isArray(source.metadata) ? source.metadata as Record<string, unknown> : {};
-    const legacyQuery = typeof metadata.query === "string" ? metadata.query.trim().toLowerCase() : "";
-    const matchedQueries = input.queries.map((query) => query.trim().toLowerCase()).filter((query) => query === legacyQuery || keys.includes(query));
-    return matchedQueries.map((query) => ({ identity, source, matchedQuery: query }));
-  })).filter(({ identity, source }) => {
-    const host = (() => { try { return new URL(source.url).hostname.toLowerCase(); } catch { return ""; } })();
+  const requested = new Set(input.queries.map(normalizeQuery));
+  const seen = new Set<string>();
+  return sources.flatMap((source) => {
+    const contentHash = source.contentHash;
+    const normalizedUrl = normalizeResearchSourceUrl(source.url);
+    if (!normalizedUrl || !contentHash || !observationWithinRecencyWindow(source.retrievedAt, recencyDays, now)) return [];
+    const host = new URL(normalizedUrl).hostname;
     const excluded = input.excludedDomains.some((domain) => host === domain.toLowerCase() || host.endsWith(`.${domain.toLowerCase()}`));
-    return !excluded && identity.currentHash === source.contentHash && observationWithinRecencyWindow(source.retrievedAt, input.recencyDays);
-  }).map(({ source, matchedQuery }) => ({ provider: source.provider, url: source.url, title: source.title ?? "", publishedAt: source.publishedAt?.toISOString(), excerpt: source.excerpt ?? "", contentHash: source.contentHash!, language: source.language ?? undefined,
-    metadata: { ...(source.metadata && typeof source.metadata === "object" && !Array.isArray(source.metadata) ? source.metadata as Record<string, unknown> : {}), query: matchedQuery, retrieved_at: source.retrievedAt.toISOString(), reused: true } as Record<string, unknown> }));
+    if (excluded) return [];
+    const metadata = source.metadata && typeof source.metadata === "object" && !Array.isArray(source.metadata) ? source.metadata as Record<string, unknown> : {};
+    const keys = [metadata.query, ...(Array.isArray(metadata.query_keys) ? metadata.query_keys : [])]
+      .filter((key): key is string => typeof key === "string").map(normalizeQuery);
+    return [...new Set(keys)].flatMap((query) => {
+      if (!requested.has(query)) return [];
+      const key = JSON.stringify([normalizedUrl, query]);
+      if (seen.has(key)) return [];
+      seen.add(key); // Latest eligible observation per URL and query within this site.
+      return [{
+        provider: source.provider, url: source.url, title: source.title ?? "", publishedAt: source.publishedAt?.toISOString(),
+        excerpt: source.excerpt ?? "", contentHash, language: source.language ?? undefined,
+        metadata: { ...metadata, query, retrieved_at: source.retrievedAt.toISOString(), reused: true },
+      }];
+    });
+  });
 }
 
-/** Database-backed per-project/provider/query lease; contenders wait for the first run to persist observations. */
-export async function claimResearchDispatch(projectId: string, provider: string, query: string): Promise<string | null> {
+function researchDispatchKey(siteId: string, query: string) {
+  return createHash("sha256").update(JSON.stringify([siteId, normalizeQuery(query)])).digest("hex");
+}
+
+/** Same-site contenders wait for the first run to persist reusable observations. */
+export async function claimResearchDispatch(projectId: string, siteId: string, provider: string, query: string): Promise<string | null> {
   const owner = randomUUID();
-  const requestKey = createHash("sha256").update(query.normalize("NFKC").trim().toLowerCase()).digest("hex");
+  const requestKey = researchDispatchKey(siteId, query);
   const now = new Date();
   const leaseExpiresAt = new Date(now.getTime() + 60_000);
   const inserted = await db.researchDispatchClaim.createMany({
@@ -435,8 +463,8 @@ export async function claimResearchDispatch(projectId: string, provider: string,
   return reclaimed.count === 1 ? owner : null;
 }
 
-export async function releaseResearchDispatch(projectId: string, provider: string, query: string, owner: string): Promise<void> {
-  const requestKey = createHash("sha256").update(query.normalize("NFKC").trim().toLowerCase()).digest("hex");
+export async function releaseResearchDispatch(projectId: string, siteId: string, provider: string, query: string, owner: string): Promise<void> {
+  const requestKey = researchDispatchKey(siteId, query);
   await db.researchDispatchClaim.updateMany({ where: { projectId, provider, requestKey, owner }, data: { leaseExpiresAt: new Date(0) } });
 }
 

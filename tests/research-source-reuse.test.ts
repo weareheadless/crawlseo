@@ -4,6 +4,7 @@ const state = vi.hoisted(() => ({
   claims: new Map<string, { owner: string; leaseExpiresAt: Date }>(),
   identities: [] as Array<{ projectId: string; provider: string; normalizedUrl: string; currentHash: string | null; observations: Array<Record<string, unknown>> }>,
   creates: [] as Array<Record<string, unknown>>,
+  observations: [] as Array<{ run: { projectId: string; siteId: string }; provider: string } & Record<string, unknown>>,
   sourceId: 0,
 }));
 
@@ -44,49 +45,65 @@ vi.mock("@/lib/db", () => ({ db: {
       state.claims.set(key, { owner: data.owner ?? current.owner, leaseExpiresAt: data.leaseExpiresAt }); return { count: 1 };
     }),
   },
-  researchSourceIdentity: { findMany: vi.fn(async ({ where }: { where: { projectId: string; provider: string } }) => state.identities.filter((identity) => identity.projectId === where.projectId && identity.provider === where.provider)) },
+  researchSource: { findMany: vi.fn(async ({ where }: { where: { run: { projectId: string; siteId: string }; provider: string } }) =>
+    state.observations.filter((row) =>
+      row.run.projectId === where.run.projectId && row.run.siteId === where.run.siteId && row.provider === where.provider)) },
 } }));
 
 import { claimResearchDispatch, releaseResearchDispatch, reusableResearchSources, saveResearchSources } from "@/lib/research/service";
 
-describe("project-scoped research reuse coordination", () => {
-  beforeEach(() => { state.claims.clear(); state.identities = []; state.creates = []; state.sourceId = 0; vi.clearAllMocks(); });
+const scope = { projectId: "p1", siteId: "s1", provider: "news", queries: ["topic"], recencyDays: 30, excludedDomains: [] };
+const observation = (overrides: Record<string, unknown> = {}) => ({
+  run: { projectId: "p1", siteId: "s1" }, provider: "news", url: "https://example.com/news", contentHash: "h1",
+  retrievedAt: new Date(), publishedAt: new Date(), title: "Headline", metadata: { query: "topic" }, ...overrides,
+});
+
+describe("site-scoped research reuse coordination", () => {
+  beforeEach(() => { state.claims.clear(); state.identities = []; state.creates = []; state.observations = []; state.sourceId = 0; vi.clearAllMocks(); });
 
   it("allows only one simultaneous database-backed dispatch claim", async () => {
     let dispatches = 0;
     const run = async () => {
-      const owner = await claimResearchDispatch("p1", "reddit_rss", "same query");
+      const owner = await claimResearchDispatch("p1", "s1", "news", "same query");
       if (owner) dispatches += 1;
       return owner;
     };
     const owners = await Promise.all([run(), run()]);
     expect(owners.filter(Boolean)).toHaveLength(1);
     expect(dispatches).toBe(1);
+    expect(await claimResearchDispatch("p1", "s2", "news", "same query")).toBeTruthy();
   });
 
-  it("does not reuse another project's observation", async () => {
-    state.identities = [{ projectId: "p1", provider: "reddit_rss", normalizedUrl: "https://example.com/a", currentHash: "h1",
-      observations: [{ provider: "reddit_rss", url: "https://example.com/a", contentHash: "h1", retrievedAt: new Date(), publishedAt: null, title: "t", excerpt: "e", language: null, metadata: { query: "topic" } }] }];
-    expect(await reusableResearchSources({ projectId: "p2", provider: "reddit_rss", queries: ["topic"], recencyDays: 90, excludedDomains: [] })).toEqual([]);
+  it("does not reuse another site or project's observation, even for the same URL", async () => {
+    state.observations = [
+      observation({ run: { projectId: "p2", siteId: "s1" }, contentHash: "wrong-project" }),
+      observation({ run: { projectId: "p1", siteId: "s2" }, contentHash: "wrong-site" }),
+      observation({ metadata: { query_keys: ["topic"] } }),
+    ];
+    expect(await reusableResearchSources(scope)).toMatchObject([{ contentHash: "h1", metadata: { query: "topic", reused: true } }]);
+  });
+
+  it("does not treat the identity's other observations as a query match for this site", async () => {
+    state.observations = [
+      observation({ run: { projectId: "p1", siteId: "s2" } }),
+      observation({ metadata: { query: "different topic" } }),
+    ];
+    expect(await reusableResearchSources(scope)).toEqual([]);
   });
 
   it("does not reuse stale or excluded observations", async () => {
-    state.identities = [
-      { projectId: "p1", provider: "reddit_rss", normalizedUrl: "https://example.com/old", currentHash: "h1", observations: [
-        { provider: "reddit_rss", url: "https://example.com/old", contentHash: "h1", retrievedAt: new Date("2020-01-01"), publishedAt: null, title: "t", excerpt: "e", language: null, metadata: { query: "topic" } },
-      ] },
-      { projectId: "p1", provider: "reddit_rss", normalizedUrl: "https://excluded.com/post", currentHash: "h2", observations: [
-        { provider: "reddit_rss", url: "https://excluded.com/post", contentHash: "h2", retrievedAt: new Date(), publishedAt: null, title: "t", excerpt: "e", language: null, metadata: { query: "topic" } },
-      ] },
+    state.observations = [
+      observation({ retrievedAt: new Date("2020-01-01") }),
+      observation({ url: "https://excluded.com/post" }),
     ];
-    expect(await reusableResearchSources({ projectId: "p1", provider: "reddit_rss", queries: ["topic"], recencyDays: 30, excludedDomains: ["excluded.com"] })).toEqual([]);
+    expect(await reusableResearchSources({ ...scope, excludedDomains: ["excluded.com"] })).toEqual([]);
   });
 
   it("releases an owned claim so a waiting retry can acquire it", async () => {
-    const first = await claimResearchDispatch("p1", "news", "topic");
+    const first = await claimResearchDispatch("p1", "s1", "news", "topic");
     expect(first).toBeTruthy();
-    await releaseResearchDispatch("p1", "news", "topic", first!);
-    expect(await claimResearchDispatch("p1", "news", "topic")).toBeTruthy();
+    await releaseResearchDispatch("p1", "s1", "news", "topic", first!);
+    expect(await claimResearchDispatch("p1", "s1", "news", "topic")).toBeTruthy();
   });
 
   it("creates a new immutable observation on changed content while retaining the previous mapping", async () => {

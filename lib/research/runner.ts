@@ -4,7 +4,9 @@ import { fetchBuyerVoiceSources } from "@/lib/research/providers/buyer-voice";
 import type { ResearchProviderSource } from "@/lib/research/providers/types";
 import { fetchGoogleNewsRssSearch } from "@/lib/research/providers/google-news-rss";
 import { fetchDataForSeoCompetitorSources } from "@/lib/research/providers/dataforseo-competitor";
+import { loadStoredCompetitorSources } from "@/lib/research/providers/stored-competitor-sources";
 import { resolveDataForSeoLocale } from "@/lib/dataforseo/client";
+import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
 import {
   createResearchAction,
   createResearchFinding,
@@ -321,6 +323,9 @@ export async function runResearchRun(runId: string) {
     const providers = stringList(run.providerSet);
     const useNews = providers.includes("news");
     const useCompetitor = providers.includes("competitor");
+    // A retry has the same persisted kind and trigger. The monthly bundle,
+    // not a scheduled market run, owns paid competitor acquisition.
+    const scheduledMarket = run.kind === "MARKET" && run.trigger === "SCHEDULED";
     // `reddit` and `voice` are accepted names for the buyer-voice provider: a
     // policy written before the replacement must not become an unsupported
     // provider just because the provider behind it got better.
@@ -425,40 +430,42 @@ export async function runResearchRun(runId: string) {
     // one collection each for the whole plan.
     const requestCount = useNews ? newsQueries.length : 0;
     // Buyer voice does not need a SERP locale; competitor evidence does.
-    const needsSerpLocale = useCompetitor;
-    // Competitor evidence is location-specific, so the locale is resolved once.
-    const competitorLocale = needsSerpLocale && run.projectId
+    // The remote catalog is only needed by the direct collection path.
+    const competitorLocale = !scheduledMarket && useCompetitor && competitorQueries.length > 0 && run.projectId
       ? await resolveDataForSeoLocale(run.projectId, language, country).catch(() => null)
       : null;
     const recencyDays = Math.max(1, Math.min(run.recencyDays, site.researchPolicy?.recencyDays ?? run.recencyDays, 730));
-    const cached = run.projectId ? await Promise.all([
-      ...(useNews && newsQueries.length > 0 ? [reusableResearchSources({ projectId: run.projectId, provider: "google_news_rss", queries: newsQueries.map((item) => item.query), recencyDays, excludedDomains })] : []),
-    ]) : [];
-    const reusable = cached.flat();
-    const reusedQueries = new Set(reusable.map((source) => `${source.provider}:${String(source.metadata?.query ?? "").toLowerCase()}`));
+    const reuseScope = { siteId: site.id, recencyDays, excludedDomains };
+    const reusable = run.projectId && useNews && newsQueries.length > 0
+      ? await reusableResearchSources({
+          projectId: run.projectId, ...reuseScope, provider: "google_news_rss", queries: newsQueries.map((item) => item.query),
+        })
+      : [];
+    const reusedQueries = new Set(reusable.map((source) => `${source.provider}:${normalizeQuery(String(source.metadata?.query ?? ""))}`));
     for (const source of reusable) addCollected(source);
     const heldClaims: Array<{ provider: string; query: string; owner: string }> = [];
     const dispatchClaimed = async (provider: string, topic: string, fetchSources: () => Promise<ResearchProviderSource[]>) => {
-      if (!run.projectId || reusedQueries.has(`${provider}:${topic.toLowerCase()}`)) return null;
+      if (!run.projectId || reusedQueries.has(`${provider}:${normalizeQuery(topic)}`)) return null;
       const deadline = Date.now() + 30_000;
+      const cacheInput = { ...reuseScope, projectId: run.projectId, provider, queries: [topic] };
       while (Date.now() < deadline) {
-        const owner = await claimResearchDispatch(run.projectId, provider, topic);
+        const owner = await claimResearchDispatch(run.projectId, site.id, provider, topic);
         if (owner) {
-          const cachedAfterClaim = await reusableResearchSources({ projectId: run.projectId, provider, queries: [topic], recencyDays, excludedDomains });
+          const cachedAfterClaim = await reusableResearchSources(cacheInput);
           if (cachedAfterClaim.length) {
-            await releaseResearchDispatch(run.projectId, provider, topic, owner);
+            await releaseResearchDispatch(run.projectId, site.id, provider, topic, owner);
             for (const source of cachedAfterClaim) addCollected(source);
-            reusedQueries.add(`${provider}:${topic.toLowerCase()}`);
+            reusedQueries.add(`${provider}:${normalizeQuery(topic)}`);
             return null;
           }
           heldClaims.push({ provider, query: topic, owner });
           return await fetchSources();
         }
         await new Promise((resolve) => setTimeout(resolve, 250));
-        const found = await reusableResearchSources({ projectId: run.projectId, provider, queries: [topic], recencyDays, excludedDomains });
+        const found = await reusableResearchSources(cacheInput);
         if (found.length) {
           for (const source of found) addCollected(source);
-          reusedQueries.add(`${provider}:${topic.toLowerCase()}`);
+          reusedQueries.add(`${provider}:${normalizeQuery(topic)}`);
           return null;
         }
       }
@@ -478,7 +485,7 @@ export async function runResearchRun(runId: string) {
     await db.researchRun.update({ where: { id: run.id }, data: { stage: "collecting" } }).catch(() => undefined);
     for (const item of newsQueries) {
       const topic = item.query;
-      if (providers.includes("news") && !unavailable.has("news") && !reusedQueries.has(`google_news_rss:${topic.toLowerCase()}`)) {
+      if (useNews && !unavailable.has("news") && !reusedQueries.has(`google_news_rss:${normalizeQuery(topic)}`)) {
         try {
           const sources = await dispatchClaimed("google_news_rss", topic, () => fetchGoogleNewsRssSearch({
             query: topic,
@@ -534,10 +541,31 @@ export async function runResearchRun(runId: string) {
       }
     }
 
-    // Competitor evidence is collected once for the whole query plan: Labs needs
-    // several keywords to return anyone, and one call covers the run.
+    let storedCompetitors: Awaited<ReturnType<typeof loadStoredCompetitorSources>> | null = null;
+    let competitorReuseIssue: string | null = null;
     if (useCompetitor && competitorQueries.length > 0) {
-      if (!competitorLocale) {
+      if (scheduledMarket) {
+        if (!run.projectId || run.projectId !== site.projectId) {
+          competitorReuseIssue = "no matching site/project scope for stored evidence";
+        } else {
+          try {
+            storedCompetitors = await loadStoredCompetitorSources(db, {
+              projectId: run.projectId,
+              siteId: site.id,
+              domain: site.domain,
+              queries: competitorQueries.map((item) => item.query),
+              // Do not substitute the office's country for an unknown audience.
+              country: siteBrief.audienceCountry ?? countryFromText(market),
+              language,
+              recencyDays,
+            });
+            if (!storedCompetitors.locale) competitorReuseIssue = "no locally mapped audience market and language";
+            for (const source of storedCompetitors.sources) addCollected(source);
+          } catch {
+            competitorReuseIssue = "stored competitor evidence could not be read";
+          }
+        }
+      } else if (!competitorLocale) {
         sourceErrors.push("competitor: DataForSEO locale could not be resolved; no competitor evidence was collected");
       } else {
         try {
@@ -566,8 +594,7 @@ export async function runResearchRun(runId: string) {
     const recencyRejections = { missing_date: 0, invalid_date: 0, future_date: 0, stale: 0 };
     for (const issue of recencyIssues) if (issue) recencyRejections[issue] += 1;
     const freshFiltered = qualityFiltered.filter((_, index) => recencyIssues[index] === null);
-    // Competitor evidence is why the run asked DataForSEO: it must not be crowded
-    // out of the source cap by social/news volume.
+    // Preserve competitor evidence ahead of social/news volume at the source cap.
     const PROVIDER_PRIORITY: Record<string, number> = {
       dataforseo_labs: 0,
       dataforseo_serp: 1,
@@ -580,6 +607,33 @@ export async function runResearchRun(runId: string) {
       .sort((a, b) => (PROVIDER_PRIORITY[a.source.provider] ?? 9) - (PROVIDER_PRIORITY[b.source.provider] ?? 9) || a.index - b.index)
       .map((entry) => entry.source);
     const boundedSources = prioritised.slice(0, maxSources);
+    const competitorCoverage = scheduledMarket && useCompetitor && competitorQueries.length > 0 ? (() => {
+      const included = new Set(boundedSources
+        .filter((source) => source.provider === "dataforseo_serp")
+        .map((source) => normalizeQuery(String(source.metadata?.query ?? ""))));
+      const available = new Set((storedCompetitors?.sources ?? [])
+        .map((source) => normalizeQuery(String(source.metadata?.query ?? ""))));
+      const queries = new Map(competitorQueries.map(({ query }) => [normalizeQuery(query), query]));
+      const reused: string[] = [];
+      const noCompetitorAhead: Array<{ query: string; evidence_ids: string[] }> = [];
+      const deferred: Array<{ query: string; reason: string }> = [];
+      for (const [key, query] of queries) {
+        const negative = storedCompetitors?.noCompetitorAhead.get(key);
+        if (included.has(key)) reused.push(query);
+        else if (negative && !available.has(key)) noCompetitorAhead.push({ query, evidence_ids: negative });
+        else deferred.push({
+          query,
+          reason: competitorReuseIssue ?? (available.has(key)
+            ? "stored observations were excluded by source policy or cap"
+            : "no fresh, attributable site evidence for this query and locale"),
+        });
+      }
+      providerNotes.push(`competitor: ${reused.length} query(s) reused; ${noCompetitorAhead.length} measured with none ahead; ${deferred.length} deferred; no DataForSEO purchase dispatched`);
+      if (deferred.length) {
+        sourceErrors.push(`competitor: ${deferred.length} of ${queries.size} planned query(s) deferred; no paid acquisition outside the monthly bundle`);
+      }
+      return { locale: storedCompetitors?.locale ?? null, reused, no_competitor_ahead: noCompetitorAhead, deferred };
+    })() : null;
     if (process.env.RESEARCH_SOURCE_DEBUG === "1") {
       const count = (rows: typeof boundedSources) => rows.reduce((acc: Record<string, number>, row) => {
         acc[row.provider] = (acc[row.provider] ?? 0) + 1;
@@ -602,7 +656,7 @@ export async function runResearchRun(runId: string) {
         metadata: source.metadata,
       })),
     );
-    for (const claim of heldClaims) await releaseResearchDispatch(run.projectId!, claim.provider, claim.query, claim.owner);
+    for (const claim of heldClaims) await releaseResearchDispatch(run.projectId!, site.id, claim.provider, claim.query, claim.owner);
 
     const existingFindings = await db.researchFinding.findMany({
       where: { runId: run.id },
@@ -938,6 +992,7 @@ export async function runResearchRun(runId: string) {
       requested_providers: providers,
       unsupported_providers: unsupportedProviders,
       provider_notes: providerNotes,
+      competitor_coverage: competitorCoverage,
       // A locale that had to give up an axis says so here, so "measured in Spanish
       // for the Mexican market" is a recorded decision and not a silent one.
       locale: competitorLocale
