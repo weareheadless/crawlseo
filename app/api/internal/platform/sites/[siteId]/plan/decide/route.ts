@@ -1,6 +1,6 @@
 import { decidePlanItem, type PlanDecision } from "@/lib/plan/decide";
 import { db } from "@/lib/db";
-import { resolveSiteId } from "@/lib/platform/platform-ref";
+import { planSite } from "@/lib/platform/plan-site";
 import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
 
 /**
@@ -17,9 +17,6 @@ export async function POST(
   { params }: { params: Promise<{ siteId: string }> },
 ): Promise<Response> {
   if (!authorizedPlatformRequest(req)) return unauthorized();
-
-  const siteId = await resolveSiteId((await params).siteId);
-  if (!siteId) return noStore({ error: "Site not found" }, 404);
 
   let body: unknown;
   try {
@@ -43,7 +40,8 @@ export async function POST(
   }
   if (!decidedBy) return noStore({ error: "decidedBy is required" }, 400);
 
-  const site = await db.site.findUnique({ where: { id: siteId }, select: { id: true } });
+  const site = await planSite((await params).siteId);
+  if (site instanceof Response) return site;
   if (!site) return noStore({ error: "Site not found" }, 404);
 
   try {

@@ -27,9 +27,7 @@ import type {
  * `no longer reproduced` and `expired` flags shown as such. Off-story items
  * and outside-placement cards go under "Outside the plan".
  *
- * "This month" shows the 3–5 jobs to work now. Until phase 3 lands the monthly
- * review's pick, this is the first jobs in board order that have an open step;
- * phase 3 plugs in at `selectThisMonthJobs`.
+ * Only the monthly review selects priorities. The plan is inventory.
  */
 
 export type PlanLadderStepKey =
@@ -264,9 +262,9 @@ export type PlanBoard = {
   reason: string | null;
   reasonCode: PlanReasonCode | null;
   cards: PlanBoardCard[];
-  /** The 3–5 jobs to work now, in board order. */
+  /** Empty for compatibility with older platform clients. */
   thisMonth: PlanBoardCard[];
-  /** Open cards not in This month, in board order. */
+  /** All open cards in board order. */
   rest: PlanBoardCard[];
   /** Cards with no unfinished step (done, closed as no longer detected, dismissed). */
   finished: PlanBoardCard[];
@@ -280,10 +278,6 @@ export type PlanBoard = {
   jobs: PlanJobSummary[];
   generatedAt: string;
 };
-
-/** The monthly focus is 3–5 jobs; until phase 3 lands we take up to 5 in board order. */
-export const MONTHLY_FOCUS_MIN_JOBS = 3;
-export const MONTHLY_FOCUS_MAX_JOBS = 5;
 
 function isOpenStatus(status: string): boolean {
   return status === "proposed" || status === "accepted";
@@ -355,20 +349,6 @@ function cardStatusOf(items: readonly PlanItemView[], open: boolean): PlanBoardC
   if (statuses.has("closed")) return statuses.size === 1 ? "closed" : "mixed";
   if (statuses.has("dismissed")) return statuses.size === 1 ? "dismissed" : "mixed";
   return "mixed";
-}
-
-/**
- * Select the "This month" jobs.
- *
- * PHASE 3 PLUG-IN: the monthly review's 3–5 initiatives (MonthlyInitiative
- * names its planItemId) will replace this pick, in work order. Until phase 3
- * lands, this takes the first 3–5 cards in board order that have an open
- * step.
- */
-export function selectThisMonthJobs(cards: readonly PlanBoardCard[]): PlanBoardCard[] {
-  const eligible = cards.filter((card) => card.open);
-  const count = Math.min(MONTHLY_FOCUS_MAX_JOBS, eligible.length);
-  return eligible.slice(0, count);
 }
 
 function groupOpportunities(cards: readonly PlanCardView[]): Map<string, PlanBoardOpportunityGroup[]> {
@@ -559,26 +539,11 @@ export function buildPlanBoard(plan: PlanReadResult): PlanBoard {
     } satisfies PlanBoardCard;
   });
 
-  const thisMonth = selectThisMonthJobs(cards);
-  const thisMonthKeys = new Set(thisMonth.map((card) => card.key));
-  const selected = cards.map((card) => {
-    const chosen = thisMonthKeys.has(card.key);
-    const why = chosen
-      ? `One of the first open jobs in plan order${card.segmentName ? ` for ${card.segmentName}` : ""}. The monthly review will pick this month's jobs later.`
-      : null;
-    return { ...card, thisMonth: chosen, thisMonthWhy: why };
-  });
-  const byKey = new Map(selected.map((card) => [card.key, card]));
-  const chosen = thisMonth.map((card) => byKey.get(card.key)!).filter(Boolean);
-  const rest = selected.filter((card) => card.open && !card.thisMonth);
-  const finished = selected.filter((card) => !card.open);
-
   return {
     ...base,
-    cards: selected,
-    thisMonth: chosen,
-    rest,
-    finished,
+    cards,
+    rest: cards.filter((card) => card.open),
+    finished: cards.filter((card) => !card.open),
     outsideCards: opportunities.get("outside") ?? [],
   };
 }

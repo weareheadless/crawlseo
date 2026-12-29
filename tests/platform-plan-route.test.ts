@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockDb = vi.hoisted(() => ({
-  site: { findUnique: vi.fn() },
+  site: { findUnique: vi.fn(), findMany: vi.fn() },
+  project: { findMany: vi.fn(), findUnique: vi.fn() },
+  monthlySiteReview: { findFirst: vi.fn() },
   planItem: { findFirst: vi.fn(), update: vi.fn() },
 }));
 vi.mock("@/lib/db", () => ({ db: mockDb }));
@@ -59,7 +61,8 @@ function emptyPlan(overrides: Partial<PlanReadResult> = {}): PlanReadResult {
 beforeEach(() => {
   vi.clearAllMocks();
   process.env.PLATFORM_INTERNAL_TOKEN = TOKEN;
-  mockDb.site.findUnique.mockResolvedValue({ id: "site_1", domain: "example.test", retiredAt: null });
+  mockDb.site.findUnique.mockResolvedValue({ id: "site_1", projectId: "p", domain: "example.test", retiredAt: null });
+  mockDb.monthlySiteReview.findFirst.mockResolvedValue(null);
   vi.mocked(readPlanForSite).mockResolvedValue(emptyPlan());
 });
 
@@ -95,6 +98,27 @@ describe("platform plan board route", () => {
     expect(body.board.reasonCode).toBe("no_trusted_story");
     expect(body.board.cards).toEqual([]);
     expect(body.board.outside).toEqual([]);
+    expect(mockDb.monthlySiteReview.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { siteId: "site_1", projectId: "p", status: "valid" },
+    }));
+    expect(body.board).toHaveProperty("review", null);
+  });
+
+  it("exposes a failed review separately from inventory", async () => {
+    mockDb.monthlySiteReview.findFirst.mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ cutoff: new Date("2026-12-31"), status: "failed" });
+    const { board } = await (await GET(get(), params)).json();
+    expect(board).toMatchObject({ reviewStatus: "failed", review: null, thisMonth: [] });
+  });
+
+  it("does not select a sibling from an ambiguous customer reference", async () => {
+    mockDb.project.findMany.mockResolvedValue([{ id: "p" }]);
+    mockDb.site.findMany.mockResolvedValue([{ id: "a" }, { id: "b" }]);
+    const ambiguous = { params: Promise.resolve({ siteId: "platform:customer" }) };
+    expect((await GET(get(), ambiguous)).status).toBe(409);
+    expect((await POST(post({ itemId: "i", decision: "accepted", decidedBy: "owner" }), ambiguous)).status).toBe(409);
+    expect(readPlanForSite).not.toHaveBeenCalled();
+    expect(mockDb.planItem.update).not.toHaveBeenCalled();
   });
 });
 
