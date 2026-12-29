@@ -18,3 +18,6 @@ For #301 use Luna, with Sol or Astra evaluating unedited proposals. See
 `docs/STATE.md` for the private replay commands and scope. The stateless
 endpoint returned ModelNotFoundError; agent sessions are a separate evaluation
 path. Production model routing, scheduled operation and owner delivery remain open.
+The first Luna/Sol review exposed confusion between individual GSC records
+and totals. New captures include exact query/page rollups. Keep the original
+comparison unchanged. Technical checks alone do not prove growth potential.

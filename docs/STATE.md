@@ -109,7 +109,9 @@ additional background model call for sites on other cadences.
 For private evaluation, `scripts/opportunity-evidence.ts <new-directory>`
 captures a read-only repeatable snapshot outside the checkout for every active
 site with a completed crawl: business brief, latest completed crawl, 56 complete
-UTC days of GSC query rows and stored GA4 periods. Treat these files as customer
+UTC days of GSC query rows and stored GA4 periods. New captures include exact
+query/page totals with observed days, impression-weighted position and links
+to every contributing row. Treat these files as customer
 data. `scripts/opportunity-review.ts <directory> check` checks Luna submissions
 against each site's source IDs. `corrections` validates one separate submission
 after a reference defect. After independent Sol review, `report` verifies

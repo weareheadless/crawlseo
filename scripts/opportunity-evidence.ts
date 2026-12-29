@@ -6,6 +6,7 @@ import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { buildSiteBrief } from "@/lib/site/brief";
+import { queryPageTotals } from "@/lib/research/query-page-totals";
 
 async function main() {
   const destination = process.argv[2];
@@ -57,10 +58,12 @@ async function main() {
           where: { siteId: site.id, source: "GA4", capturedAt: { lte: cutoff }, periodEnd: { lte: cutoff } },
           orderBy: { capturedAt: "desc" }, select: { id: true, capturedAt: true, periodStart: true, periodEnd: true, data: true },
         });
+        const totals = queryPageTotals(search);
         save(`${key}/context.json`, { cutoff, brief, crawl, pages: pages.length, search: search.length,
+          totals: totals.length, totalsScope: "Exact query and page across returned devices and countries; cite original search row IDs.",
           ga4: ga4.length, searchStart: start, searchEndExclusive: end,
           limitations: "Latest completed crawl only. GSC report dates, import times unknown. Existing work and competitor evidence not assessed." });
-        for (const [name, rows] of Object.entries({ pages, search, ga4 })) {
+        for (const [name, rows] of Object.entries({ pages, search, ga4, totals })) {
           save(`${key}/${name}.json`, rows);
         }
       }

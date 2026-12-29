@@ -26,6 +26,7 @@ for (let n = 1; n <= sites; n++) {
     };
     const context = input("context");
     if (context.cutoff !== cutoff) throw new Error("Snapshot mismatch");
+    if (context.totals !== undefined && input("totals").length !== context.totals) throw new Error("Incomplete totals");
     const refs = new Set(["context"]);
     for (const source of ["pages", "search", "ga4"]) {
       const rows = input(source);
