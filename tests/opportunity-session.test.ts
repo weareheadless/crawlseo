@@ -45,6 +45,19 @@ it("reconstructs the full original record across excerpt boundaries", () => {
   expect(first.remainingUnits).toBe(second.content.length);
   expect(JSON.parse(first.content + second.content)).toEqual(snapshot.pages[0]);
 });
+it("searches full copy before returning an optional paginated URL inventory", () => {
+  const pages = Array.from({ length: 2501 }, (_, i) => ({ id: `p${i}`, url: `/${i}`, contentText: i % 2 ? "Other" : "Visible" }));
+  const request = { collection: "pages" as const, fields: ["url"], contains: "visible" };
+  let text = "";
+  for (;;) {
+    const part = excerpt({ ...snapshot, pages }, { ...request, offset: text.length });
+    expect(part).toMatchObject({ records: 2501, matches: 1251, fields: ["url"] });
+    text += part.content;
+    if (!part.remainingUnits) break;
+  }
+  expect(text.split("\n").map(line => JSON.parse(line))).toEqual(
+    pages.filter((_, i) => i % 2 === 0).map(({ id, url }) => ({ id, url })));
+});
 it("leaves reads optional, records coverage and separates a hold from failure", async () => {
   vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
   vi.stubEnv("AI_GATEWAY_TOKEN", "test");

@@ -133,7 +133,9 @@ project and site. For a separate private Gateway ledger, `run` combines
 capture, independent Luna investigations (competition, market, analytics,
 search and website), Astra discovery, Sol review and validation. It records
 attempts, reported usage and optional evidence reads (12 per session,
-12,000 UTF-16 units per read with remaining counts). Failed sites leave
+12,000 UTF-16 units per read with remaining counts). Analysts can request
+selected fields plus the original ID after a literal search across full records.
+Large inventories can still exceed one session. Failed sites leave
 the cycle open. `opportunityChain` pins each role across Gateway accounts.
 These commands do not register a schedule, write to the application or
 establish owner approval. Existing monthly jobs are unchanged.
