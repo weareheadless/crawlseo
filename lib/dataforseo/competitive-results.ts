@@ -151,11 +151,11 @@ function parseMapsItem(value: unknown): MapsResultItem | null {
   const rating = object(item.rating);
   const distribution = object(item.rating_distribution);
   const fields = [
-    text(item.type), number(item.rank_group), number(item.rank_absolute),
+    number(item.rank_group), number(item.rank_absolute),
     text(item.domain), text(item.title), text(item.url), text(item.place_id),
     text(item.cid), text(item.phone), text(item.address), number(item.latitude),
     number(item.longitude), number(rating?.value), number(rating?.votes_count),
-  ];
+  ].filter((field) => field !== null && (typeof field !== "string" || field.trim() !== ""));
   if (fields.every((field) => field === null)) return null;
   return {
     type: text(item.type),
@@ -227,7 +227,9 @@ function parseRankedKeywordItem(value: unknown): RankedKeywordItem | null {
     text(serp?.domain), text(serp?.title), text(serp?.type),
     number(serp?.rank_group), number(serp?.rank_absolute), number(serp?.etv),
   ];
-  if (fields.every((field) => field === null)) return null;
+  if (fields.every((field) => field === null || (typeof field === "string" && field.trim() === ""))) {
+    return null;
+  }
   return {
     keyword: text(keywordData?.keyword),
     search_volume: number(keywordInfo?.search_volume),
@@ -276,7 +278,14 @@ function parseRelevantPageItem(value: unknown): RelevantPageItem | null {
   if (!item) return null;
   const metrics = object(item.metrics);
   const organic = object(metrics?.organic);
-  const observationValues = organic ? Object.values(organic) : [];
+  const observationKeys = [
+    "etv", "count", "estimated_paid_traffic_cost", "pos_1", "pos_2_3", "pos_4_10",
+    "pos_11_20", "pos_21_30", "pos_31_40", "pos_41_50", "pos_51_60", "pos_61_70",
+    "pos_71_80", "pos_81_90", "pos_91_100", "is_new", "is_up", "is_down", "is_lost",
+  ];
+  const observationValues = organic
+    ? observationKeys.map((key) => organic[key])
+    : [];
   if (typeof item.page_address !== "string"
     && !observationValues.some((entry) => number(entry) !== null)) return null;
   return {
