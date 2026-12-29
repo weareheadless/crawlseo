@@ -1,5 +1,19 @@
 import { expect, it } from "vitest";
-import { compareCapture } from "@/lib/research/opportunity-changes";
+import { compareCapture, compareCrawls } from "@/lib/research/opportunity-changes";
+
+it("links only adjacent versions of the same URL and reports changed fields", () => {
+  const before = { id: "a", url: "/a", title: "One", h1s: ["One"] };
+  const after = { ...before, id: "b", title: "Two", h1s: [] };
+  const added = { ...before, id: "c", url: "/c" };
+  expect(compareCrawls([after, added], [before])).toEqual({ absent: 0, changes: [
+    { source: "pages", id: "b", change: "changed", previousId: "a", changedFields: ["title", "h1s"] },
+    { source: "pages", id: "c", change: "added" },
+  ] });
+  expect(compareCrawls([after])).toEqual({ absent: 0, changes: [] });
+  expect(compareCrawls([], [before])).toEqual({ absent: 1, changes: [
+    { source: "previousPages", id: "a", change: "absent" },
+  ] });
+});
 
 it("ignores page ID rotation, preserves changes and distinguishes absence from deletion", () => {
   const old = Array.from({ length: 2501 }, (_, n) => ({ url: `/${n}`, id: String(n), title: "old" }));

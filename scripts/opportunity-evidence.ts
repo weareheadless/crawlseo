@@ -11,7 +11,7 @@ import { lookupCompetitiveObservations } from "@/lib/research/competitive-observ
 import { competitionRows } from "@/lib/research/replay-competition";
 import { replayWork } from "@/lib/research/replay-work";
 import { indexOpportunityHistory } from "@/lib/research/opportunity-history";
-import { compareCapture } from "@/lib/research/opportunity-changes";
+import { compareCapture, compareCrawls } from "@/lib/research/opportunity-changes";
 
 async function main() {
   const destination = process.argv[2];
@@ -64,7 +64,7 @@ async function main() {
         });
         const pages = await readPages(crawl.id);
         const previousPages = previousCrawl ? await readPages(previousCrawl.id) : [];
-        const adjacent = compareCapture("pages", pages, previousCrawl ? previousPages : undefined);
+        const adjacent = compareCrawls(pages, previousCrawl ? previousPages : undefined);
         save(`${key}/previousPages.json`, previousPages);
         save(`${key}/crawlChanges.json`, adjacent.changes);
         const search = await tx.keyword.findMany({

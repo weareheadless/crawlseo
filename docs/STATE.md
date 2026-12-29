@@ -146,6 +146,9 @@ captures compare the latest reviewed snapshot for the same project and site.
 across crawl IDs. Absent counts can reflect coverage or rolling windows.
 `crawlChanges.json` compares adjacent completed crawls independently of review
 dates. `previousPages` contains the earlier originals for comparison and citation.
+New adjacent comparisons link changed URLs to both page IDs and name the fields
+that differ. Absent URLs point to their earlier records; limited crawl coverage
+can explain an absence.
 Incompatible work schemas are reported separately. Work includes dated
 before/after search metrics where available. Observed movement alone does
 not establish attribution. Prior reviews are readable in full by pagination.

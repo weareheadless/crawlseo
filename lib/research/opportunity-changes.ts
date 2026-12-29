@@ -25,3 +25,27 @@ export function compareCapture(source: Source, current: RecordRow[], previous?: 
   }
   return { changes, absent: old.size };
 }
+
+/** Only adjacent crawls have both originals in this snapshot. Link them by
+ * exact URL so a reader can retrieve either version without guessing an ID. */
+export function compareCrawls<T extends RecordRow>(current: T[], previous?: T[]) {
+  const comparison = compareCapture("pages", current, previous);
+  const earlier = new Map(previous?.map(row => [row.url, row]));
+  const latest = new Map(current.map(row => [row.id, row]));
+  const changes = comparison.changes.map(pointer => {
+    const after = latest.get(pointer.id)!;
+    const before = earlier.get(after.url);
+    if (!before) return pointer;
+    const fields = new Set([...Object.keys(before), ...Object.keys(after)]);
+    fields.delete("id");
+    const changedFields = Array.from(fields).filter(key =>
+      JSON.stringify(before[key as keyof T]) !== JSON.stringify(after[key as keyof T]));
+    return { ...pointer, previousId: before.id, changedFields };
+  });
+  const present = new Set(current.map(row => row.url));
+  const absent = [];
+  for (const row of earlier.values()) {
+    if (!present.has(row.url)) absent.push({ source: "previousPages", id: row.id, change: "absent" } as const);
+  }
+  return { ...comparison, changes: [...changes, ...absent] };
+}
