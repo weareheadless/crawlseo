@@ -651,6 +651,61 @@ describe("monthly bundle run", () => {
     );
   });
 
+  it("does not let keyword measurements from another locale suppress unmeasured demand", async () => {
+    const state = makeState();
+    state.evidence.push({
+      id: "foreign-locale-volume",
+      kind: "keyword_metrics",
+      observedAt: new Date("2026-11-05T00:00:00Z"),
+      dimensions: { query: "query 1", locale: "en:2840", product: "keyword_overview" },
+      metrics: { "provider:volume": { value: 900 } },
+    });
+    const result = await runMonthlyBundle(
+      makeDb(state) as never,
+      { siteId: "site-1", month: "2026-11", mode: "dry-run" },
+      makeDeps(state)
+    );
+
+    expect(result.plan.coverage.unmeasuredKeywordQueries).toBe(40);
+    expect(result.plan.missing.keywordQueries).toContain("query 1");
+  });
+
+  it("counts an exact-locale keyword measurement as reusable", async () => {
+    const state = makeState();
+    state.evidence.push({
+      id: "same-locale-volume",
+      kind: "keyword_metrics",
+      observedAt: new Date("2026-11-05T00:00:00Z"),
+      dimensions: { query: "query 1", locale: "fr:2250", product: "keyword_overview" },
+      metrics: { "provider:volume": { value: 900 } },
+    });
+    const result = await runMonthlyBundle(
+      makeDb(state) as never,
+      { siteId: "site-1", month: "2026-11", mode: "dry-run" },
+      makeDeps(state)
+    );
+
+    expect(result.plan.coverage.unmeasuredKeywordQueries).toBe(39);
+  });
+
+  it("does not reuse a SERP observed for another locale", async () => {
+    const state = makeState();
+    state.evidence.push({
+      id: "foreign-locale-serp",
+      kind: "serp_snapshot",
+      observedAt: new Date("2026-11-05T00:00:00Z"),
+      dimensions: { query: "query 1", locale: "en:2840", device: "desktop" },
+      metrics: {},
+    });
+    const result = await runMonthlyBundle(
+      makeDb(state) as never,
+      { siteId: "site-1", month: "2026-11", mode: "dry-run" },
+      makeDeps(state)
+    );
+
+    expect(result.plan.missing.serpQueries).toContain("query 1");
+  });
+
   it("buys no discovery seeds the model did not propose, and says so", async () => {
     const state = makeState();
     const db = makeDb(state);

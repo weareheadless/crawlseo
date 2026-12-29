@@ -1063,21 +1063,30 @@ export async function buildBundlePlan(input: {
     }),
   ]);
 
+  // A keyword/SERP measurement is reusable only for the exact provider
+  // language + market that the current bundle will measure. A volume row from
+  // another locale must not make a candidate look previously measured.
+  const measuredKeywordsForLocale = measuredKeywords.filter(
+    (row) => asRecord(row.dimensions).locale === localeKey
+  );
+  const measuredSerpsForLocale = measuredSerps.filter(
+    (row) => asRecord(row.dimensions).locale === localeKey
+  );
   const { queries: rankedQueries, droppedTooLong } = rankQueriesWithStats(ranks);
   const measuredKeywordSet = new Set(
-    measuredKeywords
+    measuredKeywordsForLocale
       .map((row) => cleanQuery(stringValue(asRecord(row.dimensions).query) ?? ""))
       .filter((query): query is string => Boolean(query))
       .map((query) => normalizePhrase(query))
   );
   const measuredSerpSet = new Set(
-    measuredSerps
+    measuredSerpsForLocale
       .map((row) => cleanQuery(stringValue(asRecord(row.dimensions).query) ?? ""))
       .filter((query): query is string => Boolean(query))
       .map((query) => normalizePhrase(query))
   );
   const volumeByQuery = new Map<string, number>();
-  for (const row of measuredKeywords) {
+  for (const row of measuredKeywordsForLocale) {
     const dimensions = asRecord(row.dimensions);
     const query = stringValue(dimensions.query);
     if (!query) continue;
@@ -1104,7 +1113,7 @@ export async function buildBundlePlan(input: {
   // Search Console rows: a site with two GSC queries still discovered 62
   // market keywords, and a SERP snapshot on "freediving course" teaches more
   // than a second snapshot on its own brand name.
-  const measuredKeywordQueries = measuredKeywords
+  const measuredKeywordQueries = measuredKeywordsForLocale
     .map((row) => cleanQuery(stringValue(asRecord(row.dimensions).query) ?? ""))
     .filter((query): query is string => Boolean(query));
   const candidateQueries = [...new Set([...rankedQueries, ...measuredKeywordQueries])];
@@ -1186,7 +1195,7 @@ export async function buildBundlePlan(input: {
   const serpQueries = serpSelection.selected;
   // Only verbatim questions observed in the scoped DataForSEO PAA payload are
   // paid AEO inputs. Coverage-set templates and ranked queries are not demand.
-  const aeoSelection = selectAeoQuestions(measuredSerps, localeKey, caps.aeoQuestions, taxonomy);
+  const aeoSelection = selectAeoQuestions(measuredSerpsForLocale, localeKey, caps.aeoQuestions, taxonomy);
   const aeoQuestionEvidence = aeoSelection.selected;
   const aeoQuestions = aeoQuestionEvidence.map((entry) => entry.question);
   if (coverage.length > 0) {
