@@ -851,6 +851,8 @@ export async function resolveBundleLocale(input: {
   context: SiteContext;
   language?: string;
   country?: string;
+  /** Skip market inference for previews and receipt-only reuse. */
+  inferMarket?: boolean;
   deps: BundleDeps;
 }): Promise<BundleLocale> {
   const language = (input.language ?? input.context.language).toLowerCase().slice(0, 2);
@@ -871,7 +873,8 @@ export async function resolveBundleLocale(input: {
   // Stated sources come first on purpose. An inferred market must never override the
   // owner saying where they sell, and it must never be indistinguishable from it — hence
   // `marketSource: "measured"`.
-  const measured: MeasuredMarket | null = country ? null : await measureAudienceMarket(input.db, input.siteId);
+  const measured: MeasuredMarket | null =
+    country || input.inferMarket === false ? null : await measureAudienceMarket(input.db, input.siteId);
   if (!country && measured && measured.countries.length > 0) {
     // Search Console spells countries alpha-3 (`usa`); the location map is alpha-2.
     // An unmapped country is not a market we can buy, so it stays unnamed rather than
@@ -946,6 +949,8 @@ export async function buildBundlePlan(input: {
   now: Date;
   deps: BundleDeps;
   existingRun: BundleRunSummary | null;
+  /** Do not call discovery inference for a preview or an existing receipt. */
+  inferDiscovery?: boolean;
   /** Every market the owner declared; the first is the one measured. */
   contextMarkets?: string[];
 }): Promise<BundlePlan> {
@@ -1139,18 +1144,20 @@ export async function buildBundlePlan(input: {
   // the owner's services and the site's own page titles. Ask for a few more than
   // the cap so the cap is a choice between seeds, and report what it left out.
   const discoveryPageTitles = await discoveryPageVocabulary(db, site.id);
-  const proposed = await input.deps.proposeDiscoverySeeds({
-    domain: site.domain,
-    language: locale.language,
-    businessName: fieldText(fields, "businessName"),
-    services: fieldList(fields, "services"),
-    location: fieldText(fields, "location"),
-    serviceArea: fieldList(fields, "serviceArea"),
-    audience: fieldText(fields, "audienceMotivations"),
-    pageTitles: discoveryPageTitles,
-    knownQueries: rankedQueries,
-    limit: Math.min(20, caps.discoverySeeds + 4),
-  });
+  const proposed = input.inferDiscovery === false
+    ? { seeds: [] as string[], source: "none" as const, model: null, error: "not run for this mode" }
+    : await input.deps.proposeDiscoverySeeds({
+        domain: site.domain,
+        language: locale.language,
+        businessName: fieldText(fields, "businessName"),
+        services: fieldList(fields, "services"),
+        location: fieldText(fields, "location"),
+        serviceArea: fieldList(fields, "serviceArea"),
+        audience: fieldText(fields, "audienceMotivations"),
+        pageTitles: discoveryPageTitles,
+        knownQueries: rankedQueries,
+        limit: Math.min(20, caps.discoverySeeds + 4),
+      });
   const discovery = {
     seeds: proposed.seeds.slice(0, caps.discoverySeeds),
     available: proposed.seeds.length,
@@ -1219,9 +1226,13 @@ export async function buildBundlePlan(input: {
     );
   }
   if (proposed.source === "none") {
-    warnings.push(
-      `no discovery seeds this month: the model proposed none${proposed.error ? ` (${proposed.error})` : ""}, so only measured queries were bought`
-    );
+    if (input.inferDiscovery === false) {
+      warnings.push("discovery seeds were not planned because inference is disabled for this mode");
+    } else {
+      warnings.push(
+        `no discovery seeds this month: the model proposed none${proposed.error ? ` (${proposed.error})` : ""}, so only measured queries were bought`
+      );
+    }
   }
   if (!taxonomy) {
     warnings.push(
@@ -1474,6 +1485,28 @@ export async function runMonthlyBundle(
   if (site.retiredAt) throw new BundleError(`site ${site.domain} is retired`, 2);
   if (!site.projectId) throw new BundleError(`site ${site.domain} is not attached to a project`, 2);
 
+  const existingRun = await findBundleRun(db, site.id, bundleKey(site.id, month));
+  const approval = input.approval?.trim();
+  if (input.mode === "execute" && !approval) throw new BundleApprovalError();
+  const receiptOnly = input.mode === "execute" &&
+    Boolean(existingRun) &&
+    (!input.resume || existingRun?.status === "RUNNING" || existingRun?.status === "COMPLETED");
+  let priorSpendMicros = 0;
+  let priorPaidCalls = 0;
+  if (input.mode === "execute" && input.resume && existingRun &&
+      (existingRun.status === "PARTIAL" || existingRun.status === "FAILED")) {
+    const prior = await db.researchRun.findFirst({ where: { id: existingRun.id } });
+    const priorBundle = latestBundleReceipt(prior?.report);
+    priorSpendMicros = Math.max(
+      existingRun.costMicros,
+      Number(priorBundle.actualMicros ?? 0) || 0
+    );
+    priorPaidCalls = Number(priorBundle.paidCalls ?? 0) || 0;
+  }
+  const planCaps = {
+    ...caps,
+    capMicros: Math.max(1, caps.capMicros - priorSpendMicros),
+  };
   const context = await resolveSiteContext(db, site.id);
   const locale = await resolveBundleLocale({
     mode: input.mode,
@@ -1483,22 +1516,24 @@ export async function runMonthlyBundle(
     context,
     language: input.language,
     country: input.country,
+    inferMarket: input.mode === "execute" && !receiptOnly,
     deps,
   });
-  const existingRun = await findBundleRun(db, site.id, bundleKey(site.id, month));
   const plan = await buildBundlePlan({
     db,
     site: { id: site.id, domain: site.domain, projectId: site.projectId },
     locale,
     month,
-    caps,
+    caps: planCaps,
     now,
     deps,
     existingRun,
+    inferDiscovery: input.mode === "execute" && !receiptOnly,
     contextMarkets: context.audienceCountries,
   });
 
   if (input.mode === "dry-run") {
+    plan.warnings.push("dry run: estimated provider calls were not made; discovery seeds and market inference were not planned");
     return {
       status: "planned",
       exitCode: 0,
@@ -1510,11 +1545,12 @@ export async function runMonthlyBundle(
       paidCalls: 0,
     };
   }
-
-  const approval = input.approval?.trim();
+  // Keep the execute-only invariant locally visible to TypeScript as well as to
+  // the early guard above (which runs before any context reads or inference).
   if (!approval) throw new BundleApprovalError();
 
   const existingResult = async (summary: BundleRunSummary): Promise<BundleResult> => {
+    plan.warnings.push("existing bundle receipt reused; no provider calls were made, and discovery seeds and market inference were not planned");
     const stored = await db.researchRun.findFirst({ where: { id: summary.id } });
     return {
       status: "existing",
@@ -1542,9 +1578,11 @@ export async function runMonthlyBundle(
   }
 
   if (!plan.credentials) throw new BundleCredentialsError();
-  if (plan.estimatedMicros > caps.capMicros) {
+  if (plan.estimatedMicros > caps.capMicros - priorSpendMicros) {
     throw new BundleCapError(
-      `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} exceeds the bundle cap $${(caps.capMicros / 1_000_000).toFixed(4)}`
+      priorSpendMicros > 0
+        ? `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} plus prior actual spend $${(priorSpendMicros / 1_000_000).toFixed(4)} exceeds the cumulative bundle cap $${(caps.capMicros / 1_000_000).toFixed(4)}`
+        : `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} exceeds the bundle cap $${(caps.capMicros / 1_000_000).toFixed(4)}`
     );
   }
   if (plan.estimatedMicros > plan.budget.remainingMicros) {
@@ -1561,9 +1599,9 @@ export async function runMonthlyBundle(
     const resumed = await resumeBundleRun(db, existingRun.id);
     run = resumed.run;
     previousAttempt = resumed.previousAttempt;
-    const previousBundle = asRecord(asRecord(previousAttempt).bundle);
-    previousCostMicros = Number(previousBundle.actualMicros ?? 0) || 0;
-    previousPaidCalls = Number(previousBundle.paidCalls ?? 0) || 0;
+    const previousBundle = latestBundleReceipt(previousAttempt);
+    previousCostMicros = Math.max(Number(previousBundle.actualMicros ?? 0) || 0, priorSpendMicros);
+    previousPaidCalls = Math.max(Number(previousBundle.paidCalls ?? 0) || 0, priorPaidCalls);
   } else {
     const claimed = await claimBundleRun(db, {
       siteId: site.id,
@@ -1582,7 +1620,8 @@ export async function runMonthlyBundle(
   const sections: BundleSectionResult[] = [];
   const errors: string[] = [];
   const warnings = [...plan.warnings];
-  const canSpend = (estimateMicros: number) => withinBundleCap(spend.totalMicros, estimateMicros, caps.capMicros);
+  const canSpend = (estimateMicros: number) =>
+    withinBundleCap(previousCostMicros + spend.totalMicros, estimateMicros, caps.capMicros);
 
   sections.push(await collectKnowledgeSection(db, bundleSite, deps));
   sections.push(...(await collectCrawlAndGscSections(db, bundleSite, deps)));
@@ -1787,22 +1826,38 @@ async function resumeBundleRun(
   db: BundleDb,
   runId: string
 ): Promise<{ run: RunRow; previousAttempt: unknown }> {
-  const current = await db.researchRun.findFirst({ where: { id: runId } });
-  if (!current) throw new BundleError(`bundle run ${runId} not found`, 2);
-  if (current.status !== "PARTIAL" && current.status !== "FAILED") {
-    throw new BundleError(`bundle run ${runId} is ${current.status}, not resumable`, 4);
-  }
-  const previousAttempt = current.report ?? null;
-  const run = await db.researchRun.update({
-    where: { id: runId },
-    data: {
-      status: "RUNNING",
-      errorCode: null,
-      completedAt: null,
-      report: { previousAttempt } as never,
-    },
+  const resume = async (client: BundleDb) => {
+    const current = await client.researchRun.findFirst({ where: { id: runId } });
+    if (!current) throw new BundleError(`bundle run ${runId} not found`, 2);
+    if (current.status !== "PARTIAL" && current.status !== "FAILED") {
+      throw new BundleError(`bundle run ${runId} is ${current.status}, not resumable`, 4);
+    }
+    const previousAttempt = current.report ?? null;
+    const changed = await client.researchRun.updateMany({
+      where: { id: runId, status: { in: ["PARTIAL", "FAILED"] } },
+      data: {
+        status: "RUNNING",
+        errorCode: null,
+        completedAt: null,
+        report: { previousAttempt } as never,
+      },
+    });
+    if (changed.count !== 1) {
+      throw new BundleError(`bundle run ${runId} was claimed by another resume; no paid calls were made`, 4);
+    }
+    const run = await client.researchRun.findFirst({ where: { id: runId } });
+    if (!run) throw new BundleError(`bundle run ${runId} disappeared during resume`, 4);
+    return { run: run as RunRow, previousAttempt };
+  };
+
+  const transaction = (db as unknown as { $transaction?: unknown }).$transaction;
+  if (typeof transaction !== "function") return resume(db);
+  return (db as unknown as {
+    $transaction: <T>(fn: (tx: BundleDb) => Promise<T>) => Promise<T>;
+  }).$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`monthly-bundle-resume:${runId}`}))`;
+    return resume(tx);
   });
-  return { run: run as RunRow, previousAttempt };
 }
 
 type RunRow = {
@@ -2445,6 +2500,17 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+function latestBundleReceipt(report: unknown): Record<string, unknown> {
+  let current = asRecord(report);
+  while (true) {
+    const bundle = asRecord(current.bundle);
+    if (Object.keys(bundle).length > 0) return bundle;
+    const previous = current.previousAttempt;
+    if (!previous) return {};
+    current = asRecord(previous);
+  }
 }
 
 function stringValue(value: unknown): string | null {

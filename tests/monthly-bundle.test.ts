@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   BundleApprovalError,
@@ -169,6 +169,14 @@ function makeDb(state: State, options: { coverage?: unknown[] } = {}) {
         if (!run) throw new Error("run not found");
         Object.assign(run, args.data);
         return run;
+      },
+      updateMany: async (args: { where: { id: string; status: { in: string[] } }; data: Partial<RunRow> }) => {
+        const run = state.runs.find(
+          (row) => row.id === args.where.id && args.where.status.in.includes(row.status)
+        );
+        if (!run) return { count: 0 };
+        Object.assign(run, args.data);
+        return { count: 1 };
       },
     },
   };
@@ -468,6 +476,9 @@ describe("monthly bundle run", () => {
     expect(result.plan.selected.aeoQuestions).toHaveLength(12);
     expect(result.plan.selected.newsQueries).toHaveLength(3);
     expect(result.plan.estimatedMicros).toBeGreaterThan(0);
+    expect(result.plan.warnings).toContain(
+      "dry run: estimated provider calls were not made; discovery seeds and market inference were not planned"
+    );
     expect(result.paidCalls).toBe(0);
     expect(state.creates).toBe(0);
     expect((deps as unknown as { calls: Record<string, number> }).calls).toEqual({
@@ -478,6 +489,26 @@ describe("monthly bundle run", () => {
       news: 0,
       save: 0,
     });
+  });
+
+  it("skips market and discovery inference for dry runs and missing approval", async () => {
+    const state = makeState();
+    const db = makeDb(state) as unknown as { keyword: { findMany: () => Promise<unknown[]> } };
+    const marketReads = vi.fn(async () => []);
+    db.keyword = { findMany: marketReads };
+    const deps = makeDeps(state);
+    const propose = vi.spyOn(deps, "proposeDiscoverySeeds");
+
+    await runMonthlyBundle(db as never, { siteId: "site-1", month: "2026-11", mode: "dry-run" }, deps);
+    // resolveSiteContext reads already-recorded audience facts once; the bundle's
+    // additional market inference path is disabled for previews.
+    expect(marketReads).toHaveBeenCalledTimes(1);
+    expect(propose).not.toHaveBeenCalled();
+    await expect(
+      runMonthlyBundle(db as never, { siteId: "site-1", month: "2026-11", mode: "execute" }, deps)
+    ).rejects.toBeInstanceOf(BundleApprovalError);
+    expect(marketReads).toHaveBeenCalledTimes(1);
+    expect(propose).not.toHaveBeenCalled();
   });
 
   it("buys no discovery seeds the model did not propose, and says so", async () => {
@@ -494,13 +525,16 @@ describe("monthly bundle run", () => {
     );
 
     expect(result.plan.selected.discoverySeeds).toEqual([]);
-    expect(result.plan.warnings.some((warning: string) => warning.startsWith("no discovery seeds this month: the model proposed none"))).toBe(true);
+    expect(result.plan.warnings).toContain(
+      "discovery seeds were not planned because inference is disabled for this mode"
+    );
   });
 
   it("stores one bundle and returns the receipt on the second execute", async () => {
     const state = makeState();
     const db = makeDb(state);
     const deps = makeDeps(state);
+    const propose = vi.spyOn(deps, "proposeDiscoverySeeds");
 
     const first = await runMonthlyBundle(
       db as never,
@@ -548,6 +582,80 @@ describe("monthly bundle run", () => {
     expect(second.receipt?.month).toBe("2026-11");
     expect(state.runs).toHaveLength(1);
     expect((deps as unknown as { calls: Record<string, number> }).calls).toEqual(callsBefore);
+    expect(propose).toHaveBeenCalledTimes(1);
+  });
+
+  it("carries prior actual spend and paid calls into a resumed receipt", async () => {
+    const state = makeState();
+    state.runs.push({
+      id: "run-partial", siteId: "site-1", projectId: "proj-1", status: "PARTIAL",
+      idempotencyKey: "monthly:site-1:2026-11:bundle", title: "Monthly evidence bundle",
+      brief: {}, report: { bundle: { actualMicros: 5_000, paidCalls: 7 } }, costMicros: 5_000,
+      sourceCount: 0, findingCount: 0, actionCount: 0,
+      startedAt: new Date("2026-11-01T10:00:00Z"), completedAt: new Date("2026-11-01T10:05:00Z"),
+      createdAt: new Date("2026-11-01T10:00:00Z"), updatedAt: new Date("2026-11-01T10:05:00Z"),
+      errorCode: "BUNDLE_PARTIAL",
+    });
+    const result = await runMonthlyBundle(
+      makeDb(state) as never,
+      { siteId: "site-1", month: "2026-11", mode: "execute", approval: "owner-2026-11", resume: true },
+      makeDeps(state)
+    );
+    expect(result.totalCostMicros).toBeGreaterThan(5_000);
+    expect(result.paidCalls).toBeGreaterThanOrEqual(7);
+    expect(result.receipt?.costMicros).toBe(result.totalCostMicros);
+  });
+
+  it("refuses a resume whose remaining cumulative cap cannot cover its estimate", async () => {
+    const state = makeState();
+    state.runs.push({
+      id: "run-partial", siteId: "site-1", projectId: "proj-1", status: "PARTIAL",
+      idempotencyKey: "monthly:site-1:2026-11:bundle", title: "Monthly evidence bundle",
+      brief: {}, report: { bundle: { actualMicros: 299_000, paidCalls: 10 } }, costMicros: 299_000,
+      sourceCount: 0, findingCount: 0, actionCount: 0,
+      startedAt: new Date("2026-11-01T10:00:00Z"), completedAt: new Date("2026-11-01T10:05:00Z"),
+      createdAt: new Date("2026-11-01T10:00:00Z"), updatedAt: new Date("2026-11-01T10:05:00Z"),
+      errorCode: "BUNDLE_PARTIAL",
+    });
+    const deps = makeDeps(state);
+    await expect(
+      runMonthlyBundle(
+        makeDb(state) as never,
+        {
+          siteId: "site-1", month: "2026-11", mode: "execute", approval: "owner-2026-11",
+          resume: true, caps: { capMicros: 300_000 },
+        },
+        deps
+      )
+    ).rejects.toBeInstanceOf(BundleCapError);
+    expect((deps as unknown as { calls: Record<string, number> }).calls.keyword).toBe(0);
+    expect(state.runs[0].status).toBe("PARTIAL");
+  });
+
+  it("refuses a resume when another claimant already changed its status", async () => {
+    const state = makeState();
+    state.runs.push({
+      id: "run-partial", siteId: "site-1", projectId: "proj-1", status: "PARTIAL",
+      idempotencyKey: "monthly:site-1:2026-11:bundle", title: "Monthly evidence bundle",
+      brief: {}, report: { bundle: { actualMicros: 0, paidCalls: 0 } }, costMicros: 0,
+      sourceCount: 0, findingCount: 0, actionCount: 0,
+      startedAt: new Date("2026-11-01T10:00:00Z"), completedAt: new Date("2026-11-01T10:05:00Z"),
+      createdAt: new Date("2026-11-01T10:00:00Z"), updatedAt: new Date("2026-11-01T10:05:00Z"),
+      errorCode: "BUNDLE_PARTIAL",
+    });
+    const db = makeDb(state) as unknown as {
+      researchRun: { updateMany: () => Promise<{ count: number }> };
+    };
+    db.researchRun.updateMany = async () => ({ count: 0 });
+    const deps = makeDeps(state);
+    await expect(
+      runMonthlyBundle(
+        db as never,
+        { siteId: "site-1", month: "2026-11", mode: "execute", approval: "owner-2026-11", resume: true },
+        deps
+      )
+    ).rejects.toThrow(/claimed by another resume/);
+    expect((deps as unknown as { calls: Record<string, number> }).calls.keyword).toBe(0);
   });
 
   it("gives a project with no allowance the $1 default, and says so", async () => {
