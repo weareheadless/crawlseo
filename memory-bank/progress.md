@@ -29,7 +29,8 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Compare paired historical crawls with prior decisions and independently separate newly observed support from earlier evidence.
 - [x] Reconcile adjacent versions, absences, batched citation retrieval and paginated specialist history.
 - [x] Exercise optional inventory bookmarks across all 6,189 URLs and expose dated monthly packs, earlier search and SB7 trust in private replay.
-- [ ] Establish independent commercial support, continuity with existing work and outcome measurement.
+- [x] Validate five private proposals against site-local sources and recompute all 2,780 recent query/page totals across three sites.
+- [ ] Establish ongoing commercial value through independent review, approved delivery and measured outcomes.
 - [ ] Verify live inference and continuing progress beyond fresh research plans.
 - [ ] Record approved paid-provider, live delivery and unattended scheduler evidence separately.
 

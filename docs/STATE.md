@@ -169,6 +169,12 @@ Recent totals and change comparisons retain their original scope. Query-row
 sums can differ from the site totals in a monthly pack. Historical reviews
 may include an incomplete month. Check dates, source and coverage before
 comparing. An absent review or story remains absent.
+The session supplies click minima and maxima from the latest valid site's
+monthly series, retaining ties and excluding partial calendar boundaries.
+Calendar boundaries alone cannot establish that every day was observed.
+In private replay, distinguish a citation used for background from evidence
+that changed the proposed action. The signed-in assessment is separate from
+the unattended Gateway path.
 For captures with adjacent crawl support, history retains the original measure,
 uncertainty and review order. Earlier decisions keep their original fields.
 
