@@ -15,6 +15,10 @@
 import { chatJson } from "@/lib/ai/chat";
 import type { ChatAttemptRecord, ChatConfig } from "@/lib/ai/chat";
 import { analystLlmChainConfigs } from "@/lib/ai/provider-chain";
+import {
+  lookupCompetitiveObservations,
+  type CompetitiveObservationResult,
+} from "@/lib/research/competitive-observations";
 import { pageHostScope, pageIdentity } from "@/lib/opportunities/page-identity";
 import { fullestStoredCopy } from "@/lib/crawler/stored-copy";
 import {
@@ -962,6 +966,8 @@ type AnalystDb = {
   crawl: { findFirst: (args: unknown) => Promise<unknown> };
   auditPage: { findMany: (args: unknown) => Promise<unknown> };
   opportunity: { findMany: (args: unknown) => Promise<unknown> };
+  site?: { findFirst: (args: unknown) => Promise<unknown> };
+  evidenceRecord?: { findMany: (args: unknown) => Promise<unknown> };
 };
 
 export type AnalystToolDeps = {
@@ -990,6 +996,7 @@ Tools (read-only; call at most ${ANALYST_MAX_TOOL_CALLS} in total):
 - {"tool":"gsc_page_queries","args":{"url":"https://…"}} — our GSC queries for one page, last 90 days against the 90 before (live; says when it fell back to stored rows).
 - {"tool":"gsc_query_pages","args":{"query":"…"}} — our pages ranking for one query, last 90 days (live; same fallback).
 - {"tool":"ga4_events","args":{"days":90}} — landing page × event rows with key events from GA4, ending at the cutoff.
+- {"tool":"competitive_observations","args":{"query":"…","domain":"…","url":"…","locale":"…","device":"…","cursor":0,"pageSize":8}} — optional, read-only stored organic/local-pack/AI-answer observations. Filters may be combined; pagination returns total/deferred counts and a continuation cursor. This reads only observations available by the review cutoff; it never fetches live data.
 `;
 
 function toolNote(name: string, result: unknown): string {
@@ -1300,6 +1307,174 @@ async function ga4EventsTool(
   );
 }
 
+const COMPETITIVE_PAGE_MAX_ITEMS = 12;
+const COMPETITIVE_PAGE_MAX_CHARS = 14_000;
+const COMPETITIVE_FRAGMENT_CHARS = 4_000;
+
+type CompetitivePageUnit = {
+  section: "organic" | "localPack" | "aiAnswers";
+  itemIndex: number;
+  evidenceId: string;
+  value?: unknown;
+  fragment?: { index: number; count: number; json: string };
+};
+
+function competitiveEvidenceId(item: unknown): string {
+  return isRecord(item) && typeof item.evidenceId === "string" ? item.evidenceId : "unknown";
+}
+
+function competitivePage(
+  result: CompetitiveObservationResult,
+  input: { cursor: number; pageSize: number }
+): string {
+  const sections = ["organic", "localPack", "aiAnswers"] as const;
+  const units: CompetitivePageUnit[] = [];
+  const itemLastUnit: number[] = [];
+  let itemIndex = 0;
+  for (const section of sections) {
+    for (const value of result[section]) {
+      const json = JSON.stringify(value);
+      const evidenceId = competitiveEvidenceId(value);
+      if (json.length <= COMPETITIVE_FRAGMENT_CHARS) {
+        units.push({ section, itemIndex, evidenceId, value });
+      } else {
+        const fragments: string[] = [];
+        for (let offset = 0; offset < json.length; offset += COMPETITIVE_FRAGMENT_CHARS) {
+          fragments.push(json.slice(offset, offset + COMPETITIVE_FRAGMENT_CHARS));
+        }
+        fragments.forEach((fragment, index) =>
+          units.push({
+            section,
+            itemIndex,
+            evidenceId,
+            fragment: { index: index + 1, count: fragments.length, json: fragment },
+          })
+        );
+      }
+      itemLastUnit[itemIndex] = units.length - 1;
+      itemIndex += 1;
+    }
+  }
+
+  const start = input.cursor;
+  if (start > units.length) {
+    return JSON.stringify({
+      error: "cursor is beyond the available observations",
+      totalItems: itemIndex,
+      deferredItems: 0,
+      nextCursor: null,
+    });
+  }
+  const selected: CompetitivePageUnit[] = [];
+  let end = start;
+  for (; end < units.length && selected.length < input.pageSize; end += 1) {
+    selected.push(units[end]);
+    const candidate = competitivePageEnvelope(result, selected, start, end + 1, itemLastUnit, itemIndex, units.length);
+    if (JSON.stringify(candidate).length > COMPETITIVE_PAGE_MAX_CHARS) {
+      selected.pop();
+      break;
+    }
+  }
+  // Fragment units are deliberately small, so even one unit must fit. This
+  // guard keeps a future schema expansion from silently dropping evidence.
+  if (selected.length === 0 && start < units.length) {
+    return JSON.stringify({
+      error: "an observation item exceeds the response envelope; request a smaller page or use its stored evidence directly",
+      oversizedItem: { evidenceId: units[start].evidenceId, section: units[start].section },
+      totalItems: itemIndex,
+      deferredItems: itemIndex,
+      nextCursor: start,
+    });
+  }
+  return JSON.stringify(competitivePageEnvelope(result, selected, start, end, itemLastUnit, itemIndex, units.length));
+}
+
+function competitivePageEnvelope(
+  result: CompetitiveObservationResult,
+  units: CompetitivePageUnit[],
+  cursor: number,
+  nextCursor: number,
+  itemLastUnit: number[],
+  totalItems: number,
+  totalUnits: number
+) {
+  const organic: unknown[] = [];
+  const localPack: unknown[] = [];
+  const aiAnswers: unknown[] = [];
+  const oversizedItems: Array<{
+    section: CompetitivePageUnit["section"];
+    itemIndex: number;
+    evidenceId: string;
+    fragmentIndex: number;
+    fragmentCount: number;
+    jsonFragment: string;
+  }> = [];
+  for (const unit of units) {
+    if (unit.fragment) {
+      oversizedItems.push({
+        section: unit.section,
+        itemIndex: unit.itemIndex,
+        evidenceId: unit.evidenceId,
+        fragmentIndex: unit.fragment.index,
+        fragmentCount: unit.fragment.count,
+        jsonFragment: unit.fragment.json,
+      });
+    } else {
+      ({ organic, localPack, aiAnswers }[unit.section] as unknown[]).push(unit.value);
+    }
+  }
+  const completed = itemLastUnit.filter((lastUnit) => lastUnit < nextCursor).length;
+  return {
+    organic,
+    localPack,
+    aiAnswers,
+    coverage: result.coverage,
+    oversizedItems,
+    pagination: {
+      cursor,
+      pageSize: units.length,
+      totalItems,
+      deferredItems: Math.max(0, totalItems - completed),
+      totalUnits,
+      nextCursor: nextCursor < totalUnits ? nextCursor : null,
+      oversizedItemHandling:
+        "Reassemble each oversized item's jsonFragment values by section, itemIndex, then fragmentIndex; JSON-parse the concatenated text to recover the complete original record.",
+    },
+  };
+}
+
+async function competitiveObservationsTool(
+  args: Record<string, unknown>,
+  deps: AnalystToolDeps
+): Promise<string> {
+  const optionalText = (key: string): string | undefined => {
+    const value = args[key];
+    if (value === undefined) return undefined;
+    if (typeof value !== "string" || !value.trim()) throw new Error(`${key} must be a non-empty string`);
+    return value;
+  };
+  const cursor = args.cursor === undefined ? 0 : args.cursor;
+  const pageSize = args.pageSize === undefined ? 8 : args.pageSize;
+  if (!Number.isInteger(cursor) || Number(cursor) < 0) throw new Error("cursor must be a non-negative integer");
+  if (!Number.isInteger(pageSize) || Number(pageSize) < 1 || Number(pageSize) > COMPETITIVE_PAGE_MAX_ITEMS) {
+    throw new Error(`pageSize must be an integer from 1 to ${COMPETITIVE_PAGE_MAX_ITEMS}`);
+  }
+  if (!deps.db.site || !deps.db.evidenceRecord) {
+    throw new Error("stored competitive observations are unavailable in this review context");
+  }
+  const result = await lookupCompetitiveObservations(deps.db as never, {
+    projectId: deps.projectId,
+    siteId: deps.siteId,
+    cutoff: deps.cutoff,
+    query: optionalText("query"),
+    domain: optionalText("domain"),
+    url: optionalText("url"),
+    locale: optionalText("locale"),
+    device: optionalText("device"),
+  });
+  return competitivePage(result, { cursor: Number(cursor), pageSize: Number(pageSize) });
+}
+
 export async function runTool(
   name: string,
   args: Record<string, unknown>,
@@ -1338,6 +1513,8 @@ export async function runTool(
         if (!query) return toolNote(name, { error: "query is required" });
         return toolNote(name, await gscQueryPagesTool(deps, query));
       }
+      case "competitive_observations":
+        return await competitiveObservationsTool(args, deps);
       case "ga4_events": {
         const days = typeof args.days === "number" ? Math.max(1, Math.min(365, Math.round(args.days))) : 90;
         const end = new Date(deps.cutoff);
@@ -1354,6 +1531,14 @@ export async function runTool(
   } catch (error) {
     // A failed tool is information, not a crash: the model can proceed without it
     // and the receipt still counts the call.
+    if (name === "competitive_observations") {
+      return JSON.stringify({
+        error: error instanceof Error ? error.message.slice(0, 300) : "stored observation lookup failed",
+        totalItems: 0,
+        deferredItems: 0,
+        nextCursor: null,
+      });
+    }
     return toolNote(name, { error: error instanceof Error ? error.message.slice(0, 300) : "tool failed" });
   }
 }

@@ -521,6 +521,125 @@ describe("runTool budgets", () => {
     }
   );
 
+  it("reads stored competitive observations with trusted scope and returns valid paginated JSON", async () => {
+    const lookupCalls: unknown[] = [];
+    const observation = {
+      id: "evidence-1",
+      projectId: "project-1",
+      siteId: "site-1",
+      kind: "serp_snapshot",
+      observedAt: new Date("2026-12-10T00:00:00Z"),
+      createdAt: new Date("2026-12-10T00:00:00Z"),
+      rawResponseId: "raw-1",
+      dimensions: { query: "example query", locale: "en:2840", device: "desktop" },
+      metrics: {},
+      supersededById: null,
+      rawResponse: {
+        id: "raw-1",
+        provider: "dataforseo",
+        product: "serp",
+        endpoint: "fixture",
+        locale: "en:2840",
+        requestedAt: new Date("2026-12-10T00:00:00Z"),
+        deliveredAt: new Date("2026-12-10T00:00:00Z"),
+        status: "succeeded",
+        payload: { query: "example query", organic: [
+          { domain: "competitor.example", url: "https://competitor.example/a", title: "A", rank: 1 },
+          { domain: "competitor.example", url: "https://competitor.example/b", title: "B", rank: 2 },
+        ] },
+      },
+    };
+    const d = deps({
+      db: {
+        keyword: { findMany: async () => [] },
+        crawl: { findFirst: async () => null },
+        auditPage: { findMany: async () => [] },
+        opportunity: { findMany: async () => [] },
+        site: { findFirst: async (args) => { lookupCalls.push(args); return { id: "site-1", projectId: "project-1" }; } },
+        evidenceRecord: { findMany: async () => [observation] },
+      },
+    });
+    const budget = spend({ paidCalls: 3, costMicros: 9_000 });
+    const firstText = await runTool(
+      "competitive_observations",
+      { query: "example query", domain: "competitor.example", locale: "en:2840", device: "desktop", cursor: 0, pageSize: 1,
+        projectId: "attacker-project", siteId: "attacker-site", cutoff: "2099-01-01" },
+      d,
+      budget
+    );
+    const first = JSON.parse(firstText);
+    expect(lookupCalls).toHaveLength(1);
+    expect(lookupCalls[0]).toMatchObject({ where: { id: "site-1", projectId: "project-1" } });
+    expect(first.organic).toHaveLength(1);
+    expect(first.pagination).toMatchObject({ totalItems: 2, deferredItems: 1, nextCursor: 1 });
+
+    const second = JSON.parse(await runTool("competitive_observations", {
+      query: "example query", domain: "competitor.example", locale: "en:2840", device: "desktop",
+      cursor: first.pagination.nextCursor, pageSize: 1,
+    }, d, budget));
+    expect(second.organic).toHaveLength(1);
+    expect(second.organic[0].url).toBe("https://competitor.example/b");
+    expect(second.pagination).toMatchObject({ totalItems: 2, deferredItems: 0, nextCursor: null });
+    expect(budget).toEqual({ toolCalls: 2, paidCalls: 3, costMicros: 9_000 });
+  });
+
+  it("reports invalid pagination and missing stored-observation wiring as JSON without spending", async () => {
+    const budget = spend();
+    const badCursor = JSON.parse(await runTool("competitive_observations", { cursor: -1 }, deps(), budget));
+    expect(badCursor.error).toContain("cursor must be a non-negative integer");
+    const missing = JSON.parse(await runTool("competitive_observations", {}, deps(), budget));
+    expect(missing.error).toContain("unavailable in this review context");
+    expect(budget).toEqual({ toolCalls: 2, paidCalls: 0, costMicros: 0 });
+  });
+
+  it("keeps oversized observation records reconstructable across continuation pages", async () => {
+    const longTitle = "evidence ".repeat(700);
+    const observation = {
+      id: "large-evidence",
+      projectId: "project-1",
+      siteId: "site-1",
+      kind: "serp_snapshot",
+      observedAt: new Date("2026-12-10T00:00:00Z"),
+      createdAt: new Date("2026-12-10T00:00:00Z"),
+      rawResponseId: "raw-large",
+      dimensions: { query: "large query", locale: "en:2840", device: "desktop" },
+      metrics: {},
+      supersededById: null,
+      rawResponse: {
+        id: "raw-large", provider: "dataforseo", product: "serp", endpoint: "fixture",
+        locale: "en:2840", requestedAt: new Date("2026-12-10T00:00:00Z"),
+        deliveredAt: new Date("2026-12-10T00:00:00Z"), status: "succeeded",
+        payload: { query: "large query", organic: [
+          { domain: "large.example", url: "https://large.example/", title: longTitle, rank: 1 },
+        ] },
+      },
+    };
+    const d = deps({
+      db: {
+        keyword: { findMany: async () => [] },
+        crawl: { findFirst: async () => null },
+        auditPage: { findMany: async () => [] },
+        opportunity: { findMany: async () => [] },
+        site: { findFirst: async () => ({ id: "site-1", projectId: "project-1" }) },
+        evidenceRecord: { findMany: async () => [observation] },
+      },
+    });
+    const budget = spend();
+    let cursor = 0;
+    const fragments: Array<{ fragmentIndex: number; fragmentCount: number; jsonFragment: string }> = [];
+    while (true) {
+      const page = JSON.parse(await runTool("competitive_observations", { cursor, pageSize: 1 }, d, budget));
+      fragments.push(...page.oversizedItems);
+      if (page.pagination.nextCursor === null) break;
+      cursor = page.pagination.nextCursor;
+    }
+    expect(fragments.length).toBeGreaterThan(1);
+    expect(fragments.every((part) => part.fragmentCount === fragments.length)).toBe(true);
+    const restored = JSON.parse(fragments.sort((a, b) => a.fragmentIndex - b.fragmentIndex).map((part) => part.jsonFragment).join(""));
+    expect(restored.title).toBe(longTitle);
+    expect(budget.paidCalls).toBe(0);
+  });
+
   it("reads page text from the stored crawl, not the live site", async () => {
     const note = await runTool(
       "read_page",
