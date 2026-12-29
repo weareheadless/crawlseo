@@ -29,7 +29,8 @@ it("retains a parked decision with two tasks under one opportunity ID, without e
     {
       id: "task-1", opportunityId: "card", title: "Task 1", status: "delivered", updatedAt: cutoff,
       plan: { targets: [{ role: "new_asset", pageUrl: "/recorded" }, { role: "internal_link", pageUrl: "/related" }], privateBrief: "private" },
-      outcomeObservations: [{ ...observation, afterMetrics: { arbitraryBlob: "private" } }],
+      outcomeObservations: [{ ...observation, baselineMetrics: { clicks: 0, position: null, plan: "private" },
+        afterMetrics: { arbitraryBlob: "private", impressions: 10, limitation: "Sparse", scope: { private: true } } }],
     },
     {
       id: "task-2", opportunityId: "card", title: "Task 2", status: "awaiting_human", updatedAt: before,
@@ -53,8 +54,8 @@ it("retains a parked decision with two tasks under one opportunity ID, without e
       { id: "task-2", title: "Task 2", status: "awaiting_human", target: { pageUrl: null, newAsset: false }, recordedTargets: [] },
     ],
     outcomes: [
-      { ...observation, taskId: "task-1" },
-      { ...observation, id: "previous-measurement", taskId: "edited" },
+      { ...observation, taskId: "task-1", baseline: { clicks: 0, position: null }, after: { impressions: 10, limitation: "Sparse" } },
+      { ...observation, id: "previous-measurement", taskId: "edited", baseline: {}, after: {} },
     ],
   }]);
   expect(result.coverage).toMatchObject({ ownership: "explicit", included: 1, unavailableTasks: 1, unavailableOutcomes: 1 });

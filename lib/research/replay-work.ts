@@ -16,6 +16,20 @@ type OpportunityRow = ({
 
 const CHILD_BATCH = 500;
 
+function measurement(value: unknown) {
+  const fields = value as Record<string, unknown> | null;
+  const output: Record<string, string | number | null> = {};
+  for (const key of ["url", "query", "scope", "competitorDomain", "limitation"]) {
+    const entry = fields?.[key];
+    if (typeof entry === "string" || entry === null) output[key] = entry;
+  }
+  for (const key of ["clicks", "impressions", "position", "competitorPosition"]) {
+    const entry = fields?.[key];
+    if (entry === null || (typeof entry === "number" && Number.isFinite(entry))) output[key] = entry;
+  }
+  return output;
+}
+
 function recordedTargets(value: unknown): string[] {
   const stored = value as { target?: { url?: unknown }; targetPages?: unknown; targets?: unknown } | null;
   const urls = [
@@ -151,7 +165,8 @@ export async function replayWork(tx: Prisma.TransactionClient, projectId: string
       target: { pageUrl: target.pageUrl, newAsset: target.newPage },
       recordedTargets: recordedTargets(row.recommendationDecision),
       tasks: [] as { id: string; title: string; status: string; target: ReturnType<typeof taskTarget>; recordedTargets: string[] }[],
-      outcomes: [] as { id: string; taskId: string; verdict: string; baselineObservedAt: Date; afterObservedAt: Date; createdAt: Date }[],
+      outcomes: [] as { id: string; taskId: string; verdict: string; baselineObservedAt: Date; afterObservedAt: Date; createdAt: Date;
+        baseline: ReturnType<typeof measurement>; after: ReturnType<typeof measurement> }[],
     }];
   });
   coverage.included = work.length;
@@ -166,7 +181,7 @@ export async function replayWork(tx: Prisma.TransactionClient, projectId: string
         outcomeObservations: {
           where: { createdAt: { lte: cutoff }, baselineObservedAt: { lte: cutoff }, afterObservedAt: { lte: cutoff } },
           orderBy: [{ afterObservedAt: "asc" }, { id: "asc" }],
-          select: { id: true, verdict: true, baselineObservedAt: true, afterObservedAt: true, createdAt: true, afterMetrics: true },
+          select: { id: true, verdict: true, baselineObservedAt: true, afterObservedAt: true, createdAt: true, baselineMetrics: true, afterMetrics: true },
         },
       },
     });
@@ -179,7 +194,7 @@ export async function replayWork(tx: Prisma.TransactionClient, projectId: string
           id: task.id, title: task.title, status: task.status, target: taskTarget(task.plan), recordedTargets: recordedTargets(task.plan),
         });
       }
-      for (const { afterMetrics, ...outcome } of task.outcomeObservations) {
+      for (const { baselineMetrics, afterMetrics, ...outcome } of task.outcomeObservations) {
         // Human verification can overwrite the original verdict in place. The
         // confirmation date, not the observation's creation date, dates that edit.
         const confirmedAt = (afterMetrics as { confirmedAt?: unknown } | null)?.confirmedAt;
@@ -187,7 +202,7 @@ export async function replayWork(tx: Prisma.TransactionClient, projectId: string
             !(typeof confirmedAt === "string" && Date.parse(confirmedAt) <= cutoff.getTime())) {
           coverage.unavailableOutcomes++;
         } else {
-          row.outcomes.push({ ...outcome, taskId: task.id });
+          row.outcomes.push({ ...outcome, taskId: task.id, baseline: measurement(baselineMetrics), after: measurement(afterMetrics) });
         }
       }
     }

@@ -137,6 +137,14 @@ the cycle open. `opportunityChain` pins each role across Gateway accounts.
 These commands do not register a schedule, write to the application or
 establish owner approval. Existing monthly jobs are unchanged.
 
+Keep completed cycles with their original numbered site directories. Later
+captures compare the latest reviewed snapshot for the same project and site.
+`changes.json` points to added or changed records; pages match by exact URL
+across crawl IDs. Absent counts can reflect coverage or rolling windows.
+Incompatible work schemas are reported separately. Work includes dated
+before/after search metrics where available. Observed movement alone does
+not establish attribution. Prior reviews are readable in full by pagination.
+
 The scheduler refreshes the taxonomy before purchase. Only the first claim of
 `cycle:<month>:bundle` can buy evidence automatically. The pipeline checks the
 receipt's site, project, month, status and completion time. It refreshes the map

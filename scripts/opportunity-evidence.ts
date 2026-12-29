@@ -11,6 +11,7 @@ import { lookupCompetitiveObservations } from "@/lib/research/competitive-observ
 import { competitionRows } from "@/lib/research/replay-competition";
 import { replayWork } from "@/lib/research/replay-work";
 import { indexOpportunityHistory } from "@/lib/research/opportunity-history";
+import { compareCapture } from "@/lib/research/opportunity-changes";
 
 async function main() {
   const destination = process.argv[2];
@@ -20,7 +21,8 @@ async function main() {
   const path = relative(realpathSync(join(import.meta.dirname, "..")), parent);
   if (path !== ".." && !path.startsWith(`..${sep}`)) throw new Error("Output must be outside checkout");
   const url = new URL(process.env.DATABASE_URL!);
-  const previous = process.argv.slice(3).map(file => JSON.parse(readFileSync(file, "utf8")));
+  const files = process.argv.slice(3);
+  const previous = files.map(file => JSON.parse(readFileSync(file, "utf8")));
   url.searchParams.set("options", "-c default_transaction_read_only=on");
   const db = new PrismaClient({ datasourceUrl: url.href });
   const save = (path: string, value: unknown) =>
@@ -79,6 +81,40 @@ async function main() {
           orderBy: [{ retrievedAt: "desc" }, { id: "asc" }],
         });
         const totals = queryPageTotals(search);
+        const priorReviews = historyFor(site.projectId, site.id);
+        const last = priorReviews.at(-1);
+        let priorDirectory: string | undefined;
+        let previousWorkVersion: number | undefined;
+        if (last) {
+          for (const [index, rows] of previous.entries()) {
+            const position = rows.findIndex((row: typeof last) => row.projectId === site.projectId &&
+              row.siteId === site.id && row.cutoff === last.cutoff);
+            if (position < 0) continue;
+            priorDirectory = join(dirname(files[index]), String(position + 1).padStart(3, "0"));
+            const old = JSON.parse(readFileSync(join(priorDirectory, "context.json"), "utf8"));
+            previousWorkVersion = old.workVersion ?? 1;
+            if (old.cutoff !== last.cutoff || old.brief.siteId !== site.id || old.brief.projectId !== site.projectId) {
+              throw new Error("Prior capture ownership mismatch");
+            }
+          }
+          if (!priorDirectory) throw new Error("Missing prior capture");
+        }
+        const records = { pages, search, ga4, competition, research, work };
+        const changes = [];
+        const absent: Record<string, number> = {};
+        const workVersion = 2;
+        const incomparable = [];
+        for (const source of Object.keys(records) as (keyof typeof records)[]) {
+          if (source === "work" && priorDirectory && previousWorkVersion !== workVersion) {
+            incomparable.push({ source, reason: "Changed measurement fields", records: work.length });
+            continue;
+          }
+          const old = priorDirectory && JSON.parse(readFileSync(join(priorDirectory, `${source}.json`), "utf8"));
+          const comparison = compareCapture(source, records[source], old);
+          changes.push(...comparison.changes);
+          absent[source] = comparison.absent;
+        }
+        save(`${key}/changes.json`, changes);
         save(`${key}/context.json`, { formatVersion: 2, cutoff, brief, crawl, pages: pages.length, search: search.length,
           knowledgeScope: {
             fields: ["brief.facts", "brief.unconfirmedFacts"], scope: "project",
@@ -87,7 +123,8 @@ async function main() {
           },
           competition: competition.length, competitionCoverage: history.coverage, dedicatedSchema: dedicated,
           work: work.length, workCoverage: coverage, research: research.length,
-          priorReviews: historyFor(site.projectId, site.id),
+          priorReviews, changes: changes.length, comparedWith: last?.cutoff ?? null, absent, workVersion, incomparable,
+          changeScope: "Captured fields only. Absence may reflect a moving window or crawl coverage. Changes are pointers, not evidence.",
           totals: totals.length, totalsScope: "Exact query and page across returned devices and countries; cite original search row IDs.",
           ga4: ga4.length, searchStart: start, searchEndExclusive: end,
           limitations: "Latest completed crawl only. GSC report dates, import times unknown. Stored observations only; missing coverage is unknown. Work status alone cannot establish impact." });

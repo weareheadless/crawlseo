@@ -30,6 +30,12 @@ async function main() {
         return [name, JSON.parse(bytes.toString("utf8"))];
       })) as Snapshot;
       if (snapshot.context.cutoff !== cutoff || snapshot.context.formatVersion !== 2) throw new Error("Snapshot mismatch");
+      if (snapshot.context.changes !== undefined) {
+        const bytes = readFileSync(join(dir, "changes.json"));
+        hash.update(`changes:${bytes.length}:`).update(bytes);
+        snapshot.changes = JSON.parse(bytes.toString("utf8"));
+        if (!Array.isArray(snapshot.changes) || snapshot.changes.length !== snapshot.context.changes) throw new Error("Incomplete changes");
+      }
       const digest = hash.digest("hex");
       let proposal: unknown;
       let specialist: unknown;

@@ -3,7 +3,7 @@
 **Phase 1 · [#299](https://github.com/weareheadless/crawlseo/issues/299):** unify scheduled SEO and verify an unattended cycle.
 **[Draft #314](https://github.com/weareheadless/crawlseo/pull/314):** persistent investigation and dated analytics reads under #298.
 **[#301](https://github.com/weareheadless/crawlseo/issues/301):** private opportunity evaluation on real evidence; keep customer outputs outside git.
-**Blockers:** live paid verification needs approval; scheduled operation still needs a real run.
+**Blockers:** Gateway probes refused all three specialist roles. Live paid verification needs approval; scheduled operation still needs a real run.
 
 Read only what the task needs:
 

@@ -31,3 +31,7 @@ claiming coverage. No Maps or local-pack results were available.
 `opportunity-cycle.ts run` is private. The Gateway refused every role in
 live probes. Mocked transport verifies retry after discovery succeeds and
 review fails. Keep the signed-in evaluation and automated ledger separate.
+Only two of the seven retained proposals were additional relative to both
+earlier passes. Compare by project and site; reviewed ideas can recur.
+All 634 derived rankings matched originals; 103 had no original absolute
+rank. Six historical measurements exist, none attributable to this evaluation.
