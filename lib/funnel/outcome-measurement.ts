@@ -7,6 +7,7 @@ import {
   type OutcomeEvidence,
 } from "@/lib/funnel/outcome-judgement";
 import { openOutcomeFollowUp } from "@/lib/funnel/outcome-followup";
+import { canonicalTarget, taskTarget } from "@/lib/opportunities/decision-view";
 
 /** The judgement call, injectable so a test can pin the contract without a provider. */
 export type JudgeFn = (input: {
@@ -152,35 +153,6 @@ const LIMITATION =
  */
 function queryOf(dedupKey: string): string | null {
   return queryFromDedupKey(dedupKey);
-}
-
-/**
- * The page a task is about.
- *
- * Twelve of fourteen delivered tasks on the live board name a target URL and no query,
- * because content and technical work is proposed against a page. Measuring only queries
- * therefore left most real work unmeasurable for a reason that was not about the work:
- * the evidence existed as a page aggregate and nothing read it.
- *
- * The URL comes from the task's plan, which is built from the same proposal the board
- * showed, so this is reading a decision that was already recorded — not inferring a
- * target from a path.
- */
-function pageUrlOf(plan: unknown): string | null {
-  const record = plan && typeof plan === "object" && !Array.isArray(plan) ? (plan as Record<string, unknown>) : null;
-  if (!record) return null;
-  const target = record.target;
-  if (target && typeof target === "object" && !Array.isArray(target)) {
-    const url = (target as Record<string, unknown>).url;
-    if (typeof url === "string" && url.trim()) return url.trim();
-  }
-  // A plan that only carries `targetPages` names the same page.
-  const pages = record.targetPages;
-  if (Array.isArray(pages)) {
-    const first = pages.find((value): value is string => typeof value === "string" && value.trim() !== "");
-    if (first) return first.trim();
-  }
-  return null;
 }
 
 /**
@@ -554,7 +526,7 @@ export async function measureOutcome(
     task.opportunity.siteId !== input.siteId) throw new Error("delivered task not found for this site");
   const dedupKey = task.opportunity.dedupKey;
   const query = queryOf(dedupKey);
-  const pageUrl = pageUrlOf(task.plan);
+  const pageUrl = taskTarget(task.plan).pageUrl ?? canonicalTarget(task.opportunity.recommendationDecision).pageUrl;
   const siteDomain = task.opportunity.site.domain;
 
   const stored = (task.baselines[0]?.metrics ?? null) as {
@@ -1105,6 +1077,7 @@ export async function sweepDeliveredOutcomes(
   };
 
   for (const task of tasks) {
+    const siteId = input.siteId;
     // A task with an observation already has its answer for this window.
     if (task.outcomeObservations.length > 0) {
       sweep.alreadyMeasured += 1;
@@ -1113,7 +1086,7 @@ export async function sweepDeliveredOutcomes(
     const measurement = await measureOutcome(db, {
       taskId: task.id,
       projectId: input.projectId,
-      siteId: input.siteId,
+      siteId,
       // `updatedAt` is when the task last moved, which is its delivery for a delivered
       // task with no later edit. The window is measured from that.
       deliveredAt: task.updatedAt,
@@ -1144,7 +1117,7 @@ export async function sweepDeliveredOutcomes(
     }
 
     const stored = await storeOutcome(db, {
-      projectId: input.projectId, siteId: input.siteId, measurement, deliveredAt: task.updatedAt,
+      projectId: input.projectId, siteId, measurement, deliveredAt: task.updatedAt,
     });
     if (stored.created) sweep.measured += 1;
     else if (!measurement.judgement?.unjudged) sweep.alreadyMeasured += 1;
@@ -1160,7 +1133,7 @@ export async function sweepDeliveredOutcomes(
     if (stored.created) {
       const followUp = await openOutcomeFollowUp(db, {
         projectId: input.projectId,
-        siteId: input.siteId,
+        siteId,
         taskId: task.id,
         measurement,
       }).catch(() => ({ created: false as const, reason: "follow-up failed" }));

@@ -85,8 +85,10 @@ are not a second scheduler:
 Fresh research plans can inspect stored evidence before choosing questions.
 The investigator gets 40 last-known URLs and 20 unresolved leads, with totals,
 and can request up to four more reads, including page text, source excerpts,
-competitor observations, dated GSC and GA4 rows, owner decisions and measured
-outcomes. GSC has report dates only; late imports can change a historical
+competitor observations, dated GSC and GA4 rows, owner decisions, accepted
+tasks and measured outcomes. `work` records task status and the plan target
+separately from opportunity status. It excludes task or opportunity versions
+edited after the cutoff and saves the fields shown in the receipt. GSC has report dates only; late imports can change a historical
 read. GA4 also checks capture time and both period bounds. Investigation
 receipts retain the analytics rows and excerpt text actually shown. A visible
 open question can retrieve its cited observations via `priorAnalytics` even

@@ -1,5 +1,6 @@
 import type { Prisma, PrismaClient } from "@prisma/client";
 import type { ChatUsage } from "@/lib/ai/chat";
+import { taskTarget } from "@/lib/opportunities/decision-view";
 import { lookupCompetitiveObservations } from "./competitive-observations";
 import { readAnalyticsHistory } from "./investigation-analytics";
 
@@ -9,6 +10,7 @@ type Lead = { question: string; uncertainty: string; sources: string[] };
 type Thread = Lead & { id: string; recordedAt: string };
 type Origin = { runId: string; cutoff: string; tool: string; offset: number; total: number; id: string };
 type Read = { tool: string; offset: number; total: number; returned: number; ids: string[]; filter?: string;
+  work?: { id: string; original: string }[];
   analytics?: { id: string; original: string; origin?: Origin }[] };
 type History = { id: string; completedAt: Date; receipt: Receipt };
 type Receipt = {
@@ -140,9 +142,10 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
     const args = object(value);
     const tool = text(args.tool);
     const offset = offsetOf(args.offset);
-    function result(total: number, returned: number, ids: string[], data: unknown, filter?: string, observed?: Read["analytics"]) {
+    function result(total: number, returned: number, ids: string[], data: unknown, filter?: string,
+      snapshots?: Pick<Read, "analytics" | "work">) {
       const record = { tool, offset, total, returned, ids, filter };
-      reads.push(observed ? { ...record, analytics: observed } : record);
+      reads.push({ ...record, ...snapshots });
       return { ...record, data, readsLeft: MAX_INVESTIGATION_READS - reads.length,
         remaining: Math.max(0, total - offset - returned) };
     }
@@ -169,7 +172,7 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
         chars += size;
         available.add(row.id);
       }
-      return result(total, batch.length, batch.map(row => row.id), batch, undefined, observed);
+      return result(total, batch.length, batch.map(row => row.id), batch, undefined, { analytics: observed });
     }
     if (tool === "analyticsExcerpt") {
       const id = text(args.id);
@@ -177,7 +180,7 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
       if (!original) throw new Error("Unknown analytics row");
       const excerpt = original.slice(offset, offset + SOURCE_CHARS);
       if (excerpt) available.add(id);
-      return result(original.length, excerpt.length, [id], { excerpt }, id, excerpt ? [{ id, original: excerpt }] : []);
+      return result(original.length, excerpt.length, [id], { excerpt }, id, { analytics: excerpt ? [{ id, original: excerpt }] : [] });
     }
     if (tool === "priorAnalytics") {
       const thread = text(args.thread);
@@ -198,7 +201,7 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
       if (!match) return result(matches.length, 0, [], null);
       const citation = `archive:${runId}:${reads.length}`;
       available.add(citation);
-      return result(matches.length, 1, [citation], match, JSON.stringify({ thread, id }), [{ id: citation, ...match }]);
+      return result(matches.length, 1, [citation], match, JSON.stringify({ thread, id }), { analytics: [{ id: citation, ...match }] });
     }
     if (tool === "decisions") {
       const where: Prisma.MonthlyInitiativeWhereInput = {
@@ -216,6 +219,30 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
       ]);
       for (const row of rows) available.add(row.id);
       return result(total, rows.length, rows.map(row => row.id), rows);
+    }
+    if (tool === "work") {
+      // These rows are mutable. Withhold versions edited after the cutoff;
+      // never project today's delivery status into an earlier investigation.
+      const where: Prisma.TaskWhereInput = {
+        createdAt: { lte: cutoff }, updatedAt: { lte: cutoff },
+        opportunity: {
+          projectId, siteId, site, createdAt: { lte: cutoff }, updatedAt: { lte: cutoff },
+          decidedAt: { lte: cutoff }, status: { in: ["accepted", "in_progress", "delivered", "closed"] },
+        },
+      };
+      const [total, tasks] = await Promise.all([
+        db.task.count({ where }),
+        db.task.findMany({
+          where, skip: offset, take: THREAD_BATCH, orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
+          select: { id: true, title: true, status: true, updatedAt: true, plan: true,
+            opportunity: { select: { id: true, status: true, decidedAt: true, initiativeId: true } } },
+        }),
+      ]);
+      const rows = tasks.map(({ plan, ...task }) => ({ ...task, target: taskTarget(plan) }));
+      const ids = rows.map(row => row.id);
+      for (const id of ids) available.add(id);
+      const observed = rows.map(row => ({ id: row.id, original: JSON.stringify(row) }));
+      return result(total, rows.length, ids, rows, undefined, { work: observed });
     }
     if (tool === "outcomes" || tool === "outcome") {
       const where = {
@@ -327,7 +354,7 @@ export async function openInvestigation(db: PrismaClient, input: Scope) {
     }
     function references(value: unknown) {
       if (!Array.isArray(value) || !value.every(id => typeof id === "string" && available.has(id))) {
-        throw new Error("Cite only inspected page, source, analytics, decision, outcome or competition IDs");
+        throw new Error("Cite only inspected page, source, analytics, decision, work, outcome or competition IDs");
       }
       return value as string[];
     }

@@ -135,10 +135,12 @@ it.runIf(postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS"))(
         decision: "accepted", decidedAt: after,
       } });
       const task = await db.task.create({ data: {
-        title: "Task", assignedTo: "fixture", createdAt: before,
+        title: "Task", assignedTo: "fixture", createdAt: before, updatedAt: after,
+        status: "delivered", plan: { targets: [{ role: "update", pageUrl: "/landing" }], privateNotes: "excluded" },
         opportunity: { create: {
           projectId, siteId, type: "O1_winnable_rank", dimension: "seo", title: "Work", summary: "Work",
-          dedupKey: suffix, scoreInputs: {}, detectedBy: "fixture", createdAt: before,
+          dedupKey: suffix, scoreInputs: {}, detectedBy: "fixture", createdAt: before, updatedAt: before,
+          status: "accepted", decidedAt: before,
         } },
       } });
       const outcome = await db.outcomeObservation.create({ data: {
@@ -148,15 +150,22 @@ it.runIf(postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS"))(
       for (const hidden of [scope, { ...later, siteId: sibling.id }]) {
         const reader = await openInvestigation(db, hidden);
         expect((await reader.read({ tool: "decisions" })).total).toBe(0);
+        expect((await reader.read({ tool: "work" })).total).toBe(0);
         expect((await reader.read({ tool: "outcomes" })).total).toBe(0);
         expect((await reader.read({ tool: "outcome", id: outcome.id })).data).toBeNull();
       }
       const reader = await openInvestigation(db, later);
+      expect(await reader.read({ tool: "work" })).toMatchObject({
+        total: 1, ids: [task.id], data: [{ status: "delivered", target: { pageUrl: "/landing" } }],
+      });
       expect((await reader.read({ tool: "decisions" })).ids).toEqual([initiative.id]);
       expect((await reader.read({ tool: "outcomes" })).ids).toEqual([outcome.id]);
       expect(await reader.read({ tool: "outcome", id: outcome.id })).toMatchObject({
         data: { excerpt: expect.stringContaining('"baselineMetrics":{"clicks":0}') },
       });
+      const workReceipt = reader.finish({ leads: [{ question: "What changed?", uncertainty: "Impact", sources: [task.id] }] });
+      expect(workReceipt.reads[0].work?.[0].original).toContain('"status":"delivered"');
+      expect(JSON.stringify(workReceipt)).not.toContain("excluded");
       const next = await openInvestigation(db, later);
       expect((await next.read({ tool: "sources", url: source.url })).ids).toEqual([source.id]);
       expect(await next.read({ tool: "source", id: source.id, offset: 6000 })).toMatchObject({

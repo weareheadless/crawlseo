@@ -5,6 +5,8 @@ Check branch, diff and PR checks before resuming. See [#310](https://github.com/
 for SHA-specific cycle and disposable release evidence. Keep production and paid calls out of replay.
 
 `openInvestigation` carries scoped leads and URL versions across fresh plans.
+`work` exposes accepted task targets and status as of the cutoff when both
+records survive unchanged. Outcome sweeps still require an explicit active site.
 `tests/investigation-postgres.integration.test.ts` exercises 2,501 URLs,
 deferred originals, analytics and sibling isolation. Daily work depends on
 policy cadence and ordinary task allowance. GSC lacks ingestion history;

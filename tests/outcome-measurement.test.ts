@@ -5,6 +5,7 @@ import {
   OUTCOME_MIN_MOVE,
   confirmOutcomeWin,
   measureOutcome,
+  previewDeliveredOutcomes,
   readBaseline,
   storeOutcome,
   sweepDeliveredOutcomes,
@@ -121,6 +122,7 @@ function mockDb(input: {
           {
             id: "t1",
             updatedAt: input.taskUpdatedAt ?? DELIVERED,
+            opportunity: { siteId: owner.siteId },
             outcomeObservations: stored.length ? [{ id: "o1" }] : [],
           },
         ]),
@@ -165,6 +167,24 @@ describe("CMP-009 the baseline is read at acceptance", () => {
     expect(baseline.competitorDomain).toBe("rival.com");
     expect(baseline.competitorPosition).toBe(4);
     expect(baseline.query).toBe("condos for sale");
+  });
+
+  it("limits every baseline evidence read to the exact active site", async () => {
+    const { db } = mockDb({ ranks: [rank("condos for sale", 12)] });
+    await readBaseline(db as never, {
+      ...owner,
+      dedupKey: "O2:condos for sale:https://oursite.com/x",
+      siteDomain: site.domain,
+    });
+    const calls = (db.evidenceRecord.findMany as ReturnType<typeof vi.fn>).mock.calls;
+    expect(calls.length).toBeGreaterThan(0);
+    for (const [args] of calls) {
+      expect(args.where).toMatchObject({
+        projectId: owner.projectId,
+        siteId: owner.siteId,
+        site: { projectId: owner.projectId, retiredAt: null },
+      });
+    }
   });
 
   it("does not name a competitor that ranks below us as the page to beat", async () => {
@@ -323,6 +343,27 @@ describe("CMP-009 verdicts are the judgement's, with the arithmetic shown to it"
     const result = await measure(5);
     expect(result.limitation).toContain("not proof this work caused it");
     expect(result.limitation).toContain("seasonality");
+  });
+});
+
+describe("CMP-009 task ownership is an exact active-site boundary", () => {
+  it("refuses a sibling-site task even when its identifier is known", async () => {
+    const { db } = mockDb({ baseline: measuredBaseline, ranks: [rank("condos for sale", 4)] });
+    await expect(
+      measureOutcome(db as never, {
+        taskId: "t1",
+        projectId: owner.projectId,
+        siteId: "sibling-site",
+        deliveredAt: DELIVERED,
+        now: NOW,
+        judge: echoJudge as never,
+      }),
+    ).rejects.toThrow("delivered task not found for this site");
+    expect((db.task.findUnique as ReturnType<typeof vi.fn>).mock.calls[0][0].where.opportunity).toMatchObject({
+      projectId: owner.projectId,
+      siteId: "sibling-site",
+      site: { projectId: owner.projectId, retiredAt: null },
+    });
   });
 });
 
@@ -598,6 +639,65 @@ describe("CMP-009 one observation per task per window", () => {
     expect(sweep.unbaselined).toBe(0);
   });
 
+  it("requires a site for previews and sweeps and keeps both on that site", async () => {
+    const { db } = mockDb({ baseline: measuredBaseline, ranks: [] });
+    const findMany = db.task.findMany as ReturnType<typeof vi.fn>;
+    findMany.mockImplementation(async (args: { where: { opportunity: { siteId?: unknown } } }) => {
+      const siteFilter = args.where.opportunity.siteId;
+      const tasks = [
+        { id: "s1-task", updatedAt: DELIVERED, opportunity: { siteId: "s1" }, outcomeObservations: [] },
+        { id: "s2-task", updatedAt: DELIVERED, opportunity: { siteId: "s2" }, outcomeObservations: [] },
+        { id: "unassigned", updatedAt: DELIVERED, opportunity: { siteId: null }, outcomeObservations: [] },
+      ];
+      return siteFilter === undefined || (typeof siteFilter === "object" && siteFilter !== null)
+        ? tasks.filter((task) => task.opportunity.siteId !== null)
+        : tasks.filter((task) => task.opportunity.siteId === siteFilter);
+    });
+    const findUnique = db.task.findUnique as ReturnType<typeof vi.fn>;
+    findUnique.mockImplementation(async (args: { where: { opportunity: { siteId: string } } }) => {
+      const siteId = args.where.opportunity.siteId;
+      return {
+        id: `${siteId}-task`,
+        updatedAt: DELIVERED,
+        plan: null,
+        opportunity: {
+          dedupKey: "O2:condos for sale:https://oursite.com/x",
+          projectId: owner.projectId,
+          siteId,
+          title: "Task",
+          summary: "Task summary",
+          recommendationDecision: null,
+          site,
+        },
+        baselines: [{ metrics: measuredBaseline, observedAt: DELIVERED }],
+      };
+    });
+    const scoped = await previewDeliveredOutcomes(db as never, { ...owner, now: NOW });
+    expect(scoped.delivered).toBe(1);
+    expect((findMany.mock.calls[0][0] as { where: { opportunity: unknown } }).where.opportunity).toMatchObject({
+      projectId: owner.projectId,
+      siteId: owner.siteId,
+      site: { projectId: owner.projectId, retiredAt: null },
+    });
+
+    const sweep = await sweepDeliveredOutcomes(db as never, {
+      ...owner,
+      now: NOW,
+      judge: echoJudge as never,
+    });
+    expect(sweep.tasks.map((task) => task.taskId)).toEqual(["s1-task"]);
+    expect((findMany.mock.calls[1][0] as { where: { opportunity: unknown } }).where.opportunity).toMatchObject({
+      projectId: owner.projectId,
+      siteId: owner.siteId,
+      site: { projectId: owner.projectId, retiredAt: null },
+    });
+    expect(findUnique.mock.calls.map(([args]) => args.where.opportunity.siteId)).toEqual(["s1"]);
+    const missing = { ...owner, siteId: "" };
+    await expect(previewDeliveredOutcomes(db as never, missing)).rejects.toThrow("project and site");
+    await expect(sweepDeliveredOutcomes(db as never, missing)).rejects.toThrow("project and site");
+    expect(findMany).toHaveBeenCalledTimes(2);
+  });
+
   it("reports a task inside its window as waiting, not as unmeasurable", async () => {
     // Measured 2026-11-24: nine live delivered tasks were all inside or past their
     // window, so the two states must not be merged into one counter.
@@ -669,6 +769,43 @@ describe("CMP-009 one observation per task per window", () => {
     expect(result.afterPosition).toBe(9);
     expect(result.positionDelta).toBe(9);
     expect(result.verdict).toBe("improved");
+  });
+
+  it("reconstructs a page baseline from the canonical target when the plan has no page", async () => {
+    const { db } = mockDb({
+      baseline: null,
+      ranks: [],
+      pages: [{
+        dimensions: { url: "https://oursite.com/canonical-target" },
+        metrics: { "first_party:position": { value: 11 }, "first_party:impressions": { value: 300 } },
+        observedAt: new Date("2026-10-25T00:00:00Z"),
+      }],
+    });
+    (db.task.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "t1",
+      updatedAt: DELIVERED,
+      plan: { intervention: "update_page" },
+      opportunity: {
+        dedupKey: "phase3:content_business:abc123",
+        ...owner,
+        title: "Update page",
+        summary: "Improve the page",
+        recommendationDecision: {
+          targets: [{ role: "update", pageUrl: "https://oursite.com/canonical-target" }],
+        },
+        site,
+      },
+      baselines: [],
+    });
+    const result = await measureOutcome(db as never, {
+      taskId: "t1",
+      ...owner,
+      deliveredAt: DELIVERED,
+      now: NOW,
+      judge: echoJudge as never,
+    });
+    expect(result.scope).toBe("page");
+    expect(result.baseline.url).toBe("https://oursite.com/canonical-target");
   });
 
   it("treats two spellings of one page as one page", async () => {
