@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync, linkSync, unlinkSync } from "n
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { checkReview, checkSubmission } from "@/lib/research/opportunity-review";
+import { checkInvestigation, specialistJobs } from "@/lib/research/opportunity-session";
 
 const root = process.argv[2];
 const stage = process.argv[3];
@@ -75,6 +76,12 @@ for (let n = 1; n <= sites; n++) {
       }
       checkReview(input("astra-sol"), prior);
     }
+    // Automated cycles bind the five interpretations alongside the proposal.
+    // Independent manual replays may have a different set of investigators.
+    const investigations = context.investigationHistoryVersion === 1 && analyst === "astra" && existsSync(join(root, key, "astra.input"))
+      ? Object.fromEntries(Object.keys(specialistJobs).map(name =>
+          [name, checkInvestigation(input(`${name}-luna`), refs)]))
+      : undefined;
     const original = checkSubmission(input(analyst), refs);
     const originalHash = digest.copy().digest("hex");
     if (stage !== "check" && read(`${key}/${prefix}checked.json`).fingerprint !== originalHash) throw new Error("Review inputs changed");
@@ -95,7 +102,7 @@ for (let n = 1; n <= sites; n++) {
       const retained = new Set(review.priorities.map(item => item.index));
       // Keep reports from pre-adjacent captures byte-identical on retry.
       const includeIntent = context.previousPages !== undefined;
-      history.push({ projectId, siteId, cutoff, fingerprint, notes: checked.notes, assessment: review.assessment,
+      history.push({ projectId, siteId, cutoff, fingerprint, notes: checked.notes, assessment: review.assessment, investigations,
         proposals: checked.entries.map(item => {
           const { title, change, measure, uncertainty } = item.opportunity!;
           return { title, change, ...(includeIntent ? { measure, uncertainty } : {}), retained: retained.has(item.index) };

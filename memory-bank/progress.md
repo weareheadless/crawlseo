@@ -26,6 +26,8 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Separate monthly review priorities from plan inventory in the platform response.
 - [x] Validate five investigations per site, independent discovery, commercial review and overlap across four prior passes.
 - [x] Exercise WAH client and CrawlSEO handlers against disposable PostgreSQL, including concurrent acceptance and retirement.
+- [x] Compare paired historical crawls with prior decisions and independently separate newly observed support from earlier evidence.
+- [x] Reconcile adjacent versions, absences, batched citation retrieval and paginated specialist history.
 - [ ] Establish independent commercial support, continuity with existing work and outcome measurement.
 - [ ] Verify live inference and continuing progress beyond fresh research plans.
 - [ ] Record approved paid-provider, live delivery and unattended scheduler evidence separately.

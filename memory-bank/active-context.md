@@ -48,3 +48,12 @@ decision with zero changed observations. No new sales or ranking evidence.
 The companion [platform #40](https://github.com/weareheadless/platform/pull/40)
 and CrawlSEO handlers passed an in-process client proof on migrated disposable
 PostgreSQL, including two competing decisions. No deployed browser proof yet.
+
+`../mi-crawl-only-b/opportunities.txt` compares successive historical crawls
+across all sites, including decisions from `../mi-crawl-only-a`. With full
+evidence Sol retained seven of eight: five distinct and two revisions against
+the earlier crawl pass. Three required newly observed material; two were
+coverage gains and one a changed page. Do not add these to other passes.
+`../mi-linked-2` reconciles all 548 changed and 257 absent URL pointers.
+New automated histories include the five specialist reports. The signed-in
+reports were checked separately in memory; the original ledgers stay intact.

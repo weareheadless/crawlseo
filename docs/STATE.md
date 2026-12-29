@@ -154,6 +154,9 @@ can explain an absence.
 Incompatible work schemas are reported separately. Work includes dated
 before/after search metrics where available. Observed movement alone does
 not establish attribution. Prior reviews are readable in full by pagination.
+New automated captures retain all five validated specialist reports in that
+history. The opening brief lists their names; older observations cited in a
+report remain historical context and do not extend current citation access.
 For captures with adjacent crawl support, history retains the original measure,
 uncertainty and review order. Earlier decisions keep their original fields.
 

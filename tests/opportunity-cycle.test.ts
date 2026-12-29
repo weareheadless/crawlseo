@@ -48,7 +48,7 @@ it("runs independent specialists, retries only a failed reviewer and leaves comp
   try {
     mkdirSync(site, { recursive: true, mode: 0o700 });
     writeFileSync(join(cycle, "manifest.json"), JSON.stringify({ cutoff, sites: 1 }));
-    writeFileSync(join(site, "context.json"), JSON.stringify({ formatVersion: 2, cutoff,
+    writeFileSync(join(site, "context.json"), JSON.stringify({ formatVersion: 2, cutoff, investigationHistoryVersion: 1,
       brief: { projectId: "p", siteId: "s", domain: "example.invalid" },
       pages: 0, search: 0, ga4: 0, work: 0, research: 0, competition: 0, totals: 0, crawlChanges: 0 }));
     const pointers = join(site, "crawlChanges.json");
@@ -72,6 +72,9 @@ it("runs independent specialists, retries only a failed reviewer and leaves comp
     expect(run("0").status).toBe(1);
     writeFileSync(pointers, "[]");
     expect(run("0").status).toBe(0);
+    const [history] = JSON.parse(readFileSync(join(cycle, "astra-history.json"), "utf8"));
+    expect(Object.keys(history.investigations)).toEqual(["competition", "market", "analytics", "search", "website"]);
+    expect(history.investigations.market).toEqual({ findings: [], notes: "No coverage" });
     expect(run("0").status).toBe(0);
     expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n").map(s => s.split("-").pop())).toEqual([
       "luna", "luna", "luna", "luna", "luna", "astra", "sol", "sol",
