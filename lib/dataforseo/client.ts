@@ -160,7 +160,16 @@ export type OrganicSerpResult = {
   }>;
   peopleAlsoAsk: Array<{ question: string; url: string }>;
   relatedSearches: string[];
-  localPack: Array<{ title: string; url: string; rating: number | null }>;
+  localPack: Array<{
+    title: string;
+    url: string;
+    rating: number | null;
+    rank?: number | null;
+    rankAbsolute?: number | null;
+    reviewCount?: number | null;
+    placeId?: string | null;
+  }>;
+  aiOverviews?: Array<{ text: string | null; citations: string[] }>;
 };
 
 export type DataForSeoCandidateMetricsResult = {
@@ -402,37 +411,93 @@ function normalizeOrganicSerp(data: unknown): OrganicSerpResult | null {
   const nestedItems = (type: string) => items
     .filter((item) => item?.type === type)
     .flatMap((item) => Array.isArray(item?.items) ? item.items.map(asObject).filter(Boolean) : []);
+  const localEntries = items.flatMap((item) => item?.type !== "local_pack"
+    ? []
+    : [
+        ...(item.title || item.url || item.place_id ? [item] : []),
+        ...(Array.isArray(item.items) ? item.items.map(asObject).filter(Boolean) : []),
+      ]);
+  const localPack = new Map<string, NonNullable<OrganicSerpResult["localPack"][number]>>();
+  for (const item of localEntries) {
+    if (!item) continue;
+    const ratingObject = asObject(item.rating);
+    const title = String(item.title ?? "");
+    const url = String(item.url ?? item.link ?? "");
+    const placeId = typeof item.place_id === "string" ? item.place_id : null;
+    const entry: NonNullable<OrganicSerpResult["localPack"][number]> = {
+      title,
+      url,
+      rating: asNumber(ratingObject?.value ?? ratingObject?.rating ?? item.rating),
+      ...(asNumber(item.rank_group) !== null ? { rank: asNumber(item.rank_group) } : {}),
+      ...(asNumber(item.rank_absolute) !== null ? { rankAbsolute: asNumber(item.rank_absolute) } : {}),
+      ...(asNumber(ratingObject?.votes_count ?? ratingObject?.review_count ?? item.reviews_count ?? item.review_count) !== null
+        ? { reviewCount: asNumber(ratingObject?.votes_count ?? ratingObject?.review_count ?? item.reviews_count ?? item.review_count) }
+        : {}),
+      ...(placeId ? { placeId } : {}),
+    };
+    const key = JSON.stringify([placeId, url, title]);
+    if (!localPack.has(key)) localPack.set(key, entry);
+  }
+  const overviewItems = items.filter((item) => item?.type === "ai_overview");
+  const aiOverviews = overviewItems.map((item) => {
+    const text = [item?.text, item?.markdown, item?.description, item?.title]
+      .find((value): value is string => typeof value === "string" && Boolean(value.trim())) ?? null;
+    const citations: string[] = [];
+    const addUrl = (value: unknown) => {
+      if (typeof value !== "string" || !value.trim()) return;
+      try {
+        const raw = value.trim();
+        const parsed = new URL(raw);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") citations.push(raw);
+      } catch { /* Ignore non-URL provider references. */ }
+    };
+    const walkReferences = (value: unknown) => {
+      if (Array.isArray(value)) {
+        for (const child of value) walkReferences(child);
+      } else {
+        const record = asObject(value);
+        if (!record) return;
+        for (const key of ["url", "link", "source_url"]) addUrl(record[key]);
+        for (const key of ["items", "references", "sources", "citations"]) walkReferences(record[key]);
+      }
+    };
+    walkReferences(item);
+    if (text) {
+      const pattern = /\]\((https?:\/\/[^)\s]+)\)|(?<![("])\bhttps?:\/\/[^\s<>"')]+/g;
+      for (const match of text.matchAll(pattern)) addUrl((match[1] ?? match[0]).replace(/[.,;:!?]+$/, ""));
+    }
+    return { text, citations: [...new Set(citations)] };
+  });
 
   return {
-    query: String(result.keyword ?? "").slice(0, 120),
+    query: String(result.keyword ?? ""),
     checkedAt: typeof result.datetime === "string" ? result.datetime.slice(0, 80) : null,
     itemTypes: Array.isArray(result.item_types)
-      ? result.item_types.slice(0, 30).map((value) => String(value).slice(0, 50))
+      ? result.item_types.map((value) => String(value))
       : [],
     organic: items
       .filter((item) => item?.type === "organic")
       .map((item) => ({
         rank: asNumber(item?.rank_group),
         rankAbsolute: asNumber(item?.rank_absolute),
-        domain: String(item?.domain ?? "").slice(0, 253),
-        title: String(item?.title ?? "").slice(0, 500),
-        url: String(item?.url ?? "").slice(0, 2_000),
-        description: String(item?.description ?? "").slice(0, 1_000),
-        breadcrumb: typeof item?.breadcrumb === "string" ? item.breadcrumb.slice(0, 2_000) : null,
-        websiteName: typeof item?.website_name === "string" ? item.website_name.slice(0, 253) : null,
+        domain: String(item?.domain ?? ""),
+        title: String(item?.title ?? ""),
+        url: String(item?.url ?? ""),
+        description: String(item?.description ?? ""),
+        breadcrumb: typeof item?.breadcrumb === "string" ? item.breadcrumb : null,
+        websiteName: typeof item?.website_name === "string" ? item.website_name : null,
       })),
-    peopleAlsoAsk: nestedItems("people_also_ask").slice(0, 8).map((item) => ({
-      question: String(item?.title ?? "").slice(0, 500),
-      url: String(item?.url ?? "").slice(0, 2_000),
-    })),
-    relatedSearches: nestedItems("related_searches")
-      .slice(0, 10)
-      .map((item) => String(item?.title ?? "").slice(0, 300)),
-    localPack: nestedItems("local_pack").slice(0, 5).map((item) => ({
-      title: String(item?.title ?? "").slice(0, 500),
-      url: String(item?.url ?? "").slice(0, 2_000),
-      rating: asNumber(item?.rating),
-    })),
+    peopleAlsoAsk: items.filter((item) => item?.type === "people_also_ask" && !Array.isArray(item.items) && (item.title || item.question))
+      .map((item) => ({ question: String(item?.title ?? item?.question ?? ""), url: String(item?.url ?? item?.link ?? "") }))
+      .concat(nestedItems("people_also_ask").map((item) => ({
+        question: String(item?.title ?? item?.question ?? ""),
+        url: String(item?.url ?? item?.link ?? ""),
+      }))),
+    relatedSearches: items.filter((item) => item?.type === "related_searches" && !Array.isArray(item.items) && (item.title || item.keyword))
+      .map((item) => String(item?.title ?? item?.keyword ?? ""))
+      .concat(nestedItems("related_searches").map((item) => String(item?.title ?? item?.keyword ?? ""))),
+    localPack: [...localPack.values()],
+    ...(aiOverviews.length ? { aiOverviews } : {}),
   };
 }
 
