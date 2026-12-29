@@ -1,0 +1,20 @@
+# Decisions
+
+Append a dated entry with an ID, decision, reason and source. To reverse a
+decision, add an entry naming the ID it supersedes. Dates below record when
+the decisions were documented here.
+
+- **D001 · 2026-12-29** — Keep intelligence in CrawlSEO and owner decisions
+  in WAH so both use the same accepted business facts and stories.
+  [Responsibility](../docs/SPEC.md#responsibility)
+- **D002 · 2026-12-29** — Models own semantic judgments. Hardcoded language
+  and market heuristics previously fixed one tenant while breaking another.
+  [Agent rules](../AGENTS.md#ai-owns-context-code-owns-facts-and-contract)
+- **D003 · 2026-12-29** — Only the first authorized scheduled bundle claim
+  can purchase automatically. Repairs reuse receipts so recovering derived
+  work cannot trigger another charge. [SEO cycle](../docs/SPEC.md#one-seo-cycle)
+- **D004 · 2026-12-29** — Keep observations per query even when they share
+  a page. URL-only deduplication loses which searches produced each ranking.
+  [Persistence regression](../tests/research-source-reuse-postgres.integration.test.ts)
+- **D005 · 2026-12-29** — Record job identity alongside the attempt because
+  a scheduled retry can restart at attempt one. [Dispatch authority](../lib/research/dispatch-authority.ts)
