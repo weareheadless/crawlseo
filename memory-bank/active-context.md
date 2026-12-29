@@ -1,13 +1,13 @@
 # Handoff · 2026-12-29
 
 `feat/marketing-intelligence` · [draft #314](https://github.com/weareheadless/crawlseo/pull/314).
-Check the branch, diff and current PR checks before resuming. Phase 1 local
-proof at `72d10b9` is recorded in [#310](https://github.com/weareheadless/crawlseo/issues/310).
-The release smoke covers that SHA only. Keep production and paid calls out of replay.
+Check branch, diff and PR checks before resuming. See [#310](https://github.com/weareheadless/crawlseo/issues/310)
+for SHA-specific cycle and disposable release evidence. Keep production and paid calls out of replay.
 
-The next change feeds scoped competitive history to `plan-context.ts` through
-`plan-competition.ts`. An omitted article can be retrieved by URL through
-`lookupCompetitiveObservations`. Investigators still need a way to request
-more evidence during a run. Carry open questions, uncertainty and inventory
-coverage across cycles under #298. Test historical cutoffs and sibling sites.
-Avoid loading all historical payloads into memory as the inventory grows.
+`openInvestigation` carries scoped leads and URL versions across fresh plans.
+`tests/investigation-postgres.integration.test.ts` exercises 2,501 URLs,
+deferred originals, analytics and sibling isolation. Daily work depends on
+policy cadence and ordinary task allowance. GSC lacks ingestion history;
+current URL metadata and open leads remain in memory. Next: preserve as-seen
+analytics for replay and compare unattended investigators with the single
+analyst. Live provider, scheduled production and owner delivery proof remain open.

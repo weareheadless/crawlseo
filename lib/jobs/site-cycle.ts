@@ -1,4 +1,4 @@
-import { JobKind, JobStatus, type PrismaClient } from "@prisma/client";
+import { IntegrationProvider, JobKind, JobStatus, type PrismaClient } from "@prisma/client";
 
 import { CRAWL_PAGE_CEILING } from "@/lib/crawler/page-ceiling";
 import { pruneCrawlHistory } from "@/lib/crawler/retention";
@@ -31,7 +31,7 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
  *
  *   daily    knowledge (extract once from the site's own pages when missing), crawl,
  *            crawl history (keep the rows the retention rule keeps)
- *   weekly   search-console → weekly sweep → outcomes → research (policy cadence)
+ *   weekly   search-console, GA4 → weekly sweep → outcomes → research (policy cadence)
  *   monthly  topic map and bundle, after MARKET research for the active policy window
  *   monthly  monthly site review, on or after the 2nd, covering the previous month
  *
@@ -48,7 +48,7 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
 const CRAWL_WORKER_RUN_MS = 12 * 60 * 60 * 1000;
 
 export type SiteCycleCadence = "daily" | "weekly" | "monthly";
-export type SiteCycleStageName = "knowledge" | "crawl" | "crawl-history" | "search-console" | "weekly-sweep" | "outcomes" | "research" | "topic-map" | "bundle" | "monthly-review";
+export type SiteCycleStageName = "knowledge" | "crawl" | "crawl-history" | "search-console" | "ga4" | "weekly-sweep" | "outcomes" | "research" | "topic-map" | "bundle" | "monthly-review";
 export type SiteCycleStatus = "queued" | "completed" | "partial" | "skipped" | "blocked" | "failed";
 
 export type SiteCycleStage = {
@@ -277,6 +277,56 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       } catch (error) {
         push("search-console", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
       }
+    }
+
+    // GA4 is optional. Queue the existing weekly worker only when this active
+    // project/site has an eligible grant on an active Google connection.
+    const ga4Key = `cycle:${week}:ga4`;
+    try {
+      const ga4Grant = await db.integrationGrant.findFirst({
+        where: {
+          projectId: site.projectId,
+          provider: IntegrationProvider.GOOGLE_ANALYTICS,
+          siteId: site.id,
+          status: { in: ["ACTIVE", "UNVERIFIED", "ERROR"] },
+          project: {
+            status: "ACTIVE",
+            workspace: { status: "ACTIVE" },
+          },
+          connection: { status: "ACTIVE" },
+        },
+        select: { id: true },
+      });
+      if (!ga4Grant) {
+        push("ga4", "weekly", "skipped", "no active GA4 grant for this project/site");
+      } else {
+        const ga4Job = await db.job.findUnique({
+          where: {
+            siteId_kind_idempotencyKey: {
+              siteId: site.id,
+              kind: JobKind.GA4_SYNC,
+              idempotencyKey: ga4Key,
+            },
+          },
+          select: { id: true, status: true },
+        });
+        if (ga4Job) {
+          push("ga4", "weekly", "skipped", `already ${ga4Job.status.toLowerCase()} this week`);
+        } else if (opts.dryRun) {
+          push("ga4", "weekly", "queued", "would queue");
+        } else {
+          await enqueueJob({
+            projectId: site.projectId,
+            siteId: site.id,
+            kind: JobKind.GA4_SYNC,
+            payload: {},
+            idempotencyKey: ga4Key,
+          });
+          push("ga4", "weekly", "queued", "weekly GA4 refresh");
+        }
+      }
+    } catch (error) {
+      push("ga4", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
     }
 
     // 3. Weekly sweep: refresh first-party evidence, bounded news, timely items.

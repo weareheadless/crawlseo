@@ -49,7 +49,7 @@ export async function loadResearchPlanInput(
     getTopKeywords(siteId, PLAN_SIGNAL_LIMITS.days, PLAN_SIGNAL_LIMITS.queries, range),
     getTopPages(siteId, PLAN_SIGNAL_LIMITS.days, PLAN_SIGNAL_LIMITS.pages, range),
     db.crawl.findFirst({
-      where: { siteId, status: "COMPLETED" },
+      where: { siteId, status: "COMPLETED", finishedAt: { lte: now } },
       orderBy: { finishedAt: "desc" },
       select: { pagesFound: true, issuesFound: true, healthScore: true, finishedAt: true },
     }),

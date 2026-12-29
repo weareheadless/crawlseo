@@ -494,13 +494,14 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
           usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: { total_cost?: number } };
         };
         const directReasoning = reasoningTokensFromUsage(body.usage);
+        const directCost = costMicrosFromUsage(body.usage);
         input.onUsage?.({
           model: config.model,
           ...(config.provider ? { provider: config.provider } : {}),
           promptTokens: typeof body.usage?.prompt_tokens === "number" ? body.usage.prompt_tokens : 0,
           completionTokens: typeof body.usage?.completion_tokens === "number" ? body.usage.completion_tokens : 0,
           ...(directReasoning !== undefined ? { reasoningTokens: directReasoning } : {}),
-          ...(typeof body.usage?.cost?.total_cost === "number" ? { costMicros: Math.round(body.usage.cost.total_cost * 1_000_000) } : {}),
+          ...(directCost !== undefined ? { costMicros: directCost } : {}),
         });
         const content = body.choices?.[0]?.message?.content;
         const finish = body.choices?.[0]?.finish_reason;

@@ -18,3 +18,8 @@ the decisions were documented here.
   [Persistence regression](../tests/research-source-reuse-postgres.integration.test.ts)
 - **D005 · 2026-12-29** — Record job identity alongside the attempt because
   a scheduled retry can restart at attempt one. [Dispatch authority](../lib/research/dispatch-authority.ts)
+- **D006 · 2026-12-29** — Separate inventory presentation from inspection.
+  Showing a URL advances coverage but cannot support resolution of a lead.
+- **D007 · 2026-12-29** — Store positive schema comparisons separately from
+  issues. Closure needs newer evidence for the same representation; a missing
+  issue on a limited crawl proves nothing about the page.

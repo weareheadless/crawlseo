@@ -1,0 +1,3 @@
+ALTER TABLE "Opportunity"
+  ALTER COLUMN "scoreValue" TYPE DOUBLE PRECISION
+  USING "scoreValue"::DOUBLE PRECISION;

@@ -126,6 +126,34 @@ export function projectBusinessSchemaMismatch(issue: {
   };
 }
 
+/** Positive closure evidence exists only for an explicit crawler field comparison. */
+export function projectBusinessSchemaMatch(issue: {
+  id: string;
+  details?: unknown;
+}): { field: string; stableKey: string; sourceIssueId: string } | null {
+  const details = issue.details as {
+    kind?: unknown;
+    status?: unknown;
+    field?: unknown;
+    stableKey?: unknown;
+    expected?: unknown;
+    observed?: unknown;
+  } | null;
+  if (
+    details?.kind !== "business_schema_semantics" ||
+    details.status !== "match" ||
+    typeof details.field !== "string" ||
+    !details.field.trim() ||
+    typeof details.stableKey !== "string" ||
+    !details.stableKey.trim() ||
+    typeof details.expected !== "string" ||
+    !details.expected.trim() ||
+    typeof details.observed !== "string" ||
+    !details.observed.trim()
+  ) return null;
+  return { field: details.field, stableKey: details.stableKey, sourceIssueId: issue.id };
+}
+
 export async function backfillSiteEvidence(
   db: BackfillDb,
   siteId: string,
@@ -151,8 +179,16 @@ export async function backfillSiteEvidence(
     }
     const pages = await db.auditPage.findMany({
       where: { crawlId: crawl.id },
-      select: { url: true, title: true, hasSchema: true, statusCode: true, responseTimeMs: true, h1Count: true },
-    });
+      select: { url: true, title: true, hasSchema: true, statusCode: true, responseTimeMs: true, h1Count: true, schemaAssessments: true },
+    }) as Array<{
+      url: string;
+      title: string | null;
+      hasSchema: boolean;
+      statusCode: number;
+      responseTimeMs: number;
+      h1Count: number;
+      schemaAssessments?: unknown;
+    }>;
 
     // One evidence record per (page, issue): an opportunity must be able to
     // cite the exact observation that produced it, so a title can never say
@@ -163,10 +199,10 @@ export async function backfillSiteEvidence(
       // anti-bot challenge into a list of website defects.
       const assessed = isAssessedPage(page);
       const pageIssues = issuesByUrl.get(page.url) ?? [];
-      const semanticIssues = pageIssues.flatMap((issue) => {
+      const semanticIssues = assessed ? pageIssues.flatMap((issue) => {
         const finding = projectBusinessSchemaMismatch(issue);
         return finding ? [finding] : [];
-      });
+      }) : [];
       // This is a projection of the crawler's persisted verdict, not a second
       // comparison or a guess based on page text. Unknown audits never become O6.
       for (const finding of semanticIssues) {
@@ -193,6 +229,37 @@ export async function backfillSiteEvidence(
           metrics: {
             "first_party:issueCount": { value: 1, unit: "count", source: "first_party" },
           },
+        });
+        result.crawlEvidence += 1;
+      }
+      const assessments = assessed && Array.isArray(page.schemaAssessments)
+        ? page.schemaAssessments
+        : [];
+      for (const [index, assessment] of assessments.entries()) {
+        const finding = projectBusinessSchemaMatch({
+          id: `auditPage:${crawl.id}:${page.url}:${index}`,
+          details: assessment,
+        });
+        if (!finding) continue;
+        await storeEvidenceRecord(db, {
+          projectId: opts.projectId,
+          siteId,
+          kind: "onpage_crawl",
+          observedAt: crawl.finishedAt,
+          producer: "crawler",
+          dimensions: {
+            url: page.url,
+            crawlId: crawl.id,
+            issueType: "BUSINESS_SCHEMA_SEMANTICS",
+            impact: "business_fact_match",
+            factMatch: "true",
+            field: finding.field,
+            question: finding.field,
+            semanticStatus: "match",
+            sourceIssueId: finding.sourceIssueId,
+            stableKey: finding.stableKey,
+          },
+          metrics: {},
         });
         result.crawlEvidence += 1;
       }

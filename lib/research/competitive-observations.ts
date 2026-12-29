@@ -272,9 +272,11 @@ function competitiveSnapshot(row: EvidenceRow, supersededById: string | null): C
 /** Resolve from original observations outwards, before applying analyst filters.
  * A Labs page can itself lead to a later query. Cycles and missing parents never
  * become sources, even when an investigator cites a second, valid reference. */
+type VisibleSource = Pick<EvidenceRow, "kind" | "observedAt"> & { available: Date };
+
 function attributableSnapshots(
   observations: Omit<CompetitiveObservationResult, "coverage">,
-  visible: Map<string, EvidenceRow>,
+  visible: Map<string, VisibleSource>,
 ): CompetitiveSnapshot[] {
   const snapshots = observations.competitiveSnapshots;
   if (!snapshots.length) return [];
@@ -302,7 +304,7 @@ function attributableSnapshots(
       const at = Date.parse(requestedAt);
       if (!sourceEvidenceIds.every((id) => {
         const source = visible.get(id);
-        return source && +source.observedAt <= at && +availableAt(source) <= at;
+        return source && +source.observedAt <= at && +source.available <= at;
       })) continue;
       if (!sourceEvidenceIds.some((id) => index.get(id)?.some((row) => request.kind === "maps"
         ? row.queries.includes(request.keyword) : row.targets.includes(request.target)))) continue;
@@ -338,7 +340,7 @@ export async function lookupCompetitiveObservations(
 
   const pageSize = input.pageSize ?? 200;
   if (!Number.isInteger(pageSize) || pageSize < 1) throw new Error("pageSize must be a positive integer");
-  const rows: EvidenceRow[] = [];
+  async function* evidence() {
   for (let skip = 0; ; skip += pageSize) {
     const page = await db.evidenceRecord.findMany({
       where: {
@@ -359,16 +361,16 @@ export async function lookupCompetitiveObservations(
       take: pageSize,
       include: { rawResponse: true },
     }) as EvidenceRow[];
-    rows.push(...page);
+    for (const row of page) {
+      if (inScope(row, input.projectId, input.siteId, input.cutoff)) yield row;
+    }
     if (page.length < pageSize) break;
   }
+  }
 
-  // All pages are already present. An ID outside this set may belong to the
-  // future or a different site and cannot appear in a historical response.
-  const visible = new Map(rows.filter((row) => inScope(row, input.projectId, input.siteId, input.cutoff))
-    .map((row) => [row.id, row]));
-  const supersededByAtCutoff = (row: EvidenceRow) =>
-    row.supersededById && visible.get(row.supersededById)?.kind === row.kind ? row.supersededById : null;
+  // Keep lineage across pages without pinning all raw provider payloads.
+  const visible = new Map<string, VisibleSource>();
+  const supersededByAtCutoff = (row: EvidenceRow) => row.supersededById ?? null;
 
   const organic: CompetitiveOrganicResult[] = [];
   const localPack: CompetitiveObservationResult["localPack"] = [];
@@ -397,7 +399,8 @@ export async function lookupCompetitiveObservations(
   const matchesPage = (domain: string | null, url: string | null) =>
     (domainFilter === null || domain === domainFilter) && (urlFilter === null || url === urlFilter);
 
-  for (const row of visible.values()) {
+  for await (const row of evidence()) {
+    visible.set(row.id, { kind: row.kind, observedAt: row.observedAt, available: availableAt(row) });
     if (!row.rawResponse || row.rawResponse.id !== row.rawResponseId
       || row.rawResponse.status !== "succeeded" || row.rawResponse.provider !== "dataforseo") {
       exclusions.unsuccessfulProvider += 1;
@@ -546,6 +549,14 @@ export async function lookupCompetitiveObservations(
     }
   }
 
+  // A successor can be on a later page. Never disclose a future or foreign ID.
+  for (const group of [organic, localPack, aiAnswers, candidates]) {
+    for (const item of group) {
+      if (item.supersededById && visible.get(item.supersededById)?.kind !== visible.get(item.evidenceId)?.kind) {
+        item.supersededById = null;
+      }
+    }
+  }
   const verified = attributableSnapshots({ organic, localPack, aiAnswers, competitiveSnapshots: candidates }, visible);
   exclusions.competitiveSnapshotConflict += candidates.length - verified.length;
   const competitiveSnapshots: CompetitiveSnapshot[] = [];

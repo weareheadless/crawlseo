@@ -228,8 +228,11 @@ export type ScoreResult = {
  * delta` measured our visibility, and a bigger site therefore scored higher for identical
  * work. A row carrying 3 was scored on a quantity that no longer means priority, so every
  * row is re-scored rather than compared against the old numbers.
+ *
+ * 5 — scores retain two decimal places on the same scale and formula, preserving distinctions
+ * that integer rounding erased. Every persisted score is recomputed at this version.
  */
-export const ASSESSMENT_VERSION = 4;
+export const ASSESSMENT_VERSION = 5;
 
 /** Declared recovery for a technical or structured-data fix. */
 export const TECHNICAL_UPLIFT = 0.1;
@@ -286,6 +289,11 @@ export const VALUE_PER_MONTH_AT_CEILING = 400;
  * to remove. At the floor a row can still order on demand, intent and winnability.
  */
 export const UNKNOWN_MONEY_FLOOR = 0.25;
+
+/** Keep the shared 0–100 priority scale useful without collapsing nearby measured values. */
+function scoreAtHundredth(value: number): number {
+  return Math.round(value * 100) / 100;
+}
 
 export const LEG_COMPLETENESS_MULTIPLIER: Record<EvidenceLeg, number> = {
   none: 0.25,
@@ -463,7 +471,7 @@ export function computeScore(inputs: ScoreInputs): ScoreResult {
       LEG_COMPLETENESS_MULTIPLIER[inputs.evidenceCompleteness] *
       (0.5 + inputs.worth.businessValue / 2);
     return {
-      scoreValue: Math.max(0, Math.min(ceiling, Math.round(strength * ceiling))),
+      scoreValue: Math.max(0, Math.min(ceiling, scoreAtHundredth(strength * ceiling))),
       inputs: withAssessment(inputs, assessment),
       impact: assessment,
       evidenceClass: assessment.kind,
@@ -477,7 +485,7 @@ export function computeScore(inputs: ScoreInputs): ScoreResult {
     const reach = Math.min(1, (inputs.worth.volume ?? 0) / 300);
     const index = 4 + 6 * severity + 4 * reach;
     return {
-      scoreValue: Math.max(0, Math.min(14, Math.round(index))),
+      scoreValue: Math.max(0, Math.min(14, scoreAtHundredth(index))),
       inputs: withAssessment(inputs, assessment),
       impact: assessment,
       evidenceClass: assessment.kind,
@@ -612,7 +620,7 @@ export function computeScore(inputs: ScoreInputs): ScoreResult {
    * are also carrying a national market volume for a local business, which is the real
    * problem (see the market-scope note in the plan).
    */
-  const scoreValue = Math.max(0, Math.min(lowConfidence ? ASSUMED_WIN_PROBABILITY_CEILING : 100, Math.round(value * 100)));
+  const scoreValue = Math.max(0, Math.min(lowConfidence ? ASSUMED_WIN_PROBABILITY_CEILING : 100, scoreAtHundredth(value * 100)));
 
   return {
     scoreValue,

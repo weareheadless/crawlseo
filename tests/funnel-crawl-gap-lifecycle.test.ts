@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { runDetectors } from "@/lib/funnel/detectors";
-import { projectBusinessSchemaMismatch } from "@/lib/funnel/backfill";
+import { projectBusinessSchemaMatch, projectBusinessSchemaMismatch } from "@/lib/funnel/backfill";
+import { auditSchemaSemantics } from "@/lib/research/crawl-live-check";
 import { acceptOpportunityIntoTask, confirmHumanStep, recordDeliveryOutcome } from "@/lib/funnel/join";
 
 /**
@@ -51,10 +52,144 @@ describe("business-schema semantic evidence projection", () => {
       details: undefined,
     })).toBeNull();
   });
+
+  it("projects a positive verdict only when the crawler recorded a matched field and comparison identity", () => {
+    expect(projectBusinessSchemaMatch({
+      id: "crawl-match",
+      details: { kind: "business_schema_semantics", status: "match", field: "businessName", stableKey: "page:key", expected: "Canonical", observed: "Canonical on page" },
+    })).toEqual({ field: "businessName", stableKey: "page:key", sourceIssueId: "crawl-match" });
+    expect(projectBusinessSchemaMatch({
+      id: "unknown",
+      details: { kind: "business_schema_semantics", status: "unknown", field: "businessName", stableKey: "page:key" },
+    })).toBeNull();
+    expect(projectBusinessSchemaMatch({
+      id: "incomplete",
+      details: { kind: "business_schema_semantics", status: "match", field: "businessName" },
+    })).toBeNull();
+  });
+
+  it("emits match only for a field and representation that was actually compared", () => {
+    const findings = auditSchemaSemantics({
+      visibleText: "Canonical Name and 5 Main Street",
+      jsonLdBlocks: [JSON.stringify({ "@type": "LocalBusiness", name: "Canonical Name", address: "5 Main Street" })],
+    }, {
+      fields: {
+        businessName: { value: "Canonical Name", publicationUse: "approved", provenance: { status: "verified" } },
+        location: { value: "5 Main Street", publicationUse: "approved", provenance: { status: "verified" } },
+      },
+    } as never);
+    expect(findings).toHaveLength(4);
+    expect(findings.every((finding) => finding.status === "match")).toBe(true);
+    expect(new Set(findings.map((finding) => finding.key)).size).toBe(4);
+  });
+
+  it("parks an already-open O6 proposal after a newer exact-key positive assessment", async () => {
+    const mismatch = {
+      id: "mismatch", kind: "onpage_crawl", observedAt: AT,
+      dimensions: { url: "https://example.com/", field: "businessName", question: "businessName", stableKey: "page:name:visible", factMismatch: "true", semanticStatus: "mismatch" },
+      metrics: {},
+    };
+    const knowledge = {
+      id: "fact", kind: "knowledge_fact", observedAt: AT,
+      dimensions: { field: "businessName", question: "businessName", value: "Canonical Name" },
+      metrics: {},
+    };
+    const { db, opportunities } = mockDb([mismatch, knowledge]);
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
+    expect([...opportunities.values()]).toHaveLength(1);
+    expect([...opportunities.values()][0]).toMatchObject({ type: "O6_business_fact_mismatch", status: "detected" });
+
+    const matching = {
+      id: "match", kind: "onpage_crawl", observedAt: new Date(AT.getTime() + 1000),
+      dimensions: { url: "https://example.com/", field: "businessName", stableKey: "page:name:visible", factMatch: "true", semanticStatus: "match" },
+      metrics: {},
+    };
+    (db as { evidenceRecord: { findMany: (args?: unknown) => Promise<unknown[]> } }).evidenceRecord.findMany = vi.fn(async () => [mismatch, matching, knowledge]);
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
+    expect([...opportunities.values()][0]).toMatchObject({ type: "O6_business_fact_mismatch", status: "parked", parkReason: "superseded" });
+  });
+
+  it("does not close O6 for an unknown or different-key assessment", async () => {
+    const mismatch = {
+      id: "mismatch", kind: "onpage_crawl", observedAt: AT,
+      dimensions: { url: "https://example.com/", field: "businessName", question: "businessName", stableKey: "page:name:visible", factMismatch: "true", semanticStatus: "mismatch" },
+      metrics: {},
+    };
+    const unknown = {
+      id: "unknown", kind: "onpage_crawl", observedAt: new Date(AT.getTime() + 1000),
+      dimensions: { url: "https://example.com/", field: "businessName", stableKey: "page:name:visible", semanticStatus: "unknown" },
+      metrics: {},
+    };
+    const otherKeyMatch = {
+      id: "other-match", kind: "onpage_crawl", observedAt: new Date(AT.getTime() + 2000),
+      dimensions: { url: "https://example.com/", field: "businessName", stableKey: "page:name:structuredData", factMatch: "true", semanticStatus: "match" },
+      metrics: {},
+    };
+    const knowledge = {
+      id: "fact", kind: "knowledge_fact", observedAt: AT,
+      dimensions: { field: "businessName", question: "businessName", value: "Canonical Name" },
+      metrics: {},
+    };
+    const { db, opportunities } = mockDb([mismatch, unknown, otherKeyMatch, knowledge]);
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
+    expect([...opportunities.values()].map((row) => row.type)).toContain("O6_business_fact_mismatch");
+  });
+
+  it("does not retire an orphaned proposal when its mismatch evidence is missing", async () => {
+    const mismatch = {
+      id: "mismatch", kind: "onpage_crawl", observedAt: AT,
+      dimensions: { url: "https://example.com/", field: "businessName", question: "businessName", stableKey: "page:name:visible", factMismatch: "true", semanticStatus: "mismatch" },
+      metrics: {},
+    };
+    const knowledge = {
+      id: "fact", kind: "knowledge_fact", observedAt: AT,
+      dimensions: { field: "businessName", question: "businessName", value: "Canonical Name" },
+      metrics: {},
+    };
+    const { db, opportunities } = mockDb([mismatch, knowledge]);
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
+    const proposal = [...opportunities.values()][0];
+    const matching = {
+      id: "match", kind: "onpage_crawl", observedAt: new Date(AT.getTime() + 1000),
+      dimensions: { url: "https://example.com/", field: "businessName", stableKey: "page:name:visible", factMatch: "true", semanticStatus: "match" },
+      metrics: {},
+    };
+    const unrelated = { ...mismatch, id: "other", dimensions: { ...mismatch.dimensions, url: "https://example.com/other" } };
+    (db as { evidenceRecord: { findMany: (args?: unknown) => Promise<unknown[]> } }).evidenceRecord.findMany = vi.fn(async () => [matching, knowledge, unrelated]);
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
+    expect(proposal).toMatchObject({ type: "O6_business_fact_mismatch", status: "detected" });
+  });
+
+  it("does not close accepted O6 work after a positive assessment", async () => {
+    const mismatch = {
+      id: "mismatch", kind: "onpage_crawl", observedAt: AT,
+      dimensions: { url: "https://example.com/", field: "businessName", question: "businessName", stableKey: "page:name:visible", factMismatch: "true", semanticStatus: "mismatch" },
+      metrics: {},
+    };
+    const matching = {
+      id: "match", kind: "onpage_crawl", observedAt: new Date(AT.getTime() + 1000),
+      dimensions: { url: "https://example.com/", field: "businessName", stableKey: "page:name:visible", factMatch: "true", semanticStatus: "match" },
+      metrics: {},
+    };
+    const knowledge = {
+      id: "fact", kind: "knowledge_fact", observedAt: AT,
+      dimensions: { field: "businessName", question: "businessName", value: "Canonical Name" },
+      metrics: {},
+    };
+    const { db, opportunities } = mockDb([mismatch, knowledge]);
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
+    const proposal = [...opportunities.values()][0];
+    expect(proposal?.type).toBe("O6_business_fact_mismatch");
+    proposal.status = "accepted";
+    (db as { evidenceRecord: { findMany: (args?: unknown) => Promise<unknown[]> } }).evidenceRecord.findMany = vi.fn(async () => [mismatch, matching, knowledge]);
+    await runDetectors(db, "p1", { siteId: "site-one", now: AT });
+    expect(proposal.status).toBe("accepted");
+  });
 });
 
 function mockDb(seed: Array<Record<string, unknown>>) {
   const opportunities = new Map<string, Record<string, unknown>>();
+  const edges: Array<Record<string, unknown>> = [];
   const tasks: Array<Record<string, unknown>> = [];
   const outcomes: Array<Record<string, unknown>> = [];
   let counter = 0;
@@ -111,7 +246,17 @@ function mockDb(seed: Array<Record<string, unknown>>) {
       }),
       groupBy: vi.fn().mockResolvedValue([]),
     },
-    evidenceEdge: { upsert: vi.fn(async () => ({ id: "edge" })), findMany: vi.fn().mockResolvedValue([]), count: vi.fn().mockResolvedValue(1) },
+    evidenceEdge: {
+      upsert: vi.fn(async (args: { create: Record<string, unknown> }) => {
+        edges.push(args.create);
+        return { id: `edge-${edges.length}` };
+      }),
+      findMany: vi.fn(async (args?: { where?: { toId?: { in?: string[] } } }) => {
+        const ids = args?.where?.toId?.in;
+        return edges.filter((edge) => !ids || ids.includes(edge.toId as string));
+      }),
+      count: vi.fn().mockResolvedValue(1),
+    },
     task: {
       create: vi.fn(async (args: { data: Record<string, unknown> }) => {
         const row = { id: `task-${tasks.length + 1}`, status: "todo", updatedAt: AT, ...args.data };

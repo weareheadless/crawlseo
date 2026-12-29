@@ -75,11 +75,27 @@ keys work by site and period. The queue worker claims and executes jobs; retries
 are not a second scheduler:
 
 - daily: knowledge, crawl, crawl history;
-- weekly: Search Console, weekly sweep and outcomes;
+- weekly: Search Console, GA4 for sites with an eligible Google Analytics grant,
+  weekly sweep and outcomes;
 - per research policy: market research;
 - monthly: topic map / paid bundle pipeline, and a monthly review independently
   from the second local day for the previous month (first review month
-  2026-12). GA4 has a sync worker but no weekly site-cycle stage.
+  2026-12).
+
+Fresh research plans can inspect stored evidence before choosing questions.
+The investigator gets 40 last-known URLs and 20 unresolved leads, with totals,
+and can request up to four more reads, including page text, source excerpts,
+competitor observations, dated GSC and GA4 rows, owner decisions and measured
+outcomes. GSC has report dates only; late imports can change a historical
+read. GA4 also checks capture time and both period bounds. Unseen
+versions come first, then least recently presented URLs. The run records
+presentations separately from inspections, omissions, model attempts and
+reported usage. Failed planning attempts retain usage separately and cannot
+advance coverage or resolve leads. A resolution needs a visible lead and inspected evidence.
+History replays completed and partial receipts in batches of 64. The current
+URL inventory and open questions still occupy memory. Daily investigation
+uses a daily research policy and the ordinary task allowance; there is no
+additional background model call for sites on other cadences.
 
 The scheduler refreshes the taxonomy before purchase. Only the first claim of
 `cycle:<month>:bundle` can buy evidence automatically. The pipeline checks the
@@ -402,7 +418,8 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   Research ideas are ordered by `comparePriority` (`lib/research/priority.ts`:
   money, content and foundation tracks; foundations lead while `foundationsGate`
   says the site is too invisible).
-- Scores are recomputed at the end of a pipeline run and nightly
+- Priority version 5 retains hundredths on the existing 0–100 scale. Eligible
+  scores are recomputed at the end of a pipeline run and nightly
   (`scripts/rescore-nightly.ts`). `lib/funnel/legacy-freeze.ts` blocks writes to the
   legacy tables, `researchRun` included.
 - Who may produce or change each opportunity type:
@@ -416,6 +433,10 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   whole-board takeover had left nine detector capabilities without a producer
   and parked 109 rows the map could not express. Evidence refresh is idempotent;
   human decisions and independent producer rows are preserved.
+- Positive business-schema comparisons are stored on audit pages separately
+  from issues. A detected O6 mismatch needs strictly newer matching evidence
+  for its supporting URL, field and representation to close as corrected.
+  Missing comparisons and conflicting observations cannot establish a fix.
 - Recommendation reuse requires the archived packet and dependency manifest to
   match the current scoped packet and versioned dependencies. Monthly-review
   replay reads only stored evidence at or before its cutoff and writes to a

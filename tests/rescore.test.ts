@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { rescoreAllProjects, rescoreProjectOpportunities } from "@/lib/funnel/rescore";
-import { computeScore, type ScoreInputs } from "@/lib/funnel/scoring";
+import { ASSESSMENT_VERSION, computeScore, type ScoreInputs } from "@/lib/funnel/scoring";
 
 /**
  * `scoreValue` is computed once inside `writeOpportunity` and never again, so a row
@@ -70,6 +70,7 @@ type Row = {
   title: string;
   status: string;
   scoreValue: number | null;
+  assessmentVersion?: number;
   scoreInputs: unknown;
   evidenceClass?: string;
   updatedAt?: Date;
@@ -81,6 +82,7 @@ function mockDb(rows: Row[]) {
   const updates: { where: Record<string, unknown>; data: Record<string, unknown> }[] = [];
   for (const row of rows) {
     row.siteId ??= "only-site";
+    row.assessmentVersion ??= ASSESSMENT_VERSION;
     row.updatedAt ??= new Date("2026-12-01T00:00:00.000Z");
   }
   return {
@@ -131,7 +133,7 @@ describe("a stored score follows its inputs", () => {
     const result = await rescoreProjectOpportunities(db as never, { projectId: "p1" });
 
     expect(result.changed).toBe(1);
-    expect(result.movements[0]).toMatchObject({ id: "op-1", from: stale, to: fresh, delta: fresh - stale });
+    expect(result.movements[0]).toMatchObject({ id: "op-1", from: stale, to: fresh, delta: 5.21 });
     expect(updates[0].data.scoreValue).toBe(fresh);
   });
 

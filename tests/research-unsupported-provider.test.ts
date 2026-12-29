@@ -201,7 +201,8 @@ describe("research provider capability reporting", () => {
         },
       },
     });
-    mocks.buildResearchPlan.mockResolvedValueOnce({ plan, model: "planner-1", dropped: ["duplicate question"] });
+    const investigation = { reads: [{ tool: "gsc", ids: ["query"] }], inference: [{ costMicros: 0 }] };
+    mocks.buildResearchPlan.mockResolvedValueOnce({ plan, investigation, model: "planner-1", dropped: ["duplicate question"] });
     const lease = { jobId: "job-1", workerId: "worker-1", attempt: 1 };
     mocks.researchRun.update.mockImplementationOnce(async ({ data }) => {
       mocks.researchRun.findUnique.mockResolvedValue(null);
@@ -211,7 +212,7 @@ describe("research provider capability reporting", () => {
     expect(mocks.fetchGoogleNewsRssSearch).not.toHaveBeenCalled();
     const planned = mocks.researchRun.update.mock.calls[0][0].data;
     const coverage = ["plan: 11 search evidence rows; 1 excluded, 0 invalid items; 1 People Also Ask questions (2 omitted), 0 AI Overviews (7 omitted)."];
-    const planning = { model: "planner-1", dropped_by_model: ["duplicate question"], coverage };
+    const planning = { investigation, model: "planner-1", dropped_by_model: ["duplicate question"], coverage };
     const truncations = { plan_queries: 4, plan_people_also_ask: 2, plan_ai_overviews: 7 };
     expect(planned).toMatchObject({ stage: "planned", plan, report: { checkpoint: "planned", plan: planning, truncations } });
 

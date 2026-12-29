@@ -163,7 +163,11 @@ type ResearchRow = {
   errorCode: string | null;
 };
 
-function dbFor(site: Record<string, unknown>, research: (Partial<ResearchRow> & { id: string; status: string }) | Partial<ResearchRow>[] = []) {
+function dbFor(
+  site: Record<string, unknown>,
+  research: (Partial<ResearchRow> & { id: string; status: string }) | Partial<ResearchRow>[] = [],
+  ga4: { grant?: boolean; existingJobStatus?: string } = {},
+) {
   const rows: ResearchRow[] = (Array.isArray(research) ? research : [research]).map((row) => ({
     id: "market", status: "COMPLETED", siteId: "s1", projectId: "p1", policyRevision: 7, kind: "MARKET", trigger: "SCHEDULED",
     scheduleKey: "weekly:2026-11-02", createdAt: new Date("2026-11-02T09:00:00Z"),
@@ -177,7 +181,10 @@ function dbFor(site: Record<string, unknown>, research: (Partial<ResearchRow> & 
     // A bundle that was refused before claiming a run leaves only a job row.
     job: {
       findUnique: vi.fn<(args: { where: { siteId_kind_idempotencyKey: { idempotencyKey: string } } }) =>
-        Promise<{ status: string; lastErrorCode: string | null } | null>>(async () => null),
+        Promise<{ id?: string; status: string; lastErrorCode: string | null } | null>>(async (args) =>
+        args.where.siteId_kind_idempotencyKey.idempotencyKey.endsWith(":ga4") && ga4.existingJobStatus
+          ? { id: "ga4-job", status: ga4.existingJobStatus, lastErrorCode: null }
+          : null),
       // The open crawl below is one its own crawl job is still running.
       findFirst: vi.fn(async (args?: { where?: { kind?: unknown } }) => (args?.where?.kind === "CRAWL" ? { id: "crawl-job-1" } : null)),
     },
@@ -204,6 +211,9 @@ function dbFor(site: Record<string, unknown>, research: (Partial<ResearchRow> & 
       updateMany: vi.fn(async () => ({ count: 1 })),
     },
     siteProfile: { findUnique: vi.fn(async () => ({ topics: store.topics, audience: null })) },
+    integrationGrant: {
+      findFirst: vi.fn(async () => ga4.grant ? { id: "ga4-grant" } : null),
+    },
     monthlySiteReview: { findFirst: vi.fn(async () => null) },
     businessKnowledgeDocument: { findUnique: vi.fn(async () => null) },
   };
@@ -309,6 +319,60 @@ describe("site cycle dependency order", () => {
     expect(stages.find((stage) => stage.stage === "research")?.status).toBe("skipped");
     expect(stages.find((stage) => stage.stage === "research")?.detail).toContain("disabled");
     expect(stages.find((stage) => stage.stage === "bundle")?.status).toBe("queued");
+  });
+});
+
+describe("weekly GA4 refresh", () => {
+  const now = new Date("2026-11-04T00:00:00Z");
+
+  it("queues the GA4 sync contract once for an active project/site grant", async () => {
+    const database = dbFor(activeSite(), [], { grant: true });
+    const [result] = await runSiteCycle(database as never, { now });
+
+    expect(result.stages.find(({ stage }) => stage === "ga4")).toMatchObject({ status: "queued" });
+    expect(database.integrationGrant.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        projectId: "p1",
+        provider: "GOOGLE_ANALYTICS",
+        siteId: "s1",
+        project: { status: "ACTIVE", workspace: { status: "ACTIVE" } },
+        connection: { status: "ACTIVE" },
+      }),
+      select: { id: true },
+    }));
+    expect(store.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: "p1",
+      siteId: "s1",
+      kind: "GA4_SYNC",
+      payload: {},
+      idempotencyKey: "cycle:weekly:2026-11-02:ga4",
+    }));
+  });
+
+  it("does not enqueue without an eligible GA4 grant and previews configured GA4 without writes", async () => {
+    const withoutGrant = dbFor(activeSite());
+    const [withoutGrantResult] = await runSiteCycle(withoutGrant as never, { now });
+    expect(withoutGrantResult.stages.find(({ stage }) => stage === "ga4")).toMatchObject({ status: "skipped" });
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "GA4_SYNC" }));
+
+    store.enqueue.mockClear();
+    const withGrant = dbFor(activeSite(), [], { grant: true });
+    const [previewResult] = await runSiteCycle(withGrant as never, { now, dryRun: true });
+    expect(previewResult.stages.find(({ stage }) => stage === "ga4")).toMatchObject({
+      status: "queued",
+      detail: "would queue",
+    });
+    expect(store.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates an existing weekly GA4 job", async () => {
+    const database = dbFor(activeSite(), [], { grant: true, existingJobStatus: "PENDING" });
+    const [result] = await runSiteCycle(database as never, { now });
+    expect(result.stages.find(({ stage }) => stage === "ga4")).toMatchObject({
+      status: "skipped",
+      detail: "already pending this week",
+    });
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "GA4_SYNC" }));
   });
 });
 

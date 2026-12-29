@@ -33,6 +33,7 @@ import {
   readStoredResearchPlan,
   RESEARCH_PLAN_SCHEMA_VERSION,
 } from "@/lib/research/plan";
+import { openInvestigation } from "./investigation";
 import { loadResearchPlanInput } from "@/lib/research/plan-context";
 import { summarisePlanSignals } from "@/lib/research/trend-delta";
 import { ensureBusinessKnowledge } from "@/lib/projects/business-knowledge-extract";
@@ -450,6 +451,7 @@ export async function runResearchRun(runId: string, expected?: { siteId?: string
   }
   if (dispatchResult === "not-claimed") return (await db.researchRun.findUnique({ where: { id: run.id } })) ?? run;
 
+  let failedPlanningReport: Prisma.InputJsonValue | undefined;
   const updateRun = (data: Prisma.ResearchRunUpdateInput) => db.$transaction(async (tx) => {
     await lockResearchDispatch(tx, run.id, dispatch);
     return tx.researchRun.update({ where: activeResearchWhere(dispatch), data });
@@ -535,6 +537,8 @@ export async function runResearchRun(runId: string, expected?: { siteId?: string
     // Keep the original input coverage with the plan itself. A later worker
     // cannot reconstruct what the model saw by reading today's evidence.
     let planning = {
+      failedInvestigations: priorPlan.failedInvestigations,
+      investigation: priorPlan.investigation,
       model: typeof priorPlan.model === "string" ? priorPlan.model : dispatchResult.model ?? null,
       dropped_by_model: stringList(priorPlan.dropped_by_model),
       coverage: stringList(priorPlan.coverage),
@@ -545,20 +549,32 @@ export async function runResearchRun(runId: string, expected?: { siteId?: string
       }
     }
     if (!plan) {
+      let session: Awaited<ReturnType<typeof openInvestigation>> | undefined;
       try {
         const planInput = await loadResearchPlanInput(site.id, {
           brief: siteBrief,
           requiredQuestions,
         });
         await checkDispatch();
-        const planned = await buildResearchPlan(planInput, checkDispatch);
+        const projectId = run.projectId;
+        const planned = await buildResearchPlan(planInput, checkDispatch, projectId
+          ? async () => {
+            session = await openInvestigation(db, { siteId: site.id, projectId, cutoff: planInput.signals.now });
+            return session;
+          }
+          : undefined);
         plan = planned.plan;
         planning = {
+          failedInvestigations: priorPlan.failedInvestigations,
+          investigation: planned.investigation,
           model: planned.model,
           dropped_by_model: planned.dropped,
           coverage: summarisePlanSignals(planInput.signals),
         };
         Object.assign(truncations, planSignalTruncations(planInput.signals));
+        for (const [key, count] of Object.entries(planned.omissions ?? {})) {
+          if (count > 0) truncations[key] = count;
+        }
         await updateRun({
           plan: json(plan),
           planVersion: RESEARCH_PLAN_SCHEMA_VERSION,
@@ -568,6 +584,12 @@ export async function runResearchRun(runId: string, expected?: { siteId?: string
         });
       } catch (error) {
         rethrowDispatchLoss(error);
+        if (session) {
+          const previous = Array.isArray(priorPlan.failedInvestigations) ? priorPlan.failedInvestigations : [];
+          failedPlanningReport = json({ ...prior, plan: { ...priorPlan,
+            failedInvestigations: [...previous, { ...session.finish({}), omissions: session.omissions() }],
+          } });
+        }
         throw new Error(`RESEARCH_PLAN_FAILED: ${error instanceof Error ? error.message : "the plan could not be produced"}`);
       }
     }
@@ -1322,6 +1344,7 @@ export async function runResearchRun(runId: string, expected?: { siteId?: string
     rethrowDispatchLoss(error);
     await updateRun({
       status: "FAILED",
+      ...(failedPlanningReport && { report: failedPlanningReport }),
       completedAt: new Date(),
       stage: "failed",
       errorCode: error instanceof Error ? error.message.slice(0, 120) : "RESEARCH_RUN_FAILED",

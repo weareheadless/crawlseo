@@ -223,7 +223,7 @@ describe("the pipeline re-scores the board it just drafted", () => {
       approval: "owner-ref",
       deps: deps(),
     });
-    expect(result.stages[2].detail).toMatch(/largest \+\d+ on "New Spanish article/);
+    expect(result.stages[2].detail).toMatch(/largest \+\d+(?:\.\d{1,2})? on "New Spanish article/);
   });
 
   it("does not fail the pipeline when the re-score cannot run", async () => {

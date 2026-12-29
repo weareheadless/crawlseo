@@ -190,7 +190,7 @@ export const EVIDENCE_REGISTRY: Record<EvidenceRecordKind, EvidenceKindSpec> = {
       // question and field the verdict is about.
       optional: [
         "impact", "severity", "issueType", "schemaType", "statusCode", "schemaMissing", "crawlId",
-        "factMismatch", "question", "field", "semanticStatus", "sourceIssueId", "stableKey", "expected", "observed",
+        "factMismatch", "factMatch", "question", "field", "semanticStatus", "sourceIssueId", "stableKey", "expected", "observed",
         // Page identity, written by the onpage adapter.
         "title", "canonical", "wordCount", "h1Count", "internalLinks", "providerCheck",
         // CMP-006: a competitor page read for the gap brief. `scope: "competitor"`

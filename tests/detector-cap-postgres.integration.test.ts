@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { db } from "@/lib/db";
+import { backfillSiteEvidence } from "@/lib/funnel/backfill";
 import { applyOpenCap, runDetectors } from "@/lib/funnel/detectors";
+import { rescoreProjectOpportunities } from "@/lib/funnel/rescore";
 import { postgresIntegrationOptedIn } from "./helpers/postgres-test-guard";
 
 const enabled = postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS");
@@ -151,6 +153,7 @@ integrationDescribe("detector open cap PostgreSQL contract", () => {
       }),
       createEvidence(siteA.id, "onpage_crawl", "a-crawl", {
         url: `https://production-a-${suffix}.fixture.invalid/hours`,
+        stableKey: "page:hours:visible", semanticStatus: "mismatch",
         question: "opening hours", field: "hours", factMismatch: "true",
       }),
       createEvidence(siteA.id, "knowledge_fact", "a-knowledge", {
@@ -184,7 +187,7 @@ integrationDescribe("detector open cap PostgreSQL contract", () => {
     const proposals = await db.opportunity.findMany({
       where: { projectId: project.id, siteId: siteA.id },
       select: {
-        id: true, type: true, status: true, parkReason: true, detectedBy: true, dedupKey: true, scoreInputs: true,
+        id: true, type: true, status: true, parkReason: true, detectedBy: true, dedupKey: true, scoreInputs: true, scoreValue: true,
         recommendationDecision: true, initiativeId: true,
       },
       orderBy: { type: "asc" },
@@ -198,6 +201,8 @@ integrationDescribe("detector open cap PostgreSQL contract", () => {
       recommendationDecision: null, initiativeId: null,
     });
     expect(o3.scoreInputs).toMatchObject({ worth: { volume: 240, volumeSource: "provider" } });
+    expect(o3.scoreValue).toBeGreaterThan(0);
+    expect(o3.scoreValue).toBeLessThan(1);
     expect(proposals.find((row) => row.type === "O6_business_fact_mismatch")).toMatchObject({
       status: "detected",
       detectedBy: "fixture-production",
@@ -235,5 +240,58 @@ integrationDescribe("detector open cap PostgreSQL contract", () => {
     expect(await db.task.count({ where: { opportunity: { projectId: project.id } } })).toBe(0);
     expect(await db.agentTask.count({ where: { siteId: { in: [siteA.id, siteB.id] } } })).toBe(0);
     expect(await db.job.count({ where: { projectId: project.id } })).toBe(0);
+    const scope = { siteId: siteA.id, projectId: project.id };
+    for (const volume of [10, 200, 900, 2400]) {
+      const dimensions = { query: `precision ${volume}`, locale: "en-US" };
+      await createEvidence(siteA.id, "serp_snapshot", `result-${volume}`, {
+        ...dimensions, competitorCovered: "true", cluster: "fixture-topic",
+      });
+      await createEvidence(siteA.id, "keyword_metrics", `volume-${volume}`, dimensions, {
+        "provider:volume": { value: volume, unit: "searches/month", source: "provider" },
+      });
+    }
+    await runDetectors(db, project.id, { siteId: siteA.id, now: new Date("2026-12-20T12:00:00Z") });
+    const where = { ...scope, dedupKey: { startsWith: "O3:precision " } };
+    const scores = async () => (await db.opportunity.findMany({
+      where, select: { dedupKey: true, scoreValue: true, assessmentVersion: true },
+    })).sort((a, b) => a.dedupKey.localeCompare(b.dedupKey, "en", { numeric: true }));
+    const original = await scores();
+    expect(original.map(row => row.scoreValue)).toEqual([0.01, 0.25, 1.06, 2.63]);
+    await db.opportunity.updateMany({ where, data: { scoreValue: 0, assessmentVersion: 4 } });
+    await rescoreProjectOpportunities(db, { ...scope, dryRun: false });
+    expect(await scores()).toEqual(original);
+    const checkStatus = async (status: string) => {
+      await runDetectors(db, project.id, { siteId: siteA.id, now: new Date("2026-12-20T12:00:00Z") });
+      expect(await db.opportunity.findUniqueOrThrow({ where: { id: o6.id } })).toMatchObject({ status });
+    };
+    const comparison = {
+      url: `https://production-a-${suffix}.fixture.invalid/hours`, field: "hours",
+      stableKey: "page:hours:visible", semanticStatus: "match", factMatch: "true",
+    };
+    for (const [key, owner, dimensions] of [
+      ["foreign", siteB.id, comparison],
+      ["other", siteA.id, { ...comparison, stableKey: "page:hours:structuredData" }],
+      ["tie", siteA.id, comparison],
+    ] as const) {
+      const row = await createEvidence(owner, "onpage_crawl", key, dimensions);
+      if (key !== "tie") await db.evidenceRecord.update({
+        where: { id: row.id }, data: { observedAt: new Date("2026-12-16T12:00:00Z") },
+      });
+      await checkStatus("detected");
+    }
+    for (const statusCode of [403, 200]) {
+      const crawl = await db.crawl.create({ data: {
+        siteId: siteA.id, status: "COMPLETED",
+        finishedAt: new Date(statusCode === 403 ? "2026-12-17T12:00:00Z" : "2026-12-18T12:00:00Z"),
+        auditPages: { create: {
+          url: comparison.url, statusCode, hasSchema: true,
+          schemaAssessments: [{ kind: "business_schema_semantics", field: "hours", status: "match",
+            stableKey: comparison.stableKey, expected: "10:00", observed: "10:00" }],
+        } },
+      } });
+      await backfillSiteEvidence(db, siteA.id, { projectId: project.id });
+      expect(await db.crawlIssue.count({ where: { crawlId: crawl.id } })).toBe(0);
+      await checkStatus(statusCode === 200 ? "parked" : "detected");
+    }
   });
 });

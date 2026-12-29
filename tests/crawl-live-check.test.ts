@@ -15,9 +15,9 @@ const page = `<!doctype html><html><head>
 
 describe("crawl live checks", () => {
   const knowledge = { fields: { businessName: { value: "Acme Ltd", publicationUse: "approved", provenance: { status: "owner_confirmed" } } } } as never;
-  it("compares approved facts and returns stable evidence-backed mismatches", () => {
+  it("compares approved facts and returns stable positive assessments and mismatches", () => {
     const html = '<h1>Acme Ltd</h1><script type="application/ld+json">{"@type":"Organization","name":"Acme Ltd"}</script>';
-    expect(auditSchemaSemantics(html, knowledge)).toEqual([]);
+    expect(auditSchemaSemantics(html, knowledge).map((finding) => finding.status)).toEqual(["match", "match"]);
     const mismatch = '<h1>Wrong Co</h1><script type="application/ld+json">{"@type":"Organization","name":"Wrong Co"}</script>';
     const first = auditSchemaSemantics(mismatch, knowledge);
     expect(first.some(f => f.status === "mismatch" && f.evidence.includes("Acme Ltd"))).toBe(true);
@@ -26,7 +26,11 @@ describe("crawl live checks", () => {
   it("reports missing structured data and unavailable inputs as unknown", () => {
     expect(auditSchemaSemantics("<h1>Acme Ltd</h1>", knowledge)[0].status).toBe("unknown");
     expect(auditSchemaSemantics(null, knowledge)[0].status).toBe("unknown");
+    expect(auditSchemaSemantics('<script type="application/ld+json">{}</script>', knowledge)[0].status).toBe("unknown");
     expect(auditSchemaSemantics(schemaAuditProjection(""), knowledge)[0]).toMatchObject({ status: "unknown", code: "AUDIT_INPUT_UNAVAILABLE" });
+    expect(auditSchemaSemantics('<script type="application/ld+json">{"@type":"Organization","name":"Acme Ltd"}</script>', {
+      fields: { businessName: { value: "   ", publicationUse: "approved", provenance: { status: "owner_confirmed" } } },
+    } as never)[0]).toMatchObject({ status: "unknown", code: "CANONICAL_VALUE_UNAVAILABLE" });
     const bounded = schemaAuditProjection(`<main>${"visible ".repeat(1000)}</main><script type="application/ld+json">${JSON.stringify({ name: "Acme Ltd" })}</script>`)!;
     expect(bounded.visibleText.length).toBeLessThanOrEqual(4000);
     expect(bounded.jsonLdBlocks.join("").length).toBeLessThanOrEqual(20_000);

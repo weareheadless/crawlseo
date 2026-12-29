@@ -255,6 +255,7 @@ export async function rescoreProjectOpportunities(
       title: true,
       status: true,
       scoreValue: true,
+      assessmentVersion: true,
       scoreInputs: true,
       evidenceClass: true,
       clusterId: true,
@@ -367,7 +368,8 @@ export async function rescoreProjectOpportunities(
      * score used was never written back.
      */
     const inputsChanged = !sameStoredInputs(row.scoreInputs, scored.inputs);
-    if (next === row.scoreValue && scored.evidenceClass === row.evidenceClass && !inputsChanged) {
+    if (row.assessmentVersion === ASSESSMENT_VERSION && next === row.scoreValue &&
+        scored.evidenceClass === row.evidenceClass && !inputsChanged) {
       result.unchanged += 1;
       continue;
     }
@@ -378,7 +380,7 @@ export async function rescoreProjectOpportunities(
       title: row.title,
       from: row.scoreValue,
       to: next,
-      delta: next - (row.scoreValue ?? 0),
+      delta: Math.round((next - (row.scoreValue ?? 0)) * 100) / 100,
     });
 
     if (scope.dryRun) continue;

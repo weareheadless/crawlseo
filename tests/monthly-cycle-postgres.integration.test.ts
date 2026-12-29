@@ -14,6 +14,8 @@ const external = vi.hoisted(() => ({
   review: vi.fn(),
   brandscript: vi.fn(),
   analystChain: vi.fn(),
+  researchRun: vi.fn(),
+  researchLease: null as null | { jobId: string; workerId: string; attempt: number },
 }));
 
 vi.mock("@/lib/research/monthly-bundle", async (importOriginal) => {
@@ -46,6 +48,10 @@ vi.mock("@/lib/brandscript/draft", async (importOriginal) => {
 vi.mock("@/lib/ai/provider-chain", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ai/provider-chain")>();
   return { ...actual, analystLlmChainConfigs: external.analystChain };
+});
+vi.mock("@/lib/research/runner", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/research/runner")>();
+  return { ...actual, runResearchRun: external.researchRun };
 });
 
 import { JobKind, JobStatus } from "@prisma/client";
@@ -188,6 +194,14 @@ function configureExternalStages() {
     truncations: [], inputsSummary: null,
   });
   external.analystChain.mockReturnValue([{ provider: "fixture", model: "fixture-model", apiKey: "fixture" }]);
+  external.researchLease = null;
+  external.researchRun.mockImplementation(async (runId: string, input: { lease: { jobId: string; workerId: string; attempt: number } }) => {
+    await db.researchRun.update({
+      where: { id: runId },
+      data: { status: "COMPLETED", completedAt: new Date(), errorCode: null },
+    });
+    external.researchLease = input.lease;
+  });
 }
 
 integrationDescribe("monthly pipeline/queue PostgreSQL contract", () => {
@@ -591,6 +605,63 @@ integrationDescribe("monthly pipeline/queue PostgreSQL contract", () => {
       status: JobStatus.PENDING, idempotencyKey: retryKey, maxAttempts: 1,
       payload: { researchRunId: run.id },
     });
+  });
+
+  it("dispatches a scheduler-issued MARKET retry through the worker with the retry lease", async () => {
+    const fixture = await createFixture("market-retry-worker");
+    const now = new Date("2026-11-04T12:00:00Z");
+    await db.researchPolicy.update({ where: { siteId: fixture.siteId }, data: { enabled: true } });
+    const run = await db.researchRun.create({
+      data: {
+        siteId: fixture.siteId,
+        projectId: fixture.projectId,
+        kind: "MARKET",
+        trigger: "SCHEDULED",
+        status: "FAILED",
+        policyRevision: 1,
+        scheduleKey: "weekly:2026-11-02",
+        title: "Retryable scheduled research",
+        brief: {},
+        errorCode: "PROVIDER_FAILED",
+        completedAt: new Date("2026-11-03T12:00:00Z"),
+        dispatchAttempt: 1,
+        dispatchJobKey: "research-run:previous",
+      },
+    });
+
+    const scheduled = await runSiteCycle(db, { siteIds: [fixture.siteId], now });
+    expect(scheduled[0]?.stages.find(({ stage }) => stage === "research")).toMatchObject({ status: "queued" });
+    const retryKey = `research-run:${run.id}:retry`;
+    const retryJob = await db.job.findFirstOrThrow({
+      where: { siteId: fixture.siteId, kind: JobKind.RESEARCH_RUN, idempotencyKey: retryKey },
+    });
+    expect(retryJob).toMatchObject({
+      status: JobStatus.PENDING,
+      maxAttempts: 1,
+      payload: { researchRunId: run.id },
+    });
+
+    vi.setSystemTime(now);
+    expect(await processNextJob({ jobId: retryJob.id })).toBe(true);
+    vi.useRealTimers();
+
+    expect(external.researchRun).toHaveBeenCalledOnce();
+    expect(external.researchRun.mock.calls[0][0]).toBe(run.id);
+    expect(external.researchLease).toMatchObject({ jobId: retryJob.id, attempt: 1 });
+    expect(external.researchLease?.workerId).toEqual(expect.any(String));
+    expect(await db.researchRun.findUniqueOrThrow({ where: { id: run.id } })).toMatchObject({
+      status: "COMPLETED",
+      dispatchJobKey: retryKey,
+      dispatchAttempt: 1,
+    });
+    expect(await db.job.findUniqueOrThrow({ where: { id: retryJob.id } })).toMatchObject({
+      status: JobStatus.COMPLETED,
+      attempts: 1,
+    });
+    expect(await db.syncRun.findMany({
+      where: { jobId: retryJob.id },
+      select: { status: true, attempt: true },
+    })).toEqual([{ status: "COMPLETED", attempt: 1 }]);
   });
 
   it("rejects a pre-existing retry job whose payload has extra keys", async () => {

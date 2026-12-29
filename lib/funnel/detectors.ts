@@ -450,6 +450,8 @@ type DetectContext = {
   crawledPages?: number;
   /** CMP-010: days the two compared rank windows share, so O11 can state it. */
   comparisonOverlapDays?: number | null;
+  /** Uncollapsed scoped history for O6's explicit field-assessment lineage. */
+  allEvidence?: Evidence[];
 };
 
 /**
@@ -966,8 +968,32 @@ const DETECTORS: Detector[] = [
         byKind(evidence, "knowledge_fact").filter((row) => byQuestion(row) !== ""),
         byQuestion
       );
-      return byKind(evidence, "onpage_crawl")
-        .filter((row) => dim(row, "factMismatch") === "true")
+      const scopedRows = ctx.allEvidence ?? evidence;
+      const latestAssessment = new Map<string, Evidence>();
+      for (const row of byKind(scopedRows, "onpage_crawl")) {
+        const status = dim(row, "semanticStatus");
+        const stableKey = dim(row, "stableKey");
+        if (
+          !stableKey ||
+          (status !== "mismatch" && !(status === "match" && dim(row, "factMatch") === "true"))
+        ) continue;
+        const key = JSON.stringify([dim(row, "url"), dim(row, "field"), stableKey]);
+        const previous = latestAssessment.get(key);
+        if (
+          !previous ||
+          row.observedAt > previous.observedAt ||
+          (row.observedAt.getTime() === previous.observedAt.getTime() && status === "mismatch")
+        ) latestAssessment.set(key, row);
+      }
+      const latestMismatches = [...latestAssessment.values()].filter(
+        (row) => dim(row, "semanticStatus") === "mismatch" && dim(row, "factMismatch") === "true"
+      );
+      // Legacy mismatch records without a stable comparison key cannot be
+      // positively closed; keep their existing behavior rather than guessing.
+      const unkeyedMismatches = byKind(scopedRows, "onpage_crawl").filter(
+        (row) => dim(row, "factMismatch") === "true" && !dim(row, "stableKey")
+      );
+      return [...latestMismatches, ...unkeyedMismatches]
         .map((row) => {
           const question = dim(row, "question") ?? "";
           const why = knowledgeByQuestion.get(question)?.map((r) => r.id) ?? [];
@@ -1750,6 +1776,7 @@ export async function runDetectors(
       brandTerms: opts.brandTerms,
       crawledPages: opts.crawledPages,
       comparisonOverlapDays: comparison.overlapDays,
+      allEvidence,
     })) {
       const candidate = await withMeasuredWinnability(rawCandidate);
       const clusterId = clusterIdFor(candidate);
@@ -1876,13 +1903,23 @@ export async function runDetectors(
       .filter((row) => !archivedFindingDecision(row, { projectId, siteId }))
       .map((row) => row.id)
   );
+  // Absence from this run is never evidence of a corrected business fact.
+  const stillMismatched = produced.get("O6_business_fact_mismatch") ?? new Set<string>();
+  produced.delete("O6_business_fact_mismatch");
   const superseded = await retireStaleDetected(db, { projectId, siteId, produced, detectedBy, protectedRecommendationEvidenceIds: brokenCanonicalFindingIds });
+  const resolvedO6 = owned.has("O6_business_fact_mismatch") ? await retireResolvedBusinessFactMismatches(db, {
+    projectId,
+    siteId,
+    allEvidence,
+    stillMismatched,
+    detectedBy,
+  }) : [];
   const capped = await applyOpenCap(db, { projectId, siteId, cap: DETECTOR_THRESHOLDS.openCap, detectedBy, ownedTypes });
    const suppressed = await applyDecisionSuppression(db, { projectId, siteId, detectedBy, evidence, ownedTypes });
   return {
     created,
     updated,
-    parked: [...parked, ...superseded, ...capped, ...suppressed],
+    parked: [...parked, ...superseded, ...resolvedO6, ...capped, ...suppressed],
     hygieneOnly,
     disabled,
   };
@@ -1970,6 +2007,83 @@ export async function retireStaleDetected(
     data: { status: "parked", parkReason: "superseded", decidedBy: opts.detectedBy, decidedAt: new Date() },
   });
   return stale.map((row) => row.id);
+}
+
+/**
+ * Close a detected O6 proposal only when a positive assessment supersedes the
+ * exact mismatch evidence supporting that proposal. Generic detector retirement
+ * cannot safely infer this from a missing candidate: older evidence may be
+ * absent from the current read. Accepted work is excluded by the status filter.
+ */
+async function retireResolvedBusinessFactMismatches(
+  db: DetectorDb,
+  opts: { projectId: string; siteId: string; allEvidence: Evidence[]; detectedBy: string; stillMismatched: Set<string> }
+): Promise<string[]> {
+  const matches = new Map<string, number>();
+  for (const row of opts.allEvidence) {
+    if (row.kind !== "onpage_crawl" || dim(row, "semanticStatus") !== "match" || dim(row, "factMatch") !== "true") continue;
+    const key = JSON.stringify([dim(row, "url"), dim(row, "field"), dim(row, "stableKey")]);
+    matches.set(key, Math.max(matches.get(key) ?? -Infinity, row.observedAt.getTime()));
+  }
+  if (!matches.size) return [];
+  const open = await db.opportunity.findMany({
+    where: {
+      projectId: opts.projectId,
+      siteId: opts.siteId,
+      type: "O6_business_fact_mismatch",
+      status: "detected",
+    },
+    select: { id: true, dedupKey: true },
+  });
+  if (open.length === 0) return [];
+  const keys = new Map(open.map(row => [row.id, row.dedupKey]));
+  const edges = await db.evidenceEdge.findMany({
+    where: {
+      fromType: "evidence_record",
+      toType: "opportunity",
+      toId: { in: open.map((row) => row.id) },
+      relation: "supporting",
+    },
+    select: { fromId: true, toId: true },
+  });
+  const evidenceById = new Map(opts.allEvidence.map((row) => [row.id, row]));
+  const resolved = new Set<string>();
+  const unresolved = new Set<string>();
+  for (const edge of edges) {
+    const mismatch = evidenceById.get(edge.fromId);
+    if (!mismatch) {
+      unresolved.add(edge.toId);
+      continue;
+    }
+    if (mismatch.kind !== "onpage_crawl" || dim(mismatch, "factMismatch") !== "true") continue;
+    const stableKey = dim(mismatch, "stableKey");
+    const url = dim(mismatch, "url");
+    const field = dim(mismatch, "field");
+    const key = keys.get(edge.toId);
+    const latest = matches.get(JSON.stringify([url, field, stableKey]));
+    if (!stableKey || !url || !field || dim(mismatch, "semanticStatus") !== "mismatch" ||
+        key !== `O6:${url}:${field}` || opts.stillMismatched.has(key) ||
+        latest === undefined || latest <= mismatch.observedAt.getTime()) unresolved.add(edge.toId);
+    else resolved.add(edge.toId);
+  }
+  const ids = [...resolved].filter(id => !unresolved.has(id));
+  if (ids.length === 0) return [];
+  await db.opportunity.updateMany({
+    where: {
+      id: { in: ids },
+      projectId: opts.projectId,
+      siteId: opts.siteId,
+      type: "O6_business_fact_mismatch",
+      status: "detected",
+    },
+    data: {
+      status: "parked",
+      parkReason: "superseded",
+      decidedBy: opts.detectedBy,
+      decidedAt: new Date(),
+    },
+  });
+  return ids;
 }
 
 /**

@@ -304,7 +304,7 @@ model Opportunity {
   /// detectors is one opportunity (plan §2 detector hygiene).
   dedupKey                  String
   clusterId                 String?
-  scoreValue                Int?
+  scoreValue                Float?
   /// Declared, recomputable scoring inputs (worth, win probability, effort,
   /// completeness, freshness, stability) — never a black box.
   scoreInputs               Json
@@ -2294,6 +2294,7 @@ model AuditPage {
 
   hasSchema    Boolean @default(false)
   hreflangTags Json? // Array of hreflang values
+  schemaAssessments Json?
 
   contentScore Int     @default(0) // 0-100
   contentHash  String? // SHA-256 of body text

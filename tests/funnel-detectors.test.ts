@@ -461,7 +461,9 @@ describe("funnel detectors (wave 1 definition of done)", () => {
       .filter((candidate) => candidate.type === "O3_content_gap")
       .map((candidate) => [candidate.dedupKey, candidate]));
     const demandCandidates = volumes.map((_, index) => byQuery.get(`O3:${queries[index]}`)!);
-    expect(demandCandidates.map((candidate) => candidate.scoreValue)).toEqual([0, 0, 1, 3]);
+    const scores = demandCandidates.map((candidate) => Number(candidate.scoreValue));
+    expect(new Set(scores).size).toBe(volumes.length);
+    expect(scores).toEqual([...scores].sort((a, b) => a - b));
     for (let index = 0; index < volumes.length; index += 1) {
       const candidate = demandCandidates[index];
       expect(candidate).toBeDefined();
