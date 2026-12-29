@@ -153,6 +153,8 @@ uncertainty and review order. Earlier decisions keep their original fields.
 The platform plan endpoint returns open and finished inventory separately
 from the latest valid site review. Legacy `thisMonth` stays empty. A customer
 reference alone cannot select between multiple active sites for reads or decisions.
+Writes check the original item version, decision state, active project and
+site ownership together. A competing decision returns a conflict.
 Private evaluation outputs never populate the owner board.
 
 The scheduler refreshes the taxonomy before purchase. Only the first claim of

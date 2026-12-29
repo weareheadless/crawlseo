@@ -24,6 +24,8 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Reconcile carryover on a second capture and test the private Gateway cycle with simulated responses.
 - [x] Compare consecutive completed crawls, expose previous originals and separate historical measurements from delivery status.
 - [x] Separate monthly review priorities from plan inventory in the platform response.
+- [x] Validate five investigations per site, independent discovery, commercial review and overlap across four prior passes.
+- [x] Exercise WAH client and CrawlSEO handlers against disposable PostgreSQL, including concurrent acceptance and retirement.
 - [ ] Establish independent commercial support, continuity with existing work and outcome measurement.
 - [ ] Verify live inference and continuing progress beyond fresh research plans.
 - [ ] Record approved paid-provider, live delivery and unattended scheduler evidence separately.

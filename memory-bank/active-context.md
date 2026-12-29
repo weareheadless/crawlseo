@@ -40,3 +40,11 @@ three were distinct, one revised and three repeated. New private captures
 include previousPages and crawlChanges. Gateway replay now runs five separate
 Luna investigations. For the platform companion see `../mi-wah`; the plan
 response carries the validated monthly review separately from inventory.
+
+`../mi-adjacent-1/opportunities.txt` preserves the private five-specialist
+result: four distinct proposals retained, one repeat held. The 17 proposal
+citations are pages and search rows. `../mi-after-review-1` retained every
+decision with zero changed observations. No new sales or ranking evidence.
+The companion [platform #40](https://github.com/weareheadless/platform/pull/40)
+and CrawlSEO handlers passed an in-process client proof on migrated disposable
+PostgreSQL, including two competing decisions. No deployed browser proof yet.

@@ -172,12 +172,28 @@ describe("platform plan decide route", () => {
     expect(result.ok).toBe(true);
     expect(result.item).toMatchObject({ status: "accepted", decidedBy: "Owner Name" });
     expect(mockDb.planItem.findFirst).toHaveBeenCalledWith({
-      where: { id: "item-1", siteId: "site_1" },
-      select: { id: true, key: true, status: true },
+      where: { id: "item-1", siteId: "site_1", projectId: "p" },
+      select: { id: true, key: true, status: true, projectId: true, updatedAt: true },
     });
     expect(mockDb.planItem.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ status: "accepted", decidedBy: "Owner Name" }) }),
     );
+  });
+
+  it("rejects duplicate projects, retired mappings and changes during owner decisions", async () => {
+    const mapped = { params: Promise.resolve({ siteId: "platform:customer:chosen" }) };
+    mockDb.project.findMany.mockResolvedValueOnce([{ id: "p" }, { id: "q" }]).mockResolvedValue([{ id: "p" }]);
+    expect((await GET(get(), mapped)).status).toBe(409);
+    mockDb.site.findMany.mockResolvedValueOnce([]);
+    expect((await POST(post(body), mapped)).status).toBe(404);
+    expect(mockDb.site.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { projectId: "p", siteRef: "chosen", retiredAt: null, project: { retiredAt: null } },
+    }));
+    expect(mockDb.planItem.update).not.toHaveBeenCalled();
+    mockDb.site.findMany.mockResolvedValueOnce([{ id: "s", projectId: "p" }]);
+    mockDb.planItem.findFirst.mockResolvedValueOnce({ id: "item-1", projectId: "p", status: "proposed", updatedAt: new Date(0) });
+    mockDb.planItem.update.mockRejectedValueOnce({ code: "P2025" });
+    expect((await POST(post(body), mapped)).status).toBe(409);
   });
 
   it("refuses a missing item with 404 and an invalid transition with 409", async () => {

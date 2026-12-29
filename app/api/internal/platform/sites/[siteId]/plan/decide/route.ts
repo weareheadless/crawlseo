@@ -42,11 +42,12 @@ export async function POST(
 
   const site = await planSite((await params).siteId);
   if (site instanceof Response) return site;
-  if (!site) return noStore({ error: "Site not found" }, 404);
+  if (!site?.projectId) return noStore({ error: "Site not found" }, 404);
 
   try {
     const item = await decidePlanItem(db as never, {
       siteId: site.id,
+      projectId: site.projectId,
       itemId,
       decision: decision as PlanDecision,
       decidedBy,
