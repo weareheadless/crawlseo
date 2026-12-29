@@ -40,7 +40,15 @@ type RunRow = {
 
 type State = {
   runs: RunRow[];
-  evidence: Array<{ id: string; kind: string; observedAt: Date; dimensions: unknown; metrics: unknown }>;
+  evidence: Array<{
+    id: string;
+    kind: string;
+    observedAt: Date;
+    dimensions: unknown;
+    metrics: unknown;
+    rawResponseId?: string | null;
+    rawResponse?: unknown;
+  }>;
   reservations: Array<{ status: string; amountMicros: bigint; actualCostMicros: bigint | null }>;
   creates: number;
 };
@@ -402,21 +410,100 @@ describe("monthly bundle selection", () => {
     expect(queries).toEqual(["a", "b"]);
   });
 
-  it("does not use English question templates for a French AEO run", () => {
-    const questions = selectAeoQuestions(
-      [
-        "How does Atelier de l'harmonie compare with other providers?",
-        "comment réparer un abat jour",
-      ],
-      ["luminaire artisanal", "comment restaurer un abat jour"],
-      3,
-      "fr"
-    );
-    expect(questions).toEqual([
-      "comment réparer un abat jour",
-      "comment restaurer un abat jour",
-      "luminaire artisanal",
-    ]);
+  it("selects only verbatim, attributed PAA questions scoped to the exact locale", () => {
+    const evidence = [{
+      id: "evidence-1",
+      rawResponseId: "raw-1",
+      dimensions: { query: "lampe artisanale", locale: "fr:2257" },
+      rawResponse: {
+        provider: "dataforseo",
+        product: "serp",
+        endpoint: "google/organic/live/advanced",
+        locale: "fr:2257",
+        status: "succeeded",
+        payload: {
+          query: "lampe artisanale",
+          peopleAlsoAsk: [
+            { question: "Comment choisir une lampe artisanale ?" },
+            { question: "  Quel budget prévoir ?  " },
+          ],
+        },
+      },
+    }, {
+      id: "wrong-locale",
+      rawResponseId: "raw-2",
+      dimensions: { query: "lampe artisanale", locale: "fr:2257" },
+      rawResponse: {
+        provider: "dataforseo",
+        product: "serp",
+        endpoint: "google/organic/live/advanced",
+        locale: "en:2840",
+        status: "succeeded",
+        payload: { query: "lampe artisanale", peopleAlsoAsk: [{ question: "Who makes lamps?" }] },
+      },
+    }, {
+      id: "wrong-query",
+      rawResponseId: "raw-3",
+      dimensions: { query: "lampe artisanale", locale: "fr:2257" },
+      rawResponse: {
+        provider: "dataforseo",
+        product: "serp",
+        endpoint: "google/organic/live/advanced",
+        locale: "fr:2257",
+        status: "succeeded",
+        payload: { query: "unrelated query", peopleAlsoAsk: [{ question: "Unrelated question?" }] },
+      },
+    }];
+
+    const result = selectAeoQuestions(evidence, "fr:2257", 1, null);
+
+    expect(result.selected).toEqual([{
+      question: "Comment choisir une lampe artisanale ?",
+      evidenceId: "evidence-1",
+      rawResponseId: "raw-1",
+      query: "lampe artisanale",
+    }]);
+    expect(result.available).toBe(2);
+    expect(result.omitted).toBe(1);
+    expect(result.evidenceExcluded).toBe(2);
+  });
+
+  it("deduplicates PAA questions without changing their original text or provenance", () => {
+    const evidence = [{
+      id: "evidence-b",
+      rawResponseId: "raw-b",
+      dimensions: { query: "buyer query", locale: "fr:2257" },
+      rawResponse: {
+        provider: "dataforseo",
+        product: "serp",
+        endpoint: "google/organic/live/advanced",
+        locale: "fr:2257",
+        status: "succeeded",
+        payload: { query: "buyer query", peopleAlsoAsk: [{ question: "Question observée ?" }] },
+      },
+    }, {
+      id: "evidence-a",
+      rawResponseId: "raw-a",
+      dimensions: { query: "another query", locale: "fr:2257" },
+      rawResponse: {
+        provider: "dataforseo",
+        product: "serp",
+        endpoint: "google/organic/live/advanced",
+        locale: "fr:2257",
+        status: "succeeded",
+        payload: { query: "another query", peopleAlsoAsk: [{ question: "Question observée ?" }] },
+      },
+    }];
+
+    const result = selectAeoQuestions(evidence, "fr:2257", 12, null);
+
+    expect(result.selected).toEqual([{
+      question: "Question observée ?",
+      evidenceId: "evidence-a",
+      rawResponseId: "raw-a",
+      query: "another query",
+    }]);
+    expect(result.deduplicated).toBe(1);
   });
 
   it("builds free news queries from business knowledge", () => {
@@ -473,7 +560,13 @@ describe("monthly bundle run", () => {
     expect(result.status).toBe("planned");
     expect(result.plan.selected.keywordQueries).toHaveLength(30);
     expect(result.plan.selected.serpQueries).toHaveLength(10);
-    expect(result.plan.selected.aeoQuestions).toHaveLength(12);
+    expect(result.plan.selected.aeoQuestions).toEqual([]);
+    expect(result.plan.selected.aeoQuestionEvidence).toEqual([]);
+    expect(result.plan.coverage.aeoQuestionsAvailable).toBe(0);
+    expect(result.plan.coverage.aeoQuestionsOmitted).toBe(0);
+    expect(result.plan.warnings).toContain(
+      "no eligible, attributed People Also Ask questions are available for paid AEO this month"
+    );
     expect(result.plan.selected.newsQueries).toHaveLength(3);
     expect(result.plan.estimatedMicros).toBeGreaterThan(0);
     expect(result.plan.warnings).toContain(
@@ -511,6 +604,47 @@ describe("monthly bundle run", () => {
     expect(propose).not.toHaveBeenCalled();
   });
 
+  it("keeps PAA evidence provenance in the plan and excludes generated question coverage", async () => {
+    const state = makeState();
+    state.evidence.push({
+      id: "serp-evidence-1",
+      kind: "serp_snapshot",
+      observedAt: new Date("2026-11-05T00:00:00Z"),
+      rawResponseId: "serp-response-1",
+      dimensions: { query: "lampe artisanale", locale: "fr:2250" },
+      metrics: {},
+      rawResponse: {
+        provider: "dataforseo",
+        product: "serp",
+        endpoint: "google/organic/live/advanced",
+        locale: "fr:2250",
+        status: "succeeded",
+        payload: {
+          query: "lampe artisanale",
+          peopleAlsoAsk: [{ question: "Comment choisir une lampe artisanale ?" }],
+        },
+      },
+    });
+    const result = await runMonthlyBundle(
+      makeDb(state) as never,
+      { siteId: "site-1", month: "2026-11", mode: "dry-run", language: "fr", country: "FR" },
+      makeDeps(state)
+    );
+
+    expect(result.plan.selected.aeoQuestions).toEqual(["Comment choisir une lampe artisanale ?"]);
+    expect(result.plan.selected.aeoQuestionEvidence).toEqual([{
+      question: "Comment choisir une lampe artisanale ?",
+      evidenceId: "serp-evidence-1",
+      rawResponseId: "serp-response-1",
+      query: "lampe artisanale",
+    }]);
+    expect(result.plan.coverage.aeoQuestionsAvailable).toBe(1);
+    expect(result.plan.coverage.aeoQuestionEvidenceExcluded).toBe(0);
+    expect(result.plan.warnings).toContain(
+      "2 generated or unverified question_coverage row(s) were excluded from paid AEO inputs"
+    );
+  });
+
   it("buys no discovery seeds the model did not propose, and says so", async () => {
     const state = makeState();
     const db = makeDb(state);
@@ -544,8 +678,9 @@ describe("monthly bundle run", () => {
 
     expect(first.status).toBe("completed");
     expect(first.exitCode).toBe(0);
-    // keyword batches + SERP + AI Overviews + discovery seeds (two Labs calls each).
-    expect(first.paidCalls).toBe(2 + 10 + 12 + first.plan.selected.discoverySeeds.length * 2);
+    // keyword batches + SERP + discovery seeds (two Labs calls each); there are
+    // no scoped, attributed PAA observations in this fixture.
+    expect(first.paidCalls).toBe(2 + 10 + first.plan.selected.discoverySeeds.length * 2);
     expect(first.totalCostMicros).toBeGreaterThan(0);
     expect(state.runs).toHaveLength(1);
     expect(state.runs[0]).toMatchObject({
@@ -757,7 +892,10 @@ describe("monthly bundle run", () => {
       error: "SERP provider timeout",
     });
     expect(result.sections.find((section) => section.name === "keyword_metrics")?.stored).toBeGreaterThan(0);
-    expect(result.sections.find((section) => section.name === "aeo_geo")?.stored).toBeGreaterThan(0);
+    expect(result.sections.find((section) => section.name === "aeo_geo")).toMatchObject({
+      status: "skipped",
+      stored: 0,
+    });
     expect(state.runs[0].status).toBe("PARTIAL");
     expect(state.runs[0].costMicros).toBeGreaterThan(0);
 

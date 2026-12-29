@@ -185,6 +185,7 @@ export type BundlePlan = {
     discoverySeeds: string[];
     serpQueries: string[];
     aeoQuestions: string[];
+    aeoQuestionEvidence: Array<{ question: string; evidenceId: string; rawResponseId: string; query: string }>;
     newsQueries: string[];
   };
   reuse: {
@@ -225,6 +226,16 @@ export type BundlePlan = {
     researchCandidatesReserved: number;
     /** Claimed forms the named reserve bound left out. */
     researchCandidatesOmitted: number;
+    /** Attributed, scoped People Also Ask questions available before the AEO cap. */
+    aeoQuestionsAvailable: number;
+    /** Eligible PAA questions omitted by the AEO cap. */
+    aeoQuestionsOmitted: number;
+    /** Question candidates rejected for missing/invalid provider, locale or query attribution. */
+    aeoQuestionEvidenceExcluded: number;
+    /** Attributed questions rejected by the approved topic taxonomy. */
+    aeoQuestionsOffTopic: number;
+    /** Duplicate question strings folded before applying the cap. */
+    aeoQuestionsDeduplicated: number;
   };
   paidCalls: PlannedPaidCall[];
   estimatedMicros: number;
@@ -641,42 +652,93 @@ export function selectSerpQueries(input: {
   };
 }
 
+export type AeoQuestionEvidence = {
+  id: string;
+  rawResponseId: string | null;
+  dimensions: unknown;
+  rawResponse: {
+    provider: string;
+    product: string;
+    endpoint: string;
+    locale: string | null;
+    status: string;
+    payload: unknown;
+  } | null;
+};
+
+export type SelectedAeoQuestion = {
+  question: string;
+  evidenceId: string;
+  rawResponseId: string;
+  query: string;
+};
+
 export function selectAeoQuestions(
-  coverageQuestions: string[],
-  fallbackQueries: string[],
+  evidence: AeoQuestionEvidence[],
+  locale: string,
   cap: number,
-  language?: string
-): string[] {
-  const output: string[] = [];
+  taxonomy: TopicTaxonomy | null
+): {
+  selected: SelectedAeoQuestion[];
+  available: number;
+  omitted: number;
+  evidenceExcluded: number;
+  offTopic: number;
+  deduplicated: number;
+} {
+  const attributed: SelectedAeoQuestion[] = [];
+  let evidenceExcluded = 0;
+  let offTopic = 0;
+  let deduplicated = 0;
   const seen = new Set<string>();
-  const add = (value: string) => {
-    if (output.length >= cap) return;
-    const question = value.trim();
-    if (!question || question.length > 300) return;
-    const key = normalizePhrase(question);
-    if (seen.has(key)) return;
-    seen.add(key);
-    output.push(question);
-  };
-  const wanted = language?.toLowerCase().slice(0, 2);
-  for (const question of coverageQuestions) {
-    // An English template question asked against a French market is not a
-    // measurement of that market. Keep the question set only when it is written
-    // in the site's language; otherwise the real queries below are the honest
-    // input.
-    if (wanted && detectLanguage(question) !== "unknown" && detectLanguage(question) !== wanted) continue;
-    add(question);
+  const rows = [...evidence].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  for (const row of rows) {
+    const dimensions = asRecord(row.dimensions);
+    const response = row.rawResponse;
+    const query = stringValue(dimensions.query);
+    const payload = asRecord(response?.payload);
+    const payloadQuery = stringValue(payload.query);
+    if (
+      !row.rawResponseId ||
+      !response ||
+      response.provider !== "dataforseo" ||
+      response.product !== "serp" ||
+      response.endpoint !== "google/organic/live/advanced" ||
+      response.status !== "succeeded" ||
+      dimensions.locale !== locale ||
+      response.locale !== locale ||
+      !query ||
+      normalizePhrase(query) !== normalizePhrase(payloadQuery ?? "") ||
+      !Array.isArray(payload.peopleAlsoAsk)
+    ) {
+      evidenceExcluded += 1;
+      continue;
+    }
+    for (const item of payload.peopleAlsoAsk) {
+      const question = stringValue(asRecord(item).question);
+      if (!question?.trim()) continue;
+      if (taxonomy && !queryMatchesTaxonomy(taxonomy, question)) {
+        offTopic += 1;
+        continue;
+      }
+      const key = normalizePhrase(question);
+      if (!key || seen.has(key)) {
+        if (key) deduplicated += 1;
+        continue;
+      }
+      seen.add(key);
+      attributed.push({ question, evidenceId: row.id, rawResponseId: row.rawResponseId, query });
+    }
   }
-  const questionLike = fallbackQueries.filter(
-    (query) =>
-      /\?$/.test(query) ||
-      /^(how|what|why|when|where|which|who|is|are|can|do|does|comment|pourquoi|quel|quelle|quels|quelles|où|quand|qui|est|sont|peut|faut)\b/i.test(
-        query
-      )
-  );
-  for (const query of questionLike) add(query);
-  for (const query of fallbackQueries) add(query);
-  return output;
+  const selected = attributed.slice(0, Math.max(0, cap));
+  return {
+    selected,
+    available: attributed.length,
+    omitted: Math.max(0, attributed.length - selected.length),
+    evidenceExcluded,
+    offTopic,
+    deduplicated,
+  };
 }
 
 export function buildNewsQueries(
@@ -989,7 +1051,14 @@ export async function buildBundlePlan(input: {
         kind: "serp_snapshot",
         supersededById: null,
       },
-      select: { dimensions: true },
+      select: {
+        id: true,
+        rawResponseId: true,
+        dimensions: true,
+        rawResponse: {
+          select: { provider: true, product: true, endpoint: true, locale: true, status: true, payload: true },
+        },
+      },
     }),
   ]);
 
@@ -1114,30 +1183,29 @@ export async function buildBundlePlan(input: {
   });
   const keywordQueries = keywordSelection.selected;
   const serpQueries = serpSelection.selected;
-  const allCoverageQuestions = coverage
-    .map((row) => stringValue(asRecord(row.dimensions).question))
-    .filter((question): question is string => Boolean(question));
-  // Prefer queries that are not already bought as SERP snapshots: the AI
-  // Overview call is a SERP call too, and measuring a different slice of demand
-  // is more useful than paying twice for the same query.
-  const aeoFallback = [...orderedQueries.slice(caps.serpQueries), ...orderedQueries];
-  // A question the business does not serve is not an AEO target: the AI
-  // Overview call costs money and its answer describes someone else's market.
-  const coverageQuestions = taxonomy
-    ? allCoverageQuestions.filter((question) => queryMatchesTaxonomy(taxonomy, question))
-    : allCoverageQuestions;
-  const excludedCoverageQuestions = allCoverageQuestions.length - coverageQuestions.length;
-  if (excludedCoverageQuestions > 0) {
-    warnings.push(
-      `${excludedCoverageQuestions} of ${allCoverageQuestions.length} stored coverage questions match no approved topic and were not measured`
-    );
+  // Only verbatim questions observed in the scoped DataForSEO PAA payload are
+  // paid AEO inputs. Coverage-set templates and ranked queries are not demand.
+  const aeoSelection = selectAeoQuestions(measuredSerps, localeKey, caps.aeoQuestions, taxonomy);
+  const aeoQuestionEvidence = aeoSelection.selected;
+  const aeoQuestions = aeoQuestionEvidence.map((entry) => entry.question);
+  if (coverage.length > 0) {
+    warnings.push(`${coverage.length} generated or unverified question_coverage row(s) were excluded from paid AEO inputs`);
   }
-  const aeoQuestions = selectAeoQuestions(
-    coverageQuestions,
-    aeoFallback,
-    caps.aeoQuestions,
-    locale.languageCode
-  );
+  if (aeoSelection.evidenceExcluded > 0) {
+    warnings.push(`${aeoSelection.evidenceExcluded} SERP evidence row(s) were excluded from AEO for missing or mismatched provider, locale or query attribution`);
+  }
+  if (aeoSelection.offTopic > 0) {
+    warnings.push(`${aeoSelection.offTopic} observed PAA question(s) matched no approved topic and were excluded from paid AEO inputs`);
+  }
+  if (aeoSelection.deduplicated > 0) {
+    warnings.push(`${aeoSelection.deduplicated} duplicate observed PAA question(s) were folded before the AEO cap`);
+  }
+  if (aeoSelection.omitted > 0) {
+    warnings.push(`${aeoSelection.omitted} eligible observed PAA question(s) were omitted by the ${caps.aeoQuestions}-question AEO cap`);
+  }
+  if (aeoQuestions.length === 0) {
+    warnings.push("no eligible, attributed People Also Ask questions are available for paid AEO this month");
+  }
 
   const fields = await businessKnowledgeFields(db, site.projectId);
   // Seeds are a judgement about the business, so the model proposes them from
@@ -1249,12 +1317,6 @@ export async function buildBundlePlan(input: {
       `audience markets ${unmeasuredMarkets.join(", ")} were not measured this month; the bundle measured ${locale.country} only`
     );
   }
-  if (aeoQuestions.length < caps.aeoQuestions) {
-    warnings.push(
-      `only ${aeoQuestions.length} AEO questions are available for a ${caps.aeoQuestions}-question cap`
-    );
-  }
-
   const reusedKeywords = await reusableValues(db, {
     projectId: site.projectId,
     siteId: site.id,
@@ -1324,7 +1386,7 @@ export async function buildBundlePlan(input: {
     locale,
     caps,
     brand: fieldText(fields, "businessName"),
-    selected: { keywordQueries, discoverySeeds: discovery.seeds, serpQueries, aeoQuestions, newsQueries },
+    selected: { keywordQueries, discoverySeeds: discovery.seeds, serpQueries, aeoQuestions, aeoQuestionEvidence, newsQueries },
     reuse: { keywordQueries: keywordReuse, discoverySeeds: discoveryReuse, serpQueries: serpReuse, aeoQuestions: aeoReuse },
     missing: { keywordQueries: missingKeywords, discoverySeeds: missingSeeds, serpQueries: missingSerp, aeoQuestions: missingAeo },
     discovery: { source: proposed.source, model: proposed.model, error: proposed.error },
@@ -1343,6 +1405,11 @@ export async function buildBundlePlan(input: {
       researchCandidatesUnclaimed: researchSelection.unclaimed.length,
       researchCandidatesReserved: keywordPool.researchReserved,
       researchCandidatesOmitted: researchSelection.omitted + keywordPool.researchOmitted,
+      aeoQuestionsAvailable: aeoSelection.available,
+      aeoQuestionsOmitted: aeoSelection.omitted,
+      aeoQuestionEvidenceExcluded: aeoSelection.evidenceExcluded,
+      aeoQuestionsOffTopic: aeoSelection.offTopic,
+      aeoQuestionsDeduplicated: aeoSelection.deduplicated,
     },
     paidCalls,
     estimatedMicros,
@@ -2455,45 +2522,6 @@ function chunk<T>(values: T[], size: number): T[][] {
 
 function normalizePhrase(value: string): string {
   return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
-}
-
-const ENGLISH_STOPWORDS = new Set([
-  "the", "how", "what", "why", "when", "where", "which", "who", "is", "are", "can",
-  "do", "does", "with", "for", "from", "my", "i", "you", "we", "they", "it", "and",
-  "or", "of", "in", "on", "to", "a", "an", "offers", "right", "needs", "address",
-]);
-const FRENCH_STOPWORDS = new Set([
-  "le", "la", "les", "un", "une", "des", "du", "de", "et", "ou", "comment", "pourquoi",
-  "quel", "quelle", "quels", "quelles", "où", "quand", "qui", "est", "sont", "peut",
-  "faut", "avec", "pour", "dans", "mon", "ma", "mes", "votre", "notre", "ce", "cette",
-  "ces", "je", "tu", "il", "elle", "nous", "vous", "ils", "elles", "ne", "pas", "sur",
-  "au", "aux",
-]);
-
-/** A cheap language check for selecting AEO questions, not a translation. */
-function detectLanguage(value: string): "fr" | "en" | "unknown" {
-  const lower = value.trim().toLowerCase();
-  // The question templates are recognizable by their opening word; counting
-  // stopwords misread "How does … address Ne pas …" as French because the
-  // service or concern name is French.
-  if (/^(how|what|why|when|where|which|who|is|are|can|do|does|should)\b/.test(lower)) return "en";
-  if (/^(comment|pourquoi|quel|quelle|quels|quelles|où|ou|quand|qui|est|sont|faut|peut|dois|doit)\b/.test(lower)) {
-    return "fr";
-  }
-  const tokens = lower
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .split(/[^a-z]+/)
-    .filter(Boolean);
-  let english = 0;
-  let french = 0;
-  for (const token of tokens) {
-    if (ENGLISH_STOPWORDS.has(token)) english += 1;
-    if (FRENCH_STOPWORDS.has(token)) french += 1;
-  }
-  if (french > english) return "fr";
-  if (english > french) return "en";
-  return "unknown";
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
