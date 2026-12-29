@@ -21,8 +21,9 @@ vi.mock("@/lib/research/topic-map", () => ({
   topicMapKey: (siteId: string, month: string) => `topic-map:${siteId}:${month}`,
 }));
 vi.mock("@/lib/research/topic-map-run", () => ({
-  runTopicMap: vi.fn(async () => ({ status: "completed", runId: "tm-1", map: { clusters: [] }, taxonomy: { topics: [] } })),
+  runTopicMap: vi.fn(async () => ({ status: "completed", runId: "tm-1", map: { clusters: [] }, taxonomy: { topics: [{}] } })),
 }));
+vi.mock("@/lib/research/topic-taxonomy", () => ({ loadTopicTaxonomy: vi.fn(async () => null) }));
 vi.mock("@/lib/research/weekly-refresh", () => ({
   runWeeklyRefresh: vi.fn(async () => ({ status: "completed", week: "2026-W45", news: { stored: 0 }, timely: { stored: 0, proposals: [] } })),
 }));
@@ -34,37 +35,8 @@ vi.mock("@/lib/funnel/outcome-measurement", () => ({
 
 import { runSiteCycle } from "@/lib/jobs/site-cycle";
 import { runTopicMap } from "@/lib/research/topic-map-run";
-
-function db() {
-  return {
-    site: {
-      findMany: vi.fn(async () => [
-        {
-          id: "s1",
-          domain: "new.example",
-          projectId: "p1",
-          userId: "u1",
-          siteProfile: { topics: [], audience: null },
-          researchPolicy: { enabled: true, cadence: "weekly" },
-        },
-      ]),
-    },
-    // A bundle that was refused before claiming a run leaves only a job row.
-    job: {
-      findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null),
-      // The open crawl below is one its own crawl job is still running.
-      findFirst: vi.fn(async (args?: { where?: { kind?: unknown } }) => (args?.where?.kind === "CRAWL" ? { id: "crawl-job-1" } : null)),
-    },
-    crawl: { create: vi.fn(async () => ({ id: "crawl-1" })), findFirst: vi.fn(async () => ({ id: "crawl-1" })) },
-    evidenceRecord: { count: vi.fn(async () => 12) },
-    researchRun: { findFirst: vi.fn(async () => null) },
-    monthlySiteReview: { findFirst: vi.fn(async () => null) },
-    businessKnowledgeDocument: { findUnique: vi.fn(async () => null) },
-    siteProfile: {
-      findUnique: vi.fn(async () => ({ topics: store.topics, audience: null })),
-    },
-  };
-}
+import { loadTopicTaxonomy } from "@/lib/research/topic-taxonomy";
+import { runWeeklyRefresh } from "@/lib/research/weekly-refresh";
 
 beforeEach(() => {
   store.topics = [];
@@ -73,6 +45,9 @@ beforeEach(() => {
   store.createRun.mockReset();
   store.previewOutcomes.mockReset();
   store.sweepOutcomes.mockReset();
+  vi.mocked(runTopicMap).mockReset();
+  vi.mocked(loadTopicTaxonomy).mockReset();
+  vi.mocked(runWeeklyRefresh).mockClear();
   store.previewOutcomes.mockResolvedValue({ delivered: 0, alreadyMeasured: 0, withinWindow: 0, due: [] });
   store.sweepOutcomes.mockResolvedValue({
     measured: 0, waiting: 0, unmeasurable: 0, unbaselined: 0, alreadyMeasured: 0,
@@ -83,12 +58,12 @@ beforeEach(() => {
     return { siteId: "s1", domain: "new.example", projectId: "p1", ready: false, steps: [] };
   });
   store.createRun.mockResolvedValue({ id: "run-1", status: "PENDING" });
-  store.enqueue.mockResolvedValue({});
+  store.enqueue.mockResolvedValue({ status: "PENDING" });
 });
 
 describe("site cycle bootstrap", () => {
   it("bootstraps a new tenant before deciding research has no topics", async () => {
-    const results = await runSiteCycle(db() as never, { now: new Date("2026-11-04T00:00:00.000Z") });
+    const results = await runSiteCycle(dbFor(activeSite()) as never, { now: new Date("2026-11-04T00:00:00.000Z") });
     expect(store.ensure).toHaveBeenCalledWith(
       expect.anything(),
       "s1",
@@ -104,29 +79,61 @@ describe("site cycle bootstrap", () => {
   });
 
   it("does not bootstrap during a dry run", async () => {
-    await runSiteCycle(db() as never, { dryRun: true, now: new Date("2026-11-04T00:00:00.000Z") });
+    await runSiteCycle(dbFor(activeSite()) as never, { dryRun: true, now: new Date("2026-11-04T00:00:00.000Z") });
     expect(store.ensure).not.toHaveBeenCalled();
   });
 });
 
-function dbFor(site: Record<string, unknown>, monthResearch: { id: string; status: string; startedAt?: Date } | null = null) {
+type ResearchRow = {
+  id: string;
+  siteId: string;
+  status: string;
+  kind: string;
+  trigger: string;
+  scheduleKey: string | null;
+  idempotencyKey?: string;
+  createdAt: Date;
+  startedAt: Date | null;
+  completedAt: Date | null;
+  errorCode: string | null;
+};
+
+function dbFor(site: Record<string, unknown>, research: (Partial<ResearchRow> & { id: string; status: string }) | Partial<ResearchRow>[] = []) {
+  const rows: ResearchRow[] = (Array.isArray(research) ? research : [research]).map((row) => ({
+    id: "market", status: "COMPLETED", siteId: "s1", kind: "MARKET", trigger: "SCHEDULED",
+    scheduleKey: "weekly:2026-11-02", createdAt: new Date("2026-11-02T09:00:00Z"),
+    startedAt: null, completedAt: null, errorCode: null, ...row,
+  }));
   return {
     site: { findMany: vi.fn(async () => [site]) },
     // A bundle that was refused before claiming a run leaves only a job row.
     job: {
-      findUnique: vi.fn(async (): Promise<{ status: string; lastErrorCode: string | null } | null> => null),
+      findUnique: vi.fn<(args: { where: { siteId_kind_idempotencyKey: { idempotencyKey: string } } }) =>
+        Promise<{ status: string; lastErrorCode: string | null } | null>>(async () => null),
       // The open crawl below is one its own crawl job is still running.
       findFirst: vi.fn(async (args?: { where?: { kind?: unknown } }) => (args?.where?.kind === "CRAWL" ? { id: "crawl-job-1" } : null)),
     },
-    crawl: { create: vi.fn(async () => ({ id: "crawl-1" })), findFirst: vi.fn(async () => ({ id: "crawl-1" })) },
+    crawl: {
+      create: vi.fn(async () => ({ id: "crawl-1" })),
+      findFirst: vi.fn(async () => ({ id: "crawl-1" })),
+      findMany: vi.fn(async () => []),
+    },
     evidenceRecord: { count: vi.fn(async () => 12) },
     researchRun: {
-      // The bundle's existence check asks by idempotency key; the dependency
-      // checks ask by schedule or by month window.
-      findFirst: vi.fn(async (args?: { where?: { idempotencyKey?: unknown } }) =>
-        args?.where?.idempotencyKey ? null : monthResearch
-      ),
+      findFirst: vi.fn(async ({ where, orderBy }: {
+        where: Partial<Omit<ResearchRow, "createdAt">> & { createdAt?: { gte: Date; lt: Date } };
+        orderBy?: { createdAt: "desc" };
+      }) => {
+        const { createdAt, ...filters } = where;
+        const matches = rows.filter((row) =>
+          Object.entries(filters).every(([key, value]) => row[key as keyof ResearchRow] === value) &&
+          (!createdAt || (row.createdAt >= createdAt.gte && row.createdAt < createdAt.lt))
+        );
+        if (orderBy?.createdAt === "desc") matches.sort((a, b) => +b.createdAt - +a.createdAt);
+        return matches[0] ? { ...matches[0] } : null;
+      }),
       update: vi.fn(async () => ({})),
+      updateMany: vi.fn(async () => ({ count: 1 })),
     },
     siteProfile: { findUnique: vi.fn(async () => ({ topics: store.topics, audience: null })) },
     monthlySiteReview: { findFirst: vi.fn(async () => null) },
@@ -157,7 +164,7 @@ describe("site cycle dependency order", () => {
     expect(store.createRun).not.toHaveBeenCalled();
   });
 
-  it("queues the bundle only once the month's research run has finished", async () => {
+  it("queues the bundle after the active window's MARKET research and topic map finish", async () => {
     store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
     const results = await runSiteCycle(
       dbFor(activeSite(), { id: "run-1", status: "COMPLETED" }) as never,
@@ -173,6 +180,8 @@ describe("site cycle dependency order", () => {
       mode: "execute",
       refreshJobMap: true,
     }));
+    const bundleCall = store.enqueue.mock.calls.findIndex(([job]) => job.kind === "BUNDLE");
+    expect(vi.mocked(runTopicMap).mock.invocationCallOrder[0]).toBeLessThan(store.enqueue.mock.invocationCallOrder[bundleCall]);
   });
 
   it("reports a refused job-map refresh as a failed topic-map stage while the bundle and review still run", async () => {
@@ -182,7 +191,7 @@ describe("site cycle dependency order", () => {
       month: "2027-01",
       site: { id: "s1", domain: "new.example", projectId: "p1" },
       jobMap: null,
-      taxonomy: { generatedAt: "2027-01-02T00:00:00.000Z", topics: [] },
+      taxonomy: { generatedAt: "2027-01-02T00:00:00.000Z", topics: [{}] },
       map: { clusters: [] },
       runId: "tm-1",
       report: null,
@@ -195,7 +204,7 @@ describe("site cycle dependency order", () => {
       },
     } as never);
     const results = await runSiteCycle(
-      dbFor(activeSite(), { id: "run-1", status: "COMPLETED" }) as never,
+      dbFor(activeSite(), { id: "run-1", status: "COMPLETED", scheduleKey: "weekly:2026-12-28" }) as never,
       { now: new Date("2027-01-02T12:00:00.000Z") }
     );
     const stages = results[0].stages;
@@ -220,6 +229,122 @@ describe("site cycle dependency order", () => {
   });
 });
 
+describe("monthly MARKET research gate", () => {
+  const now = new Date("2026-11-04T09:00:00Z");
+  const stage = (results: Awaited<ReturnType<typeof runSiteCycle>>, key: string) =>
+    results[0].stages.find((entry) => entry.stage === key);
+
+  it("ignores completed sweep, wrong site, old window, and manual/API work under a scheduled policy", async () => {
+    const database = dbFor(activeSite(), [
+      { id: "sweep", kind: "SEO", scheduleKey: null },
+      { id: "other-site", siteId: "s2" },
+      { id: "old-window", scheduleKey: "weekly:2026-10-26" },
+      { id: "manual", trigger: "MANUAL", scheduleKey: null },
+      { id: "api", trigger: "API", scheduleKey: null },
+    ]);
+    const results = await runSiteCycle(database as never, { now });
+    for (const key of ["topic-map", "bundle"]) {
+      expect(stage(results, key)).toMatchObject({
+        status: "blocked", detail: "blocked: no scheduled MARKET research for weekly:2026-11-02",
+      });
+    }
+    expect(runTopicMap).not.toHaveBeenCalled();
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "BUNDLE" }));
+    expect(store.createRun).toHaveBeenCalledWith(
+      "s1", expect.objectContaining({ kind: "MARKET", trigger: "SCHEDULED" }), "u1", "weekly:2026-11-02"
+    );
+  });
+
+  it.each([{ kind: "SEO" }, { trigger: "MANUAL" }])("does not adopt a nonqualifying row that holds the reserved key (%j)", async (wrongIdentity) => {
+    const results = await runSiteCycle(dbFor(activeSite(), [wrongIdentity]) as never, { now });
+    expect(stage(results, "research")).toMatchObject({ status: "failed", detail: expect.stringContaining("not scheduled MARKET research") });
+    expect(stage(results, "topic-map")?.status).toBe("blocked");
+    expect(stage(results, "bundle")?.status).toBe("blocked");
+    expect(store.createRun).not.toHaveBeenCalled();
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "RESEARCH_RUN" }));
+  });
+
+  it("accepts the operator backfill from the previous month of a cross-month week and ignores newer unrelated failures", async () => {
+    const database = dbFor(activeSite(), [
+      { id: "backfill", scheduleKey: "weekly:2026-11-30", createdAt: new Date("2026-11-30T10:00:00Z") },
+      { id: "failed-sweep", kind: "SEO", status: "FAILED", scheduleKey: null, createdAt: new Date("2026-12-02T09:00:00Z") },
+      { id: "failed-manual", trigger: "MANUAL", status: "FAILED", scheduleKey: null, createdAt: new Date("2026-12-02T10:00:00Z") },
+    ]);
+    const results = await runSiteCycle(database as never, { now: new Date("2026-12-02T12:00:00Z") });
+    expect(stage(results, "research")?.detail).toContain("backfill already completed");
+    expect(stage(results, "topic-map")?.status).toBe("completed");
+    expect(stage(results, "bundle")?.status).toBe("queued");
+    expect(store.createRun).not.toHaveBeenCalled();
+    expect(database.researchRun.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("uses the local monthly policy key and reports partial research in a dry run without spend or writes", async () => {
+    const site = activeSite({
+      researchPolicy: { enabled: true, cadence: "monthly" },
+      project: { researchBudgetTimeZone: "America/Los_Angeles" },
+    });
+    const database = dbFor(site, [
+      { id: "partial-market", scheduleKey: "monthly:2026-11-01", status: "PARTIAL", errorCode: "PARTIAL_SOURCE_FAILURES:news" },
+      { id: "wrong-month", scheduleKey: "monthly:2026-12-01", status: "FAILED", createdAt: new Date("2026-12-01T01:00:00Z") },
+    ]);
+    const results = await runSiteCycle(database as never, { now: new Date("2026-12-01T03:00:00Z"), dryRun: true });
+    expect(results[0].month).toBe("2026-12");
+    expect(stage(results, "research")).toMatchObject({ cadence: "monthly", detail: expect.stringContaining("partial-market already partial") });
+    expect(stage(results, "topic-map")).toMatchObject({ status: "queued", detail: expect.stringContaining("PARTIAL_SOURCE_FAILURES:news") });
+    expect(stage(results, "bundle")).toMatchObject({ status: "queued", detail: expect.stringContaining("once a usable taxonomy is ready") });
+    for (const writeOrSpend of [
+      store.enqueue, store.createRun, store.ensure, store.sweepOutcomes, runTopicMap, runWeeklyRefresh,
+      database.crawl.create, database.researchRun.update, database.researchRun.updateMany,
+    ]) {
+      expect(writeOrSpend).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([false, true])("under manual cadence requires a manual MARKET run in this month (present: %s)", async (present) => {
+    const site = activeSite({ researchPolicy: { enabled: true, cadence: "manual" } });
+    const database = dbFor(site, [
+      { id: "scheduled", trigger: "SCHEDULED" },
+      { id: "old-manual", trigger: "MANUAL", scheduleKey: null, createdAt: new Date("2026-10-31T23:59:59Z") },
+      { id: "manual-sweep", kind: "SEO", trigger: "MANUAL", scheduleKey: null, createdAt: now },
+      { id: "api-market", trigger: "API", scheduleKey: null, createdAt: now },
+      ...(present ? [{ id: "manual-market", trigger: "MANUAL", scheduleKey: null, status: "PARTIAL", errorCode: "news unavailable" }] : []),
+    ]);
+    const results = await runSiteCycle(database as never, { now });
+    expect(stage(results, "research")).toMatchObject({ status: "skipped", detail: expect.stringContaining("no scheduled run") });
+    expect(stage(results, "topic-map")?.status).toBe(present ? "completed" : "blocked");
+    expect(stage(results, "bundle")).toMatchObject(present
+      ? { status: "queued", detail: expect.stringContaining("manual-market is partial (news unavailable)") }
+      : { status: "blocked", detail: "blocked: no manual MARKET research for 2026-11" });
+    expect(store.createRun).not.toHaveBeenCalled();
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "RESEARCH_RUN" }));
+  });
+
+  it.each(["no crawl", "no evidence", "hard failure", "empty taxonomy"])("does not queue a paid bundle with %s", async (failure) => {
+    const database = dbFor(activeSite(), [{ id: "finished-market" }]);
+    if (failure === "no crawl") database.crawl.findFirst = vi.fn(async () => null) as never;
+    if (failure === "no evidence") database.evidenceRecord.count.mockResolvedValue(0);
+    if (failure === "hard failure") vi.mocked(runTopicMap).mockRejectedValueOnce(new Error("job map could not be proposed"));
+    if (failure === "empty taxonomy") vi.mocked(runTopicMap).mockResolvedValueOnce({
+      status: "completed", taxonomy: { topics: [] },
+    } as never);
+    const results = await runSiteCycle(database as never, { now });
+    expect(stage(results, "bundle")?.status).toBe("blocked");
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "BUNDLE" }));
+  });
+
+  it.each([true, false])("reuses a completed map only if its stored taxonomy is usable (%s)", async (usable) => {
+    const database = dbFor(activeSite(), [
+      { id: "finished-market" },
+      { id: "finished-map", kind: "SEO", scheduleKey: null, idempotencyKey: "topic-map:s1:2026-11" },
+    ]);
+    if (usable) vi.mocked(loadTopicTaxonomy).mockResolvedValueOnce({ topics: [{}] } as never);
+    const results = await runSiteCycle(database as never, { now });
+    expect(runTopicMap).not.toHaveBeenCalled();
+    expect(stage(results, "topic-map")?.status).toBe(usable ? "skipped" : "failed");
+    expect(stage(results, "bundle")?.status).toBe(usable ? "queued" : "blocked");
+  });
+});
+
 describe("failed research retry", () => {
   it("retries a failed scheduled run once instead of ending research for the window", async () => {
     store.ensure.mockResolvedValue({ steps: [{ step: "business-knowledge", status: "ok", detail: "existing" }] });
@@ -234,6 +359,36 @@ describe("failed research retry", () => {
       idempotencyKey: "research-run:run-failed:retry",
       payload: { researchRunId: "run-failed" },
     }));
+    expect(results[0].stages.find((stage) => stage.stage === "bundle")).toMatchObject({
+      status: "blocked", detail: "blocked: MARKET research run run-failed is queued",
+    });
+  });
+
+  it.each([false, true])("reports an exhausted retry without resetting or re-enqueueing the run (dry run: %s)", async (dryRun) => {
+    const database = dbFor(activeSite(), { id: "run-failed", status: "FAILED" });
+    database.job.findUnique = vi.fn(async ({ where }) =>
+      where.siteId_kind_idempotencyKey.idempotencyKey === "research-run:run-failed:retry"
+        ? { status: "FAILED", lastErrorCode: "STILL_REFUSED" }
+        : null
+    );
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T00:00:00Z"), dryRun });
+    expect(results[0].stages.find((stage) => stage.stage === "research")).toMatchObject({
+      status: "failed", detail: expect.stringContaining("STILL_REFUSED"),
+    });
+    expect(database.researchRun.updateMany).not.toHaveBeenCalled();
+    expect(store.enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "RESEARCH_RUN" }));
+  });
+
+  it("restores the failure if enqueue returns a terminal retry job after the preflight lookup", async () => {
+    const completedAt = new Date("2026-11-03T22:00:00Z");
+    const database = dbFor(activeSite(), { id: "run-failed", status: "FAILED", completedAt, errorCode: "REFUSED" });
+    store.enqueue.mockImplementation(async (job) => ({ status: job.kind === "RESEARCH_RUN" ? "FAILED" : "PENDING" }));
+    const results = await runSiteCycle(database as never, { now: new Date("2026-11-04T00:00:00Z") });
+    expect(database.researchRun.updateMany).toHaveBeenLastCalledWith({
+      where: { id: "run-failed", status: "QUEUED" },
+      data: { status: "FAILED", completedAt, errorCode: "REFUSED", startedAt: null },
+    });
+    expect(results[0].stages.find((stage) => stage.stage === "research")?.status).toBe("failed");
   });
 
   it("retries a run a dead worker left RUNNING", async () => {

@@ -110,6 +110,11 @@ describe("monthly site review stage", () => {
     store.enqueue.mockClear();
     const second = await runSiteCycle(makeDb() as never, { now: new Date("2027-01-02T12:00:00.000Z") });
     const stage = monthlyReviewStage(second);
+    for (const name of ["topic-map", "bundle"]) {
+      expect(second[0].stages.find((entry) => entry.stage === name)).toMatchObject({
+        status: "blocked", detail: expect.stringContaining("no scheduled MARKET research"),
+      });
+    }
     expect(stage?.status).toBe("queued");
     expect(stage?.detail).toContain("2026-12");
     expect(monthlyReviewEnqueues()).toHaveLength(1);
