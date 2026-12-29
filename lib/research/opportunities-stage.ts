@@ -31,12 +31,20 @@ export type OpportunitiesStageInput = {
   siteId: string;
   month: string;
   mode: "dry-run" | "execute";
+  expectedMap?: { runId: string; generatedAt: string; bundleRunId: string; bundleCompletedAt: string };
   /** Required for execute, exactly as the CLI requires it. */
   approval?: string | null;
   ai?: boolean;
   refresh?: boolean;
   reports?: { write: (name: string, body: string) => Promise<void> | void } | null;
   onNote?: (message: string) => void;
+};
+
+type MapRevision = {
+  runId: string;
+  generatedAt: string;
+  bundleRunId: string;
+  bundleCompletedAt: string;
 };
 
 export type OpportunitiesStageResult = {
@@ -80,7 +88,7 @@ export async function runOpportunitiesStage(
   // it is nothing to draft from, and saying so is the point of the pipeline
   // gate rather than a draft over no clusters.
   const topicRun = await db.researchRun.findFirst({
-    where: { siteId: site.id, idempotencyKey: topicMapKey(site.id, month) },
+    where: { siteId: site.id, projectId: site.projectId, idempotencyKey: topicMapKey(site.id, month) },
     orderBy: { createdAt: "desc" },
   });
   if (!topicRun) {
@@ -92,20 +100,96 @@ export async function runOpportunitiesStage(
     };
   }
   const map = (topicRun.report as { map?: TopicMap } | null)?.map;
-  if (!map) return { status: "failed", runId: null, detail: `topic map run ${topicRun.id} has no map report`, proposals: [] };
-
-  const key = `opportunities:${site.id}:${month}`;
-  const existing = await db.researchRun.findFirst({ where: { siteId: site.id, idempotencyKey: key } });
-  if (input.mode === "execute" && existing?.status === "COMPLETED" && !input.refresh) {
-    return {
-      status: "skipped",
-      runId: existing.id,
-      detail: `existing opportunity run ${existing.id} returned without re-drafting (pass refresh to rebuild)`,
-      proposals: ((existing.report as { proposals?: Proposal[] } | null)?.proposals ?? []),
-    };
+  if (topicRun.status !== "COMPLETED") {
+    return { status: "failed", runId: null, detail: `topic map run ${topicRun.id} is ${topicRun.status}; a completed map is required`, proposals: [] };
+  }
+  if (
+    !map ||
+    !Array.isArray(map.clusters) ||
+    !map.clusters.every((cluster) => cluster && typeof cluster.slug === "string") ||
+    !map.inputs ||
+    map.siteId !== site.id ||
+    map.month !== month
+  ) {
+    return { status: "failed", runId: null, detail: `topic map run ${topicRun.id} has no usable map for ${site.domain} ${month}`, proposals: [] };
+  }
+  const bundleRunId = map.inputs.bundleRunId;
+  const bundleCompletedAt = map.inputs.bundleCompletedAt;
+  if (
+    typeof bundleRunId !== "string" || !bundleRunId ||
+    typeof bundleCompletedAt !== "string" || !bundleCompletedAt ||
+    typeof map.generatedAt !== "string" || !map.generatedAt
+  ) {
+    return { status: "failed", runId: null, detail: `topic map run ${topicRun.id} has an incomplete input revision`, proposals: [] };
+  }
+  const bundleRun = await db.researchRun.findFirst({
+    where: {
+      id: bundleRunId,
+      siteId: site.id,
+      projectId: site.projectId,
+      idempotencyKey: `monthly:${site.id}:${month}:bundle`,
+    },
+    select: { id: true, status: true, completedAt: true },
+  });
+  if (
+    !bundleRun ||
+    (bundleRun.status !== "COMPLETED" && bundleRun.status !== "PARTIAL") ||
+    !bundleRun.completedAt ||
+    bundleRun.completedAt.toISOString() !== bundleCompletedAt
+  ) {
+    return { status: "failed", runId: null, detail: `topic map run ${topicRun.id} does not match a completed bundle input revision`, proposals: [] };
+  }
+  const mapRevision: MapRevision = {
+    runId: topicRun.id,
+    generatedAt: map.generatedAt,
+    bundleRunId,
+    bundleCompletedAt,
+  };
+  if (input.expectedMap && (
+    input.expectedMap.runId !== mapRevision.runId ||
+    input.expectedMap.generatedAt !== mapRevision.generatedAt ||
+    input.expectedMap.bundleRunId !== mapRevision.bundleRunId ||
+    input.expectedMap.bundleCompletedAt !== mapRevision.bundleCompletedAt
+  )) {
+    return { status: "failed", runId: null, detail: `topic map revision changed before opportunity drafting`, proposals: [] };
   }
 
-  const [clusters, evidenceRows, knowledge, aeoRows, bundleRun] = await Promise.all([
+  const key = `opportunities:${site.id}:${month}`;
+  const existing = await db.researchRun.findFirst({
+    where: { siteId: site.id, projectId: site.projectId, idempotencyKey: key },
+  });
+  if (input.mode === "execute" && existing?.status === "COMPLETED" && !input.refresh) {
+    const existingReport = existing.report as {
+      projectId?: string;
+      mapRevision?: MapRevision;
+      map?: { siteId?: string; month?: string };
+      proposals?: Proposal[];
+    } | null;
+    const priorRevision = existingReport?.mapRevision;
+    if (
+      existingReport?.projectId === site.projectId &&
+      existingReport?.map?.siteId === site.id &&
+      existingReport.map.month === month &&
+      priorRevision?.runId === mapRevision.runId &&
+      priorRevision.generatedAt === mapRevision.generatedAt &&
+      priorRevision.bundleRunId === mapRevision.bundleRunId &&
+      priorRevision.bundleCompletedAt === mapRevision.bundleCompletedAt
+    ) {
+      return {
+        status: "skipped",
+        runId: existing.id,
+        detail: `existing opportunity run ${existing.id} matches the current topic map revision and returned without re-drafting (pass refresh to rebuild)`,
+        proposals: existingReport.proposals ?? [],
+      };
+    }
+  }
+
+  const approval = input.approval?.trim();
+  if (input.mode === "execute" && !approval) {
+    return { status: "failed", runId: null, detail: "execute requires an approval reference", proposals: [] };
+  }
+
+  const [clusters, evidenceRows, knowledge, aeoRows] = await Promise.all([
     db.demandMapCluster.findMany({
       where: { projectId: site.projectId, slug: { in: map.clusters.map((cluster) => cluster.slug) }, supersededAt: null },
       select: { id: true, slug: true },
@@ -144,11 +228,6 @@ export async function runOpportunitiesStage(
         dimensions: { path: ["surface"], equals: "google_ai_overview" },
       },
       select: { id: true, dimensions: true, metrics: true },
-    }),
-    db.researchRun.findFirst({
-      where: { siteId: site.id, idempotencyKey: `monthly:${site.id}:${month}:bundle` },
-      orderBy: { createdAt: "desc" },
-      select: { id: true },
     }),
   ]);
 
@@ -350,11 +429,6 @@ export async function runOpportunitiesStage(
     };
   }
 
-  const approval = input.approval?.trim();
-  if (!approval) {
-    return { status: "failed", runId: null, detail: "execute requires an approval reference", proposals };
-  }
-
   let critique: {
     available: boolean;
     model: string | null;
@@ -466,7 +540,9 @@ export async function runOpportunitiesStage(
   const report = {
     version: 1,
     changes,
+    projectId: site.projectId,
     map: { siteId: map.siteId, domain: map.domain, month: map.month },
+    mapRevision,
     proposals: kept,
     dropped,
     drafting: {
