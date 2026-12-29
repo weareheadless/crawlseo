@@ -15,3 +15,15 @@ it("carries holds and rejected proposals by project and site, independent of fle
   expect(() => indexOpportunityHistory([[later]], new Date(later.cutoff))).toThrow("earlier");
   expect(() => indexOpportunityHistory([[{ ...row, siteId: "" }]], cutoff)).toThrow();
 });
+
+it("preserves review order and original measurement intent without inventing it for older reviews", () => {
+  const cutoff = new Date("2026-04-01Z");
+  const first = { title: "First", change: "Clarify", measure: "Requests", uncertainty: "Low volume", retained: true };
+  const row = { siteId: "s", projectId: "p", cutoff: "2026-02-01T00:00:00.000Z",
+    fingerprint: "a", notes: "limited", assessment: "Second first", priorityOrder: [1, 0],
+    proposals: [first, { ...first, title: "Second" }, { ...first, retained: false }] };
+  expect(indexOpportunityHistory([[row]], cutoff)("p", "s")).toEqual([row]);
+  for (const priorityOrder of [[0], [1, 1], [0, 2], [0, 3]]) {
+    expect(() => indexOpportunityHistory([[{ ...row, priorityOrder }]], cutoff)).toThrow("Review order");
+  }
+});

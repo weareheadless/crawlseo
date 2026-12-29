@@ -147,6 +147,8 @@ dates. `previousPages` contains the earlier originals for comparison and citatio
 Incompatible work schemas are reported separately. Work includes dated
 before/after search metrics where available. Observed movement alone does
 not establish attribution. Prior reviews are readable in full by pagination.
+For captures with adjacent crawl support, history retains the original measure,
+uncertainty and review order. Earlier decisions keep their original fields.
 
 The platform plan endpoint returns open and finished inventory separately
 from the latest valid site review. Legacy `thisMonth` stays empty. A customer

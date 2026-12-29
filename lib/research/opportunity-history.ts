@@ -6,7 +6,16 @@ const entry = z.object({
   fingerprint: identity, assessment: identity, notes: identity,
   proposals: z.array(z.object({
     title: identity, change: identity, retained: z.boolean(),
+    measure: identity.optional(), uncertainty: identity.optional(),
   })),
+  priorityOrder: z.array(z.number().int().nonnegative()).optional(),
+}).refine(({ proposals, priorityOrder }) => {
+  if (!priorityOrder) return true; // Earlier cycles recorded membership only.
+  return new Set(priorityOrder).size === priorityOrder.length &&
+    priorityOrder.length === proposals.filter(p => p.retained).length &&
+    priorityOrder.every(index => proposals[index]?.retained);
+}, {
+  message: "Review order does not match retained proposals",
 });
 
 /** Historical decisions are context only. They are never accepted as current

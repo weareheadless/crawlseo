@@ -93,10 +93,14 @@ for (let n = 1; n <= sites; n++) {
       const { projectId, siteId } = context.brief;
       if (!projectId || !siteId) throw new Error("Missing review ownership");
       const retained = new Set(review.priorities.map(item => item.index));
+      // Keep reports from pre-adjacent captures byte-identical on retry.
+      const includeIntent = context.previousPages !== undefined;
       history.push({ projectId, siteId, cutoff, fingerprint, notes: checked.notes, assessment: review.assessment,
-        proposals: checked.entries.map(item => ({
-          title: item.opportunity!.title, change: item.opportunity!.change, retained: retained.has(item.index),
-        })) });
+        proposals: checked.entries.map(item => {
+          const { title, change, measure, uncertainty } = item.opportunity!;
+          return { title, change, ...(includeIntent ? { measure, uncertainty } : {}), retained: retained.has(item.index) };
+        }),
+        ...(includeIntent ? { priorityOrder: review.priorities.map(item => item.index) } : {}) });
     }
     results.push({ key, fingerprint, corrected, domain: context.brief.domain, proposed: checked.entries.length, invalid, notes: checked.notes, review });
   } catch (error) {
