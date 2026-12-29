@@ -25,6 +25,8 @@ export type MapsResultItem = {
   cid: string | null;
   phone: string | null;
   address: string | null;
+  latitude: number | null;
+  longitude: number | null;
   rating: MapsRating | null;
   rating_distribution: Record<string, number | null> | null;
 };
@@ -37,6 +39,8 @@ export type MapsLiveResult = {
   location_code: number | null;
   language_code: string | null;
   check_url: string | null;
+  /** Provider-supplied query coordinate string; not derived from listing coordinates. */
+  location_coordinate: string | null;
   /** Provider's Maps-result observation time, not local fetch time. */
   datetime: string | null;
   se_results_count: number | null;
@@ -60,9 +64,11 @@ export type RankedKeywordItem = {
   rank_group: number | null;
   rank_absolute: number | null;
   etv: number | null;
-  /** Provider database freshness, not the time this parser ran. */
-  last_updated_time: string | null;
-  previous_updated_time: string | null;
+  /** SERP snapshot freshness, from ranked_serp_element. */
+  serp_last_updated_time: string | null;
+  serp_previous_updated_time: string | null;
+  /** Keyword metrics freshness, from keyword_data.keyword_info. */
+  keyword_data_last_updated_time: string | null;
 };
 
 export type RankedKeywordsResult = {
@@ -77,7 +83,7 @@ export type RankedKeywordsResult = {
 };
 
 export type RelevantPageItem = {
-  /** Exact absolute URL as supplied by the provider. */
+  /** Provider-supplied page address, retained exactly (may be a path or URL). */
   page_address: string | null;
   /** Estimated monthly organic traffic; not search volume. */
   etv: number | null;
@@ -141,10 +147,16 @@ function resultItems(result: unknown): { value: JsonObject | null; items: unknow
 
 function parseMapsItem(value: unknown): MapsResultItem | null {
   const item = object(value);
-  if (!item || !["type", "rank_group", "rank_absolute", "domain", "title", "url", "place_id"]
-    .some((key) => key in item)) return null;
+  if (!item) return null;
   const rating = object(item.rating);
   const distribution = object(item.rating_distribution);
+  const fields = [
+    text(item.type), number(item.rank_group), number(item.rank_absolute),
+    text(item.domain), text(item.title), text(item.url), text(item.place_id),
+    text(item.cid), text(item.phone), text(item.address), number(item.latitude),
+    number(item.longitude), number(rating?.value), number(rating?.votes_count),
+  ];
+  if (fields.every((field) => field === null)) return null;
   return {
     type: text(item.type),
     rank_group: number(item.rank_group),
@@ -156,6 +168,8 @@ function parseMapsItem(value: unknown): MapsResultItem | null {
     cid: text(item.cid),
     phone: text(item.phone),
     address: text(item.address),
+    latitude: number(item.latitude),
+    longitude: number(item.longitude),
     rating: rating ? {
       rating_type: text(rating.rating_type),
       value: number(rating.value),
@@ -175,7 +189,8 @@ export function parseMapsLiveResult(result: unknown): MapsLiveResult {
     return {
       status: "malformed", keyword: null, type: null, se_domain: null,
       location_code: null, language_code: null, check_url: null, datetime: null,
-      se_results_count: null, items_count: null, items: [], unparseableEntries: 0,
+      location_coordinate: null, se_results_count: null, items_count: null,
+      items: [], unparseableEntries: 0,
     };
   }
   const parsed = items.map(parseMapsItem);
@@ -188,6 +203,7 @@ export function parseMapsLiveResult(result: unknown): MapsLiveResult {
     location_code: number(value.location_code),
     language_code: text(value.language_code),
     check_url: text(value.check_url),
+    location_coordinate: text(value.location_coordinate),
     datetime: text(value.datetime),
     se_results_count: number(value.se_results_count),
     items_count: number(value.items_count),
@@ -198,12 +214,20 @@ export function parseMapsLiveResult(result: unknown): MapsLiveResult {
 
 function parseRankedKeywordItem(value: unknown): RankedKeywordItem | null {
   const item = object(value);
-  if (!item || (!object(item.keyword_data) && !object(item.ranked_serp_element))) return null;
+  if (!item) return null;
   const keywordData = object(item.keyword_data);
   const keywordInfo = object(keywordData?.keyword_info);
   const properties = object(keywordData?.keyword_properties);
   const ranked = object(item.ranked_serp_element);
   const serp = object(ranked?.serp_item);
+  const fields = [
+    text(keywordData?.keyword), number(keywordInfo?.search_volume),
+    number(keywordInfo?.cpc), number(keywordInfo?.competition),
+    number(properties?.keyword_difficulty), text(serp?.url), text(serp?.relative_url),
+    text(serp?.domain), text(serp?.title), text(serp?.type),
+    number(serp?.rank_group), number(serp?.rank_absolute), number(serp?.etv),
+  ];
+  if (fields.every((field) => field === null)) return null;
   return {
     keyword: text(keywordData?.keyword),
     search_volume: number(keywordInfo?.search_volume),
@@ -218,8 +242,9 @@ function parseRankedKeywordItem(value: unknown): RankedKeywordItem | null {
     rank_group: number(serp?.rank_group),
     rank_absolute: number(serp?.rank_absolute),
     etv: number(serp?.etv),
-    last_updated_time: text(item.last_updated_time),
-    previous_updated_time: text(item.previous_updated_time),
+    serp_last_updated_time: text(ranked?.last_updated_time),
+    serp_previous_updated_time: text(ranked?.previous_updated_time),
+    keyword_data_last_updated_time: text(keywordInfo?.last_updated_time),
   };
 }
 
@@ -248,9 +273,12 @@ export function parseRankedKeywordsResult(result: unknown): RankedKeywordsResult
 
 function parseRelevantPageItem(value: unknown): RelevantPageItem | null {
   const item = object(value);
-  if (!item || (typeof item.page_address !== "string" && !object(item.metrics))) return null;
+  if (!item) return null;
   const metrics = object(item.metrics);
   const organic = object(metrics?.organic);
+  const observationValues = organic ? Object.values(organic) : [];
+  if (typeof item.page_address !== "string"
+    && !observationValues.some((entry) => number(entry) !== null)) return null;
   return {
     page_address: text(item.page_address),
     etv: number(organic?.etv),
