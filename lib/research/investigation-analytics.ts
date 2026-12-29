@@ -12,8 +12,8 @@ function validOffset(offset: number): number {
 
 /**
  * Read only first-party analytics observations attached to the requested,
- * currently active site/project. GSC rows have report dates but no ingestion
- * timestamp; GA4 snapshots additionally expose capture time and period bounds.
+ * currently active site/project. Legacy GSC rows expose a null version time;
+ * GA4 snapshots expose capture time and period bounds.
  */
 export async function readAnalyticsHistory(
   db: PrismaClient,
@@ -61,7 +61,8 @@ export async function readAnalyticsHistory(
   }
 
   // One database order for both streams, including ties across page boundaries.
-  const where = { siteId, date: { lte: cutoff }, site: ownership };
+  const where = { siteId, date: { lte: cutoff }, site: ownership,
+    OR: [{ recordedAt: null }, { recordedAt: { lte: cutoff } }] };
   const [queries, pages, rows] = await Promise.all([
     db.keyword.count({ where }), db.page.count({ where }),
     db.$queryRaw<AnalyticsRow[]>`
@@ -71,16 +72,17 @@ export async function readAnalyticsHistory(
         WHERE s.id = ${siteId} AND p.id = ${projectId} AND s."retiredAt" IS NULL
           AND p."retiredAt" IS NULL AND p.status = 'ACTIVE' AND w.status = 'ACTIVE'
       )
-      SELECT id, date, kind, dimensions,
+      SELECT id, date, "recordedAt", kind, dimensions,
         json_build_object('clicks', clicks, 'impressions', impressions, 'ctr', ctr, 'position', position) AS metrics
       FROM (
-        SELECT id, date, 'query' AS kind, clicks, impressions, ctr, position,
+        SELECT id, date, "recordedAt", 'query' AS kind, clicks, impressions, ctr, position,
           json_build_object('query', query, 'page', page, 'country', country, 'device', device) AS dimensions
         FROM "Keyword" WHERE "siteId" IN (SELECT id FROM owned) AND date <= ${cutoff}
         UNION ALL
-        SELECT id, date, 'page', clicks, impressions, ctr, position, json_build_object('url', url)
+        SELECT id, date, "recordedAt", 'page', clicks, impressions, ctr, position, json_build_object('url', url)
         FROM "Page" WHERE "siteId" IN (SELECT id FROM owned) AND date <= ${cutoff}
-      ) observations ORDER BY date DESC, kind, id LIMIT ${PAGE_SIZE} OFFSET ${pageOffset}`,
+      ) observations WHERE "recordedAt" IS NULL OR "recordedAt" <= ${cutoff}
+      ORDER BY date DESC, kind, id LIMIT ${PAGE_SIZE} OFFSET ${pageOffset}`,
   ]);
   return { total: queries + pages, rows };
 }

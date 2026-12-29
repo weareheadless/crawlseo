@@ -2030,6 +2030,8 @@ model Site {
 
 model Keyword {
   id          String   @id @default(cuid())
+  /// Database write time for this version. Unknown on untouched legacy rows.
+  recordedAt  DateTime? @default(now())
   siteId      String
   query       String // The search query
   date        DateTime // Date of the data point
@@ -2204,6 +2206,8 @@ model SyncRun {
 
 model Page {
   id          String   @id @default(cuid())
+  /// Database write time for this version. Unknown on untouched legacy rows.
+  recordedAt  DateTime? @default(now())
   siteId      String
   url         String
   date        DateTime

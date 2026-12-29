@@ -88,8 +88,12 @@ and can request up to four more reads, including page text, source excerpts,
 competitor observations, dated GSC and GA4 rows, owner decisions, accepted
 tasks and measured outcomes. `work` records task status and the plan target
 separately from opportunity status. It excludes task or opportunity versions
-edited after the cutoff and saves the fields shown in the receipt. GSC has report dates only; late imports can change a historical
-read. GA4 also checks capture time and both period bounds. Investigation
+edited after the cutoff and saves the fields shown in the receipt.
+GSC investigation reads check both report date and stored version time.
+Repeated imports of identical values preserve that time. Untouched legacy
+rows remain visible with `recordedAt: null` (availability unknown). Corrections
+after the cutoff leave gaps unless a prior receipt retained the old values.
+GA4 also checks capture time and both period bounds. Investigation
 receipts retain the analytics rows and excerpt text actually shown. A visible
 open question can retrieve its cited observations via `priorAnalytics` even
 after a sync replaces them. Older receipts without snapshots stay unknown. Unseen

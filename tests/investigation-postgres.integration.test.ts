@@ -26,9 +26,11 @@ it.runIf(postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS"))(
       const after = new Date("2026-03-01Z");
       const scope = { projectId, siteId, cutoff };
       await db.keyword.createMany({ data: Array.from({ length: 23 }, (_, i) => ({
-        siteId: i === 22 ? sibling.id : siteId, date: i === 21 ? after : before, query: `q${i}`,
+        siteId: i === 22 ? sibling.id : siteId, date: i === 21 ? after : before, query: `q${i}`, recordedAt: before,
       })) });
-      await db.page.create({ data: { siteId, date: before, url: "/landing" } });
+      await db.page.create({ data: { siteId, date: before, url: "/landing", recordedAt: null } });
+      await db.keyword.create({ data: { siteId, date: before, query: "late", recordedAt: after } });
+      await db.page.create({ data: { siteId, date: before, url: "/late", recordedAt: after } });
       await db.analyticsSnapshot.createMany({ data: [
         { siteId, periodEnd: before, capturedAt: before },
         { siteId, periodEnd: cutoff, capturedAt: after },
@@ -37,7 +39,7 @@ it.runIf(postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS"))(
       const analytics = await openInvestigation(db, scope);
       const firstRows = await analytics.read({ tool: "gsc" });
       expect(firstRows).toMatchObject({ total: 22, returned: 20 });
-      expect((firstRows.data as unknown[])[0]).toMatchObject({ kind: "page", metrics: { clicks: 0 } });
+      expect((firstRows.data as unknown[])[0]).toMatchObject({ kind: "page", recordedAt: null, metrics: { clicks: 0 } });
       const rest = await analytics.read({ tool: "gsc", offset: 20 });
       expect(new Set([...firstRows.ids, ...rest.ids]).size).toBe(22);
       const snapshots = await analytics.read({ tool: "ga4" });
@@ -46,6 +48,14 @@ it.runIf(postgresIntegrationOptedIn("RUN_MONTHLY_CYCLE_POSTGRES_TESTS"))(
       expect(() => analytics.finish(lead)).toThrow(/inspected/);
       await db.analyticsSnapshot.update({ where: { id: snapshots.ids[0] }, data: { data: { sessions: 99 } } });
       await db.page.update({ where: { id: firstRows.ids[0] }, data: { clicks: 99 } });
+      const unchanged = await db.keyword.update({ where: { id: firstRows.ids[1] }, data: { clicks: 0 } });
+      expect(unchanged.recordedAt).toEqual(before);
+      const corrected = await db.keyword.update({ where: { id: unchanged.id }, data: { clicks: 99 } });
+      expect(corrected.recordedAt!.getTime()).toBeGreaterThan(cutoff.getTime());
+      const replay = await (await openInvestigation(db, scope)).read({ tool: "gsc" });
+      expect(replay.total).toBe(20);
+      expect(replay.ids).not.toContain(unchanged.id);
+      expect(replay.ids).not.toContain(firstRows.ids[0]);
       const excerpt = await analytics.read({ tool: "analyticsExcerpt", id: snapshots.ids[0], offset: 6000 });
       expect(JSON.stringify(excerpt.data)).toContain("sessions");
       expect(analytics.finish(lead).reads).toHaveLength(4);

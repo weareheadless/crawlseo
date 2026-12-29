@@ -23,3 +23,7 @@ the decisions were documented here.
 - **D007 · 2026-12-29** — Store positive schema comparisons separately from
   issues. Closure needs newer evidence for the same representation; a missing
   issue on a limited crawl proves nothing about the page.
+- **D008 · 2026-12-29** — Timestamp GSC versions in PostgreSQL. Repeated
+  syncs write identical values; advancing the timestamp on every update
+  would hide unchanged observations from historical investigations. Leave
+  legacy timestamps unknown because a report date cannot establish availability.
