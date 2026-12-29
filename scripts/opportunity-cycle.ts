@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { indexOpportunityHistory } from "@/lib/research/opportunity-history";
 
 const [directory, stage] = process.argv.slice(2);
-if (!directory || !["start", "finish"].includes(stage)) throw new Error("Expected private ledger directory and start|finish");
+if (!directory || !["start", "finish", "run"].includes(stage)) throw new Error("Expected private ledger directory and start|finish|run");
 const root = resolve(directory);
 if (!existsSync(root)) mkdirSync(root, { mode: 0o700 });
 const path = relative(realpathSync(join(import.meta.dirname, "..")), realpathSync(root));
@@ -42,7 +42,8 @@ const run = (script: string, ...args: string[]) =>
   execFileSync(process.execPath, ["--import", "tsx", `scripts/${script}.ts`, cycle, ...args], { stdio: "inherit" });
 if (existsSync(join(cycle, "astra-history.json"))) {
   console.log(JSON.stringify({ day, state: "complete" }));
-} else if (stage === "start") {
+} else {
+  if (stage === "finish" && !unfinished.length) throw new Error("Start a cycle first");
   if (!existsSync(cycle)) {
     const staging = join(root, `.capture-${randomUUID()}`);
     execFileSync(process.execPath, ["--import", "tsx", "scripts/opportunity-evidence.ts", staging, ...histories], { stdio: "inherit" });
@@ -51,9 +52,14 @@ if (existsSync(join(cycle, "astra-history.json"))) {
   }
   const { sites, cutoff } = read(join(cycle, "manifest.json"));
   if (!sites) throw new Error("No eligible sites");
-  console.log(JSON.stringify({ day, cycle, sites, cutoff, priorCycles: histories.length, state: "pending" }));
-} else {
-  if (!unfinished.length) throw new Error("Start a cycle first");
+  if (stage === "start") {
+    console.log(JSON.stringify({ day, cycle, sites, cutoff, priorCycles: histories.length, state: "pending" }));
+    process.exit(0);
+  }
+  if (stage === "run") {
+    run("opportunity-infer");
+    run("opportunity-review", "check", "astra");
+  }
   run("opportunity-review", "report", "astra");
   if (!existsSync(join(cycle, "astra-history.json"))) throw new Error("Incomplete review");
   console.log(JSON.stringify({ day, state: "complete" }));

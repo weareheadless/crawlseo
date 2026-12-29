@@ -80,6 +80,11 @@ async function main() {
         });
         const totals = queryPageTotals(search);
         save(`${key}/context.json`, { formatVersion: 2, cutoff, brief, crawl, pages: pages.length, search: search.length,
+          knowledgeScope: {
+            fields: ["brief.facts", "brief.unconfirmedFacts"], scope: "project",
+            sites: await tx.site.count({ where: { projectId: site.projectId } }),
+            limitation: "Project knowledge may describe another site. Unconfirmed observations do not establish this site's identity or operating status.",
+          },
           competition: competition.length, competitionCoverage: history.coverage, dedicatedSchema: dedicated,
           work: work.length, workCoverage: coverage, research: research.length,
           priorReviews: historyFor(site.projectId, site.id),

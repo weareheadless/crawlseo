@@ -34,3 +34,42 @@ it("resumes incomplete reviews across UTC days and preserves a reviewed hold", (
     rmSync(root, { recursive: true, force: true });
   }
 }, 30000);
+
+it("runs both Gateway roles, retries only a failed reviewer and leaves completed days alone", () => {
+  const root = mkdtempSync(join(tmpdir(), "private-gateway-"));
+  const cutoff = new Date().toISOString();
+  const cycle = join(root, cutoff.slice(0, 10));
+  const site = join(cycle, "001");
+  const mock = join(root, "gateway.cjs");
+  const run = (fail: string) => spawnSync(process.execPath, ["--import", "tsx", "scripts/opportunity-cycle.ts", root, "run"], {
+    encoding: "utf8", env: { ...process.env, NODE_OPTIONS: `--require="${mock}"`, FAIL_REVIEW: fail,
+      AI_GATEWAY_URL: "https://gateway.invalid", AI_GATEWAY_TOKEN: "fixture" },
+  });
+  try {
+    mkdirSync(site, { recursive: true, mode: 0o700 });
+    writeFileSync(join(cycle, "manifest.json"), JSON.stringify({ cutoff, sites: 1 }));
+    writeFileSync(join(site, "context.json"), JSON.stringify({ formatVersion: 2, cutoff,
+      brief: { projectId: "p", siteId: "s", domain: "example.invalid" },
+      pages: 0, search: 0, ga4: 0, work: 0, research: 0, competition: 0, totals: 0 }));
+    for (const k of ["pages", "search", "ga4", "work", "research", "competition", "totals"]) writeFileSync(join(site, k + ".json"), "[]");
+    writeFileSync(mock, `
+      global.fetch = async (_, init) => {
+        const model = JSON.parse(init.body).model;
+        require("node:fs").appendFileSync(__dirname + "/calls", model + "\\n");
+        const review = model.endsWith("sol");
+        if (review && process.env.FAIL_REVIEW === "1") return new Response("invalid request", {status:400});
+        const content = JSON.stringify(model.endsWith("luna") ? { findings: [], notes: "No coverage" } :
+          review ? { priorities: [], assessment: "Agree" } : { opportunities: [], notes: "Hold" });
+        const chunk = JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] });
+        return new Response("data: " + chunk + "\\n\\ndata: [DONE]\\n\\n");
+      };`);
+    expect(run("1").status).toBe(1);
+    expect(existsSync(join(site, "astra.json"))).toBe(true);
+    expect(existsSync(join(cycle, "astra-history.json"))).toBe(false);
+    expect(run("0").status).toBe(0);
+    expect(run("0").status).toBe(0);
+    expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n").map(s => s.split("-").pop())).toEqual(["luna", "astra", "sol", "sol"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);

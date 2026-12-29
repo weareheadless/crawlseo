@@ -21,6 +21,13 @@ endpoint returned ModelNotFoundError; agent sessions are a separate evaluation
 path. Production model routing, scheduled operation and owner delivery remain open.
 The first Luna/Sol review exposed confusion between individual GSC records
 and totals. New captures include exact query/page rollups. Keep the original
-comparison unchanged. The next evaluation adds existing work, competition
-and prior reviews. Check for missing surfaces and ambiguous ownership before
-claiming coverage. Repeating frozen inputs cannot demonstrate change over time.
+comparison unchanged. Sol retained six of ten further proposals on the same
+evidence. With existing work and competition visible it retained seven of
+fifteen proposals in a separate evaluation. Do not sum these overlapping sets.
+The next capture carried all seventeen reviews; all seven source files per
+site were unchanged. Check for missing surfaces and ambiguous ownership before
+claiming coverage. No Maps or local-pack results were available.
+
+`opportunity-cycle.ts run` is private. The Gateway refused every role in
+live probes. Mocked transport verifies retry after discovery succeeds and
+review fails. Keep the signed-in evaluation and automated ledger separate.

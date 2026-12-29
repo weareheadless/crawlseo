@@ -129,9 +129,13 @@ UTC day or resumes unfinished work. Run `check astra` on the dated directory
 after discovery. After independent review, `finish` on the parent records all
 decisions, including holds and declined proposals. Missing reviews leave a
 failure receipt and can be retried. Later captures carry prior reviews by
-project and site. These commands do not invoke inference, register a schedule,
-write to the application or establish owner approval. `opportunityChain`
-pins each role across Gateway accounts; existing monthly jobs are unchanged.
+project and site. For a separate private Gateway ledger, `run` combines
+capture, Luna competition analysis, Astra discovery, independent Sol review and validation. It records
+attempts, reported usage and optional evidence reads (12 per session,
+12,000 UTF-16 units per read with remaining counts). Failed sites leave
+the cycle open. `opportunityChain` pins each role across Gateway accounts.
+These commands do not register a schedule, write to the application or
+establish owner approval. Existing monthly jobs are unchanged.
 
 The scheduler refreshes the taxonomy before purchase. Only the first claim of
 `cycle:<month>:bundle` can buy evidence automatically. The pipeline checks the
