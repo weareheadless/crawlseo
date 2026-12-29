@@ -317,6 +317,7 @@ describe("research plan prompt", () => {
         measured: 4,
         withoutHistory: 2,
         omitted: 1,
+        evidenceRowsOmitted: 0,
         notes: ["Demand trend: 1 comparable form(s) were left out; at most 12 rising, 12 falling and 8 flat are shown."],
       },
       firstPartyVoice: {
@@ -332,7 +333,7 @@ describe("research plan prompt", () => {
     expect(prompt).toContain("## Demand trend (paid keyword measurements)");
     expect(prompt).toContain('rising · "lampe artisanale" · locale unknown · source unknown · observed unknown · monthly_series · 2026-10..2026-12 · 100 → 150 searches/month · +50.0%');
     expect(prompt).toContain('falling · "abat jour sur mesure" · locale unknown · source unknown · observed unknown · measurement_delta · 2026-09-01..2026-12-01 · 100 → 80 searches/month · -20.0%');
-    expect(prompt).toContain("Demand forms compared: 4; with no comparable history: 2; omitted by the bounded evidence read: 1.");
+    expect(prompt).toContain("Demand forms compared: 4; with no comparable history: 2; omitted by overview caps: 1; evidence rows omitted by the evidence limit: 0.");
     expect(prompt).toContain("## First-party voice");
     expect(prompt).toContain("They fixed the burst pipe in two hours");
     expect(prompt).toContain("https://example.com/reviews");
@@ -373,6 +374,7 @@ describe("research plan prompt", () => {
         measured: 8,
         withoutHistory: 0,
         omitted: 0,
+        evidenceRowsOmitted: 0,
         notes: [],
       },
     }));
@@ -409,11 +411,47 @@ describe("research plan prompt", () => {
         measured: 1,
         withoutHistory: 0,
         omitted: 0,
+        evidenceRowsOmitted: 0,
         notes: [],
       },
     }));
 
     expect(prompt).toContain('"lampe artisanale"');
     expect(prompt).not.toContain("No comparable trend yet");
+  });
+
+  it("renders a zero baseline and comparable demand provenance as facts", () => {
+    const prompt = promptFor(promptSignals({
+      demandTrends: {
+        rising: [{
+          query: "new buyer phrase",
+          locale: "fr-FR",
+          producer: "provider-x",
+          product: "keyword_metrics",
+          observedAt: "2026-12-20T00:00:00.000Z",
+          evidenceIds: ["evidence-a", "evidence-b"],
+          priorPeriod: "2026-07..2026-09",
+          yearAgo: { period: "2025-07..2025-09", volume: 0, changePct: null },
+          direction: "rising",
+          changePct: null,
+          recentVolume: 60,
+          priorVolume: 0,
+          period: "2026-10..2026-12",
+          basis: "monthly_series",
+        }],
+        flat: [],
+        falling: [],
+        measured: 1,
+        withoutHistory: 0,
+        omitted: 0,
+        evidenceRowsOmitted: 0,
+        notes: [],
+      },
+    }));
+
+    expect(prompt).toContain('"new buyer phrase" · locale fr-FR · source provider-x/keyword_metrics');
+    expect(prompt).toContain("0 → 60 searches/month · change unknown");
+    expect(prompt).toContain("2025-07..2025-09: 0 searches/month (change unknown)");
+    expect(prompt).toContain("evidence evidence-a, evidence-b");
   });
 });

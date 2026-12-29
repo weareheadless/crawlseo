@@ -326,7 +326,7 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
   ];
   const trendLines = trendForms
     .map((form) =>
-      `- ${form.direction} · "${form.query}" · locale ${form.locale ?? "unknown"} · source ${form.producer ?? "unknown"}${form.product ? `/${form.product}` : ""} · observed ${form.observedAt ?? "unknown"} · ${form.basis} · ${form.priorPeriod ? `${form.priorPeriod} → ` : ""}${form.period ?? "period unknown"} · ${form.priorVolume === 0 ? "0 → " : `${form.priorVolume ?? "?"} → `}${form.recentVolume ?? "?"} searches/month · ${trendChangeLabel(form.changePct)} · year-ago ${form.yearAgo ? `${form.yearAgo.period}: ${form.yearAgo.volume} searches/month (${trendChangeLabel(form.yearAgo.changePct)})` : "not available"} · evidence ${form.evidenceIds?.join(", ") || "not recorded"}`);
+      `- ${form.direction} · "${form.query}" · locale ${form.locale ?? "unknown"} · source ${form.producer ?? "unknown"}${form.product ? `/${form.product}` : ""} · observed ${form.observedAt ?? "unknown"} · ${form.basis} · ${form.priorPeriod ? `${form.priorPeriod} → ` : ""}${form.period ?? "period unknown"} · ${form.priorVolume ?? "?"} → ${form.recentVolume ?? "?"} searches/month · ${trendChangeLabel(form.changePct)} · year-ago ${form.yearAgo ? `${form.yearAgo.period}: ${form.yearAgo.volume} searches/month (${trendChangeLabel(form.yearAgo.changePct)})` : "not available"} · evidence ${form.evidenceIds?.join(", ") || "not recorded"}`);
   const trendBody = trendLines.length > 0
     ? trendLines
     : ["No comparable demand forms were returned."];
@@ -373,7 +373,7 @@ export function buildResearchPlanPrompt(input: BuildResearchPlanInput): {
     "",
     "## Demand trend (paid keyword measurements)",
     ...trendBody,
-    `Demand forms compared: ${demandTrends?.measured ?? 0}; with no comparable history: ${demandTrends?.withoutHistory ?? 0}; omitted by the bounded evidence read: ${demandTrends?.omitted ?? 0}.`,
+    `Demand forms compared: ${demandTrends?.measured ?? 0}; with no comparable history: ${demandTrends?.withoutHistory ?? 0}; omitted by overview caps: ${demandTrends?.omitted ?? 0}; evidence rows omitted by the evidence limit: ${demandTrends?.evidenceRowsOmitted ?? "unknown"}.`,
     ...(demandTrends?.notes ?? []),
     "",
     "## First-party voice",

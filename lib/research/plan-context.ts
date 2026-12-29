@@ -43,7 +43,7 @@ export async function loadResearchPlanInput(
     // The plan reads demand movement and the site's own customer words from what
     // the system already holds: the monthly keyword evidence and the last crawl.
     // Neither costs a provider call, and each reports its own bounds.
-    readDemandTrends(db, { siteId, projectId: brief.projectId }),
+    readDemandTrends(db, { siteId, projectId: brief.projectId, includeAll: true }),
     readFirstPartyVoice(db, { siteId }),
   ]);
 

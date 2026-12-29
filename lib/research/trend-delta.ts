@@ -41,16 +41,10 @@ export const DEMAND_TREND_COMPARE_MONTHS = 3;
 export const DEMAND_TREND_THRESHOLD_PCT = 10;
 /** Two measurements closer than a week cannot show a direction. */
 export const DEMAND_TREND_MIN_GAP_DAYS = 7;
-/** Hard caps on what reaches the plan prompt, per direction. */
+/** Hard caps on overview trends, per direction. */
 export const DEMAND_TREND_CAPS = { rising: 12, falling: 12, flat: 8 } as const;
 export const DEMAND_TREND_FORM_LIMIT =
   DEMAND_TREND_CAPS.rising + DEMAND_TREND_CAPS.falling + DEMAND_TREND_CAPS.flat;
-/**
- * Lines per direction in the plan prompt. Named so the prompt cannot quietly
- * show one direction and hide the other when a site has many rising forms.
- */
-export const DEMAND_TREND_PROMPT_PER_DIRECTION = 4;
-
 const DAY_MS = 86_400_000;
 
 export type DemandTrendDirection = "rising" | "flat" | "falling";
@@ -90,6 +84,8 @@ export type DemandTrends = {
   withoutHistory: number;
   /** Comparable forms the per-direction caps left out, counted rather than dropped. */
   omitted: number;
+  /** Evidence rows beyond the named evidence-read limit, counted when present. */
+  evidenceRowsOmitted: number | null;
   notes: string[];
 };
 
@@ -269,7 +265,7 @@ function errorMessage(error: unknown): string {
 }
 
 function emptyTrends(notes: string[]): DemandTrends {
-  return { rising: [], flat: [], falling: [], measured: 0, withoutHistory: 0, omitted: 0, notes };
+  return { rising: [], flat: [], falling: [], measured: 0, withoutHistory: 0, omitted: 0, evidenceRowsOmitted: 0, notes };
 }
 
 /**
@@ -279,9 +275,22 @@ function emptyTrends(notes: string[]): DemandTrends {
  */
 export async function readDemandTrends(
   db: TrendDb,
-  input: { siteId: string; projectId: string | null; limit?: number; cutoff?: Date },
+  input: { siteId: string; projectId: string | null; limit?: number; cutoff?: Date; includeAll?: boolean },
 ): Promise<DemandTrends> {
   const evidenceLimit = Math.max(1, input.limit ?? DEMAND_TREND_EVIDENCE_LIMIT);
+  const where = {
+    kind: "keyword_metrics",
+    siteId: input.siteId,
+    ...(input.projectId ? { projectId: input.projectId } : {}),
+    ...(input.cutoff ? {
+      observedAt: { lte: input.cutoff },
+      createdAt: { lte: input.cutoff },
+      AND: [{ OR: [{ rawResponseId: null }, { rawResponse: {
+        deliveredAt: { lte: input.cutoff }, createdAt: { lte: input.cutoff },
+      } }] }],
+      OR: [{ supersededById: null }, { supersededBy: { createdAt: { gt: input.cutoff } } }],
+    } : { supersededById: null }),
+  };
 
   let records: Array<{
     id: string;
@@ -296,18 +305,7 @@ export async function readDemandTrends(
   }>;
   try {
     records = await db.evidenceRecord.findMany({
-      where: {
-        kind: "keyword_metrics", siteId: input.siteId,
-        ...(input.projectId ? { projectId: input.projectId } : {}),
-        ...(input.cutoff ? {
-          observedAt: { lte: input.cutoff },
-          createdAt: { lte: input.cutoff },
-          AND: [{ OR: [{ rawResponseId: null }, { rawResponse: {
-            deliveredAt: { lte: input.cutoff }, createdAt: { lte: input.cutoff },
-          } }] }],
-          OR: [{ supersededById: null }, { supersededBy: { createdAt: { gt: input.cutoff } } }],
-        } : { supersededById: null }),
-      },
+      where,
       orderBy: [{ observedAt: "desc" }, { id: "asc" }],
       take: evidenceLimit + 1,
       select: { id: true, siteId: true, projectId: true, producer: true, observedAt: true, rawResponseId: true, dimensions: true, metrics: true, rawResponse: { select: { locale: true, deliveredAt: true } } },
@@ -322,7 +320,17 @@ export async function readDemandTrends(
 
   const groups = new Map<string, Observation[]>();
   const notes: string[] = [];
-  if (records.length > evidenceLimit) notes.push(`Demand trend: only the latest ${evidenceLimit} evidence rows were examined.`);
+  let evidenceRowsOmitted = 0;
+  if (records.length > evidenceLimit) {
+    try {
+      const matchingRows = await db.evidenceRecord.count({ where });
+      evidenceRowsOmitted = Math.max(0, matchingRows - evidenceLimit);
+      notes.push(`Demand trend: ${evidenceRowsOmitted} evidence row(s) were omitted by the ${evidenceLimit}-row evidence limit.`);
+    } catch (error) {
+      evidenceRowsOmitted = null;
+      notes.push(`Demand trend: evidence rows exceeded the ${evidenceLimit}-row evidence limit; exact omission count unavailable (${errorMessage(error)}).`);
+    }
+  }
   for (const record of records.slice(0, evidenceLimit)) {
     if (record.siteId !== undefined && record.siteId !== input.siteId) continue;
     if (input.projectId && record.projectId !== undefined && record.projectId !== input.projectId) continue;
@@ -393,8 +401,24 @@ export async function readDemandTrends(
 
   const buckets: Record<DemandTrendDirection, DemandTrendForm[]> = { rising: [], flat: [], falling: [] };
   for (const form of forms) buckets[form.direction].push(form);
-  // Largest movement first: a plan reads the few forms it can act on, and the
-  // count of the rest is reported below.
+  if (input.includeAll) {
+    const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+    const byQueryAndLocale = (a: DemandTrendForm, b: DemandTrendForm) =>
+      compareText(a.query, b.query) ||
+      compareText(a.locale ?? "", b.locale ?? "") ||
+      compareText(a.producer ?? "", b.producer ?? "") ||
+      compareText(a.product ?? "", b.product ?? "");
+    for (const direction of Object.keys(buckets) as DemandTrendDirection[]) buckets[direction].sort(byQueryAndLocale);
+    return {
+      ...buckets,
+      measured: groups.size,
+      withoutHistory,
+      omitted: 0,
+      evidenceRowsOmitted,
+      notes,
+    };
+  }
+  // The overview retains its existing largest-movement ranking and per-direction caps.
   const byMagnitude = (a: DemandTrendForm, b: DemandTrendForm) =>
     Math.abs(b.changePct ?? 0) - Math.abs(a.changePct ?? 0) || a.query.localeCompare(b.query);
   for (const direction of Object.keys(buckets) as DemandTrendDirection[]) buckets[direction].sort(byMagnitude);
@@ -428,6 +452,7 @@ export async function readDemandTrends(
     measured: groups.size,
     withoutHistory,
     omitted,
+    evidenceRowsOmitted,
     notes,
   };
 }

@@ -36,7 +36,10 @@ function row(query: string, observedAt: string, volume: number | null, rawRespon
 
 function dbWith(rows: Row[], payloads: Record<string, unknown> = {}) {
   return {
-    evidenceRecord: { findMany: vi.fn(async () => rows) },
+    evidenceRecord: {
+      findMany: vi.fn(async () => rows),
+      count: vi.fn(async () => rows.length),
+    },
     rawProviderResponse: {
       findMany: vi.fn(async (args: { where: { id: { in: string[] } } }) =>
         args.where.id.in.map((id) => ({ id, payload: payloads[id] ?? null }))),
@@ -228,6 +231,46 @@ describe("demand trend caps", () => {
     expect(trends.omitted).toBe(15 - DEMAND_TREND_CAPS.rising);
     expect(trends.notes.join(" ")).toContain(`${trends.omitted} comparable form(s) were left out`);
   });
+
+  it("keeps overview caps but returns all forms in neutral query/locale order when requested", async () => {
+    const rows: Row[] = [];
+    for (const [query, recent] of [["zebra", 150], ["apple", 120], ["mango", 115]] as const) {
+      rows.push(row(query, "2026-11-20T10:00:00Z", recent));
+      rows.push(row(query, "2026-10-20T10:00:00Z", 100));
+    }
+    const db = dbWith(rows);
+
+    const overview = await readDemandTrends(db, { siteId: "site-1", projectId: null, limit: 6 });
+    const planner = await readDemandTrends(db, { siteId: "site-1", projectId: null, limit: 6, includeAll: true });
+
+    expect(overview.rising.map(form => form.query)).toEqual(["zebra", "apple", "mango"]);
+    expect(planner.rising.map(form => form.query)).toEqual(["apple", "mango", "zebra"]);
+    expect(planner.omitted).toBe(0);
+  });
+
+  it("counts evidence rows beyond the limit using the same site and cutoff predicate", async () => {
+    const rows = [
+      row("a", "2026-11-20T10:00:00Z", 150),
+      row("a", "2026-10-20T10:00:00Z", 100),
+      row("b", "2026-11-20T10:00:00Z", 150),
+      row("b", "2026-10-20T10:00:00Z", 100),
+      row("c", "2026-11-20T10:00:00Z", 150),
+    ];
+    const db = dbWith(rows);
+    const cutoff = new Date("2026-12-01T00:00:00Z");
+
+    const trends = await readDemandTrends(db, { siteId: "site-1", projectId: "project-1", limit: 3, cutoff });
+    const evidence = (db as unknown as { evidenceRecord: { findMany: ReturnType<typeof vi.fn>; count: ReturnType<typeof vi.fn> } }).evidenceRecord;
+
+    expect(trends.evidenceRowsOmitted).toBe(2);
+    expect(evidence.count).toHaveBeenCalledWith({ where: evidence.findMany.mock.calls[0][0].where });
+    expect(evidence.findMany.mock.calls[0][0].where).toMatchObject({
+      siteId: "site-1",
+      projectId: "project-1",
+      observedAt: { lte: cutoff },
+      createdAt: { lte: cutoff },
+    });
+  });
 });
 
 describe("plan signal summary", () => {
@@ -239,6 +282,7 @@ describe("plan signal summary", () => {
       measured: 3,
       withoutHistory: 2,
       omitted: 0,
+      evidenceRowsOmitted: 0,
       notes: [],
     };
 
