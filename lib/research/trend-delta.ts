@@ -1,4 +1,4 @@
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 
 import type { FirstPartyVoice } from "@/lib/research/first-party-voice";
 
@@ -278,7 +278,7 @@ export async function readDemandTrends(
   input: { siteId: string; projectId: string | null; limit?: number; cutoff?: Date; includeAll?: boolean },
 ): Promise<DemandTrends> {
   const evidenceLimit = Math.max(1, input.limit ?? DEMAND_TREND_EVIDENCE_LIMIT);
-  const where = {
+  const where: Prisma.EvidenceRecordWhereInput = {
     kind: "keyword_metrics",
     siteId: input.siteId,
     ...(input.projectId ? { projectId: input.projectId } : {}),
@@ -320,7 +320,7 @@ export async function readDemandTrends(
 
   const groups = new Map<string, Observation[]>();
   const notes: string[] = [];
-  let evidenceRowsOmitted = 0;
+  let evidenceRowsOmitted: number | null = 0;
   if (records.length > evidenceLimit) {
     try {
       const matchingRows = await db.evidenceRecord.count({ where });

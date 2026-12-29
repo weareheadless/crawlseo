@@ -44,11 +44,22 @@ describe("research plan context demand trends", () => {
   beforeEach(() => vi.clearAllMocks());
 
   it("requests every comparable form from the bounded evidence read for the planner", async () => {
-    const brief = {
+    const brief: SiteBrief = {
       siteId: "site-1",
       projectId: "project-1",
+      domain: "example.test",
+      language: "en",
+      country: null,
+      market: null,
+      audienceMarket: null,
+      audienceCountry: null,
+      audience: null,
+      topics: [],
       goals: [],
-    } as SiteBrief;
+      facts: [],
+      unconfirmedFacts: [],
+      withheldFields: [],
+    };
 
     await loadResearchPlanInput("site-1", { brief });
 
