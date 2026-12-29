@@ -7,16 +7,19 @@ const site = { id: "site-1", projectId: "project-1" };
 
 function evidence(input: {
   id: string; kind?: string; query?: string; observedAt?: string; createdAt?: string;
-  deliveredAt?: string; supersededById?: string | null; payload?: unknown; dimensions?: Record<string, unknown>;
+  deliveredAt?: string; rawCreatedAt?: string; status?: string; provider?: string; product?: string;
+  supersededById?: string | null; payload?: unknown; dimensions?: Record<string, unknown>;
   siteId?: string; projectId?: string;
 }) {
   const kind = input.kind ?? "serp_snapshot";
   const rawResponse = input.payload === undefined ? null : {
-    id: `raw-${input.id}`, provider: "dataforseo", product: kind === "serp_snapshot" ? "serp" : "ai_visibility",
+    id: `raw-${input.id}`, provider: input.provider ?? "dataforseo",
+    product: input.product ?? (kind === "serp_snapshot" ? "serp" : "ai_visibility"),
     endpoint: "fixture", locale: "en:2840",
     requestedAt: date(input.deliveredAt ?? "2026-11-20T00:00:00.000Z"),
     deliveredAt: date(input.deliveredAt ?? "2026-11-20T00:00:00.000Z"),
-    status: "succeeded", payload: input.payload,
+    createdAt: date(input.rawCreatedAt ?? "2026-11-20T00:00:00.000Z"),
+    status: input.status ?? "succeeded", payload: input.payload,
   };
   return {
     id: input.id, projectId: input.projectId ?? "project-1", siteId: input.siteId ?? "site-1", kind,
@@ -32,7 +35,17 @@ function dbWith(rows: ReturnType<typeof evidence>[], validSite = true) {
   const db = {
     site: { findFirst: vi.fn(async () => validSite ? site : null) },
     evidenceRecord: {
-      findMany: vi.fn(async ({ skip, take }: { skip: number; take: number }) => rows.slice(skip, skip + take)),
+      findMany: vi.fn(async (args: { skip?: number; take?: number; where?: { id?: { in?: string[] } } }) => {
+        if (args.where?.id?.in) return rows
+          .filter((row) => args.where?.id?.in?.includes(row.id))
+          .filter((row) => row.projectId === "project-1" && row.siteId === "site-1")
+          .filter((row) => row.observedAt <= cutoff && row.createdAt <= cutoff)
+          .filter((row) => !row.rawResponse || (
+            row.rawResponse.deliveredAt <= cutoff && row.rawResponse.createdAt <= cutoff
+          ))
+          .map(({ id }) => ({ id }));
+        return rows.slice(args.skip ?? 0, (args.skip ?? 0) + (args.take ?? rows.length));
+      }),
     },
   };
   return db;
@@ -77,14 +90,14 @@ describe("read-only competitive observations", () => {
       locale: "en:2840", device: "desktop", domain: "competitor.example",
       url: "https://competitor.example/page?x=1", rank: 9, rankAbsolute: 12,
     })]);
-    expect(db.evidenceRecord.findMany).toHaveBeenCalledTimes(3);
+    expect(db.evidenceRecord.findMany).toHaveBeenCalledTimes(4);
     expect(db.evidenceRecord.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({
       where: expect.objectContaining({
         projectId: "project-1", siteId: "site-1",
         observedAt: { lte: cutoff }, createdAt: { lte: cutoff },
         OR: [
           { rawResponseId: null },
-          { rawResponse: { is: { deliveredAt: { lte: cutoff } } } },
+          { rawResponse: { is: { deliveredAt: { lte: cutoff }, createdAt: { lte: cutoff } } } },
         ],
       }),
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
@@ -95,7 +108,7 @@ describe("read-only competitive observations", () => {
     });
     expect(safe.organic).toEqual([
       expect.objectContaining({ url: null, attribution: "truncated_breadcrumb", rank: 10, rankAbsolute: 14 }),
-      expect.objectContaining({ url: "https://safe.example/exact/page", rank: 11, rankAbsolute: 15 }),
+      expect.objectContaining({ url: "https://safe.example/exact/page", attribution: "breadcrumb_path", rank: 11, rankAbsolute: 15 }),
     ]);
     const domainOnly = await lookupCompetitiveObservations(db as never, {
       projectId: "project-1", siteId: "site-1", cutoff, domain: "domain-only.example", pageSize: 20,
@@ -146,6 +159,7 @@ describe("read-only competitive observations", () => {
   it("keeps local-pack rows separate and reports unknown coverage and unavailable dedicated Maps", async () => {
     const db = dbWith([evidence({ id: "pack", payload: { query: "query one", organic: [], localPack: [
       { title: "A place", url: "https://place.example/", rating: 4.8, rank: 2, rankAbsolute: 4, reviewCount: 20, placeId: "place-1" },
+      { title: "URL omitted listing", url: "", rating: 4.2, rank: 3, rankAbsolute: 6, reviewCount: 8, placeId: "place-2" },
     ] } })]);
     const result = await lookupCompetitiveObservations(db as never, {
       projectId: "project-1", siteId: "site-1", cutoff,
@@ -153,7 +167,10 @@ describe("read-only competitive observations", () => {
     expect(result.organic).toEqual([]);
     expect(result.localPack).toEqual([expect.objectContaining({
       evidenceId: "pack", title: "A place", rating: 4.8, rank: 2, rankAbsolute: 4,
-      reviewCount: 20, placeId: "place-1",
+      reviewCount: 20, placeId: "place-1", url: "https://place.example/", domain: "place.example",
+    }), expect.objectContaining({
+      evidenceId: "pack", title: "URL omitted listing", rating: 4.2, rank: 3, rankAbsolute: 6,
+      reviewCount: 8, placeId: "place-2", url: null, domain: null,
     })]);
     expect(result.coverage).toMatchObject({
       organic: "observed", localPack: "observed", aiAnswers: "unknown", dedicatedMaps: "unavailable",
@@ -166,6 +183,103 @@ describe("read-only competitive observations", () => {
     });
     expect(result.coverage).toMatchObject({
       organic: "unknown", localPack: "unknown", aiAnswers: "unknown", dedicatedMaps: "unavailable",
+    });
+  });
+
+  it("reads both AI storage sources, deduplicates repeated observations, and applies conjunctive citation filters", async () => {
+    const serp = evidence({
+      id: "serp-ai",
+      payload: {
+        query: "query one",
+        organic: [],
+        localPack: [],
+        aiOverviews: [
+          { text: "SERP overview", citations: ["https://match.example/page", "https://other.example/page"] },
+          { text: "SERP overview", citations: ["https://match.example/page", "https://other.example/page"] },
+        ],
+      },
+      rawCreatedAt: "2026-11-25T00:00:00.000Z",
+      deliveredAt: "2026-11-23T00:00:00.000Z",
+      createdAt: "2026-11-21T00:00:00.000Z",
+    });
+    const storedAnswer = evidence({
+      id: "stored-ai", kind: "ai_visibility_observation",
+      dimensions: { question: "query one", surface: "google_ai_overview", searchedKeyword: "searched phrase" },
+      payload: {
+        question: "query one", answerText: "Stored overview",
+        citations: ["https://match.example/page", "https://other.example/page"], searchedKeyword: "searched phrase",
+      },
+    });
+    const duplicate = { ...storedAnswer, id: "duplicate-ai" };
+    const db = dbWith([serp, storedAnswer, duplicate]);
+
+    const exactAndDomain = await lookupCompetitiveObservations(db as never, {
+      projectId: "project-1", siteId: "site-1", cutoff,
+      domain: "match.example", url: "https://match.example/page",
+    });
+    expect(exactAndDomain.aiAnswers).toHaveLength(2);
+    expect(exactAndDomain.aiAnswers).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        evidenceId: "serp-ai", source: "dataforseo:serp", surface: "google_ai_overview",
+        searchedKeyword: "query one", text: "SERP overview", citedLinks: ["https://match.example/page", "https://other.example/page"],
+      }),
+      expect.objectContaining({
+        evidenceId: "stored-ai", source: "dataforseo:ai_visibility", surface: "google_ai_overview",
+        searchedKeyword: "searched phrase", text: "Stored overview",
+      }),
+    ]));
+    expect(exactAndDomain.aiAnswers[0].availableAt).toBe("2026-11-25T00:00:00.000Z");
+    const impossiblePair = await lookupCompetitiveObservations(db as never, {
+      projectId: "project-1", siteId: "site-1", cutoff,
+      domain: "match.example", url: "https://other.example/page",
+    });
+    expect(impossiblePair.aiAnswers).toEqual([]);
+  });
+
+  it("excludes unsuccessful provider data and contradictory query/locale facts with counts", async () => {
+    const rows = [
+      evidence({ id: "failed", status: "failed", payload: { query: "query one", organic: [] } }),
+      evidence({ id: "query-conflict", payload: { query: "different query", organic: [] } }),
+      evidence({ id: "locale-conflict", dimensions: { locale: "fr:2250" }, payload: { query: "query one", organic: [] } }),
+      evidence({ id: "valid", payload: { query: "query one", organic: [] } }),
+    ];
+    const result = await lookupCompetitiveObservations(dbWith(rows) as never, {
+      projectId: "project-1", siteId: "site-1", cutoff,
+    });
+    expect(result.coverage.excluded).toEqual({
+      unsuccessfulProvider: 1, queryConflict: 1, localeConflict: 1,
+    });
+    expect(result.coverage.organic).toBe("observed");
+  });
+
+  it("does not expose supersession IDs for future or foreign rows and bounds availability by raw creation", async () => {
+    const older = evidence({
+      id: "older-cutoff", supersededById: "future-successor",
+      rawCreatedAt: "2026-12-02T00:00:00.000Z",
+      payload: { query: "query one", organic: [] },
+    });
+    const inScope = evidence({
+      id: "in-scope", supersededById: "foreign-successor",
+      payload: { query: "query one", organic: [
+        { domain: "keep.example", url: "https://keep.example/", rank: 1, rankAbsolute: 1 },
+      ] },
+    });
+    const foreign = evidence({
+      id: "foreign-successor", projectId: "other-project",
+      payload: { query: "query one", organic: [] },
+    });
+    const future = evidence({
+      id: "future-successor", createdAt: "2026-12-02T00:00:00.000Z",
+      payload: { query: "query one", organic: [] },
+    });
+    const result = await lookupCompetitiveObservations(dbWith([older, inScope, foreign, future]) as never, {
+      projectId: "project-1", siteId: "site-1", cutoff,
+    });
+    expect(result.organic).toEqual([expect.objectContaining({
+      evidenceId: "in-scope", supersededById: null, availableAt: "2026-11-20T00:00:00.000Z",
+    })]);
+    expect(result.coverage.excluded).toEqual({
+      unsuccessfulProvider: 0, queryConflict: 0, localeConflict: 0,
     });
   });
 });
