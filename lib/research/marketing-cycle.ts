@@ -20,11 +20,13 @@ export type History = { team: Team; cycles: Cycle[]; outcomes: ReturnType<typeof
 export function observe(history: History, evidence: unknown, now: Date) {
   const result = commercialObservation(history.team.scope, evidence, now);
   const { target, metric } = result.baseline.data;
-  if (!history.cycles.some(c => c.decision.decisions.some(d => d.id === target.opportunity &&
+  if (!history.cycles.some(c => Date.parse(c.cutoff) <= Date.parse(result.approval.data.at) &&
+      c.decision.decisions.some(d => d.id === target.opportunity &&
       d.previousRevision + 1 === target.recommendationRevision && d.proposalIndex !== null)))
     throw Error("Unknown strategy revision");
   const existing = history.outcomes.find(o => o.delivery.data.target.assignment === target.assignment &&
-    o.baseline.data.metric === metric && o.observation.data.after.start === result.observation.data.after.start);
+    o.baseline.data.metric === metric &&
+    Date.parse(o.observation.data.after.start) === Date.parse(result.observation.data.after.start));
   if (existing && !isDeepStrictEqual(existing, result)) throw Error("Observation conflict");
   if (!existing) history.outcomes.push(result);
 }
@@ -84,6 +86,8 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
   const { team, cycles } = structuredClone(history);
   const { projectId, siteId } = z.object({ projectId: z.string(), siteId: z.string() }).parse(snapshot.context.brief);
   const cutoff = z.string().datetime().parse(snapshot.context.cutoff);
+  if (history.outcomes.some(o => Date.parse(o.observation.data.after.end) > Date.parse(cutoff)))
+    throw Error("Outcome after cycle cutoff");
   if (projectId !== team.scope.project || siteId !== team.scope.site ||
       cycles.some(c => c.key === key || Date.parse(c.cutoff) > Date.parse(cutoff))) throw Error("Invalid cycle or scope");
   const reports = {} as Reports;

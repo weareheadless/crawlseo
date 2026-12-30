@@ -7,7 +7,8 @@ See STATE for replay commands and #310 for the disposable release proof.
 
 D013 is agreed. [Joint serialized replay](https://github.com/weareheadless/platform/issues/41#issuecomment-8208425588)
 passed at CrawlSEO `cdb84de5` and platform `3de8a546`. [#315](https://github.com/weareheadless/crawlseo/issues/315)
-still needs the two-way adapter proof and independent evaluation. Private
+passed [two-way adapter verification](https://github.com/weareheadless/platform/issues/41#issuecomment-8208557902)
+at `cc4e86a` and `fed1a3c8`. Pending references only. Private
 `../mi-team-315` contains the eight-role investigations and director briefs.
 WAH owns the accepted plan. Preserve the existing transactional
 acceptance path until replacement is proven; avoid duplicate decisions or jobs.

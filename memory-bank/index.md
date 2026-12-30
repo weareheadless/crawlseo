@@ -2,7 +2,7 @@
 
 **D013 · [Platform #41](https://github.com/weareheadless/platform/issues/41):**
 One marketing team. [#315](https://github.com/weareheadless/crawlseo/issues/315)
-passed serialized replay; verify the two-way adapter next.
+passed the disposable two-way exchange; follow platform #43 for plan and delivery.
 
 **Phase 1 · [#299](https://github.com/weareheadless/crawlseo/issues/299):** unify scheduled SEO and verify an unattended cycle.
 **[Draft #314](https://github.com/weareheadless/crawlseo/pull/314):** persistent investigation and dated analytics reads under #298.

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import f from "../docs/fixtures/marketing-question-v1.json";
 import { currentFact, needsReview, newTeam, receiveFact, requestFact } from "@/lib/research/marketing-team";
-import { historyStore, reconsider, reviewCycle, validateDirection } from "@/lib/research/marketing-cycle";
+import { historyStore, observe, reconsider, reviewCycle, validateDirection } from "@/lib/research/marketing-cycle";
 import { specialistJobs } from "@/lib/research/opportunity-session";
 import { commercialObservation } from "@/lib/research/commercial-observation";
 
@@ -140,7 +140,7 @@ it("corrects a bad specialist reference once and retains unanswered dependencies
   expect(team.questions[0].requests).toHaveLength(2);
 });
 
-it("observes comparable mature windows only after exact approval and verified delivery", () => {
+function measurement() {
   const target = { assignment: "A", opportunity: "O1", recommendationRevision: 1,
     destination: "D", destinationRevision: "1", action: "deliver", artifactRevision: "v1" };
   const day = (n: number) => `2026-12-${String(n).padStart(2, "0")}T00:00:00Z`;
@@ -152,6 +152,11 @@ it("observes comparable mature windows only after exact approval and verified de
     delivery: scoped({ target, approvalId: "grant", attempt: "1", receipt: "receipt", deliveredAt: day(10), verifiedAt: day(11), verification: "readback" }),
     observation: scoped({ after: { start: day(12), end: day(19), source: "register", value: 4 }, attributionLimits: "No control" }),
   };
+  return { raw, day, target };
+}
+
+it("observes comparable mature windows only after exact approval and verified delivery", () => {
+  const { raw, day, target } = measurement();
   const now = new Date(day(20));
   expect(commercialObservation(scope, raw, now)).toMatchObject({ difference: 2, causalAttribution: "unestablished" });
   expect(() => commercialObservation(scope, raw, new Date(day(18)))).toThrow();
@@ -159,4 +164,33 @@ it("observes comparable mature windows only after exact approval and verified de
   expect(() => commercialObservation(scope, { ...raw, delivery: undefined }, now)).toThrow();
   raw.delivery.data.target = { ...target, destinationRevision: "2" };
   expect(() => commercialObservation(scope, raw, now)).toThrow();
+});
+
+it("returns a verified observation once to every role in the next eligible cycle", async () => {
+  const { raw, day } = measurement();
+  const now = new Date(day(20));
+  const initial = { team: newTeam(scope, 1, []), cycles: [], outcomes: [] };
+  expect(() => observe(initial, raw, now)).toThrow("Unknown strategy revision");
+  const proposal = { title: "Test", case: "Evidence", change: "Experiment",
+    measure: "Bookings", uncertainty: "No control", sources: ["pages:p"] };
+  const evidence = { ...snapshot, pages: [{ id: "p" }], context: { ...snapshot.context, pages: 1 } };
+  const first = await reviewCycle(initial, evidence, "first", vi.fn(), async ({ messages }) => {
+    if (!JSON.parse(messages![1].content as string).specialistInterpretations) return { notes: "Evidence", findings: [] };
+    return { ...hold(0), opportunities: [proposal], strategy: { ...hold(0).strategy, decisions: [
+      { ...hold(0).strategy.decisions[0], disposition: "change", dependsOn: [], proposalIndex: 0 },
+    ] } };
+  });
+  observe(first, raw, now);
+  observe(first, raw, now);
+  const changed = structuredClone(raw);
+  changed.observation.data.after.value++;
+  expect(() => observe(first, changed, now)).toThrow("Observation conflict");
+  await expect(reviewCycle(first, evidence, "early", vi.fn())).rejects.toThrow("cutoff");
+  const infer = vi.fn(async ({ messages }) => {
+    const input = JSON.parse(messages[1].content);
+    expect(input.context.outcomes).toMatchObject([{ difference: 2, causalAttribution: "unestablished" }]);
+    return input.specialistInterpretations ? hold(1) : { notes: "Evidence", findings: [] };
+  });
+  await reviewCycle(first, { ...evidence, context: { ...evidence.context, cutoff: day(20) } }, "next", vi.fn(), infer);
+  expect(infer).toHaveBeenCalledTimes(9);
 });

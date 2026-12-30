@@ -168,6 +168,20 @@ submits the two requests, reads the resulting answers and sends pending
 references back in reverse order, including retries. Neither mode issues
 an approval or invokes a model.
 
+Both [two-way runners](https://github.com/weareheadless/platform/issues/41#issuecomment-8208557902)
+passed locally at CrawlSEO `cc4e86a` and platform `fed1a3c8`:
+
+```sh
+node --import tsx scripts/marketing-question.ts ../coord-owner-question-42/scripts/marketing-question-adapter.mjs < docs/fixtures/marketing-question-v1.json
+node --import tsx ../coord-owner-question-42/scripts/marketing-question-roundtrip.mjs
+```
+
+WAH began empty, stored one question for two roles, and recorded two pending
+review references. Serialized SQLite writes do not test concurrent WAH writers.
+The separate synthetic observation test exercises a verified receipt, repeated
+measurement, conflict refusal and feedback to eight specialists and the
+director. The next evidence cutoff must include the observation window.
+
 Keep completed cycles with their original numbered site directories. Later
 captures compare the latest reviewed snapshot for the same project and site.
 `changes.json` points to added or changed records; pages match by exact URL
