@@ -1,0 +1,141 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import f from "../docs/fixtures/marketing-question-v1.json";
+import { currentFact, needsReview, newTeam, receiveFact, requestFact } from "@/lib/research/marketing-team";
+import { historyStore, reconsider, reviewCycle, validateDirection } from "@/lib/research/marketing-cycle";
+import { specialistJobs } from "@/lib/research/opportunity-session";
+import { commercialObservation } from "@/lib/research/commercial-observation";
+
+const { scope, initial, events } = f;
+const { id: question, ...detail } = initial.question;
+const q = { ...detail, question, opportunityRevision: 1 };
+function setup() {
+  const team = newTeam(scope, initial.planRevision, [initial.opportunity, initial.unrelated]
+    .map(item => ({ ...item, reasoning: "Original reasoning" })));
+  for (const role of ["copywriter", "social_media_manager"] as const) requestFact(team, scope, role, q);
+  return team;
+}
+function event(key: string, replace?: string) {
+  const { capacity, ...rest } = events[key as keyof typeof events];
+  return { ...rest, value: replace ?? capacity };
+}
+it("projects the six pinned checkpoints once per dependency and preserves sources", () => {
+  const team = setup();
+  expect(team.questions).toHaveLength(1);
+  expect(team.questions[0].requests).toHaveLength(2);
+  for (const step of f.steps) {
+    const result = receiveFact(team, scope, step.event, event(step.event, step.replaceCapacity));
+    expect({ result, factRevision: currentFact(team, "F1")?.revision,
+      O1: team.reviews.filter(r => r.opportunity === "O1").length }).toEqual(step.expect);
+  }
+  expect(team.events.map(e => e.key)).toEqual(["E1", "E2", "E3"]);
+  expect(team.events[2].result).toBe("retained_stale");
+  expect(currentFact(team, "F1")?.payload.value).toBe("full");
+  expect(team.planRevision).toBe(1);
+  expect(team.reviews).toHaveLength(2);
+  expect(requestFact(team, scope, "search", q)).toBe("known");
+  expect(needsReview(team, initial.unrelated)).toBe(false);
+});
+it.each(["unknown", "dismissed"])("keeps %s distinct from silence and a fact", kind => {
+  const team = setup();
+  requestFact(team, scope, "brand", { ...q, question: "Q2" });
+  expect(needsReview(team, initial.opportunity)).toBe(true);
+  expect(needsReview(team, initial.unrelated)).toBe(false);
+  receiveFact(team, scope, "unknown", { ...event("E1"), kind, value: undefined });
+  expect(team.questions.map(x => x.status)).toEqual([kind, "open"]);
+  expect(currentFact(team, "F1")).toBeUndefined();
+  expect(team.reviews).toEqual([]);
+});
+it("rejects wrong identity, sibling, future base, conflicting questions and superseded replies", () => {
+  const team = setup();
+  for (const mapping of [f.control, { ...scope, site: f.siblingSite }, { ...scope, owner: "A2" }])
+    expect(() => receiveFact(team, mapping, "E1", event("E1"))).toThrow();
+  expect(() => receiveFact(team, scope, "E1", { ...event("E1"), actor: "A2" })).toThrow();
+  expect(() => receiveFact(team, scope, "E2", event("E2"))).toThrow();
+  expect(() => requestFact(team, scope, "brand", { ...q, fact: "other" })).toThrow();
+  team.recommendations[0].revision++;
+  expect(receiveFact(team, scope, "E1", event("E1"))).toBe("retained_stale");
+  expect(needsReview(team, initial.opportunity)).toBe(true);
+  expect(team.reviews).toEqual([]);
+});
+
+const snapshot = { context: { brief: { projectId: scope.project, siteId: scope.site },
+  cutoff: "2026-12-05T00:00:00Z", pages: 0, search: 0, totals: 0, ga4: 0, competition: 0, research: 0, work: 0 },
+  pages: [], search: [], totals: [], ga4: [], competition: [], research: [], work: [] };
+const hold = (previousRevision: number) => ({ opportunities: [], notes: "Uncertain", strategy: {
+  objective: "Demand", audience: "Customers", offer: "Bookings", channels: [], rationale: "Limits",
+  measure: "Qualified bookings", window: "One month", continuity: "Hold pending review",
+  decisions: ["O1"].map(id => ({ id, previousRevision, disposition: "hold",
+    reason: "Wait", dependsOn: id === "O1" ? ["F1"] : [], proposalIndex: null })),
+} });
+let root: string;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "marketing-"));
+  vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
+  vi.stubEnv("AI_GATEWAY_TOKEN", "test");
+});
+afterEach(() => { rmSync(root, { recursive: true, force: true }); vi.unstubAllEnvs(); });
+it("persists before inference, resumes after failure and includes the previous strategy", async () => {
+  const store = historyStore(root, scope);
+  store.commit(0, { team: setup(), cycles: [], outcomes: [] });
+  const failed = vi.fn().mockRejectedValue(Error("offline"));
+  await expect(reconsider(store, scope, "E1", event("E1"), snapshot, vi.fn(), failed)).rejects.toThrow("offline");
+  expect(store.load().history?.team.reviews[0].state).toBe("pending");
+  let previous = 1;
+  const infer = vi.fn(async ({ messages }) => {
+    const input = JSON.parse(messages[1].content);
+    if (!input.specialistInterpretations) return { notes: "Independent", findings: [] };
+    expect(Object.keys(input.specialistInterpretations)).toEqual(Object.keys(specialistJobs));
+    if (previous === 2) expect(input.context.previousStrategy).toEqual(hold(1).strategy);
+    return hold(previous++);
+  });
+  for (const key of ["E1", "E1", "E2", "E3"]) await reconsider(store, scope, key, event(key), snapshot, vi.fn(), infer);
+  expect(infer).toHaveBeenCalledTimes(18);
+  const { version, history } = store.load();
+  expect(history!.cycles.map(c => c.reviewedEvents)).toEqual([["E1"], ["E2"]]);
+  expect(history!.team.recommendations[0].revision).toBe(3);
+  expect(history!.team.recommendations[1]).toEqual(setup().recommendations[1]);
+  expect(history!.team.planRevision).toBe(1);
+  expect(() => validateDirection(history!.team, hold(1))).toThrow("stale");
+  store.commit(version, history!);
+  expect(() => store.commit(version, history!)).toThrow("Stale");
+  expect(historyStore(root, f.control).load().history).toBeUndefined();
+  await expect(reviewCycle(history!, { ...snapshot, context: { ...snapshot.context, brief: {} } },
+    "next", vi.fn(), infer)).rejects.toThrow();
+});
+
+it("admits a single effective result from simultaneous reviewers of the same reply", async () => {
+  const store = historyStore(root, scope);
+  store.commit(0, { team: setup(), cycles: [], outcomes: [] });
+  const infer = vi.fn(async ({ messages }) => JSON.parse(messages[1].content).specialistInterpretations
+    ? hold(1) : { notes: "Independent", findings: [] });
+  const run = () => reconsider(store, scope, "E1", event("E1"), snapshot, vi.fn(), infer);
+  const settled = await Promise.allSettled([run(), run()]);
+  expect(settled.filter(r => r.status === "fulfilled")).toHaveLength(1);
+  expect(store.load().history?.cycles).toHaveLength(1);
+  expect(store.load().history?.team.events).toHaveLength(1);
+  expect(await run()).toBe("replay");
+});
+
+it("observes comparable mature windows only after exact approval and verified delivery", () => {
+  const target = { assignment: "A", opportunity: "O1", recommendationRevision: 1,
+    destination: "D", destinationRevision: "1", action: "deliver", artifactRevision: "v1" };
+  const day = (n: number) => `2026-12-${String(n).padStart(2, "0")}T00:00:00Z`;
+  const scoped = <T,>(data: T) => ({ scope: { business: "B1", project: "P1", site: "S1" }, data });
+  const raw = {
+    baseline: scoped({ target, metric: "bookings", unit: "count", recordedAt: day(9),
+      decisionCriteria: "Review", comparisonLimits: "Seasonality", before: { start: day(1), end: day(8), value: 2, source: "register" } }),
+    approval: scoped({ target, owner: scope.owner, id: "grant", at: day(9), expires: day(11) }),
+    delivery: scoped({ target, approvalId: "grant", attempt: "1", receipt: "receipt", deliveredAt: day(10), verifiedAt: day(11), verification: "readback" }),
+    observation: scoped({ after: { start: day(12), end: day(19), source: "register", value: 4 }, attributionLimits: "No control" }),
+  };
+  const now = new Date(day(20));
+  expect(commercialObservation(scope, raw, now)).toMatchObject({ difference: 2, causalAttribution: "unestablished" });
+  expect(() => commercialObservation(scope, raw, new Date(day(18)))).toThrow();
+  expect(() => commercialObservation(f.control, raw, now)).toThrow();
+  expect(() => commercialObservation(scope, { ...raw, delivery: undefined }, now)).toThrow();
+  raw.delivery.data.target = { ...target, destinationRevision: "2" };
+  expect(() => commercialObservation(scope, raw, now)).toThrow();
+});

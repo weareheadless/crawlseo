@@ -1,16 +1,20 @@
 import { z } from "zod";
 import { investigation } from "./opportunity-session";
+import { strategy } from "./opportunity-review";
 
 const identity = z.string().trim().min(1);
 const entry = z.object({
   projectId: identity, siteId: identity, cutoff: z.string().datetime(),
   fingerprint: identity, assessment: identity, notes: identity,
+  strategy: strategy.optional(),
   bookmarks: z.object({
     competition: identity, market: identity, analytics: identity, search: identity, website: identity,
+    brand: identity, copywriting: identity, social: identity,
   }).partial().strict().optional(),
   investigations: z.object({
     competition: investigation, market: investigation, analytics: investigation,
     search: investigation, website: investigation,
+    brand: investigation.optional(), copywriting: investigation.optional(), social: investigation.optional(),
   }).strict().optional(),
   proposals: z.array(z.object({
     title: identity, change: identity, retained: z.boolean(),

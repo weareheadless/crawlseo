@@ -78,10 +78,12 @@ for (let n = 1; n <= sites; n++) {
       }
       checkReview(input("astra-sol"), prior);
     }
-    // Automated cycles bind the five interpretations alongside the proposal.
+    // Earlier captures used five specialties. Never partially load the expanded roster.
     // Independent manual replays may have a different set of investigators.
     const investigations = context.investigationHistoryVersion === 1 && analyst === "astra" && existsSync(join(root, key, "astra.input"))
-      ? Object.fromEntries(Object.keys(specialistJobs).map(name =>
+      ? Object.fromEntries(Object.keys(specialistJobs).filter(name =>
+          ["competition", "market", "search", "analytics", "website"].includes(name) ||
+          ["brand", "copywriting", "social"].some(role => existsSync(join(root, key, `${role}-luna.json`)))).map(name =>
           [name, checkInvestigation(input(`${name}-luna`), refs)]))
       : undefined;
     const bookmarks = investigations && context.inventoryVersion === 1
@@ -111,7 +113,7 @@ for (let n = 1; n <= sites; n++) {
       const retained = new Set(review.priorities.map(item => item.index));
       // Keep reports from pre-adjacent captures byte-identical on retry.
       const includeIntent = context.previousPages !== undefined;
-      history.push({ projectId, siteId, cutoff, fingerprint, notes: checked.notes, assessment: review.assessment, investigations, bookmarks,
+      history.push({ projectId, siteId, cutoff, fingerprint, notes: checked.notes, assessment: review.assessment, investigations, bookmarks, strategy: checked.strategy,
         proposals: checked.entries.map(item => {
           const { title, change, measure, uncertainty } = item.opportunity!;
           return { title, change, ...(includeIntent ? { measure, uncertainty } : {}), retained: retained.has(item.index) };
