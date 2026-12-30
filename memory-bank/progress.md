@@ -31,6 +31,8 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Exercise optional inventory bookmarks across all 6,189 URLs and expose dated monthly packs, earlier search and SB7 trust in private replay.
 - [x] Validate five private proposals against site-local sources and recompute all 2,780 recent query/page totals across three sites.
 - [ ] Establish ongoing commercial value through independent review, approved delivery and measured outcomes.
+- [x] Expose stored findings and keyword records beyond monthly selections in
+  private replay, with dated series and exact-text competition links.
 - [ ] Prove acquisition separately from repairs: reverse keyword discovery,
   comparable organic, answer and local observations, strategy and outcomes.
 - [ ] Verify live inference and continuing progress beyond fresh research plans.

@@ -41,6 +41,22 @@ const snapshot: Snapshot = {
   context: { pages: 1, search: 0, competition: 0, research: 0, work: 0, totals: 0, ga4: 0 },
   pages: [{ id: "p", text: "abc".repeat(5000) }], search: [], competition: [], research: [], work: [], totals: [], ga4: [],
 };
+it("requires declared demand inventories and checks citations against the captured site", async () => {
+  vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
+  vi.stubEnv("AI_GATEWAY_TOKEN", "test");
+  const input = { ...snapshot, context: { ...snapshot.context, keywords: 1, findings: 1 },
+    keywords: [{ id: "k" }], findings: [{ id: "f" }] };
+  const infer = vi.fn().mockResolvedValue({ notes: "No action", opportunities: [] });
+  const run = (data: Snapshot, source: string) => opportunitySession(data, undefined, vi.fn(), infer,
+    { specialists: { market: { notes: "Review", findings: [
+      { observation: "Measured", implication: "Unknown", uncertainty: "Sparse", sources: ["findings:f", source] },
+    ] } } });
+  await expect(run({ ...input, keywords: [] }, "keywords:k")).rejects.toThrow("Incomplete keywords");
+  await expect(run({ ...input, findings: undefined }, "keywords:k")).rejects.toThrow("Incomplete findings");
+  await expect(run(input, "keywords:other")).rejects.toThrow("Unknown observation");
+  await run(input, "keywords:k");
+  expect(infer).toHaveBeenCalledTimes(1);
+});
 it("resumes each specialist independently across missing URLs and wraps without dropping pages", async () => {
   vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
   vi.stubEnv("AI_GATEWAY_TOKEN", "test");

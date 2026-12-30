@@ -179,7 +179,7 @@ function readTrendMonths(value: unknown): TrendMonth[] {
  * series. A payload that is not a keyword list, or that predates `trendMonths`,
  * yields no months; the caller then falls back to measurement deltas.
  */
-function monthsForQuery(payload: unknown, query: string): TrendMonth[] {
+export function monthsForQuery(payload: unknown, query: string): TrendMonth[] {
   if (!Array.isArray(payload)) return [];
   const key = normalizeQuery(query);
   for (const raw of payload) {
@@ -283,20 +283,10 @@ function emptyTrends(notes: string[]): DemandTrends {
   return { rising: [], flat: [], falling: [], measured: 0, withoutHistory: 0, omitted: 0, evidenceRowsOmitted: 0, notes };
 }
 
-/**
- * Read the site's keyword evidence and compare each form with its own history.
- *
- * Scope to the current project and site. A historical review has an inclusive cutoff.
- */
-export async function readDemandTrends(
-  db: TrendDb,
-  input: { siteId: string; projectId: string | null; limit?: number; cutoff?: Date; includeAll?: boolean },
-): Promise<DemandTrends> {
-  const evidenceLimit = Math.max(1, input.limit ?? DEMAND_TREND_EVIDENCE_LIMIT);
-  if (input.includeAll && !input.projectId) {
-    return emptyTrends(["Demand measurements unavailable: no project scope."]);
-  }
-  const where: Prisma.EvidenceRecordWhereInput = {
+type TrendScope = { siteId: string; projectId: string | null; cutoff?: Date; includeAll?: boolean };
+
+export function keywordEvidenceWhere(input: TrendScope): Prisma.EvidenceRecordWhereInput {
+  return {
     kind: "keyword_metrics",
     siteId: input.siteId,
     ...(input.projectId ? { projectId: input.projectId } : {}),
@@ -312,6 +302,18 @@ export async function readDemandTrends(
       OR: [{ supersededById: null }, { supersededBy: { createdAt: { gt: input.cutoff } } }],
     } : { supersededById: null }),
   };
+}
+
+/** Compare each form with its own history, through the inclusive cutoff. */
+export async function readDemandTrends(
+  db: TrendDb,
+  input: TrendScope & { limit?: number },
+): Promise<DemandTrends> {
+  const evidenceLimit = Math.max(1, input.limit ?? DEMAND_TREND_EVIDENCE_LIMIT);
+  if (input.includeAll && !input.projectId) {
+    return emptyTrends(["Demand measurements unavailable: no project scope."]);
+  }
+  const where = keywordEvidenceWhere(input);
 
   let records: Array<{
     id: string;

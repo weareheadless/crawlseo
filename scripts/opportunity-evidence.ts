@@ -11,6 +11,7 @@ import { queryPageTotals } from "@/lib/research/query-page-totals";
 import { lookupCompetitiveObservations } from "@/lib/research/competitive-observations";
 import { competitionRows } from "@/lib/research/replay-competition";
 import { replayWork } from "@/lib/research/replay-work";
+import { linkDemand, replayDemand } from "@/lib/research/replay-demand";
 import { indexOpportunityHistory } from "@/lib/research/opportunity-history";
 import { compareCapture, compareCrawls } from "@/lib/research/opportunity-changes";
 
@@ -102,6 +103,8 @@ async function main() {
             publishedAt: true, retrievedAt: true, contentHash: true, excerpt: true },
           orderBy: [{ retrievedAt: "desc" }, { id: "asc" }],
         });
+        const { findings: originals, keywords } = await replayDemand(tx, { projectId: site.projectId, siteId: site.id, cutoff });
+        const findings = linkDemand(originals, keywords, competition);
         const totals = queryPageTotals(search);
         const priorReviews = historyFor(site.projectId, site.id);
         const last = priorReviews.at(-1);
@@ -123,12 +126,16 @@ async function main() {
           }
           if (!priorDirectory) throw new Error("Missing prior capture");
         }
-        const records = { pages, search, ga4, competition, research, work };
+        const records = { pages, search, ga4, competition, research, work, findings, keywords };
         const changes = [];
         const absent: Record<string, number> = {};
         const workVersion = 2;
         const incomparable = [];
         for (const source of Object.keys(records) as (keyof typeof records)[]) {
+          if ((source === "findings" || source === "keywords") && priorDirectory && priorCounts[source] === undefined) {
+            incomparable.push({ source, reason: "No prior demand inventory", records: records[source].length });
+            continue;
+          }
           if (source === "work" && priorDirectory && previousWorkVersion !== workVersion) {
             incomparable.push({ source, reason: "Changed measurement fields", records: work.length });
             continue;
@@ -150,6 +157,8 @@ async function main() {
           },
           competition: competition.length, competitionCoverage: history.coverage, dedicatedSchema: dedicated,
           work: work.length, workCoverage: coverage, research: research.length,
+          findings: findings.length, keywords: keywords.length,
+          demandScope: "Current findings as captured; proposed queries are hypotheses. queryMatches are text matches only, across dates and locales; check originals. Keywords include missing values. Exclude locale conflicts. trendMonths are dated provider months before observation; overlapping histories are not additive.",
           priorReviews, investigationHistoryVersion: 1, inventoryVersion: 1,
           story, storyScope: "Project brandscript. Check site applicability; only trusted stories are owner accepted.",
           earlierSearch: earlierSearch.length, earlierSearchEndExclusive: start,
@@ -161,7 +170,7 @@ async function main() {
           previousCrawl, previousPages: previousPages.length, crawlChanges: adjacent.changes.length,
           absentSincePreviousCrawl: previousCrawl ? adjacent.absent : null,
           limitations: "Two latest distinct completed crawl times where available. Coverage can differ; crawl times do not date publication. GSC report dates, import times unknown. Stored observations only; missing coverage is unknown. Work status alone cannot establish impact." });
-        for (const [name, rows] of Object.entries({ pages, search, ga4, totals, competition, work, research })) {
+        for (const [name, rows] of Object.entries({ pages, search, ga4, totals, competition, work, research, findings, keywords })) {
           save(`${key}/${name}.json`, rows);
         }
       }

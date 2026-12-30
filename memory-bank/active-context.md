@@ -1,19 +1,26 @@
-# Handoff · 2026-12-29
+# Handoff · 2026-12-30 UTC
 
 Check `feat/marketing-intelligence`, the diff and draft PRs
 [CrawlSEO #314](https://github.com/weareheadless/crawlseo/pull/314) and
 [platform #40](https://github.com/weareheadless/platform/pull/40) before resuming.
 See STATE for replay commands and #310 for the disposable release proof.
 
-Use D011 for ongoing tests. `../mi-blind-1/report.json` is a separate
+Use D011 and D012. `../mi-demand-2` is a read-only 17-site capture with
+271 findings, 2,807 keyword records and 42 dated series. Three-site
+specialists used identical originals in `../mi-demand-1` before query links
+were added. `node --import tsx ../mi-demand-2/validate.cjs report` checks
+the synthesis and exclusively writes private proof. Of 135 proposed forms,
+seven had a volume observed since the first finding, eight had competition
+and only one had both. Timing and text establish no causal link.
+
+`../mi-blind-1/report.json` is a separate
 two-Astra benchmark. Sol prioritized six of eight submissions; two pairs
 overlap and one selected idea repeats an earlier crawl-only proposal missing
 from the supplied history. Check site and project IDs before attributing
 history. `../mi-market-time-1` splits external observations at December 1 UTC
 with fixed business context. Its single synthesis produced three checks on
-existing offers. Acquisition remains unproven. Start with SPEC, “Proving
-acquisition and growth”: audit matched visibility and reverse rankings
-before another generation run. No production inference during this test.
+existing offers. See SPEC, “Proving acquisition and growth”. Reverse rankings,
+Maps and measured acquisition remain open. No production inference during this test.
 
 Private `../mi-proof-1/opportunities.txt` and `proof.json` preserve five
 signed-in Astra proposals, Sol's three retained decisions and two holds,

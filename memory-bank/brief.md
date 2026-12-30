@@ -3,6 +3,8 @@
 CrawlSEO investigates how a business can grow through its website. Start
 with a site and a date. Connect crawl, search, analytics, competitor and
 market evidence to commercial opportunities and measure outcomes over time.
+Use accumulated research and demand history to find new customers beyond
+current visibility. Evaluate acquisition separately from repairs.
 WeAreHeadless owns business knowledge, accepted SB7 stories, owner decisions
 and execution coordination.
 

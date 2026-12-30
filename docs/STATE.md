@@ -160,6 +160,16 @@ not establish attribution. Prior reviews are readable in full by pagination.
 New automated captures retain all five validated specialist reports in that
 history. The opening brief lists their names; older observations cited in a
 report remain historical context and do not extend current citation access.
+
+Private captures expose `findings` (original research findings, including
+proposed forms and source IDs) and `keywords` (all eligible keyword evidence
+at cutoff, including missing values, locale conflicts and dated provider
+months). Both support exact-ID reads and citations, fingerprints and change
+tracking. `queryMatches` links phrases to keyword and competition records
+by case and whitespace only. Check dates, locale and intent separately.
+Links can change without the underlying finding changing. A prior capture
+without these collections is incomparable. Legacy undated arrays cannot
+establish chronology. The monthly pack remains a separate selection.
 Specialists may bookmark a current page ID. Reviewed histories resolve it to
 an exact URL for that specialist and site. The next inventory starts after
 the URL and wraps. A bookmark records a place, never proof of inspection.

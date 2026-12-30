@@ -39,3 +39,7 @@ the decisions were documented here.
   signed-in tests. Use Luna workers and one Astra synthesis for decisions.
   Keep Sol optional for independent benchmarks. The owner wants the costly
   model concentrated on synthesis and OpenAI only until further instruction.
+- **D012 · 2026-12-29** — Evaluate acquisition separately from repairs.
+  Read distinct research findings and keyword evidence directly because
+  monthly summaries select records and multiple projections may describe
+  one finding. Exact phrase links aid discovery; analysts judge relevance.

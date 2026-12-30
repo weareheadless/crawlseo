@@ -5,6 +5,10 @@ The engine behind SEO Opportunities investigates what is changing for their
 customers and business, develops opportunities, and learns from what happens
 after the owner acts. A site and a date are enough to start.
 
+The goal is continuous customer acquisition: discover demand beyond current
+visibility, decide where the business can win and measure qualified customers
+and commercial returns. Keep useful repairs separate in the evidence of success.
+
 This is the product plan. [STATE.md](STATE.md) describes the implementation.
 [GitHub #297](https://github.com/weareheadless/crawlseo/issues/297) tracks
 the work and its verification.
@@ -168,6 +172,13 @@ decision may be to wait or to do nothing. An empty recommendation set is
 valid; unavailable inference or invalid output is a failed run.
 
 ### Proving acquisition and growth
+
+Start with accumulated research. Give investigators direct access to findings,
+their source records, proposed search terms, dated keyword measurements and
+monthly demand history beyond the monthly report selections. Preserve links
+to subsequent search and answer observations where available. A suggested
+query is a hypothesis; a new article is not a measured change in demand.
+Surface missing measurements before spending again.
 
 Keep corrections, conversion improvements and acquisition distinct in
 evaluation. A useful repair does not demonstrate access to new customers.
