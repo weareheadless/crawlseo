@@ -197,7 +197,9 @@ valid; unavailable inference or invalid output is a failed run.
 
 The owner sees the director’s own explanation of the customer problem,
 the evidence, who would do what, what remains uncertain and how the business
-would judge the result. Show what needs the owner's input and why. Link a
+would judge the result. Require separate statements of the observation and
+the owner's part, including when any input is needed. Older ideas missing
+either statement need a fresh review. Link a
 question only when WAH has the matching open conversation record. A decision
 to wait keeps its reason. An unavailable review must never promote the first
 open SEO task to a marketing recommendation.

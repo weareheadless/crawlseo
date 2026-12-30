@@ -39,9 +39,11 @@ Platform `b1a5e749` fixed the cutoff and passed with CrawlSEO `288786c`.
 Local suite: 4,010 passed, 130 skipped. Both PR checks passed at `633a2cb`.
 The branch mounts dashboard strategy and scope reads. See STATE for binding
 requirements. Companion `../mi-owner-priorities` replaces the SEO fallback.
-Private `../mi-fleet-315`: use `node --import tsx` with `owner-check.cjs verify`,
-`owner-route.cjs verified control-verified solo-verified independent-first-verified owner-verified`
-then `owner-integration.cjs` for the disposable HTTP proof. The latter runs
+Private `../mi-fleet-315`: use `node --import tsx` with `decision-check.cjs verify`,
+`decision-route.cjs verified control-verified solo-verified independent-first-verified owner-verified decision-verified`
+then `decision-integration.cjs` for the disposable HTTP proof. Use `python3 decision-browser.py`
+on the resulting HTML and `node --import tsx decision-replies.cjs` for synthetic answers.
+The integration script runs
 a temporary test in the companion checkout. No live bindings or messages.
 Use the previous prompt at `6a8165a` for `check.cjs verify`, `check.cjs control`,
 `cli-proof.cjs` and `reply-proof.cjs` with `node --import tsx`. Preserve

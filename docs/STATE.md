@@ -272,7 +272,7 @@ no production binding, refresh process or deployment is established.
 
 Platform `4a125f50` promoted the first open `board.thisMonth` item, which
 `bf7e7d9` picked by plan order. The companion fix removes this dependency.
-Local HTTP replay with disposable registry, viewer and bindings rendered
+The initial HTTP replay with disposable registry, viewer and bindings rendered
 71 views (four 17-site experiments and three new director reviews), 35
 proposals and 42 holds. All original fields checked in the owner view
 survived rendering. No unsent question became a conversation link.
@@ -281,6 +281,16 @@ OpenAI synthesis. A separate review matched all seven titles and citation
 lists and found no material factual error. Six ideas depended on answers.
 Search activity does not establish demand for an outreach campaign. Neither
 owner comprehension nor commercial impact has been measured.
+
+New director proposals require `observation` and `ownerRole` in addition to
+the case, change, uncertainty, measure, title and original references. WAH
+withholds incomplete historical proposals individually. A repeat with the
+same 24 reports produced four proposals, three holds and six unsent questions.
+The 74-view replay (222 HTTP reads) checked historical suppression and current
+rendering. Chromium exercised the three new server-rendered pages at 390 and
+1280 pixels, including keyboard access to measurement. Eighteen simulated
+reply branches preserved the plan. These runs used disposable identities.
+
 [WAH's current references](https://github.com/weareheadless/platform/issues/41#issuecomment-8209658944)
 identify a business and site. They establish neither individual approval nor
 a durable link between an accepted CrawlSEO brief and a WAH Job.

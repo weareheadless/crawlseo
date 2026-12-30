@@ -124,6 +124,7 @@ it("restores the matching proposal when the last review covered different work",
   const team = setup();
   team.recommendations[1].dependsOn = ["F2"];
   const proposal = { title: "Second proposal", case: "Evidence", change: "Test",
+    observation: "Weekend enquiries", ownerRole: "Confirm availability",
     measure: "Bookings", uncertainty: "Capacity", sources: ["pages:p"] };
   const evidence = { ...snapshot, pages: [{ id: "p" }], context: { ...snapshot.context, pages: 1 } };
   const full = hold(1);
@@ -192,6 +193,7 @@ it.each([true, false])("links a changed proposal only to retained facts (retaine
     const { strategy } = hold(1);
     const [first] = strategy.decisions;
     return { notes: "Revised", opportunities: [{ title: "Test", case: "Evidence", change: "Experiment",
+      observation: "Weekend enquiries", ownerRole: "Confirm availability",
       measure: "Bookings", uncertainty: "Capacity", sources: ["pages:p"] }], strategy: { ...strategy, decisions: [
       { ...first, disposition: "change", dependsOn: retained ? ["F1"] : ["F2"], proposalIndex: 0 },
       { ...first, id: "O2", dependsOn: [] },
@@ -281,6 +283,7 @@ it("returns a verified observation once to every role in the next eligible cycle
   const initial = { team: newTeam(scope, 1, []), cycles: [], outcomes: [] };
   expect(() => observe(initial, raw, now)).toThrow("Unknown strategy revision");
   const proposal = { title: "Test", case: "Evidence", change: "Experiment",
+    observation: "Weekend enquiries", ownerRole: "No input needed",
     measure: "Bookings", uncertainty: "No control", sources: ["pages:p"] };
   const evidence = { ...snapshot, pages: [{ id: "p" }], context: { ...snapshot.context, pages: 1 } };
   const first = await reviewCycle(initial, evidence, "first", vi.fn(), async ({ messages }) => {
@@ -336,6 +339,7 @@ it("runs a dated team through persistent questions, scoped feedback, failure and
     if (revision) return hold(revision);
     const initial = hold(0);
     return { ...initial, opportunities: [{ title: "Test", case: "Evidence", change: "Experiment",
+      observation: "Weekend enquiries", ownerRole: "Confirm availability",
       measure: "Bookings", uncertainty: "Capacity", sources: ["pages:p"] }],
       strategy: { ...initial.strategy, questions: [q], decisions: [
         { ...initial.strategy.decisions[0], disposition: "change", proposalIndex: 0 },
@@ -391,6 +395,7 @@ it("persists a trusted plan separately from delivery and returns observed result
     const base = hold(0);
     const ids = ["O1", "O2"];
     return { ...base, opportunities: ids.map(title => ({ title, case: "Evidence", change: "Experiment",
+      observation: "Weekend enquiries", ownerRole: "No input needed",
       measure: "Bookings", uncertainty: "No control", sources: ["pages:p"] })),
       strategy: { ...base.strategy, decisions: ids.map((id, proposalIndex) => ({ ...base.strategy.decisions[0],
         id, disposition: "change", dependsOn: [], proposalIndex })) } };

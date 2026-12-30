@@ -7,6 +7,16 @@ const references = new Set(["context", "pages:a"]);
 const check = (...opportunities: unknown[]) => checkSubmission({ notes: "Coverage", opportunities }, references);
 const review = (...priorities: number[]) => ({ assessment: "Review", priorities });
 
+it("requires a distinct observation and owner role for new director recommendations", () => {
+  const complete = { ...proposal, observation: "Two requests", ownerRole: "Confirm dates before booking" };
+  const { entries } = checkSubmission({ notes: "Review", opportunities: [
+    proposal, { ...complete, ownerRole: " " }, { ...complete, observation: "" }, complete,
+  ] }, references, true);
+  expect(entries.slice(0, 3).every(entry => entry.errors?.length)).toBe(true);
+  expect(entries[3].opportunity).toEqual(complete);
+  expect(check(complete).entries[0].opportunity).toEqual(complete);
+});
+
 it("keeps exact query and URL identities, observed days and impression-weighted positions", () => {
   const row = { query: "a+b", page: "/a", clicks: 0, impressions: 2, position: 10, date: new Date("2026-01-01Z") };
   const totals = queryPageTotals([

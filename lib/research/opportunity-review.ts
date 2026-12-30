@@ -10,6 +10,7 @@ const proposal = z.object({
   title: text, case: text, change: text, measure: text, uncertainty: text,
   sources: z.array(text).min(1),
 }).strict();
+const directorProposal = proposal.extend({ observation: text, ownerRole: text });
 export const strategy = z.object({
   questions: z.array(factRequest).optional(),
   objective: text, audience: text, offer: text, channels: z.array(text),
@@ -27,13 +28,13 @@ const review = z.object({
 
 /** Validate site-local references only. A reviewer still has to inspect the
  * original records to judge support. Keep invalid entries at their indexes. */
-export function checkSubmission(raw: unknown, references: ReadonlySet<string>) {
+export function checkSubmission(raw: unknown, references: ReadonlySet<string>, director = false) {
   const { opportunities, notes, strategy } = submission.parse(raw);
   return {
     notes,
     ...(strategy && { strategy }),
     entries: opportunities.map((value, index) => {
-      const parsed = proposal.safeParse(value);
+      const parsed = (director ? directorProposal : z.union([directorProposal, proposal])).safeParse(value);
       if (!parsed.success) return { index, errors: parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`) };
       const errors = parsed.data.sources.filter(id => !references.has(id)).map(id => `Unknown reference: ${id}`);
       if (!parsed.data.sources.some(id => id !== "context")) errors.push("Missing original observation");

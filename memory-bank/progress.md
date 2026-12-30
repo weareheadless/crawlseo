@@ -5,7 +5,7 @@
 
 Checked items describe local work. Record CI and live proof separately.
 
-- [x] Replace the first-open-job fallback in the companion Marketing overview; verify 213 local HTTP reads for 71 views (#303).
+- [x] Replace the first-open-job fallback; verify 222 local HTTP reads for 74 views, including older incomplete ideas and three new reviews (#303).
 - [ ] Establish current trusted dashboard bindings and verify the authorised release on both sides.
 
 - [x] Compare 17 same-capture OpenAI reviews, prior-strategy continuity and an independent analyst; audit cited proposal originals (#302). Commercial superiority remains unproven.
