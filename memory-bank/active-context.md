@@ -37,9 +37,13 @@ items with one event in the cycle. For #43 run both `scripts/marketing-plan.ts`
 as documented in STATE and `node --import tsx ../coord-plan-43/scripts/verify-marketing-plan.mjs`.
 Platform `b1a5e749` fixed the cutoff and passed with CrawlSEO `288786c`.
 Local suite: 4,010 passed, 130 skipped. Both PR checks passed at `633a2cb`.
-The dashboard adapter is unmounted;
-`dashboard.cjs` injects a synthetic registry and trusted mapping for 17 reads.
-Private `../mi-fleet-315`: run `check.cjs verify`, `check.cjs control`,
+The branch mounts dashboard strategy and scope reads. See STATE for binding
+requirements. Companion `../mi-owner-priorities` replaces the SEO fallback.
+Private `../mi-fleet-315`: use `node --import tsx` with `owner-check.cjs verify`,
+`owner-route.cjs verified control-verified solo-verified independent-first-verified owner-verified`
+then `owner-integration.cjs` for the disposable HTTP proof. The latter runs
+a temporary test in the companion checkout. No live bindings or messages.
+Use the previous prompt at `6a8165a` for `check.cjs verify`, `check.cjs control`,
 `cli-proof.cjs` and `reply-proof.cjs` with `node --import tsx`. Preserve
 the original files. `comparison.json` is write-once. The fleet study
 and earlier three-site work are separate branches. The 84 cloned answer,

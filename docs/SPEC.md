@@ -195,6 +195,13 @@ learns from results. Preserve meaningful disagreement. The most useful
 decision may be to wait or to do nothing. An empty recommendation set is
 valid; unavailable inference or invalid output is a failed run.
 
+The owner sees the director’s own explanation of the customer problem,
+the evidence, who would do what, what remains uncertain and how the business
+would judge the result. Show what needs the owner's input and why. Link a
+question only when WAH has the matching open conversation record. A decision
+to wait keeps its reason. An unavailable review must never promote the first
+open SEO task to a marketing recommendation.
+
 ### Proving acquisition and growth
 
 Start with accumulated research. Give investigators direct access to findings,

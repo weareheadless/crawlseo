@@ -79,12 +79,16 @@ export function captureDigest(snapshot: Snapshot) {
   return hash.digest("hex");
 }
 
+export function historyPath(root: string, mapping: Scope, version: number) {
+  const prefix = createHash("sha256").update(JSON.stringify(
+    [mapping.business, mapping.project, mapping.site])).digest("hex");
+  return join(root, `${prefix}.${version}.json`);
+}
+
 /** Private replay store. Immutable versions; racing reviewers cannot both
  * replace the same head. Directories are supplied by the trusted local runner. */
 export function historyStore(root: string, mapping: Scope) {
-  const prefix = createHash("sha256").update(JSON.stringify(
-    [mapping.business, mapping.project, mapping.site])).digest("hex");
-  const path = (n: number) => join(root, `${prefix}.${n}.json`);
+  const path = (n: number) => historyPath(root, mapping, n);
   function load() {
     let version = 0;
     let history: History | undefined;

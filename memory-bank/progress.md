@@ -5,6 +5,9 @@
 
 Checked items describe local work. Record CI and live proof separately.
 
+- [x] Replace the first-open-job fallback in the companion Marketing overview; verify 213 local HTTP reads for 71 views (#303).
+- [ ] Establish current trusted dashboard bindings and verify the authorised release on both sides.
+
 - [x] Compare 17 same-capture OpenAI reviews, prior-strategy continuity and an independent analyst; audit cited proposal originals (#302). Commercial superiority remains unproven.
 - [x] Preserve open requests across changes with the same explicit dependency; hide accepted and stale proposals after plan projection (#315).
 - [ ] Reconcile existing accepted briefs and running tasks with Jobs before cutover (#303). The disposable comparison found separate identities.

@@ -257,10 +257,30 @@ reports, 239 of 317 citations were current pages, one was GA4 and none were
 keyword records. Citation counts cannot establish which evidence was read.
 The experiment does not prove a repeatable SEO, SB7 or sales advantage.
 
-`lib/platform/marketing-strategy.ts` is a dashboard-only GET adapter tested
-against disposable histories. It requires one qualified site reference for
-the same business, checks the active registry and omits the scope's owner ID.
-It has no live route. The server must supply a trusted strategy reader.
+The branch serves dashboard-only GETs at
+`/api/internal/platform/projects/{projectRef}/strategy` and `/strategy/scope`
+with the sole query parameter `siteId=platform:<business>:<site>`. Both
+require a unique non-retired project and site. WAH checks native identity
+before and after the read. The response omits the scope's owner ID.
+`MARKETING_DASHBOARD_ROOT` is one optional absolute server path to a trusted
+read-only mount. `bindings.json` must be an array of exact
+`{business, project, site, owner, version}` records referencing immutable
+history files from `historyPath`. Missing, ambiguous, changed or superseded
+bindings cannot return a proposal. Never point this at evaluation data.
+WAH must supply verified identities and keep the selected version current;
+no production binding, refresh process or deployment is established.
+
+Platform `4a125f50` promoted the first open `board.thisMonth` item, which
+`bf7e7d9` picked by plan order. The companion fix removes this dependency.
+Local HTTP replay with disposable registry, viewer and bindings rendered
+71 views (four 17-site experiments and three new director reviews), 35
+proposals and 42 holds. All original fields checked in the owner view
+survived rendering. No unsent question became a conversation link.
+The new reviews used 24 recorded specialist reports and fresh signed-in
+OpenAI synthesis. A separate review matched all seven titles and citation
+lists and found no material factual error. Six ideas depended on answers.
+Search activity does not establish demand for an outreach campaign. Neither
+owner comprehension nor commercial impact has been measured.
 [WAH's current references](https://github.com/weareheadless/platform/issues/41#issuecomment-8209658944)
 identify a business and site. They establish neither individual approval nor
 a durable link between an accepted CrawlSEO brief and a WAH Job.
