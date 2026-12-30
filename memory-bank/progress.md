@@ -5,6 +5,9 @@
 
 Checked items describe local work. Record CI and live proof separately.
 
+- [ ] Prove one asynchronous owner update across WAH and intelligence (#315).
+- [ ] Verify one strategy across assignments, delivery and outcomes (platform #41).
+
 - [x] Route scheduled acquisition through the bundle and reuse receipts on repair.
 - [x] Persist research checkpoints and guard takeover by job and attempt.
 - [x] Verify distinct ranking observations for one URL on disposable PostgreSQL.

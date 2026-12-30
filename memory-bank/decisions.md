@@ -43,3 +43,8 @@ the decisions were documented here.
   Read distinct research findings and keyword evidence directly because
   monthly summaries select records and multiple projections may describe
   one finding. Exact phrase links aid discovery; analysts judge relevance.
+- **D013 · 2026-12-30** — One marketing team per business. Separate channel
+  planning can produce competing priorities. Specialists can initiate work;
+  one director proposes strategy, WAH holds the accepted plan and Jobs
+  coordinates authorised execution. Owner answers inform decisions without
+  granting approval. [Joint verification](https://github.com/weareheadless/platform/issues/41)

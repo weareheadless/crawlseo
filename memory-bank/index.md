@@ -1,5 +1,8 @@
 # Repository memory
 
+**D013 · [Platform #41](https://github.com/weareheadless/platform/issues/41):**
+One marketing team. Start joint verification with [#315](https://github.com/weareheadless/crawlseo/issues/315).
+
 **Phase 1 · [#299](https://github.com/weareheadless/crawlseo/issues/299):** unify scheduled SEO and verify an unattended cycle.
 **[Draft #314](https://github.com/weareheadless/crawlseo/pull/314):** persistent investigation and dated analytics reads under #298.
 **[#301](https://github.com/weareheadless/crawlseo/issues/301):** four acquisition hypotheses and one conversion test await owner review. Keep private outputs outside git.

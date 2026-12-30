@@ -1,9 +1,10 @@
 # Marketing intelligence
 
-WeAreHeadless (WAH) helps owners grow their business through their website.
-The engine behind SEO Opportunities investigates what is changing for their
-customers and business, develops opportunities, and learns from what happens
-after the owner acts. A site and a date are enough to start.
+Each business has one marketing team, one living strategy and one owner
+conversation in WeAreHeadless (WAH). The team works across the website,
+search, articles and social media. The owner sets goals and constraints.
+The marketing director reconciles specialist advice into a shared plan and
+learns from what happens after the owner acts.
 
 The goal is continuous customer acquisition: discover demand beyond current
 visibility, decide where the business can win and measure qualified customers
@@ -16,17 +17,25 @@ the work and its verification.
 ## Responsibility
 
 **WAH** owns the business knowledge, the owner's accepted SB7 stories, the
-owner experience, decisions and execution coordination. The owner supplies
+conversation, accepted plan, decisions and execution coordination. The owner supplies
 facts, accepts or revises the story and decides what work to do. Use the same
 knowledge and story across applications, with revision and trust recorded.
 Distinguish an owner's statement from a customer's words, a model's inference
 and a measured observation. Only verified proof belongs in published claims.
 
 **The marketing engine** owns the crawl, analytics, market research, SEO
-modelling, intelligence, recommendations and measurement. It serves WAH
+modelling, strategic reasoning, recommendations and measurement. It serves WAH
 through the existing application connection. Existing storage and delivery
 adapters stay in service as responsibilities move. Change shared contracts
 compatibly, producer first.
+
+**WAH Jobs** tracks authorised assignments, dependencies, attempts and
+delivery. Editorial supports writing and verification, Cicero social
+production and distribution, and Site Agent website changes. Preserve
+their specialist checks, CMS boundaries and delivery safeguards. Each
+assignment traces to the agreed objective, opportunity revision, scope and
+success measure. Reuse existing decisions and tasks across applications;
+there must be only one effective acceptance of a revision.
 
 **One app, many tenants.** The same jobs, tools and contracts serve every
 business, market and language. Identity, isolation and external mappings are
@@ -96,6 +105,9 @@ zero are distinct.
 | Continuously | Develop and revisit opportunities as evidence, owner decisions and outcomes accumulate. |
 
 Respect the owner's existing research policy, permissions and spending limits.
+Research and monitoring recur independently. Schedule production against
+agreed work on one calendar. An empty slot creates no obligation to publish.
+Inventory existing triggers and prove replacements before retiring overlap.
 The monthly review covers the previous closed month from the second local
 day. It can proceed independently of the new month's purchases. Show the
 cutoff and any missing periods, integrations or sources.
@@ -135,6 +147,9 @@ give them room to follow different lines of enquiry:
 - **Competition:** understand the alternatives customers consider, why they might choose differently and what is changing for this business. Investigate weekly, including markets where the site has little or no visibility.
 - **Search:** visibility, unmet demand, search behaviour and the site's SEO performance.
 - **Website and customer experience:** how the website serves customers and the business, including weaknesses and changes across the site.
+- **Brand strategy:** customer motivations, positioning, SB7 and the proof behind claims.
+- **Copywriting:** reader needs, arguments, stories and opportunities to improve existing material or create new work.
+- **Social media management:** audiences, conversations, formats, partnerships and the role of social channels in the customer journey.
 - **Longitudinal analytics:** a dedicated monthly investigation of how the business has evolved over the available GSC and GA4 history, with dated website changes and comparable periods. Preserve seasonality, sparse history, tracking changes and uncertainty in the evidence available to the analyst.
 
 Owner-named rivals and domains appearing in search are leads. A publisher
@@ -159,6 +174,15 @@ work worth considering. Keep the underlying facts, inference and uncertainty
 distinguishable. A useful proposal explains the business case, the change
 and how the owner could tell whether it helped. Avoid duplicating open,
 accepted or delivered work.
+
+Any specialist can originate an opportunity or challenge a priority before
+work is assigned. The marketing director weighs the alternatives against
+capacity, evidence, expected commercial value and existing commitments.
+Keep the current objective, audience, offer, chosen channels, rationale and
+outcome measure with the plan revision. On review, explain what continues,
+changes or stops and why. Preserve prior versions. A fresh suggestion alone
+does not displace an existing commitment. A single channel or no work can
+be the right decision.
 
 Use OpenAI Luna for specialist investigations and one Astra synthesis pass
 for strategic opportunity development and prioritisation. Keep each site's
@@ -232,6 +256,16 @@ the existing purchase and approval rules.
 
 ## Owner decisions and outcomes
 
+The owner can volunteer information or answer asynchronously. Check existing
+knowledge and open questions first. When an answer could change a decision,
+explain why it matters and link the affected work. Reuse an explicit shared
+question across specialists; similar wording alone cannot merge requests.
+Keep unknown, dismissed and unanswered questions distinct. Continue unrelated
+work while waiting. Preserve source, author, date, revision and applicability
+of replies. Reconsider affected recommendations once per relevant update.
+Late replies cannot silently overwrite newer facts or revive superseded work.
+Messages confer no authority to prepare, spend, contact others or publish.
+
 WAH presents the latest validated priorities with their date, supporting
 evidence and uncertainty. Keep open plan inventory and accepted work
 accessible independently. A hold cannot be filled by a score or by restoring
@@ -240,6 +274,10 @@ Keep compatibility fields such as `thisMonth` empty when superseded.
 
 Owner acceptance records the decision and permits preparation of the agreed
 work. Preserve its scope, target, dated baseline, success measure and history.
+Recheck scope and revision before dispatch. Superseded work cannot proceed
+on stale approval. Recover retries without duplicating assignments or delivery.
+Show partial failures separately for each destination. Outreach also requires
+explicit human confirmation.
 Briefs carry relevant story context and trusted proof. **Nothing publishes
 automatically.** Delivery requires human confirmation and live verification.
 For Wix follow [the delivery contract](wix-delivery.md): HEAD packets only,
@@ -253,14 +291,22 @@ to future investigations and strategy.
 
 ## Build and verification
 
+Coordinate with [platform #41](https://github.com/weareheadless/platform/issues/41).
+First prove [one owner answer](https://github.com/weareheadless/crawlseo/issues/315)
+on a disposable business with sibling sites and an unrelated business.
+Exercise duplicate and out-of-order replies, capacity changes, stale decisions
+and isolation. Then follow one objective through multiple assignments,
+partial failure, verified delivery and a subsequent strategy review. Record
+simulated, observed and commercially attributed outcomes separately.
+
 | Phase | Scope | Proof |
 | --- | --- | --- |
 | 1 | Unify scheduled SEO, research, trends, acquisition, mapping and opportunity production. Limit cleanup to conflicting or duplicate paths in this flow. | An unattended cycle respects policy, site ownership, evidence freshness, spend and retry limits. |
 | 2 | Shared evidence, persistent intelligence and incremental coverage. | Retrieve original sources beyond initial context and replay at a cutoff across large and shared projects. |
-| 3 | Independent market, competition, search, website and monthly longitudinal investigations. | Unattended runs preserve the investigators' own findings, coverage and limitations, including sparse histories and an empty competitor list. |
+| 3 | Independent research, analytics, brand, copywriting, social and website investigations. | Unattended runs preserve findings, disagreements, coverage and limitations with sparse history or no competitors. Discovery can initiate ideas without triggering production. |
 | 4 | Continuous opportunity development. | Trace proposed work to evidence and past decisions, including businesses with little search visibility. |
-| 5 | Strategic challenge, priorities, long-term planning and learning. | Compare unedited decisions and subsequent outcomes against the prior single-analyst baseline. |
-| 6 | WAH decisions, execution coordination and measurement. | Verify the shared contract from review through owner decision, confirmed delivery and follow-up. |
+| 5 | Strategic challenge, shared priorities and learning. | Compare unedited decisions and outcomes with the prior single-analyst baseline; test continuity under unchanged evidence and revision after an owner update. |
+| 6 | WAH conversation, decisions, assignments and measurement. | Verify the shared contract from question through owner decision, confirmed delivery and follow-up across channels. |
 
 Preserve working integrations, storage, queue, delivery and measurement.
 Retire an overlapping path when its replacement is verified. Leave unrelated
