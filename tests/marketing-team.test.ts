@@ -106,6 +106,19 @@ it("persists before inference, resumes after failure and includes the previous s
     "next", vi.fn(), infer)).rejects.toThrow();
 });
 
+it("retains a pending reply until the review cutoff includes it", async () => {
+  const store = historyStore(root, scope);
+  store.commit(0, { team: setup(), cycles: [], outcomes: [] });
+  const early = { ...snapshot, context: { ...snapshot.context, cutoff: "2026-12-01T09:59:59Z" } };
+  const infer = vi.fn(async ({ messages }) => JSON.parse(messages[1].content).specialistInterpretations
+    ? hold(1) : { notes: "Independent", findings: [] });
+  await expect(reconsider(store, scope, "E1", event("E1"), early, vi.fn(), infer)).rejects.toThrow("cutoff");
+  expect(infer).not.toHaveBeenCalled();
+  expect(store.load().history!.team.reviews[0].state).toBe("pending");
+  expect(await reconsider(store, scope, "E1", event("E1"), snapshot, vi.fn(), infer)).toBe("replay");
+  expect(store.load().history!.team.reviews[0].state).toBe("reviewed");
+});
+
 it("admits a single effective result from simultaneous reviewers of the same reply", async () => {
   const store = historyStore(root, scope);
   store.commit(0, { team: setup(), cycles: [], outcomes: [] });

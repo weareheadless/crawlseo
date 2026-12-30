@@ -86,6 +86,8 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
   const { team, cycles } = structuredClone(history);
   const { projectId, siteId } = z.object({ projectId: z.string(), siteId: z.string() }).parse(snapshot.context.brief);
   const cutoff = z.string().datetime().parse(snapshot.context.cutoff);
+  if (team.events.some(e => Date.parse(e.payload.at) > Date.parse(cutoff)))
+    throw Error("Owner event after cycle cutoff");
   if (history.outcomes.some(o => Date.parse(o.observation.data.after.end) > Date.parse(cutoff)))
     throw Error("Outcome after cycle cutoff");
   if (projectId !== team.scope.project || siteId !== team.scope.site ||
