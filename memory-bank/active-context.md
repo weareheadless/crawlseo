@@ -8,8 +8,13 @@ See STATE for replay commands and #310 for the disposable release proof.
 Use D011 and D012. `../mi-demand-2` is a read-only 17-site capture with
 271 findings, 2,807 keyword records and 42 dated series. Three-site
 specialists used identical originals in `../mi-demand-1` before query links
-were added. `node --import tsx ../mi-demand-2/validate.cjs report` checks
-the synthesis and exclusively writes private proof. Of 135 proposed forms,
+were added. `proof.json` preserves two experiments on visible demand and a
+hold (203 citations). `control-proof.json` preserves the unchanged-evidence
+rerun with those decisions in history: two holds and a different offer test
+on a previously reviewed product (five citations). No new market signal.
+`measurement-plan.json` holds six validated domain requests, estimated
+USD 0.144. No purchases; check approval and reuse before proceeding.
+Of 135 proposed forms,
 seven had a volume observed since the first finding, eight had competition
 and only one had both. Timing and text establish no causal link.
 
