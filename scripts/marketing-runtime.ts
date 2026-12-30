@@ -21,6 +21,8 @@ const request = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("plan"), scope, plan: z.json() }).strict(),
   z.object({ operation: z.literal("measure"), evidence: z.json() }).strict(),
   z.object({ operation: z.literal("read") }).strict(),
+  z.object({ operation: z.literal("evidence"), opportunity: text,
+    revision: z.number().int().positive(), capture: text }).strict(),
 ]);
 
 function privatePath(path: string) {
@@ -58,6 +60,7 @@ async function main() {
     case "plan": return app.projectPlan(op.scope, op.plan);
     case "measure": return app.measure(op.evidence, new Date());
     case "read": return app.read();
+    case "evidence": return app.evidence(op.opportunity, op.revision, capture(op.capture));
   }
 }
 main().then(value => console.log(JSON.stringify(value))).catch(error => {

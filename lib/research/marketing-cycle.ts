@@ -71,6 +71,14 @@ export function observe(history: History, evidence: unknown, now: Date) {
 }
 type Infer = Parameters<typeof opportunitySession>[3];
 
+export function captureDigest(snapshot: Snapshot) {
+  const hash = createHash("sha256");
+  for (const name of Object.keys(snapshot).sort() as (keyof Snapshot)[]) {
+    if (snapshot[name] !== undefined) hash.update(JSON.stringify([name, snapshot[name]]));
+  }
+  return hash.digest("hex");
+}
+
 /** Private replay store. Immutable versions; racing reviewers cannot both
  * replace the same head. Directories are supplied by the trusted local runner. */
 export function historyStore(root: string, mapping: Scope) {
@@ -229,6 +237,7 @@ export async function reconsider(store: ReturnType<typeof historyStore>, mapping
   const latest = store.load();
   if (!latest.history?.team.reviews.some(r => r.state === "pending")) return result;
   const reviewed = await reviewCycle(latest.history, snapshot, `facts:${latest.version}`, record, infer, true);
+  reviewed.cycles.at(-1)!.inputDigest = captureDigest(snapshot);
   store.commit(latest.version, reviewed);
   return result;
 }

@@ -334,6 +334,11 @@ it("runs a dated team through persistent questions, scoped feedback, failure and
   expect(app().read()).toMatchObject({ status: "pending", items: [{ status: "pending", proposal: null }] });
   expect(await app().reply("E1", event("E1"), input)).toBe("replay");
   expect(app().read()).toMatchObject({ planRevision: 0, questions: [], items: [{ status: "hold", revision: 2, proposal: null }] });
+  expect(app().evidence("O1", 1, input)).toMatchObject({ originals: { "pages:p": { id: "p" } } });
+  expect(app().evidence("O1", 2, input)).toMatchObject({ proposal: null, originals: {} });
+  expect(() => app().evidence("O1", 1, { ...input, pages: [{ id: "p", text: "changed" }] })).toThrow("Unmatched");
+  await expect(app().run("foreign", { ...input, context: { ...input.context,
+    priorReviews: [{ ...foreign.context.brief, cutoff: input.context.cutoff }] } })).rejects.toThrow();
   infer.mockRejectedValueOnce(Error("offline"));
   await expect(app().run("second", input)).rejects.toThrow("offline");
   expect(app().read()).toMatchObject({ status: "failed", items: [{ status: "stale" }] });

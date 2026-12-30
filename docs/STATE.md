@@ -164,7 +164,11 @@ private v2 capture directory. `request` records an explicit dependency;
 can incur Gateway costs. Retry a failed reply with the original key and
 payload. `read` exposes dated current proposals, holds, questions, review
 state, accepted plan records and observations. Pending and failed reviews
-hide affected proposals. `plan` checks the supplied scope, objective,
+hide affected proposals. `evidence` takes `opportunity`, `revision` and
+`capture`. It returns the historical decision, proposal and cited originals
+only if the full capture matches the stored digest. Preserve the original
+capture outside the repository; a later crawl cannot substitute for it.
+`plan` checks the supplied scope, objective,
 proposal index and revisions. `measure` requires an accepted plan with a
 matching metric and unit. The caller authenticates WAH and supplies the
 effective permission and delivery records. No operation creates a Job.

@@ -1,9 +1,8 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { historyStore, observe, projectPlan, reconsider, reviewCycle, type History } from "./marketing-cycle";
+import { captureDigest, historyStore, observe, projectPlan, reconsider, reviewCycle, type History } from "./marketing-cycle";
 import { needsReview, newTeam, requestFact, type Scope } from "./marketing-team";
-import type { Snapshot } from "./opportunity-session";
+import { collections, optionalSources, type Snapshot } from "./opportunity-session";
 
 /** Read the current revision of each item, including across partial reviews.
  * Only WAH can authorize work. Never recover a priority from a superseded proposal. */
@@ -22,7 +21,8 @@ export function strategyView(history: History, mapping: Scope) {
       d.disposition === "hold" ? "hold" : needsReview(team, item) ? "conditional" : "proposed";
     const proposal = cycle && d && d.proposalIndex !== null && ["conditional", "proposed"].includes(status)
       ? z.object({ opportunities: z.array(z.unknown()) }).parse(cycle.output).opportunities[d.proposalIndex] : null;
-    return { ...item, status, cutoff: cycle?.cutoff, cycle: cycle?.key, proposal };
+    return { ...item, status, cutoff: cycle?.cutoff, cycle: cycle?.key,
+      planRevision: cycle?.planRevision, proposalIndex: proposal ? d?.proposalIndex : null, proposal };
   });
   const questions = team.questions.filter(q => q.status === "open").map(q => ({
     ...q, requests: q.requests.filter(r => items.some(i =>
@@ -52,13 +52,39 @@ export function marketingRuntime(root: string, mapping: Scope, record: (event: o
   }
   function checkSnapshot(snapshot: Snapshot) {
     const brief = z.object({ projectId: z.literal(scope.project), siteId: z.literal(scope.site) });
-    return z.object({ brief, cutoff: z.string().datetime() }).parse(snapshot.context).cutoff;
+    const { cutoff, priorReviews } = z.object({ brief, cutoff: z.string().datetime(),
+      priorReviews: z.array(brief.extend({ cutoff: z.string().datetime() })).optional() }).parse(snapshot.context);
+    if (priorReviews?.some(r => Date.parse(r.cutoff) > Date.parse(cutoff))) throw Error("Future review");
+    return cutoff;
   }
   return {
     initialize(planRevision: number, items: Parameters<typeof newTeam>[2]) {
       store.commit(0, { team: newTeam(scope, planRevision, items), cycles: [], outcomes: [], acceptedPlans: [] });
     },
     read: () => strategyView(current().history, scope),
+    evidence(opportunity: string, revision: number, snapshot: Snapshot) {
+      checkSnapshot(snapshot);
+      const cycle = current().history.cycles.find(c => c.decision.decisions.some(d =>
+        d.id === opportunity && d.previousRevision + 1 === revision));
+      if (!cycle?.inputDigest || cycle.inputDigest !== captureDigest(snapshot)) throw Error("Unmatched evidence capture");
+      const decision = cycle.decision.decisions.find(d => d.id === opportunity)!;
+      const proposal = decision.proposalIndex === null ? null :
+        z.object({ opportunities: z.array(z.object({ sources: z.array(z.string()) }).passthrough()) })
+          .parse(cycle.output).opportunities[decision.proposalIndex];
+      const wanted = new Set(proposal?.sources ?? []);
+      const originals = new Map<string, unknown>();
+      for (const name of [...collections, ...optionalSources]) {
+        for (const row of snapshot[name] ?? []) {
+          const ref = `${name}:${(row as { id: string }).id}`;
+          if (wanted.has(ref)) originals.set(ref, row);
+        }
+      }
+      // Context includes private business knowledge. Only return cited original rows.
+      wanted.delete("context");
+      if (originals.size !== wanted.size) throw Error("Incomplete evidence");
+      return structuredClone({ cycle: cycle.key, cutoff: cycle.cutoff, decision, proposal,
+        originals: Object.fromEntries(originals) });
+    },
     request(role: Parameters<typeof requestFact>[2], question: Parameters<typeof requestFact>[3]) {
       const { version, history } = current();
       const before = structuredClone(history.team.questions);
@@ -69,7 +95,7 @@ export function marketingRuntime(root: string, mapping: Scope, record: (event: o
     async run(key: string, snapshot: Snapshot) {
       const cutoff = checkSnapshot(snapshot);
       const { version, history } = current();
-      const inputDigest = createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
+      const inputDigest = captureDigest(snapshot);
       const prior = history.cycles.find(c => c.key === key);
       if (!key.trim() || key.startsWith("facts:") || (prior && prior.inputDigest !== inputDigest))
         throw Error("Invalid or conflicting cycle key");
