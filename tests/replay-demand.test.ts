@@ -1,7 +1,16 @@
 import { expect, it, vi } from "vitest";
-import { linkDemand, replayDemand } from "@/lib/research/replay-demand";
+import { linkDemand, linkKeywordSearch, replayDemand } from "@/lib/research/replay-demand";
 import { compareCapture } from "@/lib/research/opportunity-changes";
 import { excerpt, type Snapshot } from "@/lib/research/opportunity-session";
+
+it("separates absent, historical and missing queries without inventing changes in provider data", () => {
+  const input = ["bleu ciel", "ciel bleu", "bleu", null].map((query, i) => ({ id: String(i), dimensions: { query } }));
+  const linked = linkKeywordSearch(input, [{ query: " Bleu  Ciel" }, { query: "bleu ciel" }], [{ query: "bleu" }]);
+  expect(linked.map(row => row.searchRows)).toEqual([
+    { recent: 2, earlier: 0 }, { recent: 0, earlier: 0 }, { recent: 0, earlier: 1 }, null,
+  ]);
+  expect(compareCapture("keywords", linked, input).changes).toEqual([]);
+});
 
 it("links proposed forms literally across observations without treating changed links as new research", () => {
   const input = [{ id: "a", primaryQuery: "  Bleu  ciel", demandQueries: ["bleu ciel", "blanc"] }];

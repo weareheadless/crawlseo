@@ -9,7 +9,8 @@ export function compareCapture(source: Source, current: RecordRow[], previous?: 
   const identify = (row: RecordRow) => source === "pages" ? row.url : row.id;
   const version = (row: RecordRow) => createHash("sha256")
     .update(JSON.stringify(source === "pages" ? { ...row, id: undefined }
-      : source === "findings" ? { ...row, queryMatches: undefined } : row)).digest("hex");
+      : source === "findings" ? { ...row, queryMatches: undefined }
+      : source === "keywords" ? { ...row, searchRows: undefined } : row)).digest("hex");
   const old = new Map((previous ?? []).map(row => [identify(row), version(row)]));
   const seen = new Set<string>();
   if (previous && (old.size !== previous.length || old.has(undefined) || old.has(null))) throw new Error(`Invalid previous ${source} identity`);

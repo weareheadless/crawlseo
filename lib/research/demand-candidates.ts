@@ -35,6 +35,7 @@ export type ResearchCandidateSelection = {
   purchases: Array<{ query: string; evidenceId: string; locale: string }>;
   /** Distinct forms whose evidence was missing or mismatched in scope/provenance. */
   scopeExcluded: number;
+  scopeExcludedQueries: string[];
 };
 
 type CandidateDb = Pick<PrismaClient, "evidenceRecord" | "researchFinding" | "researchSource">;
@@ -187,6 +188,7 @@ export async function researchCandidateQueries(
     if (purchaseByKey.has(key)) excludedKeys.delete(key);
   }
   const purchases = [...purchaseByKey.values()];
+  const scopeExcludedQueries = claimed.filter(query => excludedKeys.has(normalize(query)));
   const limit = Math.max(1, input.limit ?? DEMAND_CANDIDATE_LIMIT);
   return {
     candidates: claimed,
@@ -194,6 +196,7 @@ export async function researchCandidateQueries(
     omitted: Math.max(0, purchases.length - limit),
     available: claimed.length + unclaimed.length,
     purchases: purchases.slice(0, limit),
-    scopeExcluded: excludedKeys.size,
+    scopeExcluded: scopeExcludedQueries.length,
+    scopeExcludedQueries,
   };
 }

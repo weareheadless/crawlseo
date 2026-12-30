@@ -1,14 +1,38 @@
 import type { Prisma } from "@prisma/client";
 import { keywordEvidenceWhere, monthsForQuery } from "./trend-delta";
 
+const normalize = (value: unknown) => typeof value === "string"
+  ? value.trim().toLowerCase().replace(/\s+/g, " ") : "";
+
+/** Count captured rows across all markets. Absence says nothing about
+ * uncaptured queries, related wording or the site's actual rank. */
+export function linkKeywordSearch<T extends { dimensions: Prisma.JsonValue }>(
+  keywords: T[], search: { query: string }[], earlierSearch: { query: string }[],
+) {
+  function counts(rows: { query: string }[]) {
+    const result = new Map<string, number>();
+    for (const row of rows) {
+      const key = normalize(row.query);
+      if (key) result.set(key, (result.get(key) ?? 0) + 1);
+    }
+    return result;
+  }
+  const recent = counts(search), earlier = counts(earlierSearch);
+  return keywords.map(row => {
+    const d = row.dimensions;
+    const key = normalize(d && typeof d === "object" && !Array.isArray(d) ? d.query : null);
+    return { ...row, searchRows: key ? {
+      recent: recent.get(key) ?? 0, earlier: earlier.get(key) ?? 0,
+    } : null };
+  });
+}
+
 /** Text matches are navigation aids. Neither purchase lineage nor market
  * equivalence follows from the same phrase appearing in two records. */
 export function linkDemand<T extends { primaryQuery: string | null; demandQueries: string[] }>(
   findings: T[], keywords: { id: string; dimensions: Prisma.JsonValue }[],
   competition: { id: string; query?: unknown }[],
 ) {
-  const normalize = (value: unknown) => typeof value === "string"
-    ? value.trim().toLowerCase().replace(/\s+/g, " ") : "";
   const links = new Map<string, string[]>();
   function add(value: unknown, ref: string) {
     const query = normalize(value);

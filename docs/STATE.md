@@ -178,6 +178,14 @@ The private capture now carries the project's SB7 story with its trust label.
 `monthly` holds dated site reviews with the original packs for valid reviews;
 `fields` can select paths such as `pack.trends.site` or `review.diagnosis`.
 `earlierSearch` contains stored query rows before the recent 56-day window.
+`keywords.searchRows` counts matching recent and earlier rows across countries
+after case and whitespace normalization. Missing query text gives `null`.
+Zero only indicates absence from the captured rows. Window changes do not
+count as new provider measurements.
+The automated discovery and review prompts include cited Search Console
+rows beside specialist and proposal claims (`citedSearch`, one excerpt
+budget, with an omitted count). Full originals remain available by ID.
+Reference validation alone cannot verify a claim's arithmetic.
 Recent totals and change comparisons retain their original scope. Query-row
 sums can differ from the site totals in a monthly pack. Historical reviews
 may include an incomplete month. Check dates, source and coverage before
@@ -489,7 +497,11 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   combine ranked queries and stored keyword forms with recently observed demand
   forms claimed by the approved taxonomy; the map review can veto them. Claimed
   research forms reserve 20% of the keyword-query cap, with omitted/unclaimed
-  and attribution-excluded counts reported. SERPs use eligible in-market ranked
+  and attribution-excluded counts reported. `researchDeferred` in the plan
+  and stored report lists each unclaimed or scope/provenance-excluded phrase
+  with its reason. Compact receipts count omitted phrases and point to the
+  full report. A phrase may still have measurements from another channel.
+  SERPs use eligible in-market ranked
   queries; paid AEO uses attributed, verbatim PAA questions from scoped SERPs,
   not generated coverage templates. Keyword discovery seeds are model-proposed
   from business facts, page titles and known queries, then capped. Seed inference

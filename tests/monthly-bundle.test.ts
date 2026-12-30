@@ -5,6 +5,7 @@ import {
   BundleCapError,
   BundleCredentialsError,
   buildNewsQueries,
+  buildBundleReport,
   planPaidCalls,
   rankQueries,
   resolveBundleCaps,
@@ -980,6 +981,20 @@ describe("monthly bundle run", () => {
     expect(result.plan.selected.keywordQueries).not.toContain("plomberie urgence");
     expect(result.plan.coverage.researchCandidatesScopeExcluded).toBe(1);
     expect(result.plan.coverage.researchCandidatesUnclaimed).toBe(2);
+    expect(result.plan.researchDeferred).toHaveLength(3);
+    expect(result.plan.researchDeferred).toEqual(expect.arrayContaining([
+      { query: "lampes artisanales", reason: "no_approved_topic_claim" },
+      { query: "plomberie urgence", reason: "no_approved_topic_claim" },
+      { query: "lampe sur mesure", reason: "scope_or_provenance_excluded" },
+    ]));
+    const report = buildBundleReport({
+      plan: result.plan, runId: "run-1", status: "COMPLETED", sections: [],
+      totalCostMicros: 0, paidCalls: 0, evidenceByKind: {}, runEvidenceByKind: {},
+      monthEvidenceByKind: {}, newsSources: 0, approvalReference: "test",
+      startedAt: new Date("2026-11-01T00:00:00Z"), completedAt: new Date("2026-11-30T00:00:00Z"),
+      warnings: [], errors: [],
+    });
+    expect(report.researchDeferred).toEqual(result.plan.researchDeferred);
   });
 
   it("dry run selects the bundle and makes no paid calls", async () => {

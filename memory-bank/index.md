@@ -4,7 +4,9 @@
 **[Draft #314](https://github.com/weareheadless/crawlseo/pull/314):** persistent investigation and dated analytics reads under #298.
 **[#301](https://github.com/weareheadless/crawlseo/issues/301):** demand-led acquisition replay with original findings and keyword history; keep customer outputs outside git.
 **[Platform #40](https://github.com/weareheadless/platform/pull/40):** site selection, monthly decisions and plan inventory.
-**Blockers:** Gateway probes refused all three specialist roles. Live paid verification needs approval; scheduled operation still needs a real run.
+**Blockers:** Gateway probes refused all three specialist roles. Costs approved;
+the existing bundles cannot add new requests on resume. Scheduled operation
+still needs a real run.
 
 Read only what the task needs:
 

@@ -41,6 +41,23 @@ const snapshot: Snapshot = {
   context: { pages: 1, search: 0, competition: 0, research: 0, work: 0, totals: 0, ga4: 0 },
   pages: [{ id: "p", text: "abc".repeat(5000) }], search: [], competition: [], research: [], work: [], totals: [], ga4: [],
 };
+it("shows cited originals once across windows and counts oversized rows left available by ID", async () => {
+  vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
+  vi.stubEnv("AI_GATEWAY_TOKEN", "test");
+  const infer = vi.fn().mockResolvedValue({ notes: "Hold", opportunities: [] });
+  const search = [{ id: "a", impressions: 5, clicks: 1 }, { id: "uncited" }];
+  const earlierSearch = [{ id: "big", query: "x".repeat(13000) }, { id: "a", position: 8.75 }];
+  await opportunitySession({ ...snapshot, search, earlierSearch,
+    context: { ...snapshot.context, search: 2, earlierSearch: 2 } }, undefined, vi.fn(), infer,
+    { specialists: { analytics: { notes: "Review", findings: [{
+      observation: "131 impressions", implication: "Unknown", uncertainty: "Check",
+      sources: ["search:a", "search:a", "earlierSearch:big", "earlierSearch:a"],
+    }] } } });
+  expect(JSON.parse(infer.mock.calls[0][0].messages[1].content).citedSearch).toEqual({
+    rows: { "search:a": search[0], "earlierSearch:a": earlierSearch[1] }, omitted: 1,
+  });
+});
+
 it("requires declared demand inventories and checks citations against the captured site", async () => {
   vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
   vi.stubEnv("AI_GATEWAY_TOKEN", "test");

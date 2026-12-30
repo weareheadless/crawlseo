@@ -158,6 +158,7 @@ describe("research demand candidates", () => {
 
     expect(selection.candidates).toEqual(["lampe artisanale"]);
     expect(selection.purchases).toEqual([]);
+    expect(selection.scopeExcludedQueries).toEqual(["lampe artisanale"]);
     expect(selection.scopeExcluded).toBe(1);
   });
 
@@ -210,6 +211,7 @@ describe("research demand candidates", () => {
       query: "Lampe Artisanale", evidenceId: "evidence-2026-11-18T10:00:00Z", locale: "fr:2250",
     }]);
     expect(selection.scopeExcluded).toBe(0);
+    expect(selection.scopeExcludedQueries).toEqual([]);
   });
 
   it("rejects an otherwise matching finding when its recorded provider locale disagrees", async () => {

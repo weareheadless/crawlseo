@@ -13,10 +13,21 @@ hold (203 citations). `control-proof.json` preserves the unchanged-evidence
 rerun with those decisions in history: two holds and a different offer test
 on a previously reviewed product (five citations). No new market signal.
 `measurement-plan.json` holds six validated domain requests, estimated
-USD 0.144. No purchases; check approval and reuse before proceeding.
+USD 0.144. Costs approved. No purchases: prior bundles lack these selections,
+one allowance is insufficient, and the live schema predates competitive
+snapshots. Use the next authorised bundle after compatible release. Maps
+requires accepted locations, absent in the three-site check.
 Of 135 proposed forms,
 seven had a volume observed since the first finding, eight had competition
 and only one had both. Timing and text establish no causal link.
+
+`../mi-demand-3` adds independently checked search-window counts to all
+2,807 measurements. A read-only job-map input check found all 135 forms;
+114 had no approved claim, 21 lacked matching scope/provenance. None
+qualified for the reserve. `../mi-public-1` holds six public page captures
+(four exact ranking URLs, two domain homepages), corrected citations and
+private specialist submissions. Two corrected reports contradicted cited
+search rows and were excluded from synthesis. Preserve both attempts.
 
 `../mi-blind-1/report.json` is a separate
 two-Astra benchmark. Sol prioritized six of eight submissions; two pairs

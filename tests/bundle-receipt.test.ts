@@ -16,6 +16,16 @@ const run = (report: unknown) => ({
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 
 describe("bounded bundle receipts", () => {
+  it("reports how many deferred forms remain in the full report", () => {
+    const researchDeferred = Array.from({ length: 1500 }, (_, i) =>
+      ({ query: `query ${i}`, reason: "no_approved_topic_claim" }));
+    const receipt = receiptFromRun(run({ researchDeferred }));
+    expect(bytes(receipt)).toBeLessThanOrEqual(BUNDLE_RECEIPT_MAX_BYTES);
+    expect(receipt.report).toMatchObject({
+      completeReportRunId: "run-receipt-1", researchDeferredOmitted: researchDeferred.length,
+    });
+  });
+
   it("counts the linked history written by real resumes and retains the original selection in storage", () => {
     const original = { selected: { keywordQueries: ["original"] }, previousAttempt: null };
     const report = {

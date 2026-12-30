@@ -11,7 +11,7 @@ import { queryPageTotals } from "@/lib/research/query-page-totals";
 import { lookupCompetitiveObservations } from "@/lib/research/competitive-observations";
 import { competitionRows } from "@/lib/research/replay-competition";
 import { replayWork } from "@/lib/research/replay-work";
-import { linkDemand, replayDemand } from "@/lib/research/replay-demand";
+import { linkDemand, linkKeywordSearch, replayDemand } from "@/lib/research/replay-demand";
 import { indexOpportunityHistory } from "@/lib/research/opportunity-history";
 import { compareCapture, compareCrawls } from "@/lib/research/opportunity-changes";
 
@@ -103,7 +103,8 @@ async function main() {
             publishedAt: true, retrievedAt: true, contentHash: true, excerpt: true },
           orderBy: [{ retrievedAt: "desc" }, { id: "asc" }],
         });
-        const { findings: originals, keywords } = await replayDemand(tx, { projectId: site.projectId, siteId: site.id, cutoff });
+        const { findings: originals, keywords: measurements } = await replayDemand(tx, { projectId: site.projectId, siteId: site.id, cutoff });
+        const keywords = linkKeywordSearch(measurements, search, earlierSearch);
         const findings = linkDemand(originals, keywords, competition);
         const totals = queryPageTotals(search);
         const priorReviews = historyFor(site.projectId, site.id);

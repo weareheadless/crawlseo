@@ -200,6 +200,11 @@ export type BundlePlan = {
     aeoQuestionEvidence: Array<{ question: string; evidenceId: string; rawResponseId: string; query: string }>;
     newsQueries: string[];
   };
+  /** Deferred from the research reserve. Other channels can observe the same phrase. */
+  researchDeferred: Array<{
+    query: string;
+    reason: "no_approved_topic_claim" | "scope_or_provenance_excluded";
+  }>;
   reuse: {
     keywordQueries: string[];
     discoverySeeds: string[];
@@ -1367,6 +1372,16 @@ export async function buildBundlePlan(input: {
       researchCandidateEvidence: researchForms.filter(({ query }) => selectedKeys.has(canonicalKeyword(query))),
       discoverySeeds: discovery.seeds, serpQueries, aeoQuestions, aeoQuestionEvidence, newsQueries,
     },
+    researchDeferred: [
+      ...researchSelection.unclaimed.map((query) => ({
+        query,
+        reason: "no_approved_topic_claim" as const,
+      })),
+      ...researchSelection.scopeExcludedQueries.map((query) => ({
+        query,
+        reason: "scope_or_provenance_excluded" as const,
+      })),
+    ],
     reuse: { keywordQueries: keywordReuse, discoverySeeds: discoveryReuse, discoverySources: reusedSources, serpQueries: serpReuse, aeoQuestions: aeoReuse },
     missing: { keywordQueries: missingKeywords, discoverySeeds: missingSeeds, discoverySources: missingSources, serpQueries: missingSerp, aeoQuestions: missingAeo },
     discovery: { source: proposed.source, model: proposed.model, error: proposed.error },
@@ -1519,9 +1534,11 @@ export function receiptFromRun(run: {
     sections: compactSections,
     omittedCount: Object.values(omittedFieldCounts).reduce((total, count) => total + count, 0),
     omittedFieldCounts,
+    researchDeferredOmitted: Array.isArray(report.researchDeferred) ? report.researchDeferred.length : 0,
     omittedSections: 0,
     omittedReceiptFields: [] as string[],
   };
+  summaryReport.omittedCount += summaryReport.researchDeferredOmitted;
   receipt.report = summaryReport;
 
   // Drop entire optional groups in a bounded number of passes. Re-serializing
@@ -1603,6 +1620,7 @@ export function buildBundleReport(input: {
       completedAt: input.completedAt.toISOString(),
     },
     selected: input.plan.selected,
+    researchDeferred: input.plan.researchDeferred,
     discovery: input.plan.discovery,
     reuse: input.plan.reuse,
     missing: input.plan.missing,
