@@ -159,6 +159,25 @@ it("admits a single effective result from simultaneous reviewers of the same rep
   expect(await run()).toBe("replay");
 });
 
+it("lets the director raise a missing fact for a new proposal and correct its revision once", async () => {
+  const team = newTeam(scope, 1, []);
+  const response = hold(0);
+  let attempts = 0;
+  const next = await reviewCycle({ team, cycles: [], outcomes: [] }, snapshot, "new", vi.fn(), async ({ messages }) => {
+    if (!JSON.parse(String(messages![1].content)).specialistInterpretations) return { notes: "Independent", findings: [] };
+    const request = { ...q, opportunityRevision: ++attempts === 1 ? 2 : 1 };
+    return { ...response, strategy: { ...response.strategy, questions: [request] } };
+  });
+  expect(attempts).toBe(2);
+  expect(team.questions).toEqual([]);
+  expect(next.team.questions).toMatchObject([{ status: "open", requests: [{ ...q, role: "director" }] }]);
+  expect(requestFact(next.team, scope, "social", q)).toBe("open");
+  expect(next.team.questions).toHaveLength(1);
+  expect(receiveFact(next.team, scope, "E1", event("E1"))).toBe("accepted");
+  expect(next.team.reviews).toMatchObject([{ opportunity: "O1", revision: 1 }]);
+  expect(next.team.planRevision).toBe(1);
+});
+
 it("corrects a bad specialist reference once and retains unanswered dependencies on the successor", async () => {
   const team = setup();
   const report = { notes: "Investigation", findings: [] };

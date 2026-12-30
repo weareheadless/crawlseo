@@ -8,7 +8,7 @@ const scopeSchema = z.object({ business: id, project: id, site: id, owner: id })
 export type Scope = z.infer<typeof scopeSchema>;
 const requestSchema = investigation.shape.questions.unwrap().element;
 type Request = z.infer<typeof requestSchema>;
-type Role = keyof typeof specialistJobs | "social_media_manager" | "copywriter";
+type Role = keyof typeof specialistJobs | "social_media_manager" | "copywriter" | "director";
 const eventSchema = z.object({
   kind: z.enum(["answer", "unsolicited", "unknown", "dismissed", "withdrawn"]),
   actor: id, at: z.string().datetime({ offset: true }), fact: id, baseRevision: revision,
@@ -53,7 +53,7 @@ export function currentFact(team: Team, fact: string) {
 
 export function requestFact(team: Team, mapping: Scope, role: Role, raw: Request) {
   scoped(team, mapping);
-  if (role !== "social_media_manager" && role !== "copywriter" && !Object.hasOwn(specialistJobs, role)) throw Error("Unknown role");
+  if (role !== "director" && role !== "social_media_manager" && role !== "copywriter" && !Object.hasOwn(specialistJobs, role)) throw Error("Unknown role");
   if (role === "copywriting") role = "copywriter";
   if (role === "social") role = "social_media_manager";
   const req = requestSchema.parse(raw);

@@ -61,6 +61,12 @@ export function historyStore(root: string, mapping: Scope) {
   return { load, commit };
 }
 
+function successors(direction: z.infer<typeof strategy>) {
+  return direction.decisions.filter(d => d.disposition !== "stop").map(d => ({
+    id: d.id, revision: d.previousRevision + 1, dependsOn: d.dependsOn, reasoning: d.reason,
+  }));
+}
+
 export function validateDirection(team: Team, raw: unknown) {
   const response = z.object({ strategy, opportunities: z.array(z.unknown()) }).parse(raw);
   const remaining = new Map(team.recommendations.map(r => [r.id, r.revision]));
@@ -78,6 +84,11 @@ export function validateDirection(team: Team, raw: unknown) {
     }
   }
   if (remaining.size || indexes.size !== response.opportunities.length) throw Error("Unresolved strategy references");
+  if (response.strategy.questions?.length) {
+    const candidate = { ...structuredClone(team), recommendations: successors(response.strategy) };
+    for (const request of response.strategy.questions)
+      requestFact(candidate, candidate.scope, "director", request);
+  }
   return response.strategy;
 }
 
@@ -135,9 +146,8 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
     } });
   const decision = validateDirection(team, output);
   for (const review of pending) review.state = "reviewed";
-  team.recommendations = decision.decisions.filter(d => d.disposition !== "stop").map(d => ({
-    id: d.id, revision: d.previousRevision + 1, dependsOn: d.dependsOn, reasoning: d.reason,
-  }));
+  team.recommendations = successors(decision);
+  for (const request of decision.questions ?? []) requestFact(team, team.scope, "director", request);
   team.recommendations.push(...unrelated);
   // Retain the original request and explicitly carry its dependency to the
   // successor when the director kept the same unresolved fact.

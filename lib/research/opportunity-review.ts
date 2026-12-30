@@ -1,11 +1,17 @@
 import { z } from "zod";
 
 const text = z.string().refine(value => value.trim().length > 0);
+export const factRequest = z.object({
+  question: text, revision: z.number().int().positive(), fact: text,
+  baseRevision: z.number().int().nonnegative(), reason: text,
+  opportunity: text, opportunityRevision: z.number().int().positive(),
+}).strict();
 const proposal = z.object({
   title: text, case: text, change: text, measure: text, uncertainty: text,
   sources: z.array(text).min(1),
 }).strict();
 export const strategy = z.object({
+  questions: z.array(factRequest).optional(),
   objective: text, audience: text, offer: text, channels: z.array(text),
   rationale: text, measure: text, window: text, continuity: text,
   decisions: z.array(z.object({
