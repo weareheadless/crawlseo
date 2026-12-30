@@ -24,6 +24,15 @@ for the separate director-request comparison. Nine links, seven questions,
 one changed proposal. Earlier prompt hashes require the earlier checkout.
 `commercial-review.json`, `seo-review.json` and `seo-review-errata.json`
 cover the prior factual branches only. Keep both sets of results.
+`questions-commercial-review.json` and `questions-seo-review.json` cover
+the later branch ([assessment](https://github.com/weareheadless/crawlseo/issues/302#issuecomment-8208929023)).
+The questions remain unsent. At `2d50a39`, a shared reply can review two
+items with one event in the cycle. For #43 run both `scripts/marketing-plan.ts`
+as documented in STATE and `node --import tsx ../coord-plan-43/scripts/verify-marketing-plan.mjs`.
+The interim platform draft failed chronological ordering; verify the final
+producer commit before recording a joint pass.
+Local suite at `2d50a39`: 4,004 passed, 130 skipped. GitHub run
+52672965491 stopped at `npm ci` with ECONNRESET before testing.
 `feedback.cjs` separately replays signed-in synthetic owner updates
 ([results](https://github.com/weareheadless/crawlseo/issues/315#issuecomment-8208723898)).
 WAH owns the accepted plan. Preserve the existing transactional
