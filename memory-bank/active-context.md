@@ -18,7 +18,12 @@ are separate branches; never join them by recommendation ID. Rerun
 `node --import tsx ../mi-team-315/replay.cjs` with no arguments, `control`,
 `factual` and `factual-control` at `a142319`. The latter two cover only
 the two affected businesses. The final controls kept seven proposals and
-one hold. No real-business report requested a structured owner fact.
+one hold. No original specialist report requested a structured owner fact.
+At `f72a2eb` use `node --import tsx ../mi-team-315/replay.cjs questions`
+for the separate director-request comparison. Nine links, seven questions,
+one changed proposal. Earlier prompt hashes require the earlier checkout.
+`commercial-review.json`, `seo-review.json` and `seo-review-errata.json`
+cover the prior factual branches only. Keep both sets of results.
 `feedback.cjs` separately replays signed-in synthetic owner updates
 ([results](https://github.com/weareheadless/crawlseo/issues/315#issuecomment-8208723898)).
 WAH owns the accepted plan. Preserve the existing transactional

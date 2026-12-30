@@ -6,7 +6,7 @@ passed the disposable two-way exchange; follow platform #43 for plan and deliver
 
 **Phase 1 · [#299](https://github.com/weareheadless/crawlseo/issues/299):** unify scheduled SEO and verify an unattended cycle.
 **[Draft #314](https://github.com/weareheadless/crawlseo/pull/314):** persistent investigation and dated analytics reads under #298.
-**[#301](https://github.com/weareheadless/crawlseo/issues/301):** four acquisition hypotheses and one conversion test await owner review. Keep private outputs outside git.
+**[#301](https://github.com/weareheadless/crawlseo/issues/301):** three-business director review produced seven proposals and one hold. Seven owner questions remain unsent. Keep private outputs outside git.
 **[Platform #40](https://github.com/weareheadless/platform/pull/40):** site selection, monthly decisions and plan inventory.
 **Blockers:** Gateway probes refused all three specialist roles. Costs approved;
 the existing bundles cannot add new requests on resume. Scheduled operation

@@ -190,6 +190,34 @@ their cutoff. When two partial reviews concern different work, the next
 brief includes the matching earlier decision and proposal for the item
 under review. This does not imply an accepted plan revision.
 
+Directors can now attach an optional fact request to a new recommendation
+revision. In a separate signed-in replay with frozen specialist reports,
+three directors supplied nine links to seven open questions. Two questions
+each covered two proposals. Synthetic answers on isolated copies queued
+only the linked reviews. No owner was contacted. One director changed a
+proposal, so the earlier independent assessment does not cover this branch.
+
+For the disposable platform #43 simulation, run:
+
+```sh
+node ../coord-plan-43/scripts/marketing-plan.mjs | node --import tsx scripts/marketing-plan.ts
+```
+
+The verifier checks the pinned counts, per-assignment transitions and times,
+then supplies simulated model responses with the accepted plan revision
+projected locally. Measured and missing observations take separate histories.
+This trusts the supplied receipt and does not exercise live Jobs.
+
+**Existing CrawlSEO producers to preserve (#43).** `jobs/site-cycle.ts`
+owns crawl, GSC, GA4, research, bundle and monthly review cadence. Manual
+and provisioning syncs also enqueue work. `agent-tasks/opportunity-task.ts`
+routes accepted cards and monthly initiatives into preparation. Editorial
+article polling and parked Wix deliveries resume existing tasks; the agent
+task run and message routes can also enqueue work. A future Jobs adapter
+must reconcile existing task and accepted brief identities before dispatch.
+Keep these entry points unchanged pending a disposable comparison. If the
+comparison fails, discard the isolated history and retain existing ownership.
+
 Keep completed cycles with their original numbered site directories. Later
 captures compare the latest reviewed snapshot for the same project and site.
 `changes.json` points to added or changed records; pages match by exact URL
