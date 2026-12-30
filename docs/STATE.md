@@ -248,6 +248,23 @@ team and analyst found gaps in live indexing, AI citations, customer language
 and proof of transformation. These comparisons cannot establish an outcome
 advantage or separate model variability from the effect of specialist advice.
 
+The same solo director then received the specialist reports, with its own
+first investigation as private notes. It returned eight proposals, ten holds
+and seventeen questions again. The actions changed. A separate commercial
+review preferred this set for test design. All 21 proposal citations point
+to pages or recent Search Console rows. Across the original 136 specialist
+reports, 239 of 317 citations were current pages, one was GA4 and none were
+keyword records. Citation counts cannot establish which evidence was read.
+The experiment does not prove a repeatable SEO, SB7 or sales advantage.
+
+`lib/platform/marketing-strategy.ts` is a dashboard-only GET adapter tested
+against disposable histories. It requires one qualified site reference for
+the same business, checks the active registry and omits the scope's owner ID.
+It has no live route. The server must supply a trusted strategy reader.
+[WAH's current references](https://github.com/weareheadless/platform/issues/41#issuecomment-8209658944)
+identify a business and site. They establish neither individual approval nor
+a durable link between an accepted CrawlSEO brief and a WAH Job.
+
 For the disposable platform #43 simulation, run:
 
 ```sh
