@@ -5,6 +5,8 @@
 
 Checked items describe local work. Record CI and live proof separately.
 
+- [x] Compare 17 same-capture OpenAI reviews, prior-strategy continuity and an independent analyst; audit cited proposal originals (#302). Commercial superiority remains unproven.
+
 - [x] Persist dated local reviews, URL bookmarks, accepted plan projections and scoped observations across restarts (#315, #303).
 - [x] Compare six synthetic WAH owner-event checkpoints with CrawlSEO (#315).
 - [x] Return pending scoped reviews to the same disposable WAH conversation and verify retries (#315).

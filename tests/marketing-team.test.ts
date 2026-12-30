@@ -141,10 +141,15 @@ it("restores the matching proposal when the last review covered different work",
     const input = JSON.parse(String(messages![1].content));
     expect(input.context.earlierDecisions).toMatchObject([{ key: "monthly", decision: second, proposal }]);
     const response = hold(2);
+    response.strategy.objective = "Repeat bookings";
     Object.assign(response.strategy.decisions[0], { id: "O2", dependsOn: ["F2"] });
     return input.specialistInterpretations ? response : { notes: "Independent", findings: [] };
   }, true);
   expect(result.cycles.at(-1)?.reviewedEvents).toEqual(["other"]);
+  const view = strategyView(result, scope);
+  expect(view.strategy?.objective).toBe("Demand");
+  expect(view.items.find(i => i.id === "O2")?.objective).toBe("Repeat bookings");
+  expect(view.items.find(i => i.id === "O1")?.objective).toBe("Demand");
 });
 
 it("admits a single effective result from simultaneous reviewers of the same reply", async () => {

@@ -6,7 +6,7 @@ passed the disposable two-way exchange. [Platform #43](https://github.com/weareh
 passed the simulated director replay; live delivery remains open.
 
 **Phase 1 · [#299](https://github.com/weareheadless/crawlseo/issues/299):** unify scheduled SEO and verify an unattended cycle.
-**[Draft #314](https://github.com/weareheadless/crawlseo/pull/314):** persistent investigation and dated analytics reads under #298.
+**[Draft #314](https://github.com/weareheadless/crawlseo/pull/314):** local strategy and revision evidence reads. [17-site comparison](https://github.com/weareheadless/crawlseo/issues/302#issuecomment-8209471995): six proposals, eleven holds, fourteen unsent questions.
 **[#301](https://github.com/weareheadless/crawlseo/issues/301):** three-business director review produced seven proposals and one hold. Seven owner questions remain unsent. Keep private outputs outside git.
 **[Platform #40](https://github.com/weareheadless/platform/pull/40):** site selection, monthly decisions and plan inventory.
 **Blockers:** Gateway probes refused all three specialist roles. Costs approved;

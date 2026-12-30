@@ -21,7 +21,8 @@ export function strategyView(history: History, mapping: Scope) {
       d.disposition === "hold" ? "hold" : needsReview(team, item) ? "conditional" : "proposed";
     const proposal = cycle && d && d.proposalIndex !== null && ["conditional", "proposed"].includes(status)
       ? z.object({ opportunities: z.array(z.unknown()) }).parse(cycle.output).opportunities[d.proposalIndex] : null;
-    return { ...item, status, cutoff: cycle?.cutoff, cycle: cycle?.key,
+    // A partial review can have a different objective from the last full strategy.
+    return { ...item, status, cutoff: cycle?.cutoff, cycle: cycle?.key, objective: cycle?.decision.objective,
       planRevision: cycle?.planRevision, proposalIndex: proposal ? d?.proposalIndex : null, proposal };
   });
   const questions = team.questions.filter(q => q.status === "open").map(q => ({

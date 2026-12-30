@@ -168,7 +168,8 @@ hide affected proposals. `evidence` takes `opportunity`, `revision` and
 `capture`. It returns the historical decision, proposal and cited originals
 only if the full capture matches the stored digest. Preserve the original
 capture outside the repository; a later crawl cannot substitute for it.
-`plan` checks the supplied scope, objective,
+Use the item's `objective` for a plan: a partial review can differ from
+the last full strategy. `plan` checks the supplied scope, objective,
 proposal index and revisions. `measure` requires an accepted plan with a
 matching metric and unit. The caller authenticates WAH and supplies the
 effective permission and delivery records. No operation creates a Job.
@@ -222,6 +223,18 @@ each covered two proposals. Synthetic answers on isolated copies queued
 only the linked reviews. No owner was contacted. One director changed a
 proposal, so the earlier independent assessment does not cover this branch.
 
+The [17-site signed-in comparison](https://github.com/weareheadless/crawlseo/issues/302#issuecomment-8209471995)
+used 136 Luna reports with 166 findings. Three citation corrections and
+one historical count correction are separate from the originals. Astra
+proposed six actions and held eleven. Reviewing unchanged evidence with
+the previous strategy retained those decisions and fourteen open question
+identities. This tests continuity with prior decisions visible. All fifteen
+initial proposal citations resolved across process restarts. Independent
+inspection found conditional booking and offer ambiguities; neither proves
+customer loss. Two proposals test acquisition. A separate analyst proposed
+more acquisition experiments but had a different brief. No owner answers,
+partner commitments or commercial outcomes were observed in this test.
+
 For the disposable platform #43 simulation, run:
 
 ```sh
@@ -238,9 +251,12 @@ passed at platform `9a4d223` and CrawlSEO `f8f4e7b`: 14 ordered transitions,
 one verified article, an isolated website failure and no social job. All eight
 specialists and the director received the respective synthetic outcomes
 (12 to 15 qualified leads or missing) in two separate follow-up cycles.
-Attribution remains unestablished. The standalone platform verifier at that
-pin omits the initial cycle cutoff required by `observe`; adding
-`2027-01-29T12:00:00Z` to its mock cycle passed in a disposable copy.
+Attribution remains unestablished. [Platform `b1a5e749`](https://github.com/weareheadless/platform/issues/41#issuecomment-8209347195)
+added the missing cutoff to the standalone verifier. It passed with CrawlSEO
+`288786c` and the unchanged producer. The linked inventory identifies
+scheduled drafts, manual and chat commissions, feed actions, Autopilot and
+delivery recovery. Reconcile occurrence, run, commission and operation IDs
+before retrying work. Live timers and direct social dispatch remain unverified.
 
 **Existing CrawlSEO producers to preserve (#43).** `jobs/site-cycle.ts`
 owns crawl, GSC, GA4, research, bundle and monthly review cadence. Manual
