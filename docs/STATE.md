@@ -208,6 +208,15 @@ then supplies simulated model responses with the accepted plan revision
 projected locally. Measured and missing observations take separate histories.
 This trusts the supplied receipt and does not exercise live Jobs.
 
+[Joint replay](https://github.com/weareheadless/platform/issues/41#issuecomment-8209041604)
+passed at platform `9a4d223` and CrawlSEO `f8f4e7b`: 14 ordered transitions,
+one verified article, an isolated website failure and no social job. All eight
+specialists and the director received the respective synthetic outcomes
+(12 to 15 qualified leads or missing) in two separate follow-up cycles.
+Attribution remains unestablished. The standalone platform verifier at that
+pin omits the initial cycle cutoff required by `observe`; adding
+`2027-01-29T12:00:00Z` to its mock cycle passed in a disposable copy.
+
 **Existing CrawlSEO producers to preserve (#43).** `jobs/site-cycle.ts`
 owns crawl, GSC, GA4, research, bundle and monthly review cadence. Manual
 and provisioning syncs also enqueue work. `agent-tasks/opportunity-task.ts`

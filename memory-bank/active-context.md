@@ -29,10 +29,11 @@ the later branch ([assessment](https://github.com/weareheadless/crawlseo/issues/
 The questions remain unsent. At `2d50a39`, a shared reply can review two
 items with one event in the cycle. For #43 run both `scripts/marketing-plan.ts`
 as documented in STATE and `node --import tsx ../coord-plan-43/scripts/verify-marketing-plan.mjs`.
-The interim platform draft failed chronological ordering; verify the final
-producer commit before recording a joint pass.
-Local suite at `2d50a39`: 4,004 passed, 130 skipped. GitHub run
-52672965491 stopped at `npm ci` with ECONNRESET before testing.
+The director replay passed at platform `9a4d223` and CrawlSEO `f8f4e7b`.
+The standalone platform mock needs the initial cutoff; a disposable copy
+passed with that addition ([details](https://github.com/weareheadless/platform/issues/41#issuecomment-8209041604)).
+Local suite at `2d50a39`: 4,004 passed, 130 skipped. Both PR checks passed
+at `f8f4e7b` (code checks run 52673341842).
 `feedback.cjs` separately replays signed-in synthetic owner updates
 ([results](https://github.com/weareheadless/crawlseo/issues/315#issuecomment-8208723898)).
 WAH owns the accepted plan. Preserve the existing transactional

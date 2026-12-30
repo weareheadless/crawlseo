@@ -2,7 +2,8 @@
 
 **D013 · [Platform #41](https://github.com/weareheadless/platform/issues/41):**
 One marketing team. [#315](https://github.com/weareheadless/crawlseo/issues/315)
-passed the disposable two-way exchange; follow platform #43 for plan and delivery.
+passed the disposable two-way exchange. [Platform #43](https://github.com/weareheadless/platform/issues/41#issuecomment-8209041604)
+passed the simulated director replay; live delivery remains open.
 
 **Phase 1 · [#299](https://github.com/weareheadless/crawlseo/issues/299):** unify scheduled SEO and verify an unattended cycle.
 **[Draft #314](https://github.com/weareheadless/crawlseo/pull/314):** persistent investigation and dated analytics reads under #298.

@@ -10,7 +10,8 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Replay signed-in OpenAI reconsideration separately on synthetic capacity changes (#315).
 - [x] Validate director-originated questions on three frozen businesses and synthetic replies on isolated copies (#315).
 - [x] Recheck director proposals for three businesses with prior decisions and otherwise unchanged evidence (#302).
-- [ ] Verify one strategy across assignments, delivery and outcomes (platform #41).
+- [x] Verify synthetic plan, assignments, delivery and separate outcome histories in three simulated cycles ([#43](https://github.com/weareheadless/crawlseo/issues/303#issuecomment-8209041636)).
+- [ ] Verify authenticated Jobs and real commercial outcomes (platform #41).
 
 - [x] Route scheduled acquisition through the bundle and reuse receipts on repair.
 - [x] Persist research checkpoints and guard takeover by job and attempt.
