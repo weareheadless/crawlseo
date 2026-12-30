@@ -196,6 +196,12 @@ Calendar boundaries alone cannot establish that every day was observed.
 In private replay, distinguish a citation used for background from evidence
 that changed the proposed action. The signed-in assessment is separate from
 the unattended Gateway path.
+In a three-site signed-in replay with six public competitor captures, two
+acquisition proposals cited measured queries absent from both captured search
+windows. Two others depended on unverified referrals. A repeat with the same
+evidence and the previous decisions in history suggested three different
+referrals. This tests duplication; it cannot establish stable priorities,
+new demand, or the effect of the competitor captures alone.
 For captures with adjacent crawl support, history retains the original measure,
 uncertainty and review order. Earlier decisions keep their original fields.
 

@@ -35,6 +35,8 @@ Checked items describe local work. Record CI and live proof separately.
   private replay, with dated series and exact-text competition links.
 - [x] Trace unclaimed and scope-excluded research phrases through bundle reporting;
   count captured recent and historical search rows per provider keyword.
+- [x] Check public competitor originals, unseen terms and page measurement
+  availability against unedited three-site decisions.
 - [ ] Prove acquisition separately from repairs: reverse keyword discovery,
   comparable organic, answer and local observations, strategy and outcomes.
 - [ ] Verify live inference and continuing progress beyond fresh research plans.

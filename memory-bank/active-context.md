@@ -28,6 +28,19 @@ qualified for the reserve. `../mi-public-1` holds six public page captures
 (four exact ranking URLs, two domain homepages), corrected citations and
 private specialist submissions. Two corrected reports contradicted cited
 search rows and were excluded from synthesis. Preserve both attempts.
+`opportunities.txt` and `proof.json` preserve the first submissions and
+27 resolved references. Use `opportunities-verified.txt` for review: the
+strategist corrected one uncertainty field in a separate `correction.json`
+to distinguish audience language from instruction. No decision changed.
+Run `node ../mi-public-1/audit.cjs` for cited
+metrics. Two acquisition hypotheses use measured terms absent from both
+captured search windows, two propose unverified referral channels. One
+conversion test. Five of eight cited pages had a page sample in
+`page-previews.json`; these previews are not acceptance baselines.
+`control-proof.json` has 15 references for three different referrals with
+unchanged evidence and updated history. No repeats; priority stability
+remains unknown. No causal SB7 test, owner decisions, outreach or commercial
+results. Keep the control separate from owner review.
 
 `../mi-blind-1/report.json` is a separate
 two-Astra benchmark. Sol prioritized six of eight submissions; two pairs
