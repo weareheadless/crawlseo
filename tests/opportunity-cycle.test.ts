@@ -74,12 +74,14 @@ it("runs independent specialists, retries only a failed reviewer and leaves comp
     writeFileSync(pointers, "[]");
     expect(run("0").status).toBe(0);
     const [history] = JSON.parse(readFileSync(join(cycle, "astra-history.json"), "utf8"));
-    expect(Object.keys(history.investigations)).toEqual(["competition", "market", "analytics", "search", "website"]);
+    expect(Object.keys(history.investigations)).toEqual([
+      "competition", "market", "analytics", "search", "website", "brand", "copywriting", "social",
+    ]);
     expect(history.investigations.market).toEqual({ findings: [], notes: "No coverage", resumeAfterPageId: "page" });
     expect(history.bookmarks.market).toBe("/current");
     expect(run("0").status).toBe(0);
     expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n").map(s => s.split("-").pop())).toEqual([
-      "luna", "luna", "luna", "luna", "luna", "astra", "sol", "sol",
+      ...Array(8).fill("luna"), "astra", "sol", "sol",
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });

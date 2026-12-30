@@ -131,7 +131,8 @@ decisions, including holds and declined proposals. Missing reviews leave a
 failure receipt and can be retried. Later captures carry prior reviews by
 project and site. For a separate private Gateway ledger, `run` combines
 capture, independent Luna investigations (competition, market, analytics,
-search and website), Astra discovery, Sol review and validation. This Gateway
+search, website, brand/SB7, copywriting and social media), Astra discovery,
+Sol review and validation. This Gateway
 command still requires the separate reviewer. The current signed-in tests
 use Luna investigators and one Astra synthesis, reserving independent review
 for comparisons. The Gateway command records
@@ -145,6 +146,28 @@ the cycle open. `opportunityChain` pins each role across Gateway accounts.
 These commands do not register a schedule, write to the application or
 establish owner approval. Existing monthly jobs are unchanged.
 
+`marketing-cycle.ts` is a separate private evaluation path. `reviewCycle`
+checks a director decision for every active recommendation, preserves the
+previous proposal and records holds. `reconsider` persists an owner event
+before invoking inference and restricts the result to affected recommendations.
+Competing local reviewers can both incur inference costs; only one can commit
+against a version. `commercialObservation` checks supplied approval, receipt
+and measurement records. It trusts their source and cannot establish causality.
+No production worker, authenticated WAH endpoint or delivery is connected here.
+
+For the synthetic [#315 exchange](https://github.com/weareheadless/platform/issues/41#issuecomment-8208425588)
+run from CrawlSEO with the platform checkout beside it:
+
+```sh
+node ../coord-owner-question-42/scripts/marketing-question.mjs < docs/fixtures/marketing-question-v1.json | node --import tsx scripts/marketing-question.ts
+```
+
+This compares serialized event checkpoints. Passing the adapter path as
+the verifier's first argument instead takes raw fixture bytes on stdin,
+submits the two requests, reads the resulting answers and sends pending
+references back in reverse order, including retries. Neither mode issues
+an approval or invokes a model.
+
 Keep completed cycles with their original numbered site directories. Later
 captures compare the latest reviewed snapshot for the same project and site.
 `changes.json` points to added or changed records; pages match by exact URL
@@ -157,7 +180,7 @@ can explain an absence.
 Incompatible work schemas are reported separately. Work includes dated
 before/after search metrics where available. Observed movement alone does
 not establish attribution. Prior reviews are readable in full by pagination.
-New automated captures retain all five validated specialist reports in that
+New automated captures retain all eight validated specialist reports in that
 history. The opening brief lists their names; older observations cited in a
 report remain historical context and do not extend current citation access.
 

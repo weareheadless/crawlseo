@@ -119,6 +119,27 @@ it("admits a single effective result from simultaneous reviewers of the same rep
   expect(await run()).toBe("replay");
 });
 
+it("corrects a bad specialist reference once and retains unanswered dependencies on the successor", async () => {
+  const team = setup();
+  const report = { notes: "Investigation", findings: [] };
+  const infer = vi.fn().mockResolvedValueOnce({ ...report, questions: [{ ...q, opportunityRevision: 7 }] })
+    .mockResolvedValueOnce({ ...report, questions: [q] })
+    .mockImplementation(async ({ messages }) => {
+      if (!JSON.parse(messages[1].content).specialistInterpretations) return report;
+      const result = hold(1);
+      result.strategy.decisions.push({ ...result.strategy.decisions[0], id: "O2", dependsOn: [] });
+      return result;
+    });
+  const next = await reviewCycle({ team, cycles: [], outcomes: [] }, snapshot, "monthly", vi.fn(), infer);
+  expect(infer).toHaveBeenCalledTimes(10);
+  expect(next.team.questions).toHaveLength(1);
+  expect(needsReview(next.team, next.team.recommendations[0])).toBe(true);
+  expect(needsReview(next.team, next.team.recommendations[1])).toBe(false);
+  expect(receiveFact(next.team, scope, "E1", event("E1"))).toBe("accepted");
+  expect(next.team.reviews).toMatchObject([{ opportunity: "O1", revision: 2 }]);
+  expect(team.questions[0].requests).toHaveLength(2);
+});
+
 it("observes comparable mature windows only after exact approval and verified delivery", () => {
   const target = { assignment: "A", opportunity: "O1", recommendationRevision: 1,
     destination: "D", destinationRevision: "1", action: "deliver", artifactRevision: "v1" };

@@ -12,6 +12,7 @@ type Report = ReturnType<typeof checkInvestigation>;
 type Reports = Record<keyof typeof specialistJobs, Report>;
 type Cycle = {
   key: string; cutoff: string; planRevision: number; reports: Reports;
+  affectedOnly: boolean;
   output: unknown; decision: z.infer<typeof strategy>; reviewedEvents: string[];
 };
 export type History = { team: Team; cycles: Cycle[]; outcomes: ReturnType<typeof commercialObservation>[] };
@@ -94,11 +95,14 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
   const input = () => ({ ...snapshot, context: { ...snapshot.context, team, unrelated,
     reviewScope: affectedOnly ? "Reconsider only the listed affected recommendations. Leave unrelated work unchanged." : "Full cycle",
     previousStrategy: previous?.decision, previousProposal: previous?.output,
-    previousFullStrategy: cycles.findLast(c => !c.key.startsWith("facts:"))?.decision,
+    previousFullStrategy: cycles.findLast(c => !c.affectedOnly)?.decision,
     outcomes: history.outcomes } });
   for (const role of Object.keys(specialistJobs) as (keyof Reports)[]) {
     const report = await opportunitySession(input(), undefined, event => record({ role, event }), infer,
-      { investigate: role }) as Report;
+      { investigate: role, checkRequests: candidate => {
+        const copy = structuredClone(team);
+        for (const request of candidate.questions ?? []) requestFact(copy, copy.scope, role, request);
+      } }) as Report;
     reports[role] = report;
     for (const request of report.questions ?? []) requestFact(team, team.scope, role, request);
   }
@@ -122,7 +126,8 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
   for (const q of team.questions.filter(q => q.status === "open")) {
     for (const req of [...q.requests]) {
       const next = team.recommendations.find(r => r.id === req.opportunity && r.revision === req.opportunityRevision + 1);
-      if (next?.dependsOn.includes(req.fact)) {
+      const disposition = decision.decisions.find(d => d.id === req.opportunity)?.disposition;
+      if (next?.dependsOn.includes(req.fact) && (disposition === "continue" || disposition === "hold")) {
         const { role, ...reference } = req;
         requestFact(team, team.scope, role, { ...reference, opportunityRevision: next.revision });
       }
@@ -130,7 +135,7 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
     if (!q.requests.some(req => team.recommendations.some(r => r.id === req.opportunity && r.revision === req.opportunityRevision)))
       q.status = "superseded";
   }
-  cycles.push({ key, cutoff, planRevision: team.planRevision, reports, output, decision,
+  cycles.push({ key, cutoff, affectedOnly, planRevision: team.planRevision, reports, output, decision,
     reviewedEvents: pending.map(r => r.event) });
   return { team, cycles, outcomes: history.outcomes };
 }

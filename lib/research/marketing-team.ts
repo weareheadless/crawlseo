@@ -124,6 +124,8 @@ export function needsReview(team: Team, item: Pick<Recommendation, "id" | "revis
   const current = team.recommendations.find(r => r.id === item.id);
   return !current || current.revision !== item.revision ||
     team.reviews.some(r => r.opportunity === item.id && r.state === "pending") ||
-    team.questions.some(q => q.status !== "answered" && q.status !== "superseded" &&
-      q.requests.some(r => r.opportunity === item.id && r.opportunityRevision === item.revision));
+    current.dependsOn.some(fact => {
+      const source = currentFact(team, fact);
+      return !source || source.payload.kind === "withdrawn";
+    });
 }

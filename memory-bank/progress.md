@@ -5,7 +5,8 @@
 
 Checked items describe local work. Record CI and live proof separately.
 
-- [ ] Prove one asynchronous owner update across WAH and intelligence (#315).
+- [x] Compare six synthetic WAH owner-event checkpoints with CrawlSEO (#315).
+- [ ] Return scoped reviews to the same WAH conversation and verify retries (#315).
 - [ ] Verify one strategy across assignments, delivery and outcomes (platform #41).
 
 - [x] Route scheduled acquisition through the bundle and reuse receipts on repair.

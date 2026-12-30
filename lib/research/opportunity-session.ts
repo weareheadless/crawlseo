@@ -157,6 +157,7 @@ function citedSearchRows(snapshot: Snapshot, sources: string[]) {
 export async function opportunitySession(snapshot: Snapshot, proposal: unknown | undefined,
   record: (event: object) => void, infer: (input: ChatJsonInput) => Promise<unknown> = chatJson,
   options: { investigate?: Specialty; specialists?: Partial<Record<Specialty, unknown>>;
+    checkRequests?: (report: z.infer<typeof investigation>) => void;
     director?: (output: unknown) => void } = {}) {
   const role = options.investigate ? "investigation" : proposal === undefined ? "discovery" : "review";
   const refs = new Set(["context"]);
@@ -222,7 +223,10 @@ You can instead request {"read":{"collection":"pages","contains":"optional liter
     if (!request.success) {
       record({ turn, output });
       try {
-        if (options.investigate) checkInvestigation(output, refs);
+        if (options.investigate) {
+          const report = checkInvestigation(output, refs);
+          options.checkRequests?.(report);
+        }
         else if (checked) checkReview(output, checked);
         else {
           const errors = checkSubmission(output, refs).entries.flatMap(e => e.errors ?? []);
