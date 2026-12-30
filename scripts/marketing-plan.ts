@@ -53,6 +53,7 @@ async function main() {
   const missing = commercialObservation(scope, missingEvidence, clock);
   for (const key of ["baseline", "approval", "delivery"] as const) assert.deepEqual(missing[key], measured[key]);
   const { target, before, metric, unit } = measured.baseline.data;
+  assert.equal(target.action, "publish_article");
   assert.equal(target.assignment, article.id);
   assert.equal(target.opportunity, plan.opportunity);
   assert.equal(target.recommendationRevision, plan.recommendationRevision);
@@ -60,7 +61,11 @@ async function main() {
   assert.equal(unit, plan.unit);
   assert.equal(Date.parse(before.end) - Date.parse(before.start), 28 * 86400000);
   const after = measured.observation.data.after;
+  assert.deepEqual(missing.observation.data, { ...measured.observation.data,
+    after: { ...after, value: null, missingReason: missing.observation.data.after.missingReason } });
   assert.equal(transitions.length, Object.values(paths).flat().length);
+  for (let i = 1; i < transitions.length; i++)
+    assert.ok(Date.parse(transitions[i].at) >= Date.parse(transitions[i - 1].at), "Out-of-order transition");
   for (const { id, channel } of assignments) {
     const steps = transitions.filter(t => t.assignmentId === id);
     assert.deepEqual(steps.map(t => t.to), paths[channel]);
