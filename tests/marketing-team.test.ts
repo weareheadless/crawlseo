@@ -178,6 +178,29 @@ it("lets the director raise a missing fact for a new proposal and correct its re
   expect(next.team.planRevision).toBe(1);
 });
 
+it("records a shared answer once while reconsidering both linked proposals", async () => {
+  const team = newTeam(scope, 1, []);
+  const infer = vi.fn(async ({ messages }) => {
+    const input = JSON.parse(messages[1].content);
+    if (!input.specialistInterpretations) return { notes: "Independent", findings: [] };
+    const revision = input.context.team.recommendations[0]?.revision ?? 0;
+    const { strategy, ...response } = hold(revision);
+    const decisions = ["O1", "O2"].map(id => ({ ...strategy.decisions[0], id }));
+    const questions = revision ? [] : decisions.map(({ id }) => ({ ...q, opportunity: id }));
+    return { ...response, strategy: { ...strategy, decisions, questions } };
+  });
+  const first = await reviewCycle({ team, cycles: [], outcomes: [] }, snapshot, "first", vi.fn(), infer);
+  expect(first.team.questions).toHaveLength(1);
+  const store = historyStore(root, scope);
+  store.commit(0, first);
+  for (const result of ["accepted", "replay"])
+    expect(await reconsider(store, scope, "E1", event("E1"), snapshot, vi.fn(), infer)).toBe(result);
+  const history = store.load().history!;
+  expect(history.team.reviews.map(r => [r.opportunity, r.state])).toEqual([["O1", "reviewed"], ["O2", "reviewed"]]);
+  expect(history.cycles.map(c => c.reviewedEvents)).toEqual([[], ["E1"]]);
+  expect(history.team.planRevision).toBe(1);
+});
+
 it("corrects a bad specialist reference once and retains unanswered dependencies on the successor", async () => {
   const team = setup();
   const report = { notes: "Investigation", findings: [] };

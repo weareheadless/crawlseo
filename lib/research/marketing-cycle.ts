@@ -164,7 +164,7 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
       q.status = "superseded";
   }
   cycles.push({ key, cutoff, affectedOnly, planRevision: team.planRevision, reports, output, decision,
-    reviewedEvents: pending.map(r => r.event) });
+    reviewedEvents: [...new Set(pending.map(r => r.event))] });
   return { team, cycles, outcomes: history.outcomes };
 }
 
