@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
 import fixture from "../docs/fixtures/marketing-question-v1.json";
-import { observe, reviewCycle, type History } from "../lib/research/marketing-cycle";
+import { observe, projectPlan, reviewCycle, type History } from "../lib/research/marketing-cycle";
 import { newTeam } from "../lib/research/marketing-team";
 import { commercialObservation } from "../lib/research/commercial-observation";
 import { specialistJobs } from "../lib/research/opportunity-session";
@@ -112,7 +112,10 @@ async function main() {
       calls++;
       if (!input.specialistInterpretations) return { notes: "Simulated investigation", findings: [] };
       assert.deepEqual(Object.keys(input.specialistInterpretations), Object.keys(specialistJobs));
-      if (previousRevision === 2) assert.deepEqual(input.context.previousStrategy, history.cycles[0].decision);
+      if (previousRevision === 2) {
+        assert.deepEqual(input.context.previousStrategy, history.cycles[0].decision);
+        assert.deepEqual(input.context.acceptedPlans, [plan]);
+      }
       return { notes: "Simulated director", opportunities: [{ title: plan.objective, case: "Synthetic exercise",
         change: "Article", measure: metric, uncertainty: "No attribution", sources: ["pages:synthetic"] }],
         strategy: { objective: plan.objective, audience: "Prospects", offer: "Bookings",
@@ -128,7 +131,11 @@ async function main() {
   ]);
   const first = await cycle({ team, cycles: [], outcomes: [] }, cutoff, plan.previousRevision);
   assert.equal(first.team.recommendations[0].revision, plan.recommendationRevision);
-  first.team.planRevision = plan.revision;
+  assert.throws(() => projectPlan(first, fixture.control, plan), /scope/);
+  assert.throws(() => projectPlan(first, scope, { ...plan, recommendationRevision: 1 }), /Stale/);
+  assert.equal(projectPlan(first, scope, plan), "recorded");
+  assert.equal(projectPlan(first, scope, plan), "replay");
+  assert.throws(() => projectPlan(first, scope, { ...plan, metric: "sales" }), /Conflicting/);
   for (const [raw, expected, alternative] of [[evidence, measured, missingEvidence],
     [missingEvidence, missing, evidence]] as const) {
     const history = structuredClone(first);

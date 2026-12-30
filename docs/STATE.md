@@ -155,6 +155,27 @@ against a version. `commercialObservation` checks supplied approval, receipt
 and measurement records. It trusts their source and cannot establish causality.
 No production worker, authenticated WAH endpoint or delivery is connected here.
 
+`node --import tsx scripts/marketing-runtime.ts ROOT MAPPING` takes one JSON
+operation on stdin. Use a private directory and a separately trusted scope
+file outside the checkout (0700 and 0600). `initialize` seeds the current
+plan revision and recommendation references. `run` takes a stable key and
+private v2 capture directory. `request` records an explicit dependency;
+`reply` stores an event and reviews affected items. Both `run` and `reply`
+can incur Gateway costs. Retry a failed reply with the original key and
+payload. `read` exposes dated current proposals, holds, questions, review
+state, accepted plan records and observations. Pending and failed reviews
+hide affected proposals. `plan` checks the supplied scope, objective,
+proposal index and revisions. `measure` requires an accepted plan with a
+matching metric and unit. The caller authenticates WAH and supplies the
+effective permission and delivery records. No operation creates a Job.
+Keep stdout and attempt logs private.
+
+Specialists start from the same pre-cycle history. Each can bookmark a
+current page; the next session resumes by URL even if crawl IDs rotate.
+Bookmarks record a starting point only. The local history contains whole
+versions and is intended for disposable evaluation, with no production
+retention or concurrent inference cost controls.
+
 For the synthetic [#315 exchange](https://github.com/weareheadless/platform/issues/41#issuecomment-8208425588)
 run from CrawlSEO with the platform checkout beside it:
 

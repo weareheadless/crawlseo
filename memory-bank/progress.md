@@ -5,6 +5,7 @@
 
 Checked items describe local work. Record CI and live proof separately.
 
+- [x] Persist dated local reviews, URL bookmarks, accepted plan projections and scoped observations across restarts (#315, #303).
 - [x] Compare six synthetic WAH owner-event checkpoints with CrawlSEO (#315).
 - [x] Return pending scoped reviews to the same disposable WAH conversation and verify retries (#315).
 - [x] Replay signed-in OpenAI reconsideration separately on synthetic capacity changes (#315).

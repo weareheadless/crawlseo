@@ -5,6 +5,12 @@ Check `feat/marketing-intelligence`, the diff and draft PRs
 [platform #40](https://github.com/weareheadless/platform/pull/40) before resuming.
 See STATE for replay commands and #310 for the disposable release proof.
 
+The private CLI in STATE takes one trusted operation per process. Replay
+`node --import tsx ../mi-fleet-315/roundtrip.cjs` with the disposable #42
+adapter for recorded signed-in responses against synthetic events. The
+runtime checks team context; this is replay, not fresh inference. #43 now
+projects the plan through the same revision guard as the CLI.
+
 D013 is agreed. [Joint serialized replay](https://github.com/weareheadless/platform/issues/41#issuecomment-8208425588)
 passed at CrawlSEO `cdb84de5` and platform `3de8a546`. [#315](https://github.com/weareheadless/crawlseo/issues/315)
 passed [two-way adapter verification](https://github.com/weareheadless/platform/issues/41#issuecomment-8208557902)

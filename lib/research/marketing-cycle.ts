@@ -5,24 +5,63 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { checkInvestigation, opportunitySession, specialistJobs, type Snapshot } from "./opportunity-session";
 import { strategy } from "./opportunity-review";
-import { receiveFact, requestFact, type Scope, type Team } from "./marketing-team";
+import { needsReview, receiveFact, requestFact, type Scope, type Team } from "./marketing-team";
 import { commercialObservation } from "./commercial-observation";
 
 type Report = ReturnType<typeof checkInvestigation>;
 type Reports = Record<keyof typeof specialistJobs, Report>;
 type Cycle = {
   key: string; cutoff: string; planRevision: number; reports: Reports;
-  affectedOnly: boolean;
+  affectedOnly: boolean; inputDigest?: string;
+  bookmarks?: Partial<Record<keyof Reports, string>>;
   output: unknown; decision: z.infer<typeof strategy>; reviewedEvents: string[];
 };
-export type History = { team: Team; cycles: Cycle[]; outcomes: ReturnType<typeof commercialObservation>[] };
+export type History = {
+  team: Team; cycles: Cycle[]; outcomes: ReturnType<typeof commercialObservation>[];
+  acceptedPlans?: z.infer<typeof planRecord>[];
+  reviewAttempt?: { key: string; cutoff: string; inputDigest: string; state: "running" | "failed" };
+};
+
+const planRecord = z.object({
+  revision: z.number().int().positive(), previousRevision: z.number().int().nonnegative(),
+  opportunity: z.string().min(1), recommendationRevision: z.number().int().positive(),
+  proposalIndex: z.number().int().nonnegative(), objective: z.string().min(1),
+  metric: z.string().min(1), unit: z.string().min(1),
+}).strict();
+
+/** Project a trusted WAH decision. This never issues a grant or creates a Job. */
+export function projectPlan(history: History, scope: Scope, raw: unknown) {
+  if (!isDeepStrictEqual(scope, history.team.scope)) throw Error("Wrong plan scope");
+  const plan = planRecord.parse(raw);
+  const prior = history.acceptedPlans?.find(p => p.revision === plan.revision);
+  if (prior) {
+    if (!isDeepStrictEqual(prior, plan)) throw Error("Conflicting plan");
+    return "replay";
+  }
+  const cycle = history.cycles.findLast(c => c.decision.decisions.some(d => d.id === plan.opportunity));
+  const decision = cycle?.decision.decisions.find(d => d.id === plan.opportunity);
+  if (!cycle || !decision || history.reviewAttempt || cycle.planRevision !== history.team.planRevision ||
+      plan.previousRevision !== history.team.planRevision || plan.revision !== plan.previousRevision + 1 ||
+      plan.objective !== cycle.decision.objective || plan.proposalIndex !== decision.proposalIndex ||
+      plan.recommendationRevision !== decision.previousRevision + 1 ||
+      needsReview(history.team, { id: plan.opportunity, revision: plan.recommendationRevision }))
+    throw Error("Stale or mismatched plan");
+  (history.acceptedPlans ??= []).push(plan);
+  history.team.planRevision = plan.revision;
+  return "recorded";
+}
 
 export function observe(history: History, evidence: unknown, now: Date) {
   const result = commercialObservation(history.team.scope, evidence, now);
   const { target, metric } = result.baseline.data;
-  if (!history.cycles.some(c => Date.parse(c.cutoff) <= Date.parse(result.approval.data.at) &&
-      c.decision.decisions.some(d => d.id === target.opportunity &&
-      d.previousRevision + 1 === target.recommendationRevision && d.proposalIndex !== null)))
+  if (history.acceptedPlans && !history.acceptedPlans.some(p =>
+    p.opportunity === target.opportunity && p.recommendationRevision === target.recommendationRevision &&
+    p.metric === metric && p.unit === result.baseline.data.unit)) throw Error("Unknown strategy revision or measure");
+  const latest = history.cycles.findLast(c => Date.parse(c.cutoff) <= Date.parse(result.delivery.data.deliveredAt) &&
+    c.decision.decisions.some(d => d.id === target.opportunity));
+  const decision = latest?.decision.decisions.find(d => d.id === target.opportunity);
+  if (!latest || Date.parse(latest.cutoff) > Date.parse(result.approval.data.at) ||
+      !decision || decision.previousRevision + 1 !== target.recommendationRevision || decision.proposalIndex === null)
     throw Error("Unknown strategy revision");
   const existing = history.outcomes.find(o => o.delivery.data.target.assignment === target.assignment &&
     o.baseline.data.metric === metric &&
@@ -120,17 +159,24 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
     return [{ key: cycle.key, cutoff: cycle.cutoff, decision,
       proposal: decision.proposalIndex === null ? null : opportunities[decision.proposalIndex] }];
   }) : [];
-  const input = () => ({ ...snapshot, context: { ...snapshot.context, team, unrelated,
+  const input = (roster = team) => ({ ...snapshot, context: { ...snapshot.context, team: roster, unrelated,
     ...(earlierDecisions.length && { earlierDecisions }),
     reviewScope: affectedOnly ? "Reconsider only the listed affected recommendations. Leave unrelated work unchanged." : "Full cycle",
     previousStrategy: previous?.decision, previousProposal: previous?.output,
     previousFullStrategy: cycles.findLast(c => !c.affectedOnly)?.decision,
-    outcomes: history.outcomes } });
+    ...(history.acceptedPlans && { acceptedPlans: history.acceptedPlans }), outcomes: history.outcomes } });
+  const bookmarks: NonNullable<Cycle["bookmarks"]> = {};
+  const independent = input(structuredClone(team));
   for (const role of Object.keys(specialistJobs) as (keyof Reports)[]) {
-    const report = await opportunitySession(input(), undefined, event => record({ role, event }), infer,
-      { investigate: role, checkRequests: candidate => {
+    const resumeAfterUrl = cycles.findLast(c => c.bookmarks?.[role])?.bookmarks?.[role];
+    const report = await opportunitySession(independent, undefined, event => record({ role, event }), infer,
+      { investigate: role, resumeAfterUrl, checkRequests: candidate => {
         const copy = structuredClone(team);
         for (const request of candidate.questions ?? []) requestFact(copy, copy.scope, role, request);
+        if (candidate.resumeAfterPageId) {
+          const page = snapshot.pages.find(row => (row as { id: string }).id === candidate.resumeAfterPageId);
+          bookmarks[role] = z.object({ url: z.string().min(1) }).parse(page).url;
+        }
       } }) as Report;
     reports[role] = report;
     for (const request of report.questions ?? []) requestFact(team, team.scope, role, request);
@@ -164,8 +210,11 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
       q.status = "superseded";
   }
   cycles.push({ key, cutoff, affectedOnly, planRevision: team.planRevision, reports, output, decision,
+    ...(Object.keys(bookmarks).length && { bookmarks }),
     reviewedEvents: [...new Set(pending.map(r => r.event))] });
-  return { team, cycles, outcomes: history.outcomes };
+  return { team, cycles, outcomes: history.outcomes,
+    ...(history.acceptedPlans && { acceptedPlans: history.acceptedPlans }),
+    ...(affectedOnly && history.reviewAttempt && { reviewAttempt: { ...history.reviewAttempt, state: "failed" as const } }) };
 }
 
 /** Persist evidence before inference. Retry after failure resumes outstanding

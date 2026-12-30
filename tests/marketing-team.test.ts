@@ -7,6 +7,7 @@ import { currentFact, needsReview, newTeam, receiveFact, requestFact } from "@/l
 import { historyStore, observe, reconsider, reviewCycle, validateDirection } from "@/lib/research/marketing-cycle";
 import { specialistJobs } from "@/lib/research/opportunity-session";
 import { commercialObservation } from "@/lib/research/commercial-observation";
+import { marketingRuntime, strategyView } from "@/lib/research/marketing-runtime";
 
 const { scope, initial, events } = f;
 const { id: question, ...detail } = initial.question;
@@ -275,4 +276,107 @@ it("returns a verified observation once to every role in the next eligible cycle
   });
   await reviewCycle(first, { ...evidence, context: { ...evidence.context, cutoff: day(20) } }, "next", vi.fn(), infer);
   expect(infer).toHaveBeenCalledTimes(9);
+  const earlier = await reviewCycle({ ...first, outcomes: [] },
+    { ...evidence, context: { ...evidence.context, cutoff: day(8) } }, "superseded", vi.fn(),
+    async ({ messages }) => JSON.parse(String(messages![1].content)).specialistInterpretations
+      ? hold(1) : { notes: "Evidence", findings: [] });
+  expect(() => observe(earlier, raw, now)).toThrow("strategy revision");
+});
+
+it("isolates simultaneous specialist questions and resumes only the corresponding inventory by URL", async () => {
+  const app = marketingRuntime(root, scope, vi.fn(), async ({ messages }) => {
+    const input = JSON.parse(String(messages![1].content));
+    const rev = input.context.team.recommendations[0].revision;
+    if (input.specialistInterpretations) {
+      expect(input.context.team.questions).toHaveLength(1);
+      return hold(rev);
+    }
+    const first = String(messages![0].content).startsWith(specialistJobs.competition);
+    expect(input.resumeAfterUrl).toBe(first && rev === 2 ? "https://example.test/a" : undefined);
+    if (rev === 1) expect(input.context.team.questions).toEqual([]);
+    return { notes: "Independent", findings: [], ...(first && rev === 1 && { questions: [q], resumeAfterPageId: "old" }) };
+  });
+  app.initialize(0, [{ id: "O1", revision: 1, dependsOn: ["F1"], reasoning: "Capacity" }]);
+  for (const id of ["old", "new"]) await app.run(id, { ...snapshot,
+    pages: [{ id, url: "https://example.test/a" }], context: { ...snapshot.context, pages: 1, inventoryVersion: 1 } });
+});
+
+it("runs a dated team through persistent questions, scoped feedback, failure and recovery", async () => {
+  const input = { ...snapshot, pages: [{ id: "p" }], context: { ...snapshot.context, pages: 1 } };
+  const infer = vi.fn(async ({ messages }) => {
+    const { context, specialistInterpretations } = JSON.parse(messages[1].content);
+    if (!specialistInterpretations) return { notes: "Independent", findings: [] };
+    const revision = context.team.recommendations[0]?.revision ?? 0;
+    if (revision) return hold(revision);
+    const initial = hold(0);
+    return { ...initial, opportunities: [{ title: "Test", case: "Evidence", change: "Experiment",
+      measure: "Bookings", uncertainty: "Capacity", sources: ["pages:p"] }],
+      strategy: { ...initial.strategy, questions: [q], decisions: [
+        { ...initial.strategy.decisions[0], disposition: "change", proposalIndex: 0 },
+      ] } };
+  });
+  const app = () => marketingRuntime(root, scope, vi.fn(), infer);
+  app().initialize(0, []);
+  expect(await app().run("first", input)).toBe("reviewed");
+  expect(await app().run("first", input)).toBe("replay");
+  expect(infer).toHaveBeenCalledTimes(9);
+  await expect(app().run("first", snapshot)).rejects.toThrow("conflicting");
+  expect(app().read()).toMatchObject({ status: "reviewed", thisMonth: [], questions: [{ requests: [q] }],
+    items: [{ status: "conditional", proposal: { sources: ["pages:p"] } }] });
+  expect(() => app().projectPlan(scope, { revision: 1, previousRevision: 0, opportunity: "O1",
+    recommendationRevision: 1, proposalIndex: 0, objective: "Demand", metric: "bookings", unit: "count" }))
+    .toThrow("Stale");
+  const foreign = { ...input, context: { ...input.context, brief: { ...input.context.brief, siteId: f.siblingSite } } };
+  await expect(app().reply("E1", event("E1"), foreign)).rejects.toThrow();
+  expect(historyStore(root, scope).load().history!.team.events).toEqual([]);
+  infer.mockRejectedValueOnce(Error("offline"));
+  await expect(app().reply("E1", event("E1"), input)).rejects.toThrow("offline");
+  expect(app().read()).toMatchObject({ status: "pending", items: [{ status: "pending", proposal: null }] });
+  expect(await app().reply("E1", event("E1"), input)).toBe("replay");
+  expect(app().read()).toMatchObject({ planRevision: 0, questions: [], items: [{ status: "hold", revision: 2, proposal: null }] });
+  infer.mockRejectedValueOnce(Error("offline"));
+  await expect(app().run("second", input)).rejects.toThrow("offline");
+  expect(app().read()).toMatchObject({ status: "failed", items: [{ status: "stale" }] });
+  expect(await app().run("second", input)).toBe("reviewed");
+  expect(app().read()).toMatchObject({ status: "reviewed", items: [{ status: "hold", revision: 3 }] });
+  expect(() => strategyView(historyStore(root, scope).load().history!, f.control)).toThrow("scope");
+});
+
+it("persists a trusted plan separately from delivery and returns observed results after restart", async () => {
+  const { raw, day } = measurement();
+  const now = new Date(day(20));
+  const infer = vi.fn(async ({ messages }) => {
+    const { context, specialistInterpretations } = JSON.parse(messages[1].content);
+    if (context.team.planRevision === 1) {
+      expect(context.acceptedPlans).toEqual([plan]);
+      expect(context.outcomes).toMatchObject([{ difference: 2, causalAttribution: "unestablished" }]);
+    }
+    if (!specialistInterpretations) return { notes: "Independent", findings: [] };
+    if (context.team.planRevision === 1) return hold(1);
+    const base = hold(0);
+    return { ...base, opportunities: [{ title: "Test", case: "Evidence", change: "Experiment",
+      measure: "Bookings", uncertainty: "No control", sources: ["pages:p"] }],
+      strategy: { ...base.strategy, decisions: [{ ...base.strategy.decisions[0],
+        disposition: "change", dependsOn: [], proposalIndex: 0 }] } };
+  });
+  const app = () => marketingRuntime(root, scope, vi.fn(), infer);
+  const input = { ...snapshot, pages: [{ id: "p" }], context: { ...snapshot.context, pages: 1 } };
+  const plan = { revision: 1, previousRevision: 0, opportunity: "O1", recommendationRevision: 1,
+    proposalIndex: 0, objective: "Demand", metric: "bookings", unit: "count" };
+  app().initialize(0, []);
+  await app().run("initial", input);
+  expect(() => app().measure(raw, now)).toThrow("Missing accepted plan");
+  expect(() => app().projectPlan(f.control, plan)).toThrow("scope");
+  expect(app().projectPlan(scope, plan)).toBe("recorded");
+  expect(app().projectPlan(scope, plan)).toBe("replay");
+  expect(app().read()).toMatchObject({ outcomes: [], acceptedPlans: [plan] });
+  const wrong = structuredClone(raw);
+  wrong.baseline.data.metric = "sales";
+  expect(() => app().measure(wrong, now)).toThrow("measure");
+  expect(app().measure(raw, now)).toBe("recorded");
+  await app().run("followup", { ...input, context: { ...input.context, cutoff: day(20) } });
+  expect(app().measure(raw, now)).toBe("replay");
+  expect(app().read()).toMatchObject({ items: [{ status: "hold", proposal: null }],
+    acceptedPlans: [plan], outcomes: [{ difference: 2 }] });
+  expect(infer).toHaveBeenCalledTimes(18);
 });

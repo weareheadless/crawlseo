@@ -152,7 +152,7 @@ function citedSearchRows(snapshot: Snapshot, sources: string[]) {
 
 export async function opportunitySession(snapshot: Snapshot, proposal: unknown | undefined,
   record: (event: object) => void, infer: (input: ChatJsonInput) => Promise<unknown> = chatJson,
-  options: { investigate?: Specialty; specialists?: Partial<Record<Specialty, unknown>>;
+  options: { investigate?: Specialty; resumeAfterUrl?: string; specialists?: Partial<Record<Specialty, unknown>>;
     checkRequests?: (report: z.infer<typeof investigation>) => void;
     director?: (output: unknown) => void } = {}) {
   const role = options.investigate ? "investigation" : proposal === undefined ? "discovery" : "review";
@@ -179,8 +179,8 @@ export async function opportunitySession(snapshot: Snapshot, proposal: unknown |
   ]);
   const { priorReviews, ...context } = snapshot.context;
   const specialty = options.investigate;
-  const resumeAfterUrl = specialty && Array.isArray(priorReviews)
-    ? priorReviews.findLast(row => row.bookmarks?.[specialty])?.bookmarks[specialty] : undefined;
+  const resumeAfterUrl = options.resumeAfterUrl ?? (specialty && Array.isArray(priorReviews)
+    ? priorReviews.findLast(row => row.bookmarks?.[specialty])?.bookmarks[specialty] : undefined);
   const inventory = specialty && context.inventoryVersion === 1;
   if (inventory) snapshot = { ...snapshot, pages: resumeInventory(snapshot.pages, resumeAfterUrl ?? "") };
   const job = options.investigate
