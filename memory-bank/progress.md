@@ -5,6 +5,8 @@
 
 Checked items describe local work. Record CI and live proof separately.
 
+- [x] Project specialist findings and connect ideas to shared evidence in their own review (#303).
+
 - [x] Replace the first-open-job fallback; verify 222 local HTTP reads for 74 views, including older incomplete ideas and three new reviews (#303).
 - [ ] Establish current trusted dashboard bindings and verify the authorised release on both sides.
 

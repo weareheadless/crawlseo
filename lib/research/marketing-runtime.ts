@@ -12,6 +12,10 @@ export function strategyView(history: History, mapping: Scope) {
   const latest = cycles.at(-1);
   const full = cycles.findLast(c => !c.affectedOnly);
   const direction = full?.decision;
+  const investigations = full && Object.entries(full.reports).map(([role, report]) => ({
+    role, findings: report.findings.map(({ observation, implication, uncertainty, sources }) =>
+      ({ observation, implication, uncertainty, sources })),
+  }));
   const items = team.recommendations.map(item => {
     const cycle = cycles.findLast(c => c.decision.decisions.some(d =>
       d.id === item.id && d.previousRevision + 1 === item.revision));
@@ -24,9 +28,13 @@ export function strategyView(history: History, mapping: Scope) {
       d.disposition === "hold" ? "hold" : needsReview(team, item) ? "conditional" : "proposed";
     const proposal = cycle && d && d.proposalIndex !== null && ["conditional", "proposed"].includes(status)
       ? z.object({ opportunities: z.array(z.unknown()) }).parse(cycle.output).opportunities[d.proposalIndex] : null;
+    // A shared original is evidence of overlap, never an endorsement.
+    const sources = new Set(proposal ? z.object({ sources: z.array(z.string()) }).parse(proposal).sources : []);
+    const contributors = Object.entries(cycle?.reports ?? {}).filter(([, report]) =>
+      report.findings.some(f => f.sources.some(s => s !== "context" && sources.has(s)))).map(([role]) => role);
     // A partial review can have a different objective from the last full strategy.
     return { ...item, status, cutoff: cycle?.cutoff, cycle: cycle?.key, objective: cycle?.decision.objective,
-      planRevision: cycle?.planRevision, proposalIndex: proposal ? d?.proposalIndex : null, proposal };
+      planRevision: cycle?.planRevision, proposalIndex: proposal ? d?.proposalIndex : null, proposal, contributors };
   });
   const questions = team.questions.filter(q => q.status === "open").map(q => ({
     ...q, requests: q.requests.filter(r => items.some(i =>
@@ -38,7 +46,7 @@ export function strategyView(history: History, mapping: Scope) {
     strategy: direction && { objective: direction.objective, audience: direction.audience,
       offer: direction.offer, channels: direction.channels, rationale: direction.rationale,
       measure: direction.measure, window: direction.window, continuity: direction.continuity, cutoff: full?.cutoff },
-    items, questions,
+    items, questions, investigations,
     acceptedPlans: history.acceptedPlans ?? [], outcomes: history.outcomes, thisMonth: [],
   });
 }

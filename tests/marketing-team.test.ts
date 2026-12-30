@@ -134,6 +134,8 @@ it("restores the matching proposal when the last review covered different work",
     JSON.parse(String(messages![1].content)).specialistInterpretations
       ? { ...full, opportunities: [proposal], strategy: { ...full.strategy, decisions: [...full.strategy.decisions, second] } }
       : { notes: "Independent", findings: [] });
+  first.cycles[0].reports.search.findings.push({ observation: "A", implication: "B", uncertainty: "C", sources: ["pages:p"] });
+  expect(strategyView(first, scope).items.find(i => i.id === "O2")?.contributors).toEqual(["search"]);
   receiveFact(first.team, scope, "E1", event("E1"));
   const partial = await reviewCycle(first, evidence, "first reply", vi.fn(), async ({ messages }) =>
     JSON.parse(String(messages![1].content)).specialistInterpretations ? hold(2) : { notes: "Independent", findings: [] }, true);
@@ -149,6 +151,8 @@ it("restores the matching proposal when the last review covered different work",
   expect(result.cycles.at(-1)?.reviewedEvents).toEqual(["other"]);
   const view = strategyView(result, scope);
   expect(view.strategy?.objective).toBe("Demand");
+  expect(view.investigations?.find(i => i.role === "search")).toEqual({ role: "search", findings: first.cycles[0].reports.search.findings });
+  expect(view.items.find(i => i.id === "O2")?.contributors).toEqual([]);
   expect(view.items.find(i => i.id === "O2")?.objective).toBe("Repeat bookings");
   expect(view.items.find(i => i.id === "O1")?.objective).toBe("Demand");
 });

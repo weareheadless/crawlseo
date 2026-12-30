@@ -1,5 +1,9 @@
 # Handoff · 2026-12-30 UTC
 
+The briefing in platform #48 reads full-review findings and per-idea
+source overlap from #314. Use the private `decision-integration.cjs` replay.
+Keep experimental histories out of production.
+
 Check `feat/marketing-intelligence`, the diff and draft PRs
 [CrawlSEO #314](https://github.com/weareheadless/crawlseo/pull/314) and
 [platform #40](https://github.com/weareheadless/platform/pull/40) before resuming.

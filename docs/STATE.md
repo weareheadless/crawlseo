@@ -291,6 +291,11 @@ rendering. Chromium exercised the three new server-rendered pages at 390 and
 1280 pixels, including keyboard access to measurement. Eighteen simulated
 reply branches preserved the plan. These runs used disposable identities.
 
+The briefing exposes each specialist’s findings from the last full review,
+excluding working notes and question drafts. Each idea lists roles sharing
+an original from its own review, including partial reviews. Overlap does
+not establish agreement. Business-wide jobs remain separate from site results.
+
 [WAH's current references](https://github.com/weareheadless/platform/issues/41#issuecomment-8209658944)
 identify a business and site. They establish neither individual approval nor
 a durable link between an accepted CrawlSEO brief and a WAH Job.
