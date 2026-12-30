@@ -17,7 +17,10 @@ export function strategyView(history: History, mapping: Scope) {
       d.id === item.id && d.previousRevision + 1 === item.revision));
     const d = cycle?.decision.decisions.find(d => d.id === item.id);
     const pending = team.reviews.some(r => r.opportunity === item.id && r.state === "pending");
+    const accepted = history.acceptedPlans?.some(p => p.revision === team.planRevision &&
+      p.opportunity === item.id && p.recommendationRevision === item.revision);
     const status = pending ? "pending" : reviewAttempt ? "stale" : !d ? "unreviewed" :
+      accepted ? "accepted" : cycle?.planRevision !== team.planRevision ? "stale" :
       d.disposition === "hold" ? "hold" : needsReview(team, item) ? "conditional" : "proposed";
     const proposal = cycle && d && d.proposalIndex !== null && ["conditional", "proposed"].includes(status)
       ? z.object({ opportunities: z.array(z.unknown()) }).parse(cycle.output).opportunities[d.proposalIndex] : null;

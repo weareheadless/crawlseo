@@ -202,14 +202,14 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
   for (const review of pending) review.state = "reviewed";
   team.recommendations = successors(decision);
   for (const request of decision.questions ?? []) requestFact(team, team.scope, "director", request);
+  const revised = new Map(team.recommendations.map(item => [item.id, item]));
   team.recommendations.push(...unrelated);
   // Retain the original request and explicitly carry its dependency to the
   // successor when the director kept the same unresolved fact.
   for (const q of team.questions.filter(q => q.status === "open")) {
     for (const req of [...q.requests]) {
-      const next = team.recommendations.find(r => r.id === req.opportunity && r.revision === req.opportunityRevision + 1);
-      const disposition = decision.decisions.find(d => d.id === req.opportunity)?.disposition;
-      if (next?.dependsOn.includes(req.fact) && (disposition === "continue" || disposition === "hold")) {
+      const next = revised.get(req.opportunity);
+      if (next && next.revision === req.opportunityRevision + 1 && next.dependsOn.includes(req.fact)) {
         const { role, ...reference } = req;
         requestFact(team, team.scope, role, { ...reference, opportunityRevision: next.revision });
       }

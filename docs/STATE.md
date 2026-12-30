@@ -164,7 +164,11 @@ private v2 capture directory. `request` records an explicit dependency;
 can incur Gateway costs. Retry a failed reply with the original key and
 payload. `read` exposes dated current proposals, holds, questions, review
 state, accepted plan records and observations. Pending and failed reviews
-hide affected proposals. `evidence` takes `opportunity`, `revision` and
+hide affected proposals. A projected plan marks its current item `accepted`
+and other items from the previous plan revision `stale`. Neither is offered
+for fresh acceptance. An open question follows a changed recommendation
+only if its immediate successor explicitly retains the same fact dependency.
+`evidence` takes `opportunity`, `revision` and
 `capture`. It returns the historical decision, proposal and cited originals
 only if the full capture matches the stored digest. Preserve the original
 capture outside the repository; a later crawl cannot substitute for it.
@@ -235,6 +239,15 @@ customer loss. Two proposals test acquisition. A separate analyst proposed
 more acquisition experiments but had a different brief. No owner answers,
 partner commitments or commercial outcomes were observed in this test.
 
+With the same director brief and access to the same originals, withholding
+specialist reports and their linked search rows yielded eight proposals,
+ten holds and seventeen questions. One site had two proposals. Independent
+commercial review preferred the solo director's acquisition tests and found
+useful conversion checks in the team's proposals. The SEO/SB7 review of the
+team and analyst found gaps in live indexing, AI citations, customer language
+and proof of transformation. These comparisons cannot establish an outcome
+advantage or separate model variability from the effect of specialist advice.
+
 For the disposable platform #43 simulation, run:
 
 ```sh
@@ -265,8 +278,11 @@ routes accepted cards and monthly initiatives into preparation. Editorial
 article polling and parked Wix deliveries resume existing tasks; the agent
 task run and message routes can also enqueue work. A future Jobs adapter
 must reconcile existing task and accepted brief identities before dispatch.
-Keep these entry points unchanged pending a disposable comparison. If the
-comparison fails, discard the isolated history and retain existing ownership.
+The [disposable comparison](https://github.com/weareheadless/platform/issues/43#issuecomment-8209524805)
+found a simulated platform job can coexist with a synthetic running task
+for the same opportunity. Per-assignment replay did not reconcile the
+existing brief. Discarding the SQLite copy left the original unchanged.
+Keep existing ownership until the two systems can match explicit identities.
 
 Keep completed cycles with their original numbered site directories. Later
 captures compare the latest reviewed snapshot for the same project and site.

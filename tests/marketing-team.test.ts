@@ -184,6 +184,27 @@ it("lets the director raise a missing fact for a new proposal and correct its re
   expect(next.team.planRevision).toBe(1);
 });
 
+it.each([true, false])("links a changed proposal only to retained facts (retained: %s)", async retained => {
+  const team = setup();
+  const evidence = { ...snapshot, pages: [{ id: "p" }], context: { ...snapshot.context, pages: 1 } };
+  const next = await reviewCycle({ team, cycles: [], outcomes: [] }, evidence, "revision", vi.fn(), async ({ messages }) => {
+    if (!JSON.parse(String(messages![1].content)).specialistInterpretations) return { notes: "Independent", findings: [] };
+    const { strategy } = hold(1);
+    const [first] = strategy.decisions;
+    return { notes: "Revised", opportunities: [{ title: "Test", case: "Evidence", change: "Experiment",
+      measure: "Bookings", uncertainty: "Capacity", sources: ["pages:p"] }], strategy: { ...strategy, decisions: [
+      { ...first, disposition: "change", dependsOn: retained ? ["F1"] : ["F2"], proposalIndex: 0 },
+      { ...first, id: "O2", dependsOn: [] },
+    ] } };
+  });
+  const view = strategyView(next, scope);
+  expect(view.questions).toHaveLength(retained ? 1 : 0);
+  if (retained) expect(view.questions[0].requests.map(r => r.opportunityRevision)).toEqual([2, 2]);
+  expect(receiveFact(next.team, scope, "E1", event("E1"))).toBe(retained ? "accepted" : "retained_stale");
+  expect(next.team.reviews.map(r => [r.opportunity, r.revision])).toEqual(retained ? [["O1", 2]] : []);
+  expect(next.team.planRevision).toBe(1);
+});
+
 it("records a shared answer once while reconsidering both linked proposals", async () => {
   const team = newTeam(scope, 1, []);
   const infer = vi.fn(async ({ messages }) => {
@@ -362,12 +383,17 @@ it("persists a trusted plan separately from delivery and returns observed result
       expect(context.outcomes).toMatchObject([{ difference: 2, causalAttribution: "unestablished" }]);
     }
     if (!specialistInterpretations) return { notes: "Independent", findings: [] };
-    if (context.team.planRevision === 1) return hold(1);
+    if (context.team.planRevision === 1) {
+      const result = hold(1);
+      result.strategy.decisions.push({ ...result.strategy.decisions[0], id: "O2", dependsOn: [] });
+      return result;
+    }
     const base = hold(0);
-    return { ...base, opportunities: [{ title: "Test", case: "Evidence", change: "Experiment",
-      measure: "Bookings", uncertainty: "No control", sources: ["pages:p"] }],
-      strategy: { ...base.strategy, decisions: [{ ...base.strategy.decisions[0],
-        disposition: "change", dependsOn: [], proposalIndex: 0 }] } };
+    const ids = ["O1", "O2"];
+    return { ...base, opportunities: ids.map(title => ({ title, case: "Evidence", change: "Experiment",
+      measure: "Bookings", uncertainty: "No control", sources: ["pages:p"] })),
+      strategy: { ...base.strategy, decisions: ids.map((id, proposalIndex) => ({ ...base.strategy.decisions[0],
+        id, disposition: "change", dependsOn: [], proposalIndex })) } };
   });
   const app = () => marketingRuntime(root, scope, vi.fn(), infer);
   const input = { ...snapshot, pages: [{ id: "p" }], context: { ...snapshot.context, pages: 1 } };
@@ -379,14 +405,18 @@ it("persists a trusted plan separately from delivery and returns observed result
   expect(() => app().projectPlan(f.control, plan)).toThrow("scope");
   expect(app().projectPlan(scope, plan)).toBe("recorded");
   expect(app().projectPlan(scope, plan)).toBe("replay");
-  expect(app().read()).toMatchObject({ outcomes: [], acceptedPlans: [plan] });
+  expect(app().read()).toMatchObject({ outcomes: [], acceptedPlans: [plan], items: [
+    { status: "accepted", proposal: null }, { status: "stale", proposal: null },
+  ] });
+  expect(() => app().projectPlan(scope, { ...plan, previousRevision: 1, revision: 2,
+    opportunity: "O2", proposalIndex: 1 })).toThrow("Stale");
   const wrong = structuredClone(raw);
   wrong.baseline.data.metric = "sales";
   expect(() => app().measure(wrong, now)).toThrow("measure");
   expect(app().measure(raw, now)).toBe("recorded");
   await app().run("followup", { ...input, context: { ...input.context, cutoff: day(20) } });
   expect(app().measure(raw, now)).toBe("replay");
-  expect(app().read()).toMatchObject({ items: [{ status: "hold", proposal: null }],
+  expect(app().read()).toMatchObject({ items: [{ status: "hold", proposal: null }, { status: "hold", proposal: null }],
     acceptedPlans: [plan], outcomes: [{ difference: 2 }] });
   expect(infer).toHaveBeenCalledTimes(18);
 });

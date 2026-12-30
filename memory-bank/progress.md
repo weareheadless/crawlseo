@@ -6,6 +6,8 @@
 Checked items describe local work. Record CI and live proof separately.
 
 - [x] Compare 17 same-capture OpenAI reviews, prior-strategy continuity and an independent analyst; audit cited proposal originals (#302). Commercial superiority remains unproven.
+- [x] Preserve open requests across changes with the same explicit dependency; hide accepted and stale proposals after plan projection (#315).
+- [ ] Reconcile existing accepted briefs and running tasks with Jobs before cutover (#303). The disposable comparison found separate identities.
 
 - [x] Persist dated local reviews, URL bookmarks, accepted plan projections and scoped observations across restarts (#315, #303).
 - [x] Compare six synthetic WAH owner-event checkpoints with CrawlSEO (#315).

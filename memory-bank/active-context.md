@@ -36,12 +36,16 @@ The questions remain unsent. At `2d50a39`, a shared reply can review two
 items with one event in the cycle. For #43 run both `scripts/marketing-plan.ts`
 as documented in STATE and `node --import tsx ../coord-plan-43/scripts/verify-marketing-plan.mjs`.
 Platform `b1a5e749` fixed the cutoff and passed with CrawlSEO `288786c`.
-Local suite: 4,007 passed, 130 skipped. Both PR checks passed at `288786c`.
+Local suite: 4,009 passed, 130 skipped. Both PR checks passed at `bacaf7b`.
 Private `../mi-fleet-315`: run `check.cjs verify`, `check.cjs control`,
 `cli-proof.cjs` and `reply-proof.cjs` with `node --import tsx`. Preserve
 the original files. `comparison.json` is write-once. The fleet study
 and earlier three-site work are separate branches. The 84 cloned answer,
 unknown and dismiss cases check projection and replay only.
+`check.cjs solo` verifies the separate same-brief director without specialist
+interpretations or linked search rows. See `solo-commercial.json` and
+`seo-comparison.json` for separate assessments. `ownership.cjs` replays the
+unresolved [brief identity gap](https://github.com/weareheadless/platform/issues/43#issuecomment-8209524805).
 `feedback.cjs` separately replays signed-in synthetic owner updates
 ([results](https://github.com/weareheadless/crawlseo/issues/315#issuecomment-8208723898)).
 WAH owns the accepted plan. Preserve the existing transactional
