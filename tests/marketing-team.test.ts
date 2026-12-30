@@ -119,6 +119,33 @@ it("retains a pending reply until the review cutoff includes it", async () => {
   expect(store.load().history!.team.reviews[0].state).toBe("reviewed");
 });
 
+it("restores the matching proposal when the last review covered different work", async () => {
+  const team = setup();
+  team.recommendations[1].dependsOn = ["F2"];
+  const proposal = { title: "Second proposal", case: "Evidence", change: "Test",
+    measure: "Bookings", uncertainty: "Capacity", sources: ["pages:p"] };
+  const evidence = { ...snapshot, pages: [{ id: "p" }], context: { ...snapshot.context, pages: 1 } };
+  const full = hold(1);
+  const second = { id: "O2", previousRevision: 1, disposition: "continue", reason: "Keep",
+    dependsOn: ["F2"], proposalIndex: 0 };
+  const first = await reviewCycle({ team, cycles: [], outcomes: [] }, evidence, "monthly", vi.fn(), async ({ messages }) =>
+    JSON.parse(String(messages![1].content)).specialistInterpretations
+      ? { ...full, opportunities: [proposal], strategy: { ...full.strategy, decisions: [...full.strategy.decisions, second] } }
+      : { notes: "Independent", findings: [] });
+  receiveFact(first.team, scope, "E1", event("E1"));
+  const partial = await reviewCycle(first, evidence, "first reply", vi.fn(), async ({ messages }) =>
+    JSON.parse(String(messages![1].content)).specialistInterpretations ? hold(2) : { notes: "Independent", findings: [] }, true);
+  receiveFact(partial.team, scope, "other", { ...event("E2"), fact: "F2", baseRevision: 0 });
+  const result = await reviewCycle(partial, evidence, "second reply", vi.fn(), async ({ messages }) => {
+    const input = JSON.parse(String(messages![1].content));
+    expect(input.context.earlierDecisions).toMatchObject([{ key: "monthly", decision: second, proposal }]);
+    const response = hold(2);
+    Object.assign(response.strategy.decisions[0], { id: "O2", dependsOn: ["F2"] });
+    return input.specialistInterpretations ? response : { notes: "Independent", findings: [] };
+  }, true);
+  expect(result.cycles.at(-1)?.reviewedEvents).toEqual(["other"]);
+});
+
 it("admits a single effective result from simultaneous reviewers of the same reply", async () => {
   const store = historyStore(root, scope);
   store.commit(0, { team: setup(), cycles: [], outcomes: [] });

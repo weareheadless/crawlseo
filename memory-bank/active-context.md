@@ -10,6 +10,17 @@ passed at CrawlSEO `cdb84de5` and platform `3de8a546`. [#315](https://github.com
 passed [two-way adapter verification](https://github.com/weareheadless/platform/issues/41#issuecomment-8208557902)
 at `cc4e86a` and `fed1a3c8`. Pending references only. Private
 `../mi-team-315` contains the eight-role investigations and director briefs.
+Use `002-factual`, `003`, `007-factual` as the final private prefixes.
+The initial control retained six proposals and one hold. A provider-history
+correction changed one uncertainty. A failed exact-query correction required
+excluding one search report; the rerun added one verification task. These
+are separate branches; never join them by recommendation ID. Rerun
+`node --import tsx ../mi-team-315/replay.cjs` with no arguments, `control`,
+`factual` and `factual-control` at `a142319`. The latter two cover only
+the two affected businesses. The final controls kept seven proposals and
+one hold. No real-business report requested a structured owner fact.
+`feedback.cjs` separately replays signed-in synthetic owner updates
+([results](https://github.com/weareheadless/crawlseo/issues/315#issuecomment-8208723898)).
 WAH owns the accepted plan. Preserve the existing transactional
 acceptance path until replacement is proven; avoid duplicate decisions or jobs.
 

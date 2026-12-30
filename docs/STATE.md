@@ -182,6 +182,14 @@ The separate synthetic observation test exercises a verified receipt, repeated
 measurement, conflict refusal and feedback to eight specialists and the
 director. The next evidence cutoff must include the observation window.
 
+The [signed-in capacity replay](https://github.com/weareheadless/crawlseo/issues/315#issuecomment-8208723898)
+used synthetic owner facts and local storage separately from the WAH adapter.
+The director continued the invitation, then held it after an unsolicited
+update. A late answer did not reopen it. Reviews reject inputs dated beyond
+their cutoff. When two partial reviews concern different work, the next
+brief includes the matching earlier decision and proposal for the item
+under review. This does not imply an accepted plan revision.
+
 Keep completed cycles with their original numbered site directories. Later
 captures compare the latest reviewed snapshot for the same project and site.
 `changes.json` points to added or changed records; pages match by exact URL

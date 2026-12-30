@@ -98,7 +98,19 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
   const affected = new Set(pending.map(r => r.opportunity));
   const unrelated = affectedOnly ? team.recommendations.filter(r => !affected.has(r.id)) : [];
   if (affectedOnly) team.recommendations = team.recommendations.filter(r => affected.has(r.id));
+  // Consecutive partial reviews may cover different work. The last response
+  // alone no longer contains the current proposal for every active item.
+  const earlierDecisions = previous?.affectedOnly ? team.recommendations.flatMap(item => {
+    const cycle = cycles.findLast(c => c.decision.decisions.some(d =>
+      d.id === item.id && d.previousRevision + 1 === item.revision));
+    if (!cycle || cycle === previous) return [];
+    const decision = cycle.decision.decisions.find(d => d.id === item.id)!;
+    const { opportunities } = z.object({ opportunities: z.array(z.unknown()) }).parse(cycle.output);
+    return [{ key: cycle.key, cutoff: cycle.cutoff, decision,
+      proposal: decision.proposalIndex === null ? null : opportunities[decision.proposalIndex] }];
+  }) : [];
   const input = () => ({ ...snapshot, context: { ...snapshot.context, team, unrelated,
+    ...(earlierDecisions.length && { earlierDecisions }),
     reviewScope: affectedOnly ? "Reconsider only the listed affected recommendations. Leave unrelated work unchanged." : "Full cycle",
     previousStrategy: previous?.decision, previousProposal: previous?.output,
     previousFullStrategy: cycles.findLast(c => !c.affectedOnly)?.decision,
