@@ -10,7 +10,10 @@ two-Astra benchmark. Sol prioritized six of eight submissions; two pairs
 overlap and one selected idea repeats an earlier crawl-only proposal missing
 from the supplied history. Check site and project IDs before attributing
 history. `../mi-market-time-1` splits external observations at December 1 UTC
-with fixed business context. No production inference during this test.
+with fixed business context. Its single synthesis produced three checks on
+existing offers. Acquisition remains unproven. Start with SPEC, “Proving
+acquisition and growth”: audit matched visibility and reverse rankings
+before another generation run. No production inference during this test.
 
 Private `../mi-proof-1/opportunities.txt` and `proof.json` preserve five
 signed-in Astra proposals, Sol's three retained decisions and two holds,

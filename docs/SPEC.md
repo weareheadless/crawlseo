@@ -167,6 +167,58 @@ learns from results. Preserve meaningful disagreement. The most useful
 decision may be to wait or to do nothing. An empty recommendation set is
 valid; unavailable inference or invalid output is a failed run.
 
+### Proving acquisition and growth
+
+Keep corrections, conversion improvements and acquisition distinct in
+evaluation. A useful repair does not demonstrate access to new customers.
+The acquisition question is where customers already seek an outcome, who
+reaches them today and why this business could earn their consideration.
+The model decides relevance, novelty and strategy. The following tests apply
+to claims after discovery; they are not a checklist for investigators.
+
+1. **Establish the baseline.** Freeze the full site, offers, trusted story,
+   prior decisions, work, keyword inventory and monthly GSC/GA4 history at a
+   cutoff. Reconcile earlier proposals by site and project. Distinguish demand
+   new to the business's research, known but underserved demand and a measured
+   increase in demand. Missing GSC rows cannot establish any of these alone.
+2. **Discover outside the site.** Make reverse domain and exact-page rankings,
+   competing articles, products, local listings, buyer questions and market
+   evidence available to Luna. Trace newly discovered queries to their origin.
+   For each market, expose dated volumes, trends, paid competition and CPC
+   where available. Assess organic competition from the actual result pages,
+   intent, rank history and the business's ability to compete. Ad competition
+   is not organic difficulty. Preserve missing estimates and overlapping terms.
+3. **Compare visibility.** Revisit a stable set of queries and questions while
+   retaining a separate record of exploratory additions. Match market, language,
+   location, device and dates where supported. Preserve exact query matches
+   separately from analyst-linked needs. Compare organic URLs and ranks,
+   answer features (snippets and People Also Ask), Google AI Overviews,
+   generative answers and their cited pages, local packs and Maps separately.
+   Record the prompt, engine, repeated observations, mentions, recommendations
+   and citations. Report eligible, observed, missing and failed measurements.
+   An uncaptured answer or rank outside the observed depth is unknown. Do not
+   infer referrals, sales or ranking causes from citations.
+4. **Test strategic synthesis.** Give one Astra pass the original evidence,
+   Luna findings and business history. Compare unedited decisions with the
+   existing site-led baseline. Assess whether outside evidence changed the
+   audience, offer, channel, page or priority. Trace a growth claim from
+   observed demand through competing alternatives, current coverage and a
+   credible advantage to a route to enquiry or purchase. Check feasibility,
+   displacement of existing work and the owner's proof. Unsupported ideas
+   remain hypotheses. A hold is valid; it leaves acquisition unproven.
+5. **Test recurrence and outcomes.** Replay a later cutoff with previous
+   decisions, then compare against a control with unchanged evidence. Check
+   which decisions depend on newly observed facts and whether the monthly
+   strategy should continue, change or stop. Before approved delivery define
+   a baseline, comparison group or period, seasonality limits and decision
+   criteria. Measure visibility and qualified visits separately from qualified
+   leads, bookings, sales and contribution. Record unavailable attribution.
+
+Run first on the private evaluation set and repeat across the eligible fleet
+using the same rules. Reuse stored observations first. Report coverage gaps
+and the cost of filling them before requesting new paid evidence. Maintain
+the existing purchase and approval rules.
+
 ## Owner decisions and outcomes
 
 WAH presents the latest validated priorities with their date, supporting
