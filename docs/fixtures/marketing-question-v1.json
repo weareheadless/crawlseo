@@ -1,0 +1,46 @@
+{
+  "fixture": "marketing-question/1",
+  "synthetic": true,
+  "scope": {"business": "B1", "project": "P1", "site": "S1", "owner": "A1"},
+  "siblingSite": "S2",
+  "control": {"business": "B2", "project": "P2", "site": "S3", "owner": "A2"},
+  "initial": {
+    "contextRevision": 1,
+    "planRevision": 1,
+    "opportunity": {"id": "O1", "revision": 1, "dependsOn": ["F1"]},
+    "unrelated": {"id": "O2", "revision": 1, "dependsOn": []},
+    "fact": {"id": "F1", "revision": 0, "name": "capacity", "status": "unknown"},
+    "question": {"id": "Q1", "revision": 1, "fact": "F1", "baseRevision": 0, "opportunity": "O1", "reason": "Can the business accept new bookings?"},
+    "requests": [
+      {"role": "copywriter", "question": "Q1", "revision": 1},
+      {"role": "social_media_manager", "question": "Q1", "revision": 1}
+    ]
+  },
+  "events": {
+    "E1": {"kind": "answer", "actor": "A1", "at": "2026-12-01T10:00:00Z", "question": "Q1", "questionRevision": 1, "fact": "F1", "baseRevision": 0, "capacity": "available"},
+    "E2": {"kind": "unsolicited", "actor": "A1", "at": "2026-12-02T10:00:00Z", "fact": "F1", "baseRevision": 1, "capacity": "full"},
+    "E3": {"kind": "answer", "actor": "A1", "at": "2026-12-01T11:00:00Z", "question": "Q1", "questionRevision": 1, "fact": "F1", "baseRevision": 0, "capacity": "available"}
+  },
+  "steps": [
+    {"event": "E1", "expect": {"result": "accepted", "factRevision": 1, "O1": 1}},
+    {"event": "E1", "expect": {"result": "replay", "factRevision": 1, "O1": 1}},
+    {"event": "E1", "expect": {"result": "replay", "factRevision": 1, "O1": 1}},
+    {"event": "E2", "expect": {"result": "accepted", "factRevision": 2, "O1": 2}},
+    {"event": "E3", "expect": {"result": "retained_stale", "factRevision": 2, "O1": 2}},
+    {"event": "E1", "replaceCapacity": "full", "expect": {"result": "conflict", "factRevision": 2, "O1": 2}}
+  ],
+  "expected": {
+    "ownerQuestions": 1,
+    "requestingRoles": 2,
+    "sourceEvents": ["E1", "E2"],
+    "retainedStaleEvents": ["E3"],
+    "currentCapacity": "full",
+    "reconsiderations": {"O1": 2, "O2": 0},
+    "unchangedSites": ["S2", "S3"],
+    "planRevision": 1,
+    "authorizations": 0,
+    "jobsCreated": 0,
+    "sends": 0,
+    "publications": 0
+  }
+}
