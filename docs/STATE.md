@@ -28,6 +28,16 @@ plans or commercial outcomes are permitted. Specialist notes, cited source
 labels and proposed decisions belong to the same dated review. A collection
 alone does not establish that anyone assessed it.
 
+Once installed, `crawlseo-marketing-fleet.timer` refreshes assessments weekly for every
+active exact platform mapping (`lib/research/marketing-fleet.ts`). It publishes
+only complete reviews of the current capture, keeps the last good review when
+a scope fails and never touches owner-bound scopes. See `deploy/README.md`.
+
+The authenticated `strategy/page-impact` read uses the exact site's Search
+Console page rows. It excludes the Pacific date of the supplied readback and
+reports missing days in each 28-day window. WAH verifies the publication
+receipt. Page counts alone establish neither commercial results nor causality.
+
 ## Processes
 
 | Process | What | How it runs |

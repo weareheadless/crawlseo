@@ -9,6 +9,11 @@ import type { Scope } from "@/lib/research/marketing-team";
  * token nor a customer ID identifies the human who may approve a plan. */
 export async function readMarketingStrategy(req: Request, projectRef: string,
   read: ((target: Omit<Scope, "owner">) => Promise<ReturnType<typeof strategyView> | null>) | "scope") {
+  return readMarketingScope(req, projectRef, read);
+}
+
+export async function readMarketingScope(req: Request, projectRef: string,
+  read: ((target: Omit<Scope, "owner">) => Promise<{ scope: Omit<Scope, "owner"> } | null>) | "scope") {
   const denied = authorizePlatformDashboard(req);
   if (denied) return denied;
   if (req.method !== "GET") return noStore({ error: "Read only" }, 405);

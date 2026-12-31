@@ -1,0 +1,13 @@
+# Monday 06:00, after the nightly worker window. Persistent: a missed week runs
+# at boot; the run is read-only and resumes its own interrupted capture.
+[Unit]
+Description=Weekly CrawlSEO fleet marketing assessment
+
+[Timer]
+OnCalendar=Mon *-*-* 06:00:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=crawlseo-marketing-fleet.service
+
+[Install]
+WantedBy=timers.target

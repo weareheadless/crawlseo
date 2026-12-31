@@ -168,7 +168,7 @@ function readTrendMonths(value: unknown): TrendMonth[] {
  * series. A payload that is not a keyword list, or that predates `trendMonths`,
  * yields no months; the caller then falls back to measurement deltas.
  */
-function monthsForQuery(payload: unknown, query: string): TrendMonth[] {
+export function monthsForQuery(payload: unknown, query: string): TrendMonth[] {
   if (!Array.isArray(payload)) return [];
   const key = normalizeQuery(query);
   for (const raw of payload) {

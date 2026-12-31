@@ -1,0 +1,241 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { captureDigest, historyPath, historyStore, type History } from "@/lib/research/marketing-cycle";
+import { newTeam } from "@/lib/research/marketing-team";
+import { strategyView } from "@/lib/research/marketing-runtime";
+import { dashboardHistory } from "@/lib/platform/marketing-history";
+import {
+  acquireLock, ATTEMPTS_PER_RUN, discoverMappings, FLEET_DIRECTOR, readCapture, runFleet, type Registry, type Runner,
+} from "@/lib/research/marketing-fleet";
+import { collections, optionalSources } from "@/lib/research/opportunity-session";
+
+let base: string;
+let state: string, history: string, dashboard: string;
+const CUTOFF = "2027-01-04T06:00:00.000Z";
+
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), "fleet-"));
+  [state, history, dashboard] = ["state", "history", "dashboard"].map(name => {
+    const dir = join(base, name);
+    mkdirSync(dir, { mode: 0o700 });
+    return dir;
+  });
+  chmodSync(dashboard, 0o750);
+});
+afterEach(() => { vi.unstubAllEnvs(); rmSync(base, { recursive: true, force: true }); });
+
+type Row = { id: string; externalProjectId: string; sites: { id: string; siteRef: string | null }[] };
+function registry(projects: Row[], crawled: string[] = []): Registry {
+  return { project: { findMany: vi.fn(async () => projects) },
+    crawl: { count: vi.fn(async (args: unknown) => crawled.includes((args as { where: { siteId: string } }).where.siteId) ? 1 : 0) } };
+}
+
+/** Disposable stand-in for scripts/opportunity-evidence.ts: one numbered directory per captured site. */
+function evidence(pairs: [string, string][], cutoff = CUTOFF) {
+  return (dir: string) => {
+    mkdirSync(dir, { mode: 0o700 });
+    pairs.forEach(([projectId, siteId], i) => {
+      const sub = join(dir, String(i + 1).padStart(3, "0"));
+      mkdirSync(sub, { mode: 0o700 });
+      writeFileSync(join(sub, "context.json"), JSON.stringify({ cutoff, brief: { projectId, siteId } }));
+      for (const name of [...collections, ...optionalSources, "changes", "crawlChanges"])
+        writeFileSync(join(sub, `${name}.json`), "[]");
+    });
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ cutoff, sites: pairs.length }));
+  };
+}
+
+/** Disposable stand-in for scripts/marketing-assess.ts: commits a complete review of the capture. */
+function assess(capture: string, root: string, business: string, project: string, site: string) {
+  const scope = { business, project, site, owner: null };
+  const store = historyStore(root, scope);
+  if (!store.load().version) store.commit(0, { team: newTeam(scope, 0, []), cycles: [], outcomes: [], acceptedPlans: [] });
+  const snapshot = readCapture(capture);
+  const cutoff = (snapshot.context as { cutoff: string }).cutoff;
+  const { version, history: head } = store.load();
+  const key = `assessment:${cutoff}`;
+  if (head!.cycles.some(c => c.key === key)) return;
+  const next: History = structuredClone(head!);
+  delete next.reviewAttempt; // a completed review clears the attempt, as the runtime does
+  next.cycles.push({ key, cutoff, planRevision: 0, affectedOnly: false, inputDigest: captureDigest(snapshot),
+    reports: {} as never, output: { opportunities: [] }, reviewedEvents: [], evidence: [],
+    decision: { objective: "O", audience: "A", offer: "F", channels: [], rationale: "R", measure: "M",
+      window: "W", continuity: "C", decisions: [] } as never });
+  store.commit(version, next);
+}
+
+function runner(capture: (dir: string) => void, projects: Row[], fail = new Set<string>()) {
+  const calls: { script: string; args: string[] }[] = [];
+  const run: Runner = async (script, args) => {
+    calls.push({ script, args });
+    if (script === "evidence") { capture(args[0]); return 0; }
+    const [dir, root, business, siteRef, director] = args;
+    expect(director).toBe(FLEET_DIRECTOR);
+    const project = projects.find(p => p.externalProjectId === `platform:${business}`)!;
+    const site = project.sites.find(s => s.siteRef === siteRef)!;
+    if (fail.has(site.id)) {
+      // A failed attempt leaves running and failed versions in the private history.
+      const scope = { business, project: project.id, site: site.id, owner: null };
+      const store = historyStore(root, scope);
+      if (!store.load().version) store.commit(0, { team: newTeam(scope, 0, []), cycles: [], outcomes: [], acceptedPlans: [] });
+      const { version, history: head } = store.load();
+      store.commit(version, { ...head!, reviewAttempt: { key: "k", cutoff: CUTOFF, inputDigest: "d", state: "failed" } });
+      return 1;
+    }
+    assess(dir, root, business, project.id, site.id);
+    return 0;
+  };
+  return { run, calls };
+}
+
+const fleet = (db: Registry, run: Runner, now = new Date(CUTOFF)) =>
+  runFleet({ state, history, dashboard, checkout: process.cwd(), db, run, now: () => now, sleep: async () => {} });
+
+const projects: Row[] = [
+  { id: "P1", externalProjectId: "platform:b1", sites: [{ id: "S1", siteRef: "r1" }, { id: "S1b", siteRef: null }] },
+  { id: "P2", externalProjectId: "platform:b2", sites: [{ id: "S2", siteRef: "r2" }] },
+  { id: "P3", externalProjectId: "platform:b3", sites: [{ id: "S3", siteRef: "r3" }] },
+  { id: "P4a", externalProjectId: "platform:b4", sites: [{ id: "S4a", siteRef: "r4" }] },
+  { id: "P4b", externalProjectId: "platform:b4", sites: [{ id: "S4b", siteRef: "r4" }] },
+  { id: "P5", externalProjectId: "platform:b5", sites: [] },
+];
+
+it("accounts for every registry row and never picks one of two projects for a customer", async () => {
+  const { mappings, account } = await discoverMappings(registry(projects));
+  expect(mappings.map(m => m.site)).toEqual(["S1", "S2", "S3"]);
+  expect(account).toEqual({ ambiguousProjects: 2, ambiguousSites: 2, invalidProjects: 0, projectsWithoutSites: 1,
+    sitesWithoutExactRef: 1 });
+});
+
+it("rejects duplicate site refs without losing the other site", async () => {
+  const { mappings, account } = await discoverMappings(registry([{ ...projects[0], sites: [
+    { id: "A", siteRef: "same" }, { id: "B", siteRef: "same" }, { id: "C", siteRef: "unique" },
+  ] }]));
+  expect(account.ambiguousSites).toBe(2);
+  expect(mappings.map(m => m.site)).toEqual(["C"]);
+});
+
+it("keeps a legacy view readable when staging fails, and still publishes a sibling", async () => {
+  const one = [projects[0]];
+  await fleet(registry(one), runner(evidence([["P1", "S1"]]), one).run);
+  const target = { business: "b1", project: "P1", site: "S1" };
+  const scope = { ...target, owner: null };
+  chmodSync(join(dashboard, "bindings.json"), 0o600);
+  writeFileSync(join(dashboard, "bindings.json"), JSON.stringify([{ ...scope, version: 2 }]));
+  writeFileSync(historyPath(dashboard, scope, 2), readFileSync(historyPath(history, scope, 2)));
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  const good = await dashboardHistory(target);
+  expect(good?.status).toBe("reviewed");
+  writeFileSync(historyPath(dashboard, scope, 3) + ".snapshot", "invalid");
+  const two = projects.slice(0, 2);
+  const next = "2027-01-11T06:00:00.000Z";
+  const { run } = runner(evidence([["P1", "S1"], ["P2", "S2"]], next), two);
+  expect(await fleet(registry(two), run, new Date(next))).toMatchObject({ failed: 1, published: 1 });
+  expect(await dashboardHistory(target)).toEqual(good);
+});
+
+it("publishes complete reviews, accounts for gaps and leaves other bindings untouched", async () => {
+  const other = { business: "x", project: "PX", site: "SX", owner: "someone", version: 3 };
+  writeFileSync(join(dashboard, "bindings.json"), JSON.stringify([other]));
+  // S2 crawled but not captured; S3 never crawled; S9 captured but not a platform mapping.
+  const { run, calls } = runner(evidence([["P1", "S1"], ["P9", "S9"]]), projects);
+  const result = await fleet(registry(projects, ["S2"]), run);
+  expect(result).toMatchObject({ captureFailed: false, mapped: 3, captured: 2, published: 1, failed: 0,
+    uncaptured: 1, uncrawled: 1, unmappedCaptures: 1, ambiguousProjects: 2, sitesWithoutExactRef: 1 });
+  expect(calls.filter(c => c.script === "evidence")).toHaveLength(1);
+  expect(calls.filter(c => c.script === "assess")).toHaveLength(1);
+  const bindings = JSON.parse(readFileSync(join(dashboard, "bindings.json"), "utf8"));
+  expect(bindings).toEqual([other, { business: "b1", project: "P1", site: "S1", owner: null, version: 2, snapshot: true }]);
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  const view = await dashboardHistory({ business: "b1", project: "P1", site: "S1" });
+  expect(view).toMatchObject({ status: "reviewed", cutoff: CUTOFF });
+  // Only history files and bindings reach the dashboard; no capture, cache or log.
+  expect(readdirSync(dashboard).sort()).toEqual([
+    historyPath("", { business: "b1", project: "P1", site: "S1", owner: null }, 2) + ".snapshot", "bindings.json"].sort());
+  expect(readdirSync(state).sort()).toEqual(["captures", "runs"]);
+});
+
+it("keeps the last good review when a later assessment fails, within bounded attempts", async () => {
+  const one = [projects[0]];
+  await fleet(registry(one), runner(evidence([["P1", "S1"]]), one).run);
+  const before = readFileSync(join(dashboard, "bindings.json"), "utf8");
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  const good = await dashboardHistory({ business: "b1", project: "P1", site: "S1" });
+  const files = readdirSync(dashboard).sort();
+  const { run, calls } = runner(evidence([["P1", "S1"]], "2027-01-11T06:00:00.000Z"), one, new Set(["S1"]));
+  const result = await fleet(registry(one), run, new Date("2027-01-11T06:00:00.000Z"));
+  expect(result).toMatchObject({ failed: 1, published: 0 });
+  expect(calls.filter(c => c.script === "assess")).toHaveLength(ATTEMPTS_PER_RUN);
+  expect(readFileSync(join(dashboard, "bindings.json"), "utf8")).toBe(before);
+  expect(readdirSync(dashboard).sort()).toEqual(files);
+  expect(await dashboardHistory({ business: "b1", project: "P1", site: "S1" })).toEqual(good);
+  // The private history keeps every attempt.
+  expect(historyStore(history, { business: "b1", project: "P1", site: "S1", owner: null }).load().version).toBeGreaterThan(2);
+});
+
+it("resumes an interrupted run on its own capture and replays a completed review unchanged", async () => {
+  const one = [projects[0], projects[1]];
+  const first = runner(evidence([["P1", "S1"], ["P2", "S2"]]), one, new Set(["S2"]));
+  await fleet(registry(one), first.run);
+  // Simulate an interruption after S1 published: mark the run incomplete.
+  const runId = readdirSync(join(state, "runs"))[0];
+  const manifestPath = join(state, "runs", runId, "manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, complete: false }));
+  const second = runner(() => { throw Error("must not capture again"); }, one);
+  const result = await fleet(registry(one), second.run, new Date("2027-01-04T09:00:00.000Z"));
+  expect(result).toMatchObject({ resumed: true, runId, published: 2 });
+  // S2 resumes with its remaining attempts; S1 is not re-run.
+  expect(second.calls.map(c => c.args[3])).toEqual(["r2"]);
+  // A new run on the same evidence replays: nothing changes.
+  const before = readFileSync(join(dashboard, "bindings.json"), "utf8");
+  const third = runner(evidence([["P1", "S1"], ["P2", "S2"]]), one);
+  expect(await fleet(registry(one), third.run, new Date("2027-01-05T09:00:00.000Z")))
+    .toMatchObject({ resumed: false, unchanged: 2, published: 0 });
+  expect(readFileSync(join(dashboard, "bindings.json"), "utf8")).toBe(before);
+});
+
+it("never assesses or rebinds an owner-bound scope", async () => {
+  const one = [projects[0], projects[1]];
+  writeFileSync(join(dashboard, "bindings.json"), JSON.stringify([{ business: "b1", project: "P1", site: "S1", owner: "o", version: 1 }]));
+  const scope = { business: "b2", project: "P2", site: "S2", owner: null };
+  const team = newTeam(scope, 0, []);
+  team.planRevision = 1;
+  historyStore(history, scope).commit(0, { team, cycles: [], outcomes: [], acceptedPlans: [] });
+  const { run, calls } = runner(evidence([["P1", "S1"], ["P2", "S2"]]), one);
+  expect(await fleet(registry(one), run)).toMatchObject({ ownerBound: 2, published: 0 });
+  expect(calls.filter(c => c.script === "assess")).toHaveLength(0);
+  expect(JSON.parse(readFileSync(join(dashboard, "bindings.json"), "utf8"))).toHaveLength(1);
+});
+
+it("refuses overlapping runs and unsafe roots", async () => {
+  const release = acquireLock(join(state, "fleet.lock"));
+  const { run } = runner(evidence([]), []);
+  await expect(fleet(registry([]), run)).rejects.toThrow("Another fleet review is running");
+  release();
+  expect(existsSync(join(state, "fleet.lock"))).toBe(false);
+  chmodSync(state, 0o755);
+  await expect(fleet(registry([]), run)).rejects.toThrow("Private directory");
+  chmodSync(state, 0o700);
+  await expect(runFleet({ state, history, dashboard: history, checkout: process.cwd(), db: registry([]), run }))
+    .rejects.toThrow("Separate trusted dashboard root");
+  await expect(runFleet({ state, history, dashboard: join(process.cwd(), "docs"), checkout: process.cwd(),
+    db: registry([]), run })).rejects.toThrow("Separate trusted dashboard root");
+});
+
+it("rejects a successful exit that did not record this capture's complete review", async () => {
+  const one = [projects[0]];
+  const run: Runner = async (script, args) => {
+    if (script === "evidence") { evidence([["P1", "S1"]])(args[0]); return 0; }
+    const scope = { business: "b1", project: "P1", site: "S1", owner: null };
+    if (!historyStore(history, scope).load().version)
+      historyStore(history, scope).commit(0, { team: newTeam(scope, 0, []), cycles: [], outcomes: [], acceptedPlans: [] });
+    return 0;
+  };
+  expect(await fleet(registry(one), run)).toMatchObject({ failed: 1, published: 0 });
+  expect(existsSync(join(dashboard, "bindings.json"))).toBe(false);
+  expect(strategyView(historyStore(history, { business: "b1", project: "P1", site: "S1", owner: null }).load().history!,
+    { business: "b1", project: "P1", site: "S1", owner: null }).status).toBe("unreviewed");
+});
