@@ -20,24 +20,28 @@ const selection = z.object({
   historyVersion: positive, previousRevision: ordinal, opportunity: id, recommendationRevision: positive,
   cycle: id, proposalIndex: ordinal, objective: text, proposal: proposalSchema, metric: text, unit: text,
 });
-const commandSchema = selection.extend(context.shape).extend({
+export const marketingConfirmationCommandSchema = selection.extend(context.shape).extend({
   decisionId: id, designationId: id, actorId: id, scope: scopeSchema, revision: positive, reason: text,
 }).strict();
-const authoritySchema = context.extend({
+export const marketingConfirmationAuthoritySchema = context.extend({
   scope: ownerScope, decisionId: id, designationId: id, planRevision: positive,
+  // The persisted-pin adapter always supplies this; older standalone callers
+  // still record and replay their exact organization-less authority.
+  organizationId: id.optional(),
 }).strict();
-const pinSchema = selection.extend(context.shape).extend({ scope: ownerScope, designationId: id }).strict();
+export const marketingProposalPinSchema = selection.extend(context.shape).extend({ scope: ownerScope, designationId: id }).strict();
 const pinRequest = context.extend({ opportunity: id, unit: text, designationId: id }).strict();
 
-export type MarketingConfirmationCommand = z.infer<typeof commandSchema>;
-export type MarketingConfirmationAuthority = z.infer<typeof authoritySchema>;
-export type MarketingProposalPin = z.infer<typeof pinSchema>;
+export type MarketingConfirmationCommand = z.infer<typeof marketingConfirmationCommandSchema>;
+export type MarketingConfirmationAuthority = z.infer<typeof marketingConfirmationAuthoritySchema>;
+export type MarketingProposalPin = z.infer<typeof marketingProposalPinSchema>;
 export type MarketingConfirmationRecord = {
   command: MarketingConfirmationCommand;
   authority: MarketingConfirmationAuthority;
 };
 
-function reviewedSelection(history: History, scope: MarketingProposalPin["scope"], version: number,
+/** Shared by both private adapters so issuance and confirmation select the same director review. */
+export function reviewedMarketingSelection(history: History, scope: MarketingProposalPin["scope"], version: number,
   opportunity: string, unit: string) {
   const view = strategyView(history, scope);
   const matches = view.items.filter(item => item.id === opportunity);
@@ -61,10 +65,11 @@ function reviewedSelection(history: History, scope: MarketingProposalPin["scope"
     throw Error("Ambiguous reviewed proposal");
 
   const proposal = proposalSchema.parse(item.proposal);
-  return selection.parse({
+  const selected = selection.parse({
     historyVersion: version, previousRevision: view.planRevision, opportunity, recommendationRevision: item.revision,
     cycle: item.cycle, proposalIndex: item.proposalIndex, objective: item.objective, proposal, metric: proposal.measure, unit,
   });
+  return { selected, item, evidence: cycle.evidence ?? [] };
 }
 
 /** Read-only, local trusted adapter. Pin this before WAH records its decision.
@@ -76,7 +81,7 @@ export function pinMarketingProposal(root: string, rawScope: unknown, rawRequest
   const { history, version } = historyStore(root, scope).load();
   if (!history) throw Error("Missing team");
   return { scope, contextRevision, storyRevision, designationId,
-    ...reviewedSelection(history, scope, version, opportunity, unit) };
+    ...reviewedMarketingSelection(history, scope, version, opportunity, unit).selected };
 }
 
 function projection(command: MarketingConfirmationCommand) {
@@ -101,8 +106,9 @@ function replay(history: History, version: number, record: MarketingConfirmation
 /** Only a trusted local caller may supply authority and the pre-decision pin.
  * Neither is inferred from the command. A replay is a receipt, not new authority. */
 export function confirmMarketingPlan(root: string, rawAuthority: unknown, rawCommand: unknown, originalPin?: MarketingProposalPin) {
-  const authority = authoritySchema.parse(rawAuthority);
-  const command = commandSchema.parse(rawCommand);
+  const { organizationId, ...baseAuthority } = marketingConfirmationAuthoritySchema.parse(rawAuthority);
+  const authority = organizationId === undefined ? baseAuthority : { ...baseAuthority, organizationId };
+  const command = marketingConfirmationCommandSchema.parse(rawCommand);
   const { owner, ...scope } = authority.scope;
   const { actorId, decisionId, designationId, contextRevision, storyRevision, revision, scope: commandScope } = command;
   const selected = selection.parse(command);
@@ -120,11 +126,11 @@ export function confirmMarketingPlan(root: string, rawAuthority: unknown, rawCom
   if (replay(history, version, record)) return { state: "replay" as const, receipt };
 
   const { scope: pinnedScope, contextRevision: pinnedContext, storyRevision: pinnedStory,
-    designationId: pinnedDesignation, ...pinnedSelection } = pinSchema.parse(originalPin);
+    designationId: pinnedDesignation, ...pinnedSelection } = marketingProposalPinSchema.parse(originalPin);
   if (!isDeepStrictEqual(authority.scope, pinnedScope) || pinnedContext !== contextRevision ||
       pinnedStory !== storyRevision || pinnedDesignation !== designationId || version !== command.historyVersion ||
       !isDeepStrictEqual(pinnedSelection, selected) ||
-      !isDeepStrictEqual(reviewedSelection(history, authority.scope, version, selected.opportunity, pinnedSelection.unit), selected))
+      !isDeepStrictEqual(reviewedMarketingSelection(history, authority.scope, version, selected.opportunity, pinnedSelection.unit).selected, selected))
     throw Error("Stale or mismatched confirmation pin");
 
   if (projectPlan(history, authority.scope, projection(command)) !== "recorded") throw Error("Plan was already projected");
