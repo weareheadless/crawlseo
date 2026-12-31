@@ -15,10 +15,10 @@ const read = z.object({
 }).strict();
 const EXCERPT = 12_000;
 // Some providers retain the report envelope while requesting the next page.
-// Never discard actual findings or proposals in a mixed message.
+// Interim notes stay in the transcript. Only the final response is a report.
 const readTurn = z.union([
-  z.object({ read, notes: z.string().optional(), findings: z.array(z.never()).optional(),
-    opportunities: z.array(z.never()).optional() }).strict(),
+  z.object({ read, notes: z.string().optional(), findings: z.array(z.unknown()).optional(),
+    opportunities: z.array(z.unknown()).optional() }).strict(),
   read.transform(value => ({ read: value })),
 ]);
 const MAX_READS = 12;
@@ -253,9 +253,13 @@ You can instead request {"read":{"collection":"pages","contains":"optional liter
     if (reads === MAX_READS) throw new Error("Read allowance exhausted without a decision");
     reads++;
     const { content, ...receipt } = excerpt(snapshot, request.data.read);
+    const provisional = "findings" in request.data && request.data.findings?.length ||
+      "opportunities" in request.data && request.data.opportunities?.length;
+    if (provisional) record({ turn, provisional: output });
     record({ turn, read: receipt, units: content.length });
     messages.push({ role: "assistant", content: JSON.stringify(output) },
-      { role: "user", content: JSON.stringify({ ...receipt, content, readsLeft: MAX_READS - reads }) });
+      { role: "user", content: JSON.stringify({ ...receipt, content, readsLeft: MAX_READS - reads,
+        ...(provisional && { instruction: "Your findings so far are provisional. Include every finding you stand by in one complete final report without a read key." }) }) });
   }
   throw new Error("Missing decision");
 }

@@ -19,20 +19,22 @@ const registry = vi.hoisted(() => ({
 vi.mock("@/lib/db", () => ({ db: registry }));
 afterEach(() => { vi.unstubAllEnvs(); vi.resetAllMocks(); });
 
-it("reads bare and empty-envelope requests without swallowing findings", async () => {
+it("preserves provisional findings and validates the complete final report", async () => {
   vi.stubEnv("AI_GATEWAY_URL", "https://gateway.invalid");
   vi.stubEnv("AI_GATEWAY_TOKEN", "test");
   const done = { notes: "Checked pages", findings: [] };
   const infer = vi.fn().mockResolvedValueOnce({ collection: "pages" })
     .mockResolvedValueOnce({ ...done, read: { collection: "pages" } })
     .mockResolvedValueOnce({ findings: [{}], read: { collection: "pages" } })
+    .mockResolvedValueOnce({ findings: [{}] })
     .mockResolvedValueOnce(done);
   const log = vi.fn();
   await expect(opportunitySession({ context: { pages: 1, search: 0, totals: 0, ga4: 0, work: 0, competition: 0, research: 0 },
     pages: [{ id: "page" }], search: [], totals: [],
     ga4: [], work: [], competition: [], research: [] }, undefined, log, infer, { investigate: "search" }))
     .resolves.toEqual(done);
-  expect(log.mock.calls.filter(([event]) => event.read)).toHaveLength(2);
+  expect(log.mock.calls.filter(([event]) => event.read)).toHaveLength(3);
+  expect(log.mock.calls.filter(([event]) => event.provisional)).toHaveLength(1);
   expect(log.mock.calls.filter(([event]) => event.correction)).toHaveLength(1);
 });
 
