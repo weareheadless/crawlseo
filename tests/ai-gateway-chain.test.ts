@@ -294,6 +294,7 @@ describe("chatJson through the AI Gateway", () => {
     [402, "in_flight_budget_exhausted"], [402, "insufficient credits until in-flight requests settle"],
     [401, "invalid api key"], [403, "forbidden"], [404, "not found"],
     [400, "vision image input is not supported"], [400, "model_not_in_plan"],
+    [400, "Model gpt-6.3-astra isn't included in OpenCode Go."],
     [503, "billing service unavailable"], [200, sse("", { finish: "length" })],
   ] as const)("keeps ordinary fallthrough for HTTP %s %s", async (status, text) => {
     gatewayEnv();

@@ -13,7 +13,7 @@ export function strategyView(history: History, mapping: Scope) {
   const full = cycles.findLast(c => !c.affectedOnly);
   const direction = full?.decision;
   const investigations = full && Object.entries(full.reports).map(([role, report]) => ({
-    role, findings: report.findings.map(({ observation, implication, uncertainty, sources }) =>
+    role, notes: report.notes, findings: report.findings.map(({ observation, implication, uncertainty, sources }) =>
       ({ observation, implication, uncertainty, sources })),
   }));
   const items = team.recommendations.map(item => {
@@ -40,13 +40,16 @@ export function strategyView(history: History, mapping: Scope) {
     ...q, requests: q.requests.filter(r => items.some(i =>
       i.id === r.opportunity && i.revision === r.opportunityRevision && i.dependsOn.includes(r.fact))),
   })).filter(q => q.requests.length);
+  const visible = new Set([full?.key, ...items.map(item => item.cycle)]);
+  const evidence = cycles.filter(c => visible.has(c.key)).flatMap(c =>
+    (c.evidence ?? []).map(e => ({ ...e, cycle: c.key })));
   return structuredClone({
     scope: mapping, planRevision: team.planRevision, cutoff: latest?.cutoff,
     status: reviewAttempt?.state ?? (items.some(i => i.status === "pending") ? "pending" : latest ? "reviewed" : "unreviewed"),
     strategy: direction && { objective: direction.objective, audience: direction.audience,
       offer: direction.offer, channels: direction.channels, rationale: direction.rationale,
       measure: direction.measure, window: direction.window, continuity: direction.continuity, cutoff: full?.cutoff },
-    items, questions, investigations, investigationCycle: full?.key,
+    items, questions, investigations, investigationCycle: full?.key, evidence,
     acceptedPlans: history.acceptedPlans ?? [], outcomes: history.outcomes, thisMonth: [],
   });
 }
