@@ -29,6 +29,7 @@ const EXHAUSTED_HINTS = [
   "credit",
   "billing",
   "model_not_in_plan",
+  "isn't included in opencode go",
   "model is unavailable",
   "does not exist",
   "unauthorized",
