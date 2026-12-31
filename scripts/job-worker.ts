@@ -479,6 +479,15 @@ export async function main(): Promise<void> {
   let stopping = false;
   let cycleTimer: ReturnType<typeof setInterval> | undefined;
   let cycleInFlight: Promise<void> | undefined;
+  // Linux's drain timer can see Job rows, but not a site cycle. SIGURG is
+  // advisory (ignored by default, including by the tsx parent). Only accept
+  // it between polls, and require another empty claim before exiting.
+  const cooperativeDrain = !drainOnly && process.platform === "linux";
+  let idle = false;
+  let drainRequested = false;
+  const requestDrain = () => {
+    if (idle && !cycleInFlight && !stopping) drainRequested = true;
+  };
   const stop = () => {
     stopping = true;
     clearInterval(cycleTimer);
@@ -486,6 +495,7 @@ export async function main(): Promise<void> {
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
+  if (cooperativeDrain) process.on("SIGURG", requestDrain);
 
   // The site cycle runs from the worker, not from a script someone remembers to
   // run. Every site gets the same stages: daily knowledge, weekly crawl/search
@@ -506,6 +516,7 @@ export async function main(): Promise<void> {
   };
   const startCycle = () => {
     if (stopping || cycleInFlight) return;
+    drainRequested = false;
     cycleInFlight = runCycle().finally(() => {
       cycleInFlight = undefined;
     });
@@ -524,13 +535,18 @@ export async function main(): Promise<void> {
 
     while (!stopping) {
       if (!drainOnly && Date.now() - lastResearchRecoveryAt >= RESEARCH_RECOVERY_INTERVAL_MS) {
+        drainRequested = false;
         await recoverResearchRuns("periodic");
         if (stopping) break;
       }
       const worked = await processNextJob();
-      if (!worked) {
-        if (stopping || drainOnly) break;
+      if (worked) {
+        drainRequested = false;
+      } else {
+        if (stopping || drainOnly || drainRequested) break;
+        idle = true;
         await new Promise((resolve) => setTimeout(resolve, pollMs));
+        idle = false;
       }
     }
   } finally {
@@ -543,6 +559,7 @@ export async function main(): Promise<void> {
       } finally {
         process.off("SIGTERM", stop);
         process.off("SIGINT", stop);
+        if (cooperativeDrain) process.off("SIGURG", requestDrain);
       }
     }
   }
