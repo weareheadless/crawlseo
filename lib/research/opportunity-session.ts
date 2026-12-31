@@ -43,16 +43,18 @@ export const investigation = z.object({
   }).strict()),
 }).strict();
 
+const observationCollections = [...collections, ...optionalSources].filter(key => key !== "totals");
+const observationGuide = `Citable collections: ${observationCollections.join(", ")}. For findings.sources, copy the exact collection name, a colon, then the complete id field of a record you read, including any colons already in the id. To inspect current IDs without long records, read with fields:["id"] (and optionally contains to locate the record by its text or URL). If remainingUnits is positive, continue the same read at offset + content.length. Use the returned id, not the text used to find it. Totals, changes, crawlChanges, priorReviews and context cannot be cited; follow them back to citable records.`;
+class UnknownObservationError extends Error {}
+
 export function checkInvestigation(value: unknown, refs: ReadonlySet<string>) {
   const result = investigation.parse(value);
   if (result.resumeAfterPageId && !refs.has(`pages:${result.resumeAfterPageId}`)) {
     throw new Error("Unknown current page bookmark");
   }
-  for (const finding of result.findings) {
-    for (const source of finding.sources) {
-      if (source === "context" || !refs.has(source)) throw new Error(`Unknown observation: ${source}`);
-    }
-  }
+  const invalid = result.findings.flatMap((finding, i) => finding.sources.flatMap((source, j) =>
+    source === "context" || !refs.has(source) ? [`${JSON.stringify(source)} at findings[${i}].sources[${j}]`] : []));
+  if (invalid.length) throw new UnknownObservationError(`Unknown observation: ${invalid.join("; ")}`);
   return result;
 }
 
@@ -168,7 +170,7 @@ export async function opportunitySession(snapshot: Snapshot, proposal: unknown |
     if (optionalSources.some(source => source === key) && snapshot.context[key] === undefined && !snapshot[key]) continue;
     const rows = snapshot[key];
     if (!Array.isArray(rows) || snapshot.context[key] !== rows.length) throw new Error(`Incomplete ${key}`);
-    if (key === "totals") continue;
+    if (!observationCollections.some(collection => collection === key)) continue;
     for (const row of rows) {
       const id = (row as { id?: unknown } | null)?.id;
       if (typeof id !== "string" || !id.trim() || refs.has(`${key}:${id}`)) throw new Error(`Invalid ${key} identity`);
@@ -240,12 +242,22 @@ You can instead request {"read":{"collection":"pages","contains":"optional liter
           options.director?.(output);
         }
       } catch (error) {
-        if (corrected) throw error;
-        corrected = true;
         const reason = error instanceof Error ? error.message : "Invalid format";
+        if (corrected) {
+          if (error instanceof UnknownObservationError) record({ turn, rejection: reason });
+          throw error;
+        }
+        corrected = true;
+        // Only change the rejected turn's follow-up. Earlier reads and valid reports are cached
+        // by exact messages and can be reused when resuming the same evidence capture.
+        const observationCorrection = error instanceof UnknownObservationError && {
+          readsLeft: MAX_READS - reads,
+          instruction: `${observationGuide} Replace or remove each listed citation. If you need to verify a reference and have reads left, read before resubmitting. If no verified citation supports a finding, omit that finding and explain the gap in notes. Return one complete corrected report; do not guess a replacement.`,
+        };
         record({ turn, correction: reason });
         messages.push({ role: "assistant", content: JSON.stringify(output) },
-          { role: "user", content: JSON.stringify({ contractError: reason, instruction: "Correct only the contract defect once." }) });
+          { role: "user", content: JSON.stringify({ contractError: reason,
+            instruction: "Correct only the contract defect once.", ...observationCorrection }) });
         continue;
       }
       return output;

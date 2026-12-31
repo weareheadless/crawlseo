@@ -1,4 +1,4 @@
-/** Weekly read-only fleet assessment: `marketing-fleet.ts STATE HISTORY DASHBOARD`.
+/** Weekly read-only fleet assessment: `marketing-fleet.ts STATE HISTORY DASHBOARD [--retry-failed RUN_ID]`.
  * STATE and HISTORY are private directories outside the checkout; DASHBOARD is
  * the web slot's MARKETING_DASHBOARD_ROOT. Prints counts only. */
 import { spawn } from "node:child_process";
@@ -24,15 +24,16 @@ const run: Runner = (script, args, log, timeoutMs) => new Promise(resolve => {
 });
 
 async function main() {
-  const [state, history, dashboard] = process.argv.slice(2);
-  if (!state || !history || !dashboard) throw Error("Usage: marketing-fleet.ts STATE HISTORY DASHBOARD");
+  const [state, history, dashboard, ...flags] = process.argv.slice(2);
+  if (!state || !history || !dashboard || (flags.length && (flags.length !== 2 || flags[0] !== "--retry-failed" || !flags[1])))
+    throw Error("Usage: marketing-fleet.ts STATE HISTORY DASHBOARD [--retry-failed RUN_ID]");
   const db = new PrismaClient();
   try {
     const registry: Registry = {
       project: { findMany: args => db.project.findMany(args) },
       crawl: { count: args => db.crawl.count(args) },
     };
-    const result = await runFleet({ state, history, dashboard, checkout, db: registry, run });
+    const result = await runFleet({ state, history, dashboard, checkout, db: registry, run, retryFailed: flags[1] });
     console.log(JSON.stringify(result));
     // Missing and uncrawled scopes are normal fleet states; a failed scope or a registry fault is not.
     if (result.captureFailed || result.failed || result.duplicateCaptures || result.ambiguousProjects ||

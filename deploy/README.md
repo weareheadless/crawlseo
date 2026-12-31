@@ -78,6 +78,31 @@ Captures and run directories accumulate in STATE; prune old ones by hand.
 Check a run with `journalctl -u crawlseo-marketing-fleet` and
 `STATE/runs/<run>/report.json`.
 
+To retry failed scopes without taking new evidence, run this manually from
+the verified worker slot with its usual environment and the same three roots:
+
+```bash
+node --import tsx scripts/marketing-fleet.ts \
+  "$MARKETING_FLEET_STATE" "$MARKETING_FLEET_HISTORY" "$MARKETING_DASHBOARD_ROOT" \
+  --retry-failed RUN_ID
+```
+
+Use the ID from the weekly report's run directory. The command takes the same
+fleet lock and refuses to run unless the requested run is the latest run, has
+a completed report and matching capture, and its capture cutoff is less than
+six days old. It never recaptures. It attempts only previously failed scopes
+whose full mapping (including `siteRef`) and evidence still match their saved
+pins. Legacy entries without those pins cannot be retried safely. Newly mapped,
+owner-bound and duplicate scopes are not assessed, and an already published
+capture is not reassessed or rebound. Existing private attempts must match the
+capture's exact cutoff and digest.
+
+The original `report.json` remains unchanged; see `retry-report.json` and
+`*.retry.log` beside it. After an interruption, repeat the same explicit
+command while the capture is eligible. It uses the original capture's
+persisted attempt counts (at most three per invocation and six in total per
+scope); it does not reset them. Failures keep the last good dashboard review.
+
 The web app and the authenticated MCP endpoint run as PM2 processes (`crawlseo`,
 `crawlseo-mcp`); the durable job worker runs under systemd (`crawlseo-worker.service`
 with its `.timer`, `-wake.timer` and `-drain.timer` units). The `crawlseo-worker`

@@ -231,17 +231,55 @@ export async function publish(m: Mapping, historyRoot: string, dashboard: string
   return "published" as const;
 }
 
-type ScopeState = { state: "pending" | "published" | "unchanged" | "failed" | "owner-bound" | "duplicate-capture";
-  attempts: number };
-type Manifest = { runId: string; startedAt: string; capture: string; cutoff?: string; complete: boolean;
-  scopes: Record<string, ScopeState> };
+const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const runIdSchema = z.string().regex(/^\d{8}T\d{9}Z-[0-9a-f]{8}$/);
+const scopeState = z.object({
+  state: z.enum(["pending", "published", "unchanged", "failed", "owner-bound", "duplicate-capture"]),
+  attempts: z.number().int().min(0).max(ATTEMPTS_PER_CAPTURE),
+  mappingDigest: digest.optional(), inputDigest: digest.optional(),
+});
+const manifestSchema = z.object({
+  runId: runIdSchema, startedAt: z.string().datetime(), capture: z.string(), cutoff: z.string().datetime().optional(),
+  complete: z.boolean(), scopes: z.record(digest, scopeState),
+});
+type Manifest = z.infer<typeof manifestSchema>;
+const mappingDigest = (m: Mapping) => createHash("sha256")
+  .update(JSON.stringify([m.business, m.project, m.site, m.siteRef])).digest("hex");
+
+function requireFreshCutoff(cutoff: string, now: Date) {
+  const age = now.getTime() - Date.parse(cutoff);
+  if (!(age >= 0 && age < RESUME_WINDOW_MS)) throw Error("Retry capture cutoff is stale or in the future");
+}
+
+function checkReplayHistory(m: Mapping, root: string, expected: { cutoff: string; digest: string }) {
+  const { history } = historyStore(root, scopeOf(m)).load();
+  const key = `assessment:${expected.cutoff}`;
+  const attempt = history?.reviewAttempt;
+  if (attempt && (attempt.key !== key || attempt.cutoff !== expected.cutoff || attempt.inputDigest !== expected.digest))
+    throw Error("Retry does not match private attempt");
+  const last = history?.cycles.at(-1);
+  if (last && (Date.parse(last.cutoff) > Date.parse(expected.cutoff) ||
+      ((last.key === key || last.cutoff === expected.cutoff) &&
+        (last.key !== key || last.cutoff !== expected.cutoff || last.inputDigest !== expected.digest || last.affectedOnly))))
+    throw Error("Retry does not match private review");
+}
+
+async function alreadyPublished(m: Mapping, dashboard: string, cutoff: string) {
+  const rows = readBindings(dashboard).filter(b => b.project === m.project && b.site === m.site);
+  if (rows.length > 1 || rows.some(b => b.owner !== null || b.business !== m.business)) throw Error("Protected binding");
+  if (!rows.length) return false;
+  const view = await readBoundReview(dashboard, rows[0]);
+  if (view?.status !== "reviewed" || !view.cutoff) throw Error("Invalid dashboard view");
+  return Date.parse(view.cutoff) >= Date.parse(cutoff);
+}
 
 export type FleetOptions = {
   state: string; history: string; dashboard: string; checkout: string;
   db: Registry; run: Runner; now?: () => Date; sleep?: (ms: number) => Promise<void>;
+  retryFailed?: string;
 };
 
-/** Run the whole fleet once. Returns counts only; scope detail stays in the private run directory. */
+/** Run the fleet or explicitly retry its failures. Scope detail stays in the private run directory. */
 export async function runFleet(options: FleetOptions) {
   const now = options.now ?? (() => new Date());
   const sleep = options.sleep ?? (ms => new Promise(r => setTimeout(r, ms)));
@@ -258,18 +296,32 @@ export async function runFleet(options: FleetOptions) {
     mkdirSync(captures, { recursive: true, mode: 0o700 });
     const save = (m: Manifest) => writeAtomicPrivate(join(runs, m.runId), "manifest.json", JSON.stringify(m, null, 2));
 
-    // Resume the newest interrupted run while its capture is still current.
     const latest = readdirSync(runs).filter(id => existsSync(join(runs, id, "manifest.json"))).sort().at(-1);
     let manifest: Manifest | undefined;
-    if (latest) {
+    const retry = options.retryFailed !== undefined;
+    if (retry) {
+      const id = runIdSchema.parse(options.retryFailed);
+      if (id !== latest) throw Error("Retry requires the latest fleet run ID");
+      const dir = join(runs, id);
+      const prior = manifestSchema.parse(JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")));
+      if (prior.runId !== id || !prior.complete || !prior.cutoff || !existsSync(join(dir, "report.json")))
+        throw Error("Retry requires a completed fleet capture and report for this run ID");
+      requireFreshCutoff(prior.cutoff, now());
+      const capturePaths = Array.from({ length: ATTEMPTS_PER_RUN }, (_, i) => join(captures, i ? `${id}.${i + 1}` : id));
+      if (!capturePaths.includes(prior.capture) || realpathSync(prior.capture) !== prior.capture)
+        throw Error("Retry capture does not belong to this run ID");
+      manifest = prior;
+    } else if (latest) {
+      // Resume the newest interrupted scheduled run while its capture is still current.
       const prior = JSON.parse(readFileSync(join(runs, latest, "manifest.json"), "utf8")) as Manifest;
       if (!prior.complete && prior.cutoff && now().getTime() - Date.parse(prior.startedAt) < RESUME_WINDOW_MS) manifest = prior;
     }
-    const resumed = Boolean(manifest);
+    const resumed = !retry && Boolean(manifest);
     if (!manifest) {
-      const runId = `${now().toISOString().replace(/[-:.]/g, "")}-${randomUUID().slice(0, 8)}`;
+      const startedAt = now().toISOString();
+      const runId = `${startedAt.replace(/[-:.]/g, "")}-${randomUUID().slice(0, 8)}`;
       mkdirSync(join(runs, runId), { mode: 0o700 });
-      manifest = { runId, startedAt: now().toISOString(), capture: join(captures, runId), complete: false, scopes: {} };
+      manifest = { runId, startedAt, capture: join(captures, runId), complete: false, scopes: {} };
       save(manifest);
       // The evidence script creates the directory itself; each attempt gets a new one.
       let code = 1;
@@ -286,19 +338,23 @@ export async function runFleet(options: FleetOptions) {
       save(manifest);
     }
     const capture = indexCapture(manifest.capture);
+    if (retry && capture.cutoff !== manifest.cutoff) throw Error("Retry capture cutoff does not match the fleet run");
     const { mappings, account } = await discoverMappings(options.db);
-    const counts = { mapped: mappings.length, captured: capture.total, unmappedCaptures: 0, uncrawled: 0, uncaptured: 0,
+    const candidates = retry ? mappings.filter(m => manifest.scopes[scopeKey(m)]?.state === "failed") : mappings;
+    const counts = { mapped: candidates.length, captured: capture.total, unmappedCaptures: 0, uncrawled: 0, uncaptured: 0,
       duplicateCaptures: 0, ownerBound: 0, published: 0, unchanged: 0, failed: 0, ...account };
+    let retrySkipped = retry ? Object.values(manifest.scopes).filter(e => e.state === "failed").length - candidates.length : 0;
     const mapped = new Set(mappings.map(m => `${m.project}\0${m.site}`));
     counts.unmappedCaptures = [...capture.byPair.keys()].filter(p => !mapped.has(p)).length;
 
-    for (const m of mappings) {
+    for (const m of candidates) {
       const key = scopeKey(m);
       const entry = manifest.scopes[key] ??= { state: "pending", attempts: 0 };
-      const log = join(runs, manifest.runId, `${key.slice(0, 16)}.log`);
+      const log = join(runs, manifest.runId, `${key.slice(0, 16)}${retry ? ".retry" : ""}.log`);
       try {
       const dirs = capture.byPair.get(`${m.project}\0${m.site}`) ?? [];
       if (!dirs.length) {
+        if (retry) throw Error("Missing retry capture for scope");
         delete manifest.scopes[key];
         const crawled = await options.db.crawl.count({ where: { siteId: m.site, status: "COMPLETED",
           finishedAt: { lte: new Date(capture.cutoff) } } });
@@ -309,12 +365,31 @@ export async function runFleet(options: FleetOptions) {
       if (entry.state === "published" || entry.state === "unchanged") { counts[entry.state]++; continue; }
       if (ownerProtected(m, history, dashboard)) { entry.state = "owner-bound"; counts.ownerBound++; save(manifest); continue; }
       const snapshot = readCapture(dirs[0]);
-      const brief = snapshot.context.brief as { projectId: string; siteId: string };
-      if (brief.projectId !== m.project || brief.siteId !== m.site) throw Error("Capture mismatch");
+      const { brief, cutoff } = context.parse(snapshot.context);
+      if (brief.projectId !== m.project || brief.siteId !== m.site || cutoff !== capture.cutoff) throw Error("Capture mismatch");
       const expected = { cutoff: capture.cutoff, digest: captureDigest(snapshot) };
-      let outcome: "published" | "unchanged" | undefined;
+      const mapping = mappingDigest(m);
+      if (retry && (!entry.mappingDigest || !entry.inputDigest)) throw Error("Missing exact retry mapping or capture pin");
+      if (entry.mappingDigest && entry.mappingDigest !== mapping) {
+        if (retry) { retrySkipped++; continue; }
+        throw Error("Scope mapping changed");
+      }
+      if (entry.inputDigest && entry.inputDigest !== expected.digest) throw Error("Scope capture changed");
+      let outcome: "published" | "unchanged" | "owner-bound" | undefined;
+      if (retry && await alreadyPublished(m, dashboard, expected.cutoff)) outcome = "unchanged";
       for (let attempt = 1; attempt <= ATTEMPTS_PER_RUN && entry.attempts < ATTEMPTS_PER_CAPTURE && !outcome; attempt++) {
         if (attempt > 1) await sleep(RETRY_DELAYS_MS[Math.min(attempt - 2, RETRY_DELAYS_MS.length - 1)]);
+        if (retry) {
+          requireFreshCutoff(expected.cutoff, now());
+          if (ownerProtected(m, history, dashboard)) {
+            outcome = "owner-bound"; break;
+          }
+          if (attempt > 1 && await alreadyPublished(m, dashboard, expected.cutoff)) { outcome = "unchanged"; break; }
+          checkReplayHistory(m, history, expected);
+        }
+        entry.mappingDigest = mapping;
+        entry.inputDigest = expected.digest;
+        // Charge the capture before spawning; a crash cannot buy another attempt.
         entry.attempts++;
         save(manifest);
         const code = await options.run("assess", [dirs[0], history, m.business, m.siteRef, FLEET_DIRECTOR], log, ASSESS_TIMEOUT_MS);
@@ -328,7 +403,7 @@ export async function runFleet(options: FleetOptions) {
         }
       }
       entry.state = outcome ?? "failed";
-      counts[outcome ?? "failed"]++;
+      counts[outcome === "owner-bound" ? "ownerBound" : outcome ?? "failed"]++;
       } catch (error) {
         appendPrivate(log, `scope: ${(error as Error).message}\n`);
         entry.state = "failed";
@@ -336,10 +411,15 @@ export async function runFleet(options: FleetOptions) {
       }
       save(manifest);
     }
-    manifest.complete = true;
-    save(manifest);
-    writeAtomicPrivate(join(runs, manifest.runId), "report.json", JSON.stringify(counts, null, 2));
-    return { runId: manifest.runId, resumed, captureFailed: false as const, cutoff: capture.cutoff, ...counts };
+    const summary = { ...counts, ...(retry && { retry: true, retrySkipped }) };
+    writeAtomicPrivate(join(runs, manifest.runId), retry ? "retry-report.json" : "report.json", JSON.stringify(summary, null, 2));
+    // Explicit retries keep the run complete even mid-retry, so the scheduler
+    // cannot accidentally resume one as an ordinary run and expand its scope.
+    if (!retry) {
+      manifest.complete = true;
+      save(manifest);
+    }
+    return { runId: manifest.runId, resumed, captureFailed: false as const, cutoff: capture.cutoff, ...summary };
   } finally {
     release();
   }

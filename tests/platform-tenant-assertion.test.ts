@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   project: { findUnique: vi.fn(), findMany: vi.fn() },
-  site: { findFirst: vi.fn() },
+  site: { findFirst: vi.fn(), findMany: vi.fn() },
   opportunity: { findMany: vi.fn() },
   board: vi.fn(),
   analytics: vi.fn(),
@@ -198,6 +198,27 @@ describe("tenant gateway caller", () => {
     expect(mocks.board).not.toHaveBeenCalled();
     expect((await analytics(request("analytics", headers), params)).status).toBe(403);
     expect(mocks.analytics).not.toHaveBeenCalled();
+  });
+
+  it("checks gateway membership against the exact native project and site, not the oldest site", async () => {
+    const externalProject = "platform:cust-1";
+    const exactParams = { params: Promise.resolve({ projectId: externalProject }) };
+    const selected = "site-selected";
+    mocks.project.findMany.mockImplementation(async ({ where }) =>
+      where.retiredAt === null ? [{ id: PROJECT }] : []);
+    mocks.site.findMany.mockResolvedValue([{ id: selected }]);
+    const read = (overrides: Record<string, unknown>) => analytics(
+      new Request(`https://crawlseo.test/api/internal/platform/projects/${externalProject}/analytics?siteId=${externalProject}:selected`, {
+        headers: gatewayHeaders(signAssertion(key, claims(overrides))),
+      }),
+      exactParams,
+    );
+    expect((await read({})).status).toBe(403); // The original assertion grants only the oldest site.
+    expect((await read({ crawlseo_projects: [], crawlseo_sites: [selected] })).status).toBe(403);
+    expect(mocks.analytics).not.toHaveBeenCalled();
+    expect((await read({ crawlseo_sites: [selected] })).status).toBe(200);
+    expect(mocks.analytics).toHaveBeenCalledWith(PROJECT, { startDate: undefined, endDate: undefined }, selected);
+    expect(mocks.site.findFirst).not.toHaveBeenCalled();
   });
 
   it("accepts the subject's own project and site without CrawlSEO ids in the assertion", async () => {
