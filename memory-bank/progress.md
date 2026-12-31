@@ -11,6 +11,9 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Verify the live #317 dashboard against one exact history and all 14 mapped scopes. Preserve missing-history responses elsewhere.
 - [x] Release #318 web and worker/MCP, check the protected dashboard and enable the weekly timer. Three captured sites still lack exact references.
 - [x] Deploy #319, verify worker smoke and resume the same capture with precise correction feedback. Platform #55 handoffs passed simulated desktop and mobile journeys.
+- [x] #320: verify exact Analytics (six connected, eight unbound), pinned replay eligibility and assessment readback. The original completed capture is ineligible.
+- [x] #322: release heartbeat recovery, verify startup and preserve both reviewed histories across 14 scoped reads. Verify platform #57–58 assets and signed-in owner restrictions.
+- [ ] Verify a complete nightly cycle after #322 and investigate pool contention separately from weekly model refusals.
 - [ ] Verify recurring refresh, human designation and accepted plan delivery with the owner interface.
 
 - [x] Compare 17 same-capture OpenAI reviews, prior-strategy continuity and an independent analyst; audit cited proposal originals (#302). Commercial superiority remains unproven.
