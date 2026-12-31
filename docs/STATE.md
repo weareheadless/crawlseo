@@ -22,6 +22,12 @@ site-agent sites and Wix sites. For every site it:
 It is multi-tenant: a tenant is a `Workspace` → `Project` → `Site` row with its own
 credentials and mappings.
 
+The WAH dashboard can read a private marketing assessment before a human
+decision maker is designated. `owner: null` is explicit: no replies, accepted
+plans or commercial outcomes are permitted. Specialist notes, cited source
+labels and proposed decisions belong to the same dated review. A collection
+alone does not establish that anyone assessed it.
+
 ## Processes
 
 | Process | What | How it runs |

@@ -1,5 +1,24 @@
 # CrawlSEO deployment
 
+### Read-only marketing assessments
+
+Run `node --import tsx scripts/marketing-assess.ts CAPTURE HISTORY BUSINESS SITE_REF`
+with database and AI Gateway configuration, using separate private directories
+outside the checkout (0700). CAPTURE is one site's opportunity-evidence export.
+The runner checks both native IDs against the active registry before inference
+and again on completion. Reuse HISTORY for refreshes. The same cutoff and
+identical capture replay a completed review. Failed runs retain their status
+and exact request cache; inspect the private event log before retrying.
+
+The web slot's `MARKETING_DASHBOARD_ROOT` is a separate absolute read-only
+directory. Stage only immutable history files and `bindings.json` (array of
+`{business, project, site, owner: null, version}` for assessments). Never
+mount the capture or model cache. Update the version binding atomically after
+copying consecutive versions, including running and failed attempts. A newer
+unbound version suppresses the previous view. Verify the scoped dashboard
+response against the original run. This is an operator-triggered refresh;
+it does not schedule work, designate an owner or activate delivery.
+
 The web app and the authenticated MCP endpoint run as PM2 processes (`crawlseo`,
 `crawlseo-mcp`); the durable job worker runs under systemd (`crawlseo-worker.service`
 with its `.timer`, `-wake.timer` and `-drain.timer` units). The `crawlseo-worker`

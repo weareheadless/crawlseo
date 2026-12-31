@@ -7,12 +7,14 @@ import { checkInvestigation, opportunitySession, specialistJobs, type Snapshot }
 import { strategy } from "./opportunity-review";
 import { needsReview, receiveFact, requestFact, type Scope, type Team } from "./marketing-team";
 import { commercialObservation } from "./commercial-observation";
+import { citedSources } from "./marketing-sources";
 
 type Report = ReturnType<typeof checkInvestigation>;
 type Reports = Record<keyof typeof specialistJobs, Report>;
 type Cycle = {
   key: string; cutoff: string; planRevision: number; reports: Reports;
   affectedOnly: boolean; inputDigest?: string;
+  evidence?: ReturnType<typeof citedSources>;
   bookmarks?: Partial<Record<keyof Reports, string>>;
   output: unknown; decision: z.infer<typeof strategy>; reviewedEvents: string[];
 };
@@ -31,7 +33,7 @@ const planRecord = z.object({
 
 /** Project a trusted WAH decision. This never issues a grant or creates a Job. */
 export function projectPlan(history: History, scope: Scope, raw: unknown) {
-  if (!isDeepStrictEqual(scope, history.team.scope)) throw Error("Wrong plan scope");
+  if (!scope.owner || !isDeepStrictEqual(scope, history.team.scope)) throw Error("Wrong plan scope");
   const plan = planRecord.parse(raw);
   const prior = history.acceptedPlans?.find(p => p.revision === plan.revision);
   if (prior) {
@@ -221,7 +223,12 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
     if (!q.requests.some(req => team.recommendations.some(r => r.id === req.opportunity && r.revision === req.opportunityRevision)))
       q.status = "superseded";
   }
-  cycles.push({ key, cutoff, affectedOnly, planRevision: team.planRevision, reports, output, decision,
+  const proposals = z.object({ opportunities: z.array(z.object({ sources: z.array(z.string()) })) }).parse(output);
+  const evidence = citedSources(snapshot, [
+    ...Object.values(reports).flatMap(r => r.findings.flatMap(f => f.sources)),
+    ...proposals.opportunities.flatMap(p => p.sources),
+  ]);
+  cycles.push({ key, cutoff, affectedOnly, planRevision: team.planRevision, reports, output, decision, evidence,
     ...(Object.keys(bookmarks).length && { bookmarks }),
     reviewedEvents: [...new Set(pending.map(r => r.event))] });
   return { team, cycles, outcomes: history.outcomes,

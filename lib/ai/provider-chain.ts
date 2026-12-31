@@ -275,6 +275,6 @@ export function opportunityChain(role: keyof typeof opportunityModels, env = pro
   const model = opportunityModels[role];
   return llmChainConfigs({ env }).map(config => ({
     ...config, reserveModel: model,
-    model: ["COMMANDCODE", "OPENROUTER"].includes(config.provider!) ? `openai/${model}` : model,
+    model: config.provider === "OPENROUTER" ? `openai/${model}` : model,
   }));
 }

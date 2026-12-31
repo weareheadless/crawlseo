@@ -4,7 +4,8 @@ import { investigation, specialistJobs } from "./opportunity-session";
 
 const id = z.string().min(1).refine(s => s.trim() === s);
 const revision = z.number().int().nonnegative();
-const scopeSchema = z.object({ business: id, project: id, site: id, owner: id }).strict();
+// An assessment can precede designation of a human. No actor can match null.
+const scopeSchema = z.object({ business: id, project: id, site: id, owner: id.nullable() }).strict();
 export type Scope = z.infer<typeof scopeSchema>;
 const requestSchema = investigation.shape.questions.unwrap().element;
 type Request = z.infer<typeof requestSchema>;
@@ -82,7 +83,7 @@ export function receiveFact(team: Team, mapping: Scope, key: string, input: unkn
   scoped(team, mapping);
   id.parse(key);
   const payload = eventSchema.parse(input);
-  if (payload.actor !== team.scope.owner) throw Error("Wrong actor");
+  if (!team.scope.owner || payload.actor !== team.scope.owner) throw Error("Wrong actor");
   const prior = team.events.find(e => e.key === key);
   if (prior) return isDeepStrictEqual(prior.payload, payload) ? "replay" : "conflict";
   const { fact, baseRevision, kind } = payload;
