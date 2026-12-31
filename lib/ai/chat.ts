@@ -25,6 +25,8 @@ export type ChatConfig = {
   gateway?: boolean;
   /** Prefix for an AI Gateway model name. */
   gatewayPrefix?: string;
+  /** Preserve a specialist's model when the conditional reserve activates. */
+  reserveModel?: string;
   /**
    * The model's own documented output ceiling, sent as `max_tokens`. Omitting
    * `max_tokens` does not mean "no limit": a provider applies its own default,
