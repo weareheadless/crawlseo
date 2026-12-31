@@ -13,7 +13,11 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Deploy #319, verify worker smoke and resume the same capture with precise correction feedback. Platform #55 handoffs passed simulated desktop and mobile journeys.
 - [x] #320: verify exact Analytics (six connected, eight unbound), pinned replay eligibility and assessment readback. The original completed capture is ineligible.
 - [x] #322: release heartbeat recovery, verify startup and preserve both reviewed histories across 14 scoped reads. Verify platform #57–58 assets and signed-in owner restrictions.
-- [ ] Verify a complete nightly cycle after #322 and investigate pool contention separately from weekly model refusals.
+- [x] #325–328: verify complete duplicate evidence under a bounded heap, score parity and cooperative nightly shutdown. Worker and MCP smoke passed.
+- [x] #330 and platform #65: verify 14 live mappings, matching question sets, scoped assistants and invalid site refusal. No live refresh metadata yet.
+- [x] #332/#334 and platform #66/#68: prove a disposable review → decision → confirmation with concurrent retries, lost responses, removed pin and process restarts.
+- [ ] Verify a complete nightly cycle on the new release and investigate pool contention separately from weekly model refusals.
+- [ ] Establish owner-confirmed story, current context, reviewed unit and authenticated owner-bound reviews before exposing acceptance. Test withdrawal and changed grants.
 - [ ] Verify recurring refresh, human designation and accepted plan delivery with the owner interface.
 
 - [x] Compare 17 same-capture OpenAI reviews, prior-strategy continuity and an independent analyst; audit cited proposal originals (#302). Commercial superiority remains unproven.

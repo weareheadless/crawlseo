@@ -48,3 +48,11 @@ the decisions were documented here.
   one director proposes strategy, WAH holds the accepted plan and Jobs
   coordinates authorised execution. Owner answers inform decisions without
   granting approval. [Joint verification](https://github.com/weareheadless/platform/issues/41)
+- **D014 · 2026-12-31** — Preserve the exact reviewed proposal before WAH
+  records the decision. Persist the organisation with independent authority
+  in the private receipt because identical actors can belong to more than
+  one organisation. A lost reply can be reconciled from the receipt even
+  after the review pin is gone. Confirmation establishes correspondence only;
+  preparation and publication require separate permission.
+  [Private pin](https://github.com/weareheadless/crawlseo/pull/334) ·
+  [WAH acknowledgement](https://github.com/weareheadless/platform/issues/68)
