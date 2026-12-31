@@ -1926,13 +1926,6 @@ async function executeCrawl(
   }
 
   // Thin content pages as INFO issues
-  const sitemapCoverageSet = new Set(sitemapUrls);
-  for (const page of pages.filter((candidate) => candidate.indexable && !sitemapCoverageSet.has(candidate.url))) {
-    issues.push({ url: page.url, type: "MISSING_SCHEMA", severity: "WARNING", message: `Indexable page is absent from sitemap: ${page.url}`,
-      details: { kind: "sitemap_coverage", gapIdentity: `sitemap:${page.url}`, page: page.url } });
-  }
-
-  // Thin content pages as INFO issues
   const thin = successfulPages.filter((p) => p.contentScore < 60);
   if (thin.length) {
     await db.crawlIssue.createMany({
