@@ -136,6 +136,34 @@ it("keeps a legacy view readable when staging fails, and still publishes a sibli
   expect(await dashboardHistory(target)).toEqual(good);
 });
 
+it("recovers an interrupted legacy upgrade and rejects a divergent bound snapshot", async () => {
+  const one = [projects[0]];
+  const target = { business: "b1", project: "P1", site: "S1" };
+  const scope = { ...target, owner: null };
+  const runAt = (date: string) => fleet(registry(one), runner(evidence([["P1", "S1"]], date), one).run, new Date(date));
+  await runAt(CUTOFF);
+  const bindings = join(dashboard, "bindings.json");
+  chmodSync(bindings, 0o600);
+  writeFileSync(bindings, JSON.stringify([{ ...scope, version: 2 }]));
+  writeFileSync(historyPath(dashboard, scope, 2), readFileSync(historyPath(history, scope, 2)));
+  const legacy = readFileSync(bindings);
+  const next = "2027-01-11T06:00:00.000Z";
+  expect(await runAt(next)).toMatchObject({ published: 1 });
+  // Simulate death after linking the immutable snapshot but before swapping bindings.
+  chmodSync(bindings, 0o600);
+  writeFileSync(bindings, legacy);
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  expect(await dashboardHistory(target)).toMatchObject({ cutoff: CUTOFF });
+  expect(await runAt(next)).toMatchObject({ published: 1 });
+  const good = await dashboardHistory(target);
+  expect(good).toMatchObject({ cutoff: next });
+  const privateHead = historyPath(history, scope, 3);
+  chmodSync(privateHead, 0o600);
+  writeFileSync(privateHead, readFileSync(privateHead, "utf8") + "\n");
+  expect(await runAt("2027-01-18T06:00:00.000Z")).toMatchObject({ failed: 1, published: 0 });
+  expect(await dashboardHistory(target)).toEqual(good);
+});
+
 it("publishes complete reviews, accounts for gaps and leaves other bindings untouched", async () => {
   const other = { business: "x", project: "PX", site: "SX", owner: "someone", version: 3 };
   writeFileSync(join(dashboard, "bindings.json"), JSON.stringify([other]));
