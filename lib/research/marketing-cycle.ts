@@ -8,6 +8,7 @@ import { strategy } from "./opportunity-review";
 import { needsReview, receiveFact, requestFact, type Scope, type Team } from "./marketing-team";
 import { commercialObservation } from "./commercial-observation";
 import { citedSources } from "./marketing-sources";
+import type { MarketingConfirmationRecord } from "./marketing-confirmation";
 
 type Report = ReturnType<typeof checkInvestigation>;
 type Reports = Record<keyof typeof specialistJobs, Report>;
@@ -21,6 +22,7 @@ type Cycle = {
 export type History = {
   team: Team; cycles: Cycle[]; outcomes: ReturnType<typeof commercialObservation>[];
   acceptedPlans?: z.infer<typeof planRecord>[];
+  privateConfirmations?: MarketingConfirmationRecord[];
   reviewAttempt?: { key: string; cutoff: string; inputDigest: string; state: "running" | "failed" };
 };
 
@@ -245,6 +247,7 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
     reviewedEvents: [...new Set(pending.map(r => r.event))] });
   return { team, cycles, outcomes: history.outcomes,
     ...(history.acceptedPlans && { acceptedPlans: history.acceptedPlans }),
+    ...(history.privateConfirmations && { privateConfirmations: history.privateConfirmations }),
     ...(affectedOnly && history.reviewAttempt && { reviewAttempt: { ...history.reviewAttempt, state: "failed" as const } }) };
 }
 

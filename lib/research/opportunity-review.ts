@@ -10,7 +10,7 @@ const proposal = z.object({
   title: text, case: text, change: text, measure: text, uncertainty: text,
   sources: z.array(text).min(1),
 }).strict();
-const directorProposal = proposal.extend({ observation: text, ownerRole: text });
+export const directorProposal = proposal.extend({ observation: text, ownerRole: text });
 export const strategy = z.object({
   questions: z.array(factRequest).optional(),
   objective: text, audience: text, offer: text, channels: z.array(text),
