@@ -477,25 +477,22 @@ export async function main(): Promise<void> {
   const drainOnly = process.env.CRAWLSEO_WORKER_DRAIN_ONLY === "1";
   console.error(`[CrawlSEO worker] ${workerId} started${drainOnly ? " (drain-only)" : ""}`);
   let stopping = false;
+  let cycleTimer: ReturnType<typeof setInterval> | undefined;
+  let cycleInFlight: Promise<void> | undefined;
   const stop = () => {
     stopping = true;
+    clearInterval(cycleTimer);
+    cycleTimer = undefined;
   };
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
-
-  // Recover first, then schedule: the runs a dead worker left behind are what
-  // would otherwise keep their windows from ever being queued again.
-  if (!drainOnly) await recoverResearchRuns("startup");
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
 
   // The site cycle runs from the worker, not from a script someone remembers to
   // run. Every site gets the same stages: daily knowledge, weekly crawl/search
   // console/sweep, research at the owner's cadence, and the monthly bundle once
   // the month's research has finished. A running cycle is never re-entered.
   const cycleEveryMs = Number(process.env.MONTHLY_CYCLE_INTERVAL_MS ?? 6 * 60 * 60 * 1000);
-  let cycleRunning = false;
   const runCycle = async () => {
-    if (cycleRunning) return;
-    cycleRunning = true;
     try {
       const results = await runSiteCycle(db);
       const queued = results.flatMap((site) => site.stages.filter((stage) => stage.status === "queued").map((stage) => `${site.domain}:${stage.stage}`));
@@ -505,36 +502,56 @@ export async function main(): Promise<void> {
       }
     } catch (error) {
       console.error("[CrawlSEO worker] site cycle failed", error instanceof Error ? error.message : "unknown");
-    } finally {
-      cycleRunning = false;
     }
   };
-  let cycleTimer: ReturnType<typeof setInterval> | undefined;
-  if (!drainOnly) {
-    void runCycle();
-    cycleTimer = setInterval(() => void runCycle(), Math.max(60_000, cycleEveryMs));
-    cycleTimer.unref?.();
-  }
+  const startCycle = () => {
+    if (stopping || cycleInFlight) return;
+    cycleInFlight = runCycle().finally(() => {
+      cycleInFlight = undefined;
+    });
+  };
+  try {
+    // Recover first, then schedule: the runs a dead worker left behind are what
+    // would otherwise keep their windows from ever being queued again.
+    if (!drainOnly) {
+      await recoverResearchRuns("startup");
+      if (!stopping) {
+        cycleTimer = setInterval(startCycle, Math.max(60_000, cycleEveryMs));
+        cycleTimer.unref?.();
+        startCycle();
+      }
+    }
 
-  while (!stopping) {
-    if (!drainOnly && Date.now() - lastResearchRecoveryAt >= RESEARCH_RECOVERY_INTERVAL_MS) {
-      await recoverResearchRuns("periodic");
+    while (!stopping) {
+      if (!drainOnly && Date.now() - lastResearchRecoveryAt >= RESEARCH_RECOVERY_INTERVAL_MS) {
+        await recoverResearchRuns("periodic");
+        if (stopping) break;
+      }
+      const worked = await processNextJob();
+      if (!worked) {
+        if (stopping || drainOnly) break;
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+      }
     }
-    const worked = await processNextJob();
-    if (!worked) {
-      if (drainOnly) break;
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+  } finally {
+    stop();
+    try {
+      await cycleInFlight;
+    } finally {
+      try {
+        await db.$disconnect();
+      } finally {
+        process.off("SIGTERM", stop);
+        process.off("SIGINT", stop);
+      }
     }
   }
-  if (cycleTimer) clearInterval(cycleTimer);
-  await db.$disconnect();
   console.error(`[CrawlSEO worker] ${workerId} stopped`);
 }
 
 if (process.argv[1]?.endsWith("job-worker.ts")) {
-  main().catch(async (error) => {
+  main().catch((error) => {
     console.error("[CrawlSEO worker] fatal error", error instanceof Error ? error.message : "unknown");
-    await db.$disconnect();
     process.exit(1);
   });
 }
