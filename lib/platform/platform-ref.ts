@@ -51,6 +51,25 @@ export async function resolveProjectId(raw: string): Promise<string | null> {
   return (await projectFor(ref.customerId))?.id ?? null;
 }
 
+/** Resolve the exact registry mapping used by platform scope reads, with no legacy fallback. */
+export async function resolveExactPlatformScope(projectRef: string, siteRefs: readonly string[]) {
+  const business = parsePlatformRef(projectRef)?.customerId;
+  const target = parsePlatformRef(siteRefs[0] ?? "");
+  if (!business || projectRef !== `platform:${business}` || siteRefs.length !== 1 ||
+      !target?.siteRef || /[:\s]/.test(target.siteRef) || /\s/.test(business) ||
+      target.customerId !== business || siteRefs[0] !== `${projectRef}:${target.siteRef}`) {
+    throw new PlatformHttpError(409, "Exact project and site references required");
+  }
+  const project = await resolveProjectId(projectRef);
+  if (!project) throw new PlatformHttpError(404, "Project not found");
+  const sites = await db.site.findMany({
+    where: { projectId: project, siteRef: target.siteRef, retiredAt: null },
+    select: { id: true }, take: 2,
+  });
+  if (sites.length !== 1) throw new PlatformHttpError(sites.length ? 409 : 404, "Unique active site required");
+  return { business, project, site: sites[0].id };
+}
+
 /** CrawlSEO's site id for `raw`, or null when no such site exists. */
 export async function resolveSiteId(raw: string): Promise<string | null> {
   const ref = parsePlatformRef(raw);

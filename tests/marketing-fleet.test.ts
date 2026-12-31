@@ -7,7 +7,8 @@ import { newTeam } from "@/lib/research/marketing-team";
 import { strategyView } from "@/lib/research/marketing-runtime";
 import { dashboardHistory } from "@/lib/platform/marketing-history";
 import {
-  acquireLock, ATTEMPTS_PER_RUN, discoverMappings, FLEET_DIRECTOR, readCapture, runFleet, type Registry, type Runner,
+  acquireLock, ATTEMPTS_PER_CAPTURE, ATTEMPTS_PER_RUN, discoverMappings, FLEET_DIRECTOR, readCapture,
+  RESUME_WINDOW_MS, runFleet, scopeKey, type Registry, type Runner,
 } from "@/lib/research/marketing-fleet";
 import { collections, optionalSources } from "@/lib/research/opportunity-session";
 
@@ -81,7 +82,11 @@ function runner(capture: (dir: string) => void, projects: Row[], fail = new Set<
       const store = historyStore(root, scope);
       if (!store.load().version) store.commit(0, { team: newTeam(scope, 0, []), cycles: [], outcomes: [], acceptedPlans: [] });
       const { version, history: head } = store.load();
-      store.commit(version, { ...head!, reviewAttempt: { key: "k", cutoff: CUTOFF, inputDigest: "d", state: "failed" } });
+      const snapshot = readCapture(dir);
+      const cutoff = snapshot.context.cutoff as string;
+      store.commit(version, { ...head!, reviewAttempt: {
+        key: `assessment:${cutoff}`, cutoff, inputDigest: captureDigest(snapshot), state: "failed",
+      } });
       return 1;
     }
     assess(dir, root, business, project.id, site.id);
@@ -90,8 +95,11 @@ function runner(capture: (dir: string) => void, projects: Row[], fail = new Set<
   return { run, calls };
 }
 
-const fleet = (db: Registry, run: Runner, now = new Date(CUTOFF)) =>
-  runFleet({ state, history, dashboard, checkout: process.cwd(), db, run, now: () => now, sleep: async () => {} });
+const fleet = (db: Registry, run: Runner, now = new Date(CUTOFF), retryFailed?: string) =>
+  runFleet({ state, history, dashboard, checkout: process.cwd(), db, run, now: () => now, sleep: async () => {}, retryFailed });
+
+const runFile = (id: string, name: string) => join(state, "runs", id, name);
+const retryNow = new Date("2027-01-04T09:00:00.000Z");
 
 const projects: Row[] = [
   { id: "P1", externalProjectId: "platform:b1", sites: [{ id: "S1", siteRef: "r1" }, { id: "S1b", siteRef: null }] },
@@ -266,4 +274,129 @@ it("rejects a successful exit that did not record this capture's complete review
   expect(existsSync(join(dashboard, "bindings.json"))).toBe(false);
   expect(strategyView(historyStore(history, { business: "b1", project: "P1", site: "S1", owner: null }).load().history!,
     { business: "b1", project: "P1", site: "S1", owner: null }).status).toBe("unreviewed");
+});
+
+it("retries only the failed mapping on the original capture and keeps the original report and sibling snapshot", async () => {
+  const original = projects.slice(0, 2);
+  const first = runner(evidence([["P1", "S1"], ["P2", "S2"], ["P3", "S3"]]), original, new Set(["S2"]));
+  const { runId } = await fleet(registry(original), first.run);
+  const report = readFileSync(runFile(runId, "report.json"));
+  const bindings = join(dashboard, "bindings.json");
+  const [sibling] = JSON.parse(readFileSync(bindings, "utf8"));
+  const retry = runner(() => { throw Error("must not recapture"); }, projects);
+  const result = await fleet(registry(projects.slice(0, 3)), retry.run, retryNow, runId);
+  expect(result).toMatchObject({ runId, retry: true, published: 1, failed: 0, mapped: 1, cutoff: CUTOFF });
+  const originalAssessment = first.calls.find(c => c.script === "assess" && c.args[3] === "r2");
+  expect(retry.calls).toEqual([originalAssessment]);
+  expect(JSON.parse(readFileSync(bindings, "utf8"))[0]).toEqual(sibling);
+  expect(readFileSync(runFile(runId, "report.json"))).toEqual(report);
+  expect(JSON.parse(readFileSync(runFile(runId, "retry-report.json"), "utf8"))).toMatchObject({ published: 1 });
+  expect(await fleet(registry(projects), retry.run, retryNow, runId)).toMatchObject({ mapped: 0 });
+  // A crash after switching the binding but before saving the scope status
+  // must not launch another assessment, even if the attempt budget remains.
+  const path = runFile(runId, "manifest.json");
+  const manifest = JSON.parse(readFileSync(path, "utf8"));
+  manifest.scopes[scopeKey({ business: "b2", project: "P2", site: "S2", siteRef: "r2" })].state = "failed";
+  writeFileSync(path, JSON.stringify(manifest));
+  const published = readFileSync(bindings);
+  expect(await fleet(registry(projects), retry.run, retryNow, runId)).toMatchObject({ unchanged: 1, published: 0 });
+  expect(readFileSync(bindings)).toEqual(published);
+  expect(retry.calls).toHaveLength(1);
+});
+
+it("refuses missing, nonlatest, incomplete, mismatched and expired retry captures before running anything", async () => {
+  const one = [projects[0]];
+  const db = registry(one);
+  const run = vi.fn<Runner>();
+  await expect(fleet(db, run, retryNow, "20270104T060000000Z-12345678")).rejects.toThrow("latest fleet run ID");
+  const first = await fleet(db, runner(evidence([["P1", "S1"]]), one).run);
+  const latestCutoff = "2027-01-05T06:00:00.000Z";
+  const fresh = new Date(latestCutoff);
+  const latest = await fleet(db, runner(evidence([["P1", "S1"]], latestCutoff), one, new Set(["S1"])).run, fresh);
+  await expect(fleet(db, run, fresh, first.runId)).rejects.toThrow("latest fleet run ID");
+  await expect(fleet(db, run, new Date(fresh.getTime() + RESUME_WINDOW_MS), latest.runId)).rejects.toThrow("stale");
+  const path = runFile(latest.runId, "manifest.json");
+  const manifest = JSON.parse(readFileSync(path, "utf8"));
+  for (const [change, reason] of [
+    [{ complete: false }, "completed fleet capture"],
+    [{ runId: first.runId }, "completed fleet capture"],
+    [{ cutoff: CUTOFF }, "cutoff does not match"],
+    [{ capture: join(state, "captures", first.runId) }, "does not belong"],
+  ] as const) {
+    writeFileSync(path, JSON.stringify({ ...manifest, ...change }));
+    await expect(fleet(db, run, fresh, latest.runId)).rejects.toThrow(reason);
+  }
+  writeFileSync(path, JSON.stringify(manifest));
+  rmSync(runFile(latest.runId, "report.json"));
+  await expect(fleet(db, run, fresh, latest.runId)).rejects.toThrow("completed fleet capture");
+  expect(run).not.toHaveBeenCalled();
+});
+
+it("does not assess a failed scope if its ref changed, its binding gained an owner, or its capture is duplicated", async () => {
+  const three = projects.slice(0, 3);
+  const first = runner(evidence([["P1", "S1"], ["P2", "S2"], ["P3", "S3"], ["P9", "S9"]]), three,
+    new Set(["S1", "S2", "S3"]));
+  const { runId } = await fleet(registry(three), first.run);
+  writeFileSync(join(dashboard, "bindings.json"), JSON.stringify([
+    { business: "b2", project: "P2", site: "S2", owner: "owner", version: 1 },
+  ]));
+  const capture = first.calls[0].args[0];
+  writeFileSync(join(capture, "004", "context.json"), readFileSync(join(capture, "003", "context.json")));
+  const current = [{ ...three[0], sites: [{ id: "S1", siteRef: "changed" }] }, ...three.slice(1)];
+  const retry = vi.fn<Runner>();
+  expect(await fleet(registry(current), retry, retryNow, runId))
+    .toMatchObject({ retrySkipped: 1, ownerBound: 1, duplicateCaptures: 1, published: 0 });
+  expect(retry).not.toHaveBeenCalled();
+});
+
+it("refuses unpinned legacy failures, changed evidence and conflicting private attempts", async () => {
+  const one = [projects[0]];
+  const db = registry(one);
+  const first = runner(evidence([["P1", "S1"]]), one, new Set(["S1"]));
+  const { runId } = await fleet(db, first.run);
+  const path = runFile(runId, "manifest.json");
+  const scope = { business: "b1", project: "P1", site: "S1", owner: null };
+  const key = scopeKey({ ...scope, siteRef: "r1" });
+  const original = readFileSync(path, "utf8");
+  const legacy = JSON.parse(original);
+  legacy.scopes[key] = { state: "failed", attempts: ATTEMPTS_PER_RUN };
+  writeFileSync(path, JSON.stringify(legacy));
+  const retry = vi.fn<Runner>();
+  expect(await fleet(db, retry, retryNow, runId)).toMatchObject({ failed: 1 });
+  expect(readFileSync(runFile(runId, `${key.slice(0, 16)}.retry.log`), "utf8")).toContain("Missing exact retry mapping");
+  writeFileSync(path, original);
+  const file = join(first.calls[0].args[0], "001", "search.json");
+  writeFileSync(file, JSON.stringify([{ id: "unexpected" }]));
+  expect(await fleet(db, retry, retryNow, runId)).toMatchObject({ failed: 1 });
+  writeFileSync(file, "[]");
+  const store = historyStore(history, scope);
+  const { version, history: head } = store.load();
+  store.commit(version, { ...head!, reviewAttempt: { ...head!.reviewAttempt!, inputDigest: "wrong" } });
+  expect(await fleet(db, retry, retryNow, runId)).toMatchObject({ failed: 1 });
+  const log = readFileSync(runFile(runId, `${key.slice(0, 16)}.retry.log`), "utf8");
+  expect(log).toContain("Scope capture changed");
+  expect(log).toContain("Retry does not match private attempt");
+  expect(retry).not.toHaveBeenCalled();
+});
+
+it("charges interrupted retry attempts to the original capture budget", async () => {
+  const one = [projects[0]];
+  const db = registry(one);
+  const first = runner(evidence([["P1", "S1"]]), one, new Set(["S1"]));
+  const { runId } = await fleet(db, first.run);
+  const report = readFileSync(runFile(runId, "report.json"));
+  let calls = 0;
+  const interrupted: Runner = async script => {
+    expect(script).toBe("assess");
+    calls++;
+    // Model a process interruption after the first charged launch.
+    return 1;
+  };
+  await expect(runFleet({ state, history, dashboard, checkout: process.cwd(), db, run: interrupted, now: () => retryNow,
+    retryFailed: runId, sleep: async () => { throw Error("interrupted"); } })).resolves.toMatchObject({ failed: 1 });
+  expect(calls).toBe(1);
+  await fleet(db, interrupted, retryNow, runId);
+  await fleet(db, interrupted, retryNow, runId);
+  expect(calls + ATTEMPTS_PER_RUN).toBe(ATTEMPTS_PER_CAPTURE);
+  expect(readFileSync(runFile(runId, "report.json"))).toEqual(report);
 });
