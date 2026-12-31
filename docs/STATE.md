@@ -38,6 +38,18 @@ Console page rows. It excludes the Pacific date of the supplied readback and
 reports missing days in each 28-day window. WAH verifies the publication
 receipt. Page counts alone establish neither commercial results nor causality.
 
+The private local measurement issuer (`lib/research/marketing-measurement-review.ts`)
+accepts only a scope, opportunity and expected history and plan revisions. Its
+injected authority source resolves the current owner, organisation, designation,
+context and accepted story. Its independently injected reviewer sees the frozen
+original proposal and evidence and can hold with a reason. To issue, the reviewer
+must attest to the exact snapshot binding and unchanged measure and supply the
+unit. Only trusted server code may select either source: the snapshot binding
+checks correspondence; it cannot certify that the reviewer chose a suitable unit.
+Authority and selection are rechecked after review, and the local pin adapter
+rechecks the selection during publication. External authority can still change
+after the last read because it shares no transaction with the local pin store.
+
 ## Processes
 
 | Process | What | How it runs |

@@ -16,10 +16,11 @@ const context = z.object({ contextRevision: ordinal, storyRevision: ordinal });
 // by the original review; this checks shape without reopening its sources.
 const proposalSchema = directorProposal.refine(p => p.sources.some(source => source !== "context"));
 
-const selection = z.object({
+const proposalSelection = z.object({
   historyVersion: positive, previousRevision: ordinal, opportunity: id, recommendationRevision: positive,
-  cycle: id, proposalIndex: ordinal, objective: text, proposal: proposalSchema, metric: text, unit: text,
+  cycle: id, proposalIndex: ordinal, objective: text, proposal: proposalSchema, metric: text,
 });
+const selection = proposalSelection.extend({ unit: text });
 export const marketingConfirmationCommandSchema = selection.extend(context.shape).extend({
   decisionId: id, designationId: id, actorId: id, scope: scopeSchema, revision: positive, reason: text,
 }).strict();
@@ -42,7 +43,7 @@ export type MarketingConfirmationRecord = {
 
 /** Shared by both private adapters so issuance and confirmation select the same director review. */
 export function reviewedMarketingSelection(history: History, scope: MarketingProposalPin["scope"], version: number,
-  opportunity: string, unit: string) {
+  opportunity: string) {
   const view = strategyView(history, scope);
   const matches = view.items.filter(item => item.id === opportunity);
   const [item] = matches;
@@ -65,9 +66,9 @@ export function reviewedMarketingSelection(history: History, scope: MarketingPro
     throw Error("Ambiguous reviewed proposal");
 
   const proposal = proposalSchema.parse(item.proposal);
-  const selected = selection.parse({
+  const selected = proposalSelection.parse({
     historyVersion: version, previousRevision: view.planRevision, opportunity, recommendationRevision: item.revision,
-    cycle: item.cycle, proposalIndex: item.proposalIndex, objective: item.objective, proposal, metric: proposal.measure, unit,
+    cycle: item.cycle, proposalIndex: item.proposalIndex, objective: item.objective, proposal, metric: proposal.measure,
   });
   return { selected, item, evidence: cycle.evidence ?? [] };
 }
@@ -81,7 +82,7 @@ export function pinMarketingProposal(root: string, rawScope: unknown, rawRequest
   const { history, version } = historyStore(root, scope).load();
   if (!history) throw Error("Missing team");
   return { scope, contextRevision, storyRevision, designationId,
-    ...reviewedMarketingSelection(history, scope, version, opportunity, unit).selected };
+    ...reviewedMarketingSelection(history, scope, version, opportunity).selected, unit };
 }
 
 function projection(command: MarketingConfirmationCommand) {
@@ -130,7 +131,10 @@ export function confirmMarketingPlan(root: string, rawAuthority: unknown, rawCom
   if (!isDeepStrictEqual(authority.scope, pinnedScope) || pinnedContext !== contextRevision ||
       pinnedStory !== storyRevision || pinnedDesignation !== designationId || version !== command.historyVersion ||
       !isDeepStrictEqual(pinnedSelection, selected) ||
-      !isDeepStrictEqual(reviewedMarketingSelection(history, authority.scope, version, selected.opportunity, pinnedSelection.unit).selected, selected))
+      !isDeepStrictEqual({
+        ...reviewedMarketingSelection(history, authority.scope, version, selected.opportunity).selected,
+        unit: pinnedSelection.unit,
+      }, selected))
     throw Error("Stale or mismatched confirmation pin");
 
   if (projectPlan(history, authority.scope, projection(command)) !== "recorded") throw Error("Plan was already projected");
