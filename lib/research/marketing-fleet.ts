@@ -1,8 +1,8 @@
-/** Scheduled read-only fleet assessment. Captures evidence once, runs one
- * isolated assessment per exact platform mapping and publishes only complete,
- * validated reviews to the dashboard root. It never sends a message, accepts a
- * plan, designates an owner, enqueues work or buys data. Every tenant follows
- * the same path; the registry is the only source of scopes. */
+/** Scheduled read-only fleet assessment. Captures evidence once and runs an
+ * isolated assessment per exact platform mapping. Only complete reviews and
+ * minimal attempt metadata reach the dashboard root. It never sends a message,
+ * accepts a plan, designates an owner, enqueues work or buys data. Every tenant
+ * follows the same path; the registry is the only source of scopes. */
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync,
@@ -13,6 +13,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { Prisma } from "@prisma/client";
 import { mappings as bindingRows, readBoundReview } from "@/lib/platform/marketing-history";
+import { attemptFile, attemptRecord, mappingDigest, type MarketingRefresh } from "@/lib/platform/marketing-attempt";
 import { captureDigest, historyPath, historyStore, type History } from "./marketing-cycle";
 import { strategyView } from "./marketing-runtime";
 import { collections, optionalSources, type Snapshot } from "./opportunity-session";
@@ -162,18 +163,36 @@ function ownerBound(history: History) {
 type Binding = z.infer<typeof bindingRows>[number];
 
 function readBindings(root: string): Binding[] {
-  try {
-    return bindingRows.parse(JSON.parse(readFileSync(join(root, "bindings.json"), "utf8")));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+  return bindingRows.parse(JSON.parse(readFileSync(join(root, "bindings.json"), "utf8")));
+}
+
+function writeAtomic(root: string, name: string, data: string, replace = true) {
+  const temp = join(root, `.${randomUUID()}.tmp`);
+  writeFileSync(temp, data, { flag: "wx", mode: 0o440 });
+  if (replace) renameSync(temp, join(root, name));
+  else {
+    try { linkSync(temp, join(root, name)); } finally { unlinkSync(temp); }
   }
 }
 
-function writeAtomic(root: string, name: string, data: string) {
-  const temp = join(root, `.${randomUUID()}.tmp`);
-  writeFileSync(temp, data, { flag: "wx", mode: 0o440 });
-  renameSync(temp, join(root, name));
+function initializeBindings(root: string) {
+  // Only a pristine dashboard can acquire an empty registry. Never make an
+  // existing dashboard's orphaned reviews or attempts visible again.
+  if (readdirSync(root).some(name => !/^\.[a-f0-9-]{36}\.tmp$/.test(name))) return;
+  try { writeAtomic(root, "bindings.json", "[]", false); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+}
+
+function clearAttempt(dashboard: string, digest: string) {
+  try { unlinkSync(join(dashboard, attemptFile(digest))); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function recordAttempt(dashboard: string, digest: string, refresh: MarketingRefresh) {
+  const record = attemptRecord.parse({ mappingDigest: digest, refresh });
+  writeAtomic(dashboard, attemptFile(digest), JSON.stringify(record));
 }
 
 /** Copy one immutable version without ever replacing an existing file. */
@@ -189,13 +208,20 @@ function copyVersion(source: string, target: string, root: string) {
 }
 
 /** A binding row that carries an owner, or a history that does, is never touched by this runner. */
-export function ownerProtected(m: Mapping, historyRoot: string, dashboard: string) {
-  if (readBindings(dashboard).some(b => b.project === m.project && b.site === m.site && b.owner !== null)) return true;
+export async function ownerProtected(m: Mapping, historyRoot: string, dashboard: string) {
+  const rows = readBindings(dashboard).filter(b => b.project === m.project && b.site === m.site);
+  if (rows.length > 1 || (rows.length && rows[0].business !== m.business)) throw Error("Ambiguous dashboard binding");
+  if (rows.length) {
+    if (rows[0].owner !== null) return true;
+    if (!await readBoundReview(dashboard, rows[0])) throw Error("Invalid dashboard history");
+  }
   let version = 0;
   while (existsSync(historyPath(historyRoot, scopeOf(m), version + 1))) version++;
   if (!version) return false;
   const head = JSON.parse(readFileSync(historyPath(historyRoot, scopeOf(m), version), "utf8")) as History;
-  return ownerBound(head);
+  if (ownerBound(head)) return true;
+  if (!isDeepStrictEqual(head.team.scope, scopeOf(m))) throw Error("Wrong private history scope");
+  return false;
 }
 
 /** Publish the private head only when it is the complete review of this exact capture. */
@@ -243,8 +269,6 @@ const manifestSchema = z.object({
   complete: z.boolean(), scopes: z.record(digest, scopeState),
 });
 type Manifest = z.infer<typeof manifestSchema>;
-const mappingDigest = (m: Mapping) => createHash("sha256")
-  .update(JSON.stringify([m.business, m.project, m.site, m.siteRef])).digest("hex");
 
 function requireFreshCutoff(cutoff: string, now: Date) {
   const age = now.getTime() - Date.parse(cutoff);
@@ -341,6 +365,7 @@ export async function runFleet(options: FleetOptions) {
     if (retry && capture.cutoff !== manifest.cutoff) throw Error("Retry capture cutoff does not match the fleet run");
     const { mappings, account } = await discoverMappings(options.db);
     const candidates = retry ? mappings.filter(m => manifest.scopes[scopeKey(m)]?.state === "failed") : mappings;
+    if (candidates.length) initializeBindings(dashboard);
     const counts = { mapped: candidates.length, captured: capture.total, unmappedCaptures: 0, uncrawled: 0, uncaptured: 0,
       duplicateCaptures: 0, ownerBound: 0, published: 0, unchanged: 0, failed: 0, ...account };
     let retrySkipped = retry ? Object.values(manifest.scopes).filter(e => e.state === "failed").length - candidates.length : 0;
@@ -363,12 +388,23 @@ export async function runFleet(options: FleetOptions) {
       }
       if (dirs.length > 1) { entry.state = "duplicate-capture"; counts.duplicateCaptures++; save(manifest); continue; }
       if (entry.state === "published" || entry.state === "unchanged") { counts[entry.state]++; continue; }
-      if (ownerProtected(m, history, dashboard)) { entry.state = "owner-bound"; counts.ownerBound++; save(manifest); continue; }
+      const mapping = mappingDigest(m);
+      const protectedByOwner = async () => {
+        try {
+          if (!await ownerProtected(m, history, dashboard)) return false;
+        } catch (error) {
+          // If ownership cannot be established, leave the failure in the private report only.
+          clearAttempt(dashboard, mapping);
+          throw error;
+        }
+        clearAttempt(dashboard, mapping);
+        return true;
+      };
+      if (await protectedByOwner()) { entry.state = "owner-bound"; counts.ownerBound++; save(manifest); continue; }
       const snapshot = readCapture(dirs[0]);
       const { brief, cutoff } = context.parse(snapshot.context);
       if (brief.projectId !== m.project || brief.siteId !== m.site || cutoff !== capture.cutoff) throw Error("Capture mismatch");
       const expected = { cutoff: capture.cutoff, digest: captureDigest(snapshot) };
-      const mapping = mappingDigest(m);
       if (retry && (!entry.mappingDigest || !entry.inputDigest)) throw Error("Missing exact retry mapping or capture pin");
       if (entry.mappingDigest && entry.mappingDigest !== mapping) {
         if (retry) { retrySkipped++; continue; }
@@ -379,11 +415,9 @@ export async function runFleet(options: FleetOptions) {
       if (retry && await alreadyPublished(m, dashboard, expected.cutoff)) outcome = "unchanged";
       for (let attempt = 1; attempt <= ATTEMPTS_PER_RUN && entry.attempts < ATTEMPTS_PER_CAPTURE && !outcome; attempt++) {
         if (attempt > 1) await sleep(RETRY_DELAYS_MS[Math.min(attempt - 2, RETRY_DELAYS_MS.length - 1)]);
+        if (attempt > 1 && await protectedByOwner()) { outcome = "owner-bound"; break; }
         if (retry) {
           requireFreshCutoff(expected.cutoff, now());
-          if (ownerProtected(m, history, dashboard)) {
-            outcome = "owner-bound"; break;
-          }
           if (attempt > 1 && await alreadyPublished(m, dashboard, expected.cutoff)) { outcome = "unchanged"; break; }
           checkReplayHistory(m, history, expected);
         }
@@ -392,15 +426,32 @@ export async function runFleet(options: FleetOptions) {
         // Charge the capture before spawning; a crash cannot buy another attempt.
         entry.attempts++;
         save(manifest);
-        const code = await options.run("assess", [dirs[0], history, m.business, m.siteRef, FLEET_DIRECTOR], log, ASSESS_TIMEOUT_MS);
-        if (code !== 0) continue;
+        const refresh = { cutoff: expected.cutoff, attemptedAt: now().toISOString(), attempt: entry.attempts };
+        recordAttempt(dashboard, mapping, { ...refresh, state: "started" });
+        const failAttempt = async () => {
+          if (await protectedByOwner()) outcome = "owner-bound";
+          else recordAttempt(dashboard, mapping, { ...refresh, state: "failed" });
+        };
+        let code: number;
+        try {
+          code = await options.run("assess", [dirs[0], history, m.business, m.siteRef, FLEET_DIRECTOR], log, ASSESS_TIMEOUT_MS);
+        } catch (error) {
+          await failAttempt();
+          throw error;
+        }
+        if (code !== 0) { await failAttempt(); continue; }
         try {
           outcome = await publish(m, history, dashboard, expected);
         } catch (error) {
           appendPrivate(log, `publish: ${(error as Error).message}\n`);
+          await failAttempt();
           // A rejected publication is not retried by re-running the model: the review is identical.
           break;
         }
+      }
+      if (outcome === "published" || outcome === "unchanged") {
+        // A crash before cleanup still leaves the binding cutoff as the read-side guard.
+        try { clearAttempt(dashboard, mapping); } catch { appendPrivate(log, "Could not clear assessment attempt\n"); }
       }
       entry.state = outcome ?? "failed";
       counts[outcome === "owner-bound" ? "ownerBound" : outcome ?? "failed"]++;

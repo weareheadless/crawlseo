@@ -67,8 +67,21 @@ Each run:
    `unchanged`.
 
 A scope whose binding has an owner, or whose history has replies, plans,
-reviews or outcomes, is never assessed or rebound. A failed scope publishes
-nothing, so the dashboard keeps its last good review. A run interrupted within
+reviews or outcomes, is never assessed or rebound. A failed assessment leaves
+the last completed review and its questions intact. Immediately before invoking
+the assessment, the runner atomically writes `attempt-<mapping digest>.json`
+in the dashboard root. The digest pins the business, project, site and exact
+`siteRef`. The protected strategy read can expose only `refresh` (state, evidence
+cutoff, UTC start time and attempt number). `started` records an invocation;
+completion is unknown after a crash. Assessment or publication failure changes
+the state to `failed` when ownership can still be verified. Success removes the
+file; a committed cutoff also suppresses an older or equal attempt after a crash.
+Without a completed review the response has revision zero, no items or questions
+and status `unreviewed` or `failed`. No attempt is inferred from old reports.
+Only an empty dashboard can initialize `bindings.json`; a missing registry on a
+populated dashboard requires restoring the verified bindings before resuming.
+
+A run interrupted within
 six days resumes its own capture and skips published scopes. Exit status is
 nonzero for a capture failure, a failed scope, an ambiguous project or a
 duplicate capture; missing and uncrawled scopes are normal. The run makes no
