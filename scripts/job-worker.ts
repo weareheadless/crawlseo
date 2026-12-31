@@ -422,16 +422,40 @@ export async function processNextJob(options: { jobId?: string } = {}): Promise<
     await failJob(job, workerId, "SYNC_RUN_CREATE_FAILED");
     return true;
   }
+  let ownershipLost = false;
+  let heartbeatInFlight: Promise<void> | undefined;
+  const tick = async () => {
+    try {
+      if ((await heartbeatJob(job.id, workerId, leaseSeconds)) === false) {
+        ownershipLost = true;
+        clearInterval(heartbeat);
+      }
+    } catch {
+      console.warn("[CrawlSEO worker] job heartbeat failed; will retry on the next tick if still running");
+    }
+  };
   const heartbeat = setInterval(() => {
-    void heartbeatJob(job.id, workerId, leaseSeconds);
+    if (heartbeatInFlight) return;
+    heartbeatInFlight = tick().finally(() => {
+      heartbeatInFlight = undefined;
+    });
   }, Math.max(10_000, Math.floor((leaseSeconds * 1000) / 3)));
 
   try {
-    if (syncRun.id) await startSyncRun(syncRun.id);
-    await executeJob(job, syncRun.id);
+    try {
+      if (syncRun.id) await startSyncRun(syncRun.id);
+      if (ownershipLost) return true;
+      await executeJob(job, syncRun.id);
+    } finally {
+      clearInterval(heartbeat);
+      // The last tick may still report that another worker owns the job.
+      await heartbeatInFlight;
+    }
+    if (ownershipLost) return true;
     if (syncRun.id) await completeSyncRun(syncRun.id);
     await completeJob(job.id, workerId);
   } catch (error) {
+    if (ownershipLost) return true;
     const code = error instanceof JobExecutionError ? error.code : "JOB_EXECUTION_FAILED";
     if (error instanceof JobExecutionError && error.defer) {
       if (syncRun.id) await failSyncRun(syncRun.id, code, code).catch(() => undefined);
@@ -442,8 +466,6 @@ export async function processNextJob(options: { jobId?: string } = {}): Promise<
       if (syncRun.id) await failSyncRun(syncRun.id, code, code).catch(() => undefined);
       await failJob(job, workerId, code);
     }
-  } finally {
-    clearInterval(heartbeat);
   }
   return true;
 }
