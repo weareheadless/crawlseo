@@ -4,12 +4,13 @@ import {
   rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { historyPath, historyStore, type History } from "@/lib/research/marketing-cycle";
 import { newTeam } from "@/lib/research/marketing-team";
 import { strategyView } from "@/lib/research/marketing-runtime";
 import { confirmMarketingPlan, pinMarketingProposal } from "@/lib/research/marketing-confirmation";
 import { marketingMeasurementReviews } from "@/lib/research/marketing-measurement-review";
+import { resolveMarketingOwnerContext } from "@/lib/research/marketing-owner-context";
 import { marketingReviewPins } from "@/lib/research/marketing-review-pin";
 
 vi.mock("node:fs", async importOriginal => {
@@ -64,16 +65,21 @@ function reviewed(target: Parameters<typeof newTeam>[0] = mapping): History {
 }
 
 let sandbox: string, historyRoot: string, pinRoot: string;
-const adapter = () => marketingReviewPins(historyRoot, pinRoot);
+let ownerContextDigest: string;
+const adapter = () => {
+  const pins = marketingReviewPins(historyRoot, pinRoot);
+  return { ...pins, issue: (input: unknown) => pins.issue(input, undefined, ownerContextDigest) };
+};
 const store = () => historyStore(historyRoot, mapping);
 const pinFiles = () => readdirSync(pinRoot).filter(name => name.startsWith("marketing-review-pin."));
 const pinPath = () => join(pinRoot, pinFiles()[0]);
-beforeEach(() => {
+beforeEach(async () => {
   sandbox = mkdtempSync(join(process.cwd(), ".test-review-pin-"));
   historyRoot = join(sandbox, "history");
   pinRoot = join(sandbox, "pins");
   for (const dir of [historyRoot, pinRoot]) mkdirSync(dir, { mode: 0o700 });
-  store().commit(0, reviewed());
+  ownerContextDigest = (await resolveMarketingOwnerContext(() => reviewContext, scope)).digest;
+  store().commit(0, boundHistory());
 });
 afterEach(() => {
   vi.mocked(linkSync).mockReset();
@@ -92,7 +98,7 @@ function inNewProcess(method: "issue" | "confirm", ...args: unknown[]) {
 }
 
 it("persists the exact WAH review shape before returning; survives separate processes and a lost confirmation reply", () => {
-  const review = inNewProcess("issue", request);
+  const review = inNewProcess("issue", request, null, ownerContextDigest);
   expect(review).toEqual({
     scope, owner, ...revisions, status: "reviewed",
     items: [{ ...recommendation, cycle: "cycle-1", proposalIndex: 0, status: "proposed", cutoff,
@@ -117,6 +123,7 @@ it("persists the exact WAH review shape before returning; survives separate proc
 });
 
 it("never replays a legacy organization-less receipt through the pinned adapter", () => {
+  writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(reviewed()));
   const legacyAuthority = {
     scope: mapping, designationId: authority.designationId, decisionId: authority.decisionId,
     planRevision: authority.planRevision, contextRevision: authority.contextRevision, storyRevision: authority.storyRevision,
@@ -159,7 +166,7 @@ it("requires matching grants, unit, exact expected plan/head and native scope wi
   for (const variant of [{ ...request, unit: "rate" }, { ...request, contextRevision: 8 },
     ...Object.keys(owner).map(field => ({ ...request, owner: { ...owner, [field]: "changed" } }))])
     expect(() => adapter().issue(variant)).toThrow();
-  historyStore(historyRoot, siblingMapping).commit(0, reviewed(siblingMapping));
+  historyStore(historyRoot, siblingMapping).commit(0, boundHistory(siblingMapping));
   expect(() => adapter().confirm({ ...authority, scope: siblingMapping }, { ...command, scope: sibling })).toThrow();
   expect(pinFiles()).toHaveLength(1);
   adapter().issue({ ...request, scope: sibling });
@@ -238,7 +245,7 @@ it.each(["corrupt", "copy replacement", "symlink", "public mode", "public direct
 );
 
 it("rejects ambiguous reviews and same-version changes to original evidence", () => {
-  const original = reviewed();
+  const original = boundHistory();
   const path = historyPath(historyRoot, mapping, 1);
   writeFileSync(path, JSON.stringify({ ...original, cycles: [...original.cycles, ...original.cycles] }));
   expect(() => adapter().issue(request)).toThrow("Ambiguous review cycle");
@@ -252,7 +259,7 @@ it("rejects ambiguous reviews and same-version changes to original evidence", ()
 });
 
 it("refuses issuance if any cited original other than context is missing", () => {
-  const incomplete = reviewed();
+  const incomplete = boundHistory();
   incomplete.cycles[0].evidence = [{ source: "pages:unrelated", label: "Not the cited page" }];
   writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(incomplete));
   expect(() => adapter().issue(request)).toThrow("Missing original evidence");
@@ -261,6 +268,7 @@ it("refuses issuance if any cited original other than context is missing", () =>
 
 const selector = { scope, opportunity: request.opportunity, historyVersion: 1, planRevision: 0 };
 const reviewAuthority = { scope, owner, contextRevision: 7, storyRevision: 2, planRevision: 0 };
+const reviewContext = { ...reviewAuthority, storyJson: '{"message":"Approved story"}', facts: [] };
 type ReviewSources = Parameters<typeof marketingMeasurementReviews>[2];
 const approved = (snapshot: Parameters<ReviewSources["reviewMeasurement"]>[0], snapshotBinding: string) => ({
   status: "reviewed", snapshotBinding, measure: snapshot.item.proposal.measure, unit: request.unit,
@@ -268,14 +276,38 @@ const approved = (snapshot: Parameters<ReviewSources["reviewMeasurement"]>[0], s
 
 function measurementIssuer(overrides: Partial<ReviewSources> = {}) {
   return marketingMeasurementReviews(historyRoot, pinRoot, {
-    loadCurrentAuthority: () => reviewAuthority,
+    loadCurrentContext: () => reviewContext,
     reviewMeasurement: approved,
     ...overrides,
   });
 }
 
+function boundHistory(target: Parameters<typeof newTeam>[0] = mapping) {
+  const history = reviewed(target);
+  history.cycles[0].ownerContextDigest = ownerContextDigest;
+  return history;
+}
+
+describe("measurement issuance with an original owner context binding", () => {
+it("requires a binding even from a direct producer and rechecks the saved binding at confirmation", async () => {
+  const pins = marketingReviewPins(historyRoot, pinRoot);
+  expect(() => Reflect.apply(pins.issue, pins, [request])).toThrow();
+  expect(() => pinMarketingProposal(historyRoot, mapping, {
+    contextRevision: request.contextRevision, storyRevision: request.storyRevision,
+    opportunity: request.opportunity, unit: request.unit, designationId: owner.designationId,
+  })).toThrow(/original cycle/i);
+  expect(pinFiles()).toHaveLength(0);
+  await measurementIssuer().issue(selector);
+  const changed = boundHistory();
+  changed.cycles[0].ownerContextDigest = "0".repeat(64);
+  writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(changed));
+  expect(() => pins.confirm(authority, command)).toThrow(/original cycle/i);
+  expect(() => pins.issue(request, undefined, "0".repeat(64))).toThrow("Conflicting review pin");
+  expect(store().load().version).toBe(1);
+});
+
 it("binds the exact proposal and originals without exposing a unit, then uses the existing pin shape", async () => {
-  const readAuthority = vi.fn(() => reviewAuthority);
+  const readAuthority = vi.fn(() => reviewContext);
   const reviewMeasurement = vi.fn<ReviewSources["reviewMeasurement"]>((snapshot, binding) => {
     expect(snapshot).toEqual({
       ...reviewAuthority, historyVersion: 1, opportunity: "offer",
@@ -288,7 +320,7 @@ it("binds the exact proposal and originals without exposing a unit, then uses th
     expect(pinFiles()).toHaveLength(0);
     return approved(snapshot, binding);
   });
-  const result = await measurementIssuer({ loadCurrentAuthority: readAuthority, reviewMeasurement }).issue(selector);
+  const result = await measurementIssuer({ loadCurrentContext: readAuthority, reviewMeasurement }).issue(selector);
   expect(result).toEqual(adapter().issue(request));
   expect(readAuthority.mock.calls).toEqual([[scope], [scope]]);
   expect(reviewMeasurement).toHaveBeenCalledOnce();
@@ -303,17 +335,18 @@ it("binds the exact proposal and originals without exposing a unit, then uses th
 });
 
 it("accepts only selectors and resolves complete independent authority before reviewing", async () => {
-  const loadCurrentAuthority = vi.fn(() => reviewAuthority);
+  const loadCurrentContext = vi.fn(() => reviewContext);
   const reviewMeasurement = vi.fn(approved);
-  const issuer = measurementIssuer({ loadCurrentAuthority, reviewMeasurement });
+  const issuer = measurementIssuer({ loadCurrentContext, reviewMeasurement });
   for (const extra of [{ unit: request.unit }, { measure: proposal.measure }, { owner }, { storyRevision: 2 }, { command }, { text: "issue it" }])
     await expect(issuer.issue({ ...selector, ...extra })).rejects.toThrow();
   await expect(issuer.issue({ ...selector, scope: { ...scope, owner: owner.actorId } })).rejects.toThrow();
-  expect(loadCurrentAuthority).not.toHaveBeenCalled();
+  expect(loadCurrentContext).not.toHaveBeenCalled();
 
-  for (const authority of [undefined, { ...reviewAuthority, storyRevision: 0 }, { ...reviewAuthority, owner: { ...owner, organizationId: "" } },
-    { ...reviewAuthority, scope: { ...scope, site: "sibling" } }, { ...reviewAuthority, planRevision: 1 }]) {
-    await expect(measurementIssuer({ loadCurrentAuthority: () => authority, reviewMeasurement }).issue(selector)).rejects.toThrow();
+  for (const authority of [undefined, reviewAuthority, { ...reviewContext, storyRevision: 0 },
+    { ...reviewContext, owner: { ...owner, organizationId: "" } },
+    { ...reviewContext, scope: { ...scope, site: "sibling" } }, { ...reviewContext, planRevision: 1 }]) {
+    await expect(measurementIssuer({ loadCurrentContext: () => authority, reviewMeasurement }).issue(selector)).rejects.toThrow();
   }
   await expect(measurementIssuer({ reviewMeasurement }).issue({ ...selector, historyVersion: 2 })).rejects.toThrow("Expected review head moved");
   expect(reviewMeasurement).not.toHaveBeenCalled();
@@ -326,9 +359,9 @@ it.each([
   { owner: { ...owner, designationId: "another-designation" } },
   { contextRevision: 8 }, { storyRevision: 3 }, { planRevision: 1 },
 ])("rejects an independent authority change during review: %j", async change => {
-  const current = structuredClone(reviewAuthority);
+  const current = structuredClone(reviewContext);
   const issuer = measurementIssuer({
-    loadCurrentAuthority: async () => current,
+    loadCurrentContext: async () => current,
     reviewMeasurement: async (snapshot, binding) => {
       // Mutate the authority source's original object, not the parsed snapshot.
       Object.assign(current, change);
@@ -339,9 +372,9 @@ it.each([
   expect(pinFiles()).toHaveLength(0);
 });
 
-it.each(["proposal", "objective", "measure", "evidence", "head", "duplicate", "missing evidence"] as const)(
+it.each(["proposal", "objective", "measure", "evidence", "head", "duplicate", "missing evidence", "binding"] as const)(
   "rejects changed or unusable history after review: %s", async changed => {
-    const replacement = reviewed();
+    const replacement = boundHistory();
     const issuer = measurementIssuer({
       reviewMeasurement: async (snapshot, binding) => {
         const [cycle] = replacement.cycles;
@@ -356,6 +389,7 @@ it.each(["proposal", "objective", "measure", "evidence", "head", "duplicate", "m
           if (changed === "evidence") cycle.evidence = [{ ...evidence, label: "Changed original" }];
           if (changed === "missing evidence") cycle.evidence = [];
           if (changed === "duplicate") replacement.cycles.push(cycle);
+          if (changed === "binding") delete cycle.ownerContextDigest;
           writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(replacement));
         }
         return approved(snapshot, binding);
@@ -367,20 +401,20 @@ it.each(["proposal", "objective", "measure", "evidence", "head", "duplicate", "m
 );
 
 it("rejects a selection change during the second authority lookup", async () => {
-  const readAuthority = vi.fn().mockResolvedValueOnce(reviewAuthority).mockImplementationOnce(async () => {
-    const replacement = reviewed();
+  const readAuthority = vi.fn().mockResolvedValueOnce(reviewContext).mockImplementationOnce(async () => {
+    const replacement = boundHistory();
     replacement.cycles[0].evidence = [{ ...evidence, label: "Changed after review" }];
     writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(replacement));
-    return reviewAuthority;
+    return reviewContext;
   });
-  await expect(measurementIssuer({ loadCurrentAuthority: readAuthority }).issue(selector)).rejects.toThrow("no longer matches");
+  await expect(measurementIssuer({ loadCurrentContext: readAuthority }).issue(selector)).rejects.toThrow("no longer matches");
   expect(pinFiles()).toHaveLength(0);
 });
 
 it("does not return a review if the selected evidence changes during pin publication", async () => {
   const realLink = (await vi.importActual<typeof import("node:fs")>("node:fs")).linkSync;
   vi.mocked(linkSync).mockImplementationOnce((source, target) => {
-    const replacement = reviewed();
+    const replacement = boundHistory();
     replacement.cycles[0].evidence = [{ ...evidence, label: "Changed during publication" }];
     writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(replacement));
     realLink(source, target);
@@ -389,6 +423,21 @@ it("does not return a review if the selected evidence changes during pin publica
   await expect(measurementIssuer().issue(selector)).rejects.toThrow("Conflicting review pin");
   expect(() => adapter().confirm(authority, command)).toThrow("Review no longer matches original pin");
   expect(store().load().version).toBe(1);
+});
+
+it("does not return a bound review if the cycle binding changes during pin publication", async () => {
+  const realLink = (await vi.importActual<typeof import("node:fs")>("node:fs")).linkSync;
+  vi.mocked(linkSync).mockImplementationOnce((source, target) => {
+    const replacement = boundHistory();
+    delete replacement.cycles[0].ownerContextDigest;
+    writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(replacement));
+    realLink(source, target);
+  });
+  await expect(measurementIssuer().issue(selector)).rejects.toThrow(/original cycle/i);
+  expect(() => adapter().confirm(authority, command)).toThrow(/original cycle/i);
+  const original = readFileSync(pinPath());
+  await expect(measurementIssuer().issue(selector)).rejects.toThrow(/original cycle/i);
+  expect(readFileSync(pinPath())).toEqual(original);
 });
 
 it("exposes an immutable reviewer snapshot, including the proposal and its original evidence", async () => {
@@ -413,14 +462,19 @@ it("returns a trusted reason for holding but never creates a pin from a hold or 
 
 it("requires a reviewed unit, unchanged measure and binding to this exact snapshot", async () => {
   let foreignBinding: string | undefined;
+  const otherContext = { ...reviewContext, storyRevision: 3 };
+  const different = boundHistory();
+  different.cycles[0].ownerContextDigest = (await resolveMarketingOwnerContext(() => otherContext, scope)).digest;
+  writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(different));
   await measurementIssuer({
-    loadCurrentAuthority: () => ({ ...reviewAuthority, storyRevision: 3 }),
+    loadCurrentContext: () => otherContext,
     reviewMeasurement: (_, binding) => {
       foreignBinding = binding;
       return { status: "hold", reason: "Different story" };
     },
   }).issue(selector);
   expect(foreignBinding).toMatch(/^[0-9a-f]{64}$/);
+  writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(boundHistory()));
 
   for (const change of [{ unit: "" }, { unit: " \t" }, { measure: "Different measure" }, { snapshotBinding: foreignBinding },
     { snapshotBinding: undefined }, { evidence: [evidence] }]) {
@@ -431,14 +485,14 @@ it("requires a reviewed unit, unchanged measure and binding to this exact snapsh
 });
 
 it("rejects a stale hold when evidence changes during the final authority read", async () => {
-  const loadCurrentAuthority = vi.fn().mockResolvedValueOnce(reviewAuthority).mockImplementationOnce(() => {
-    const changed = reviewed();
+  const loadCurrentContext = vi.fn().mockResolvedValueOnce(reviewContext).mockImplementationOnce(() => {
+    const changed = boundHistory();
     changed.cycles[0].evidence = [{ ...evidence, label: "Later evidence" }];
     writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(changed));
-    return reviewAuthority;
+    return reviewContext;
   });
   await expect(measurementIssuer({
-    loadCurrentAuthority, reviewMeasurement: () => ({ status: "hold", reason: "No suitable unit" }),
+    loadCurrentContext, reviewMeasurement: () => ({ status: "hold", reason: "No suitable unit" }),
   }).issue(selector)).rejects.toThrow("no longer matches");
   expect(pinFiles()).toHaveLength(0);
 });
@@ -456,4 +510,5 @@ it("keeps one unit under competing reviews and confirms only the winning proposa
   expect(store().load().version).toBe(1);
   expect(adapter().confirm(authority, { ...command, unit: units[winner] })).toEqual({ state: "recorded", receipt });
   expect(store().load().version).toBe(2);
+});
 });

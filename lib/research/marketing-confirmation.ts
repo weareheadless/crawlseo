@@ -43,7 +43,7 @@ export type MarketingConfirmationRecord = {
 
 /** Shared by both private adapters so issuance and confirmation select the same director review. */
 export function reviewedMarketingSelection(history: History, scope: MarketingProposalPin["scope"], version: number,
-  opportunity: string) {
+  opportunity: string, expectedOwnerContextDigest?: string) {
   const view = strategyView(history, scope);
   const matches = view.items.filter(item => item.id === opportunity);
   const [item] = matches;
@@ -57,6 +57,9 @@ export function reviewedMarketingSelection(history: History, scope: MarketingPro
     c.decision.decisions.some(d => d.id === opportunity && d.previousRevision + 1 >= item.revision));
   const [cycle] = cycles;
   if (cycles.length !== 1) throw Error("Ambiguous review cycle");
+  if (cycle.ownerContextDigest !== expectedOwnerContextDigest ||
+      (expectedOwnerContextDigest !== undefined && cycle.affectedOnly !== false))
+    throw Error("Original cycle does not match the current owner context binding");
   const decisions = cycle.decision.decisions.filter(d => d.id === opportunity || d.proposalIndex === item.proposalIndex);
   const [decision] = decisions;
   if (decisions.length !== 1 || decision.id !== opportunity || !["continue", "change"].includes(decision.disposition) ||
@@ -106,7 +109,8 @@ function replay(history: History, version: number, record: MarketingConfirmation
 
 /** Only a trusted local caller may supply authority and the pre-decision pin.
  * Neither is inferred from the command. A replay is a receipt, not new authority. */
-export function confirmMarketingPlan(root: string, rawAuthority: unknown, rawCommand: unknown, originalPin?: MarketingProposalPin) {
+export function confirmMarketingPlan(root: string, rawAuthority: unknown, rawCommand: unknown, originalPin?: MarketingProposalPin,
+  expectedOwnerContextDigest?: string) {
   const { organizationId, ...baseAuthority } = marketingConfirmationAuthoritySchema.parse(rawAuthority);
   const authority = organizationId === undefined ? baseAuthority : { ...baseAuthority, organizationId };
   const command = marketingConfirmationCommandSchema.parse(rawCommand);
@@ -132,7 +136,7 @@ export function confirmMarketingPlan(root: string, rawAuthority: unknown, rawCom
       pinnedStory !== storyRevision || pinnedDesignation !== designationId || version !== command.historyVersion ||
       !isDeepStrictEqual(pinnedSelection, selected) ||
       !isDeepStrictEqual({
-        ...reviewedMarketingSelection(history, authority.scope, version, selected.opportunity).selected,
+        ...reviewedMarketingSelection(history, authority.scope, version, selected.opportunity, expectedOwnerContextDigest).selected,
         unit: pinnedSelection.unit,
       }, selected))
     throw Error("Stale or mismatched confirmation pin");

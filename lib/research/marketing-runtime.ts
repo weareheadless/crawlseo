@@ -3,6 +3,7 @@ import { z } from "zod";
 import { captureDigest, historyStore, observe, projectPlan, reconsider, reviewCycle, type History } from "./marketing-cycle";
 import { needsReview, newTeam, requestFact, type Scope } from "./marketing-team";
 import { collections, optionalSources, type Snapshot } from "./opportunity-session";
+import { ownerContextKey, resolveMarketingOwnerContext, type MarketingOwnerContextSource } from "./marketing-owner-context";
 
 /** Read the current revision of each item, including across partial reviews.
  * Only WAH can authorize work. Never recover a priority from a superseded proposal. */
@@ -57,7 +58,7 @@ export function strategyView(history: History, mapping: Scope) {
 /** Trusted local adapter. Scope is supplied independently of the snapshot and
  * every incoming event. All writers use the same versioned history. */
 export function marketingRuntime(root: string, mapping: Scope, record: (event: object) => void,
-  infer?: Parameters<typeof reviewCycle>[4]) {
+  infer?: Parameters<typeof reviewCycle>[4], loadCurrentContext?: MarketingOwnerContextSource) {
   const scope = structuredClone(mapping);
   const store = historyStore(root, scope);
   function current() {
@@ -71,6 +72,65 @@ export function marketingRuntime(root: string, mapping: Scope, record: (event: o
       priorReviews: z.array(brief.extend({ cutoff: z.string().datetime() })).optional() }).parse(snapshot.context);
     if (priorReviews?.some(r => Date.parse(r.cutoff) > Date.parse(cutoff))) throw Error("Future review");
     return cutoff;
+  }
+  async function run(key: string, snapshot: Snapshot, bound = false) {
+    if (bound) snapshot = structuredClone(snapshot);
+    const cutoff = checkSnapshot(snapshot);
+    if (bound && (Object.hasOwn(snapshot, ownerContextKey) || Object.hasOwn(snapshot.context, ownerContextKey) ||
+        Object.hasOwn(snapshot.context.brief as object, ownerContextKey) ||
+        (snapshot.context.priorReviews as object[] | undefined)?.some(r => Object.hasOwn(r, ownerContextKey))))
+      throw Error("Reserved owner context in research snapshot");
+    const { version, history } = current();
+    const inputDigest = captureDigest(snapshot);
+    async function resolveContext() {
+      if (!loadCurrentContext || scope.owner === null) throw Error("Owner context source and designated owner required");
+      const { owner, ...site } = scope;
+      const context = await resolveMarketingOwnerContext(loadCurrentContext, site);
+      if (context.authority.owner.actorId !== owner || context.authority.planRevision !== history.team.planRevision)
+        throw Error("Owner context does not match owner or current plan");
+      return context;
+    }
+    const context = bound ? await resolveContext() : undefined;
+    if (bound && store.load().version !== version) throw Error("Review head changed during owner context resolution");
+    const ownerContextDigest = context?.digest;
+    const prior = history.cycles.find(c => c.key === key);
+    if (!key.trim() || key.startsWith("facts:") || (prior && (prior.inputDigest !== inputDigest ||
+        prior.ownerContextDigest !== ownerContextDigest || (bound && prior.affectedOnly !== false))))
+      throw Error("Invalid or conflicting cycle key");
+    if (prior) return "replay";
+    const attempt = history.reviewAttempt;
+    if ((attempt?.key === key && (attempt.inputDigest !== inputDigest || attempt.ownerContextDigest !== ownerContextDigest)) ||
+        Date.parse(cutoff) < Date.parse(attempt?.cutoff ?? cutoff) ||
+        Date.parse(cutoff) < Date.parse(history.cycles.at(-1)?.cutoff ?? cutoff))
+      throw Error("Conflicting or stale snapshot");
+    const binding = context ? { ownerContextDigest: context.digest } : {};
+    history.reviewAttempt = { key, cutoff, inputDigest, ...binding, state: "running" };
+    store.commit(version, history);
+    try {
+      if (context) {
+        // The ordinary capture can include project-wide material about sibling
+        // sites. Only WAH supplies the story and fact context for this review.
+        delete snapshot.context.story;
+        delete snapshot.context.storyScope;
+        delete snapshot.context.knowledgeScope;
+        const brief = snapshot.context.brief as Record<string, unknown>;
+        delete brief.facts;
+        delete brief.unconfirmedFacts;
+        delete brief.withheldFields;
+        snapshot.context[ownerContextKey] = context.prompt;
+      }
+      const next = await reviewCycle(history, snapshot, key, record, infer);
+      if (context && (await resolveContext()).digest !== context.digest) throw Error("Owner context changed during review");
+      Object.assign(next.cycles.at(-1)!, { inputDigest, ...binding });
+      store.commit(version + 1, next);
+      return "reviewed";
+    } catch (error) {
+      if (store.load().version === version + 1) {
+        history.reviewAttempt.state = "failed";
+        store.commit(version + 1, history);
+      }
+      throw error;
+    }
   }
   return {
     initialize(planRevision: number, items: Parameters<typeof newTeam>[2]) {
@@ -107,34 +167,8 @@ export function marketingRuntime(root: string, mapping: Scope, record: (event: o
       if (!isDeepStrictEqual(before, history.team.questions)) store.commit(version, history);
       return status;
     },
-    async run(key: string, snapshot: Snapshot) {
-      const cutoff = checkSnapshot(snapshot);
-      const { version, history } = current();
-      const inputDigest = captureDigest(snapshot);
-      const prior = history.cycles.find(c => c.key === key);
-      if (!key.trim() || key.startsWith("facts:") || (prior && prior.inputDigest !== inputDigest))
-        throw Error("Invalid or conflicting cycle key");
-      if (prior) return "replay";
-      const attempt = history.reviewAttempt;
-      if ((attempt?.key === key && attempt.inputDigest !== inputDigest) ||
-          Date.parse(cutoff) < Date.parse(attempt?.cutoff ?? cutoff) ||
-          Date.parse(cutoff) < Date.parse(history.cycles.at(-1)?.cutoff ?? cutoff))
-        throw Error("Conflicting or stale snapshot");
-      history.reviewAttempt = { key, cutoff, inputDigest, state: "running" };
-      store.commit(version, history);
-      try {
-        const next = await reviewCycle(history, snapshot, key, record, infer);
-        next.cycles.at(-1)!.inputDigest = inputDigest;
-        store.commit(version + 1, next);
-        return "reviewed";
-      } catch (error) {
-        if (store.load().version === version + 1) {
-          history.reviewAttempt.state = "failed";
-          store.commit(version + 1, history);
-        }
-        throw error;
-      }
-    },
+    run: (key: string, snapshot: Snapshot) => run(key, snapshot),
+    runOwnerReview: (key: string, snapshot: Snapshot) => run(key, snapshot, true),
     async reply(key: string, payload: unknown, snapshot: Snapshot) {
       checkSnapshot(snapshot);
       return reconsider(store, scope, key, payload, snapshot, record, infer);
