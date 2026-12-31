@@ -12,7 +12,8 @@ and exact request cache; inspect the private event log before retrying.
 After a refusal across all accounts, an operator may explicitly append
 `gpt-5.6-sol` to run a separate OpenAI director synthesis. Its requests use
 the same Gateway chain and a distinct model cache. The event log records
-the actual model; this does not change scheduled or comparison defaults.
+the actual model. The weekly fleet review below uses this director; comparison
+defaults are unchanged.
 
 The web slot's `MARKETING_DASHBOARD_ROOT` is a separate absolute read-only
 directory. Stage only immutable history files and `bindings.json` (array of
@@ -20,8 +21,62 @@ directory. Stage only immutable history files and `bindings.json` (array of
 mount the capture or model cache. Update the version binding atomically after
 copying consecutive versions, including running and failed attempts. A newer
 unbound version suppresses the previous view. Verify the scoped dashboard
-response against the original run. This is an operator-triggered refresh;
-it does not schedule work, designate an owner or activate delivery.
+response against the original run. A manual run like this does not
+designate an owner or activate delivery; the weekly fleet review below runs
+the same steps for every mapping.
+
+### Weekly fleet assessment
+
+`crawlseo-marketing-fleet.timer` (Monday 06:00, `Persistent=true`) starts the
+oneshot `crawlseo-marketing-fleet.service`, which runs
+`scripts/start-marketing-fleet.sh` from the verified worker slot and then
+`scripts/marketing-fleet.ts STATE HISTORY DASHBOARD`. Install the units from
+`deploy/systemd/` and put the three paths, and nothing else, in
+`/SEO/.marketing-fleet.env`:
+
+```
+MARKETING_FLEET_STATE=/abs/private/fleet-state      # 0700, outside any checkout
+MARKETING_FLEET_HISTORY=/abs/private/history        # 0700; reuse the existing HISTORY
+MARKETING_DASHBOARD_ROOT=/abs/dashboard             # the web slot's root, not group/world-writable
+```
+
+Each run:
+
+1. Takes `STATE/fleet.lock` (with a live-PID check); systemd never starts the
+   oneshot twice either.
+2. Runs `scripts/opportunity-evidence.ts STATE/captures/<run>` once, retrying
+   at most three times, each into a new directory.
+3. Reads every active exact platform mapping from the registry (active
+   workspace and project `platform:<id>`, live site with an exact `siteRef`).
+   It counts but never runs: two live projects for one customer (ambiguous),
+   projects without a live site, sites without an exact `siteRef`, mapped
+   sites with no completed crawl (uncrawled) or crawled but not captured,
+   captures that are not a mapping, and a pair captured twice.
+4. Runs `scripts/marketing-assess.ts CAPTURE HISTORY BUSINESS SITE_REF gpt-5.6-sol`
+   per scope in its own process (Luna investigators, Sol director, as the last
+   verified run), at most three attempts per run and six per capture. Retries
+   resume the scope's exact request cache. Output goes to a private per-scope
+   log under `STATE/runs/<run>/`; the journal gets counts only.
+5. Publishes a scope only when the private head is the complete review of this
+   exact capture (cycle `assessment:<cutoff>`, matching input digest, no review
+   attempt, no owner-bound data). It stages only the complete head as an immutable
+   `.snapshot`, checks the dashboard reader returns the private view, then swaps
+   `bindings.json` atomically (rename), keeping every other row as it was.
+   Deploy the snapshot-aware web reader before enabling the timer. Before rolling
+   back to an older reader restore the saved legacy bindings. Same evidence replays as
+   `unchanged`.
+
+A scope whose binding has an owner, or whose history has replies, plans,
+reviews or outcomes, is never assessed or rebound. A failed scope publishes
+nothing, so the dashboard keeps its last good review. A run interrupted within
+six days resumes its own capture and skips published scopes. Exit status is
+nonzero for a capture failure, a failed scope, an ambiguous project or a
+duplicate capture; missing and uncrawled scopes are normal. The run makes no
+marketing action, purchase, message, plan or Job.
+
+Captures and run directories accumulate in STATE; prune old ones by hand.
+Check a run with `journalctl -u crawlseo-marketing-fleet` and
+`STATE/runs/<run>/report.json`.
 
 The web app and the authenticated MCP endpoint run as PM2 processes (`crawlseo`,
 `crawlseo-mcp`); the durable job worker runs under systemd (`crawlseo-worker.service`

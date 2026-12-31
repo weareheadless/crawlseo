@@ -631,7 +631,7 @@ then a check of the live page. See [`wix-delivery.md`](wix-delivery.md).
 | When | Runs |
 | --- | --- |
 | Daily | knowledge refresh; one whole-site crawl per site; the crawl-history prune |
-| Weekly | Search Console and GA4 refresh, opportunity refresh, research sweep, outcome measurement |
+| Weekly | Search Console and GA4 refresh, opportunity refresh, research sweep, outcome measurement, read-only marketing assessment of every exact platform mapping |
 | Monthly | job map and story map refresh, one DataForSEO bundle per site, the monthly review on the 2nd |
 | On events | new-site bootstrap, accepted-work follow-up, AEO re-ask after delivery |
 

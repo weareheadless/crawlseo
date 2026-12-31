@@ -6,8 +6,29 @@ import { strategyView } from "@/lib/research/marketing-runtime";
 import type { Scope } from "@/lib/research/marketing-team";
 
 const id = z.string().min(1).refine(value => value === value.trim());
-const mappings = z.array(z.object({ business: id, project: id, site: id, owner: id.nullable(),
-  version: z.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1) }).strict());
+export const mappings = z.array(z.object({ business: id, project: id, site: id, owner: id.nullable(),
+  snapshot: z.literal(true).optional(),
+  version: z.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1) }).strict()
+  .refine(row => !row.snapshot || row.owner === null));
+
+export async function readBoundReview(root: string, binding: z.infer<typeof mappings>[number]) {
+  const { version, snapshot, ...mapping } = binding;
+  const path = historyPath(root, mapping, version);
+  const history: History = JSON.parse(await readFile(snapshot ? `${path}.snapshot` : path, "utf8"));
+  if (mapping.owner === null && (history.team.events.length || history.team.planRevision !== 0 ||
+    history.acceptedPlans?.length || history.outcomes.length || history.team.reviews.length)) return null;
+  // A staged snapshot is invisible until the binding switches. Legacy histories
+  // and owner-bound reviews retain the consecutive-version guard.
+  if (!snapshot) {
+    try {
+      await stat(historyPath(root, mapping, version + 1));
+      return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return strategyView(history, mapping);
+}
 
 /** Only a trusted, read-only dashboard mount may supply mappings and histories.
  * Never discover a scope from a replay, an incoming request or a directory scan. */
@@ -21,18 +42,9 @@ export async function dashboardHistory(target: Omit<Scope, "owner">) {
   };
   const binding = await resolve();
   if (!binding) return null;
-  const { version, ...mapping } = binding;
-  const history: History = JSON.parse(await readFile(historyPath(root, mapping, version), "utf8"));
-  if (mapping.owner === null && (history.team.events.length || history.team.planRevision !== 0 ||
-    history.acceptedPlans?.length || history.outcomes.length || history.team.reviews.length)) return null;
-  // Never fall back to a prior proposal during a review or binding change.
-  try {
-    await stat(historyPath(root, mapping, version + 1));
-    return null;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  const view = await readBoundReview(root, binding);
   const current = await resolve();
-  if (current?.owner !== mapping.owner || current.version !== version) return null;
-  return strategyView(history, mapping);
+  if (!current || current.owner !== binding.owner || current.version !== binding.version ||
+    current.snapshot !== binding.snapshot) return null;
+  return view;
 }

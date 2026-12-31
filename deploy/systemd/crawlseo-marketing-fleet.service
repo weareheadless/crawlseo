@@ -1,0 +1,20 @@
+# Weekly read-only marketing assessment of every active exact platform mapping.
+# Oneshot: systemd never starts it while a previous run is active, and the
+# runner also holds a lock in its state directory.
+[Unit]
+Description=CrawlSEO weekly read-only fleet marketing assessment
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=admin
+Environment=CRAWLSEO_WORKER_RELEASE_DIR=/SEO/.releases/worker/current
+# Paths only (MARKETING_FLEET_STATE, MARKETING_FLEET_HISTORY, MARKETING_DASHBOARD_ROOT); no secrets.
+EnvironmentFile=/SEO/.marketing-fleet.env
+ExecStart=/SEO/.releases/worker/current/scripts/start-marketing-fleet.sh
+UMask=0077
+TimeoutStartSec=48h
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
