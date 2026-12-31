@@ -22,6 +22,8 @@ import { PrismaClient } from "@prisma/client";
 
 import { pruneCrawlHistory, type CrawlRowCounts, type CrawlToPrune } from "@/lib/crawler/retention";
 
+import { RAW_ISSUE_BATCH } from "@/lib/crawler/issue-pages";
+
 loadEnvConfig(process.cwd());
 
 const PAGE_SIZE = 2000;
@@ -50,7 +52,6 @@ async function writeRows(file: string, page: (cursor: string | null) => Promise<
     if (!gzip.write(chunk)) await once(gzip, "drain");
     count += rows.length;
     cursor = rows[rows.length - 1]!.id;
-    if (rows.length < PAGE_SIZE) break;
   }
   gzip.end();
   await once(out, "close");
@@ -71,12 +72,12 @@ async function main() {
   const dryRun = process.argv.includes("--dry-run");
   const siteIds = values("--site");
   const exportDir = values("--export-dir")[0] ?? null;
-  const page = <T extends Row>(read: (args: object) => Promise<T[]>, crawlId: string) =>
+  const page = <T extends Row>(read: (args: object) => Promise<T[]>, crawlId: string, take = PAGE_SIZE) =>
     (cursor: string | null) =>
       read({
         where: { crawlId },
         orderBy: { id: "asc" },
-        take: PAGE_SIZE,
+        take,
         ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
       });
 
@@ -90,7 +91,7 @@ async function main() {
         const issuesFile = file("crawl-issues");
         await writeRows(pagesFile, page((args) => db.auditPage.findMany(args) as Promise<Row[]>, crawl.crawlId));
         await writeRows(linksFile, page((args) => db.auditLink.findMany(args) as Promise<Row[]>, crawl.crawlId));
-        await writeRows(issuesFile, page((args) => db.crawlIssue.findMany(args) as Promise<Row[]>, crawl.crawlId));
+        await writeRows(issuesFile, page((args) => db.crawlIssue.findMany(args) as Promise<Row[]>, crawl.crawlId, RAW_ISSUE_BATCH));
         const written = {
           pages: await countLines(pagesFile),
           links: await countLines(linksFile),
