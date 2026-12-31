@@ -17,7 +17,8 @@ function privatePath(path: string) {
 
 async function main() {
   process.umask(0o077);
-  const [input, destination, business, siteRef] = process.argv.slice(2);
+  const [input, destination, business, siteRef, director] = process.argv.slice(2);
+  if (director !== undefined && director !== "gpt-5.6-sol") throw Error("Unknown assessment director");
   const source = privatePath(input);
   const root = privatePath(destination);
   if (!business || !siteRef || business.includes(":") || siteRef.includes(":")) throw Error("Exact references required");
@@ -44,6 +45,12 @@ async function main() {
       JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n");
     // Resume transport interruptions only for identical model requests within this capture.
     const infer = async (request: ChatJsonInput) => {
+      // Explicit alternate run after Astra refusals. Keep one model across all
+      // director turns and provider attempts; never reuse another model's cache.
+      if (director && request.chain![0].model === "gpt-6.3-astra") {
+        request = { ...request, chain: request.chain!.map(config => ({ ...config,
+          model: config.provider === "OPENROUTER" ? `openai/${director}` : director, reserveModel: director })) };
+      }
       const model = request.chain![0].model;
       const hash = createHash("sha256").update(JSON.stringify([model, request.messages])).digest("hex");
       const file = join(cache, `${hash}.json`);

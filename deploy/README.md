@@ -9,6 +9,10 @@ The runner checks both native IDs against the active registry before inference
 and again on completion. Reuse HISTORY for refreshes. The same cutoff and
 identical capture replay a completed review. Failed runs retain their status
 and exact request cache; inspect the private event log before retrying.
+After a refusal across all accounts, an operator may explicitly append
+`gpt-5.6-sol` to run a separate OpenAI director synthesis. Its requests use
+the same Gateway chain and a distinct model cache. The event log records
+the actual model; this does not change scheduled or comparison defaults.
 
 The web slot's `MARKETING_DASHBOARD_ROOT` is a separate absolute read-only
 directory. Stage only immutable history files and `bindings.json` (array of
