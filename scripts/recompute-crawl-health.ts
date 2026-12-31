@@ -5,6 +5,7 @@ import {
   computeHealthScore,
 } from "@/lib/crawler/health";
 import { keptCrawlIds } from "@/lib/crawler/retention";
+import { readHealthIssues } from "@/lib/crawler/issue-pages";
 
 loadEnvConfig(process.cwd());
 
@@ -41,10 +42,7 @@ async function main() {
 
   for (const crawl of crawls) {
     if (!kept.has(crawl.id)) continue;
-    const issues = await db.crawlIssue.findMany({
-      where: { crawlId: crawl.id },
-      select: { url: true, type: true, severity: true, details: true },
-    });
+    const issues = await readHealthIssues(db, crawl.id);
     const healthScore = computeHealthScore(issues, crawl.pagesFound);
     const priorities = buildIssuePriorities(issues, crawl.pagesFound).slice(0, 3);
     console.log(JSON.stringify({

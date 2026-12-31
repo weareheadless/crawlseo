@@ -12,6 +12,7 @@ import { db } from "@/lib/db";
 import type { IssueSeverity, IssueType } from "@prisma/client";
 import robotsParser from "robots-parser";
 import { REMEDIATION } from "./remediation";
+import { buildDuplicateMetadataIssues } from "./duplicate-metadata";
 import { buildIssuePriorities, computeHealthScore } from "./health";
 import { auditSchemaSemantics, schemaAuditProjection, type SchemaAuditProjection } from "@/lib/research/crawl-live-check";
 import type { BusinessKnowledgeFields } from "@/lib/projects/business-knowledge";
@@ -1779,56 +1780,7 @@ async function executeCrawl(
   // Error/rate-limit pages all share the same challenge title. They are not
   // real duplicate content and must never become editorial work.
   const successfulPages = pages.filter((p) => p.statusCode < 400);
-  const byTitle = new Map<string, string[]>();
-  const byDesc = new Map<string, string[]>();
-  for (const p of successfulPages) {
-    if (p.title && p.titles.length <= 1) {
-      /* A page with several titles was already flagged above; comparing its
-         first title with another page would report the same defect twice. */
-      const list = byTitle.get(p.title) || [];
-      list.push(p.url);
-      byTitle.set(p.title, list);
-    }
-    if (p.description) {
-      const list = byDesc.get(p.description) || [];
-      list.push(p.url);
-      byDesc.set(p.description, list);
-    }
-  }
-  for (const [title, urls] of byTitle) {
-    if (urls.length > 1) {
-      for (const url of urls) {
-        issues.push({
-          url,
-          type: "DUPLICATE_TITLE",
-          severity: "WARNING",
-          message: `Duplicate title shared by ${urls.length} pages`,
-          details: {
-            title,
-            urls,
-            howToFix: REMEDIATION.DUPLICATE_TITLE?.howToFix,
-          },
-        });
-      }
-    }
-  }
-  for (const [description, urls] of byDesc) {
-    if (urls.length > 1) {
-      for (const url of urls) {
-        issues.push({
-          url,
-          type: "DUPLICATE_DESCRIPTION",
-          severity: "INFO",
-          message: `Duplicate meta description on ${urls.length} pages`,
-          details: {
-            description,
-            urls,
-            howToFix: REMEDIATION.DUPLICATE_DESCRIPTION?.howToFix,
-          },
-        });
-      }
-    }
-  }
+  for (const issue of buildDuplicateMetadataIssues(successfulPages)) issues.push(issue);
 
   /* ---- Sitemap coverage & orphan detection ---- */
   // Compare canonical forms: the same page can appear as `www`/apex, with a

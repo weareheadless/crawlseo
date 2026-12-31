@@ -1,10 +1,10 @@
 import { db } from "@/lib/db";
+import { readHealthIssues } from "./issue-pages";
 import {
   buildCrawlHealthBrief,
   type CrawlHealthBrief,
   type CrawlHealthCoverage,
 } from "./health-brief";
-import type { HealthIssue } from "./health";
 
 type CrawlSummaryDetails = {
   kind?: string;
@@ -65,18 +65,8 @@ export async function loadCrawlHealth(siteId: string): Promise<CrawlHealthView |
 
   // Every issue, not a slice: a capped list once made the score impossible to
   // explain, and the fix queue has to name every affected URL.
-  const [issues, summaryIssue, statusRows, rateLimitedPages] = await Promise.all([
-    db.crawlIssue.findMany({
-      where: { crawlId: latest.id },
-      select: { url: true, type: true, severity: true, message: true, details: true },
-    }),
-    db.crawlIssue.findFirst({
-      where: {
-        crawlId: latest.id,
-        details: { path: ["kind"], equals: "crawl_summary" },
-      },
-      select: { details: true },
-    }),
+  const [issues, statusRows, rateLimitedPages] = await Promise.all([
+    readHealthIssues(db, latest.id),
     db.auditPage.groupBy({
       by: ["statusCode"],
       where: { crawlId: latest.id },
@@ -88,7 +78,10 @@ export async function loadCrawlHealth(siteId: string): Promise<CrawlHealthView |
     }),
   ]);
 
-  const summary = (summaryIssue?.details ?? {}) as CrawlSummaryDetails;
+  // The summary is already in the issue stream. Avoid a second database scan
+  // through all the legacy duplicate JSON to find its kind.
+  const summary = issues.map(issue => issue.details as CrawlSummaryDetails | null)
+    .find(details => details?.kind === "crawl_summary") ?? {};
   const coverage: CrawlHealthCoverage = {
     byStatus: statusRows
       .map((row) => ({ statusCode: row.statusCode, count: row._count._all }))
@@ -103,14 +96,6 @@ export async function loadCrawlHealth(siteId: string): Promise<CrawlHealthView |
         : null,
   };
 
-  const healthIssues: HealthIssue[] = issues.map((issue) => ({
-    url: issue.url,
-    type: issue.type,
-    severity: issue.severity,
-    message: issue.message,
-    details: issue.details,
-  }));
-
   const brief = buildCrawlHealthBrief({
     site,
     crawl: {
@@ -122,7 +107,7 @@ export async function loadCrawlHealth(siteId: string): Promise<CrawlHealthView |
       healthScore: latest.healthScore,
       maxPages: latest.maxPages,
     },
-    issues: healthIssues,
+    issues,
     coverage,
   });
 

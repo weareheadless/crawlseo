@@ -1,4 +1,4 @@
-import type { OpportunityType, PrismaClient } from "@prisma/client";
+import { IssueType, type OpportunityType, type PrismaClient } from "@prisma/client";
 
 import { storeEvidenceRecord, type EvidenceDb } from "@/lib/funnel/evidence";
 import { currentPerformanceWindow, readPagePerformance, readQueryPagePerformance } from "@/lib/funnel/gsc-performance";
@@ -54,6 +54,10 @@ const CRAWLABILITY_ISSUES = new Set([
 
 /** Issue types that describe missing/mismatched structured data. */
 const SCHEMA_ISSUES = new Set(["MISSING_SCHEMA", "INVALID_SCHEMA"]);
+// The reader recognizes legacy issue names, but Prisma filters may only use
+// enum values declared by the generated client.
+const STORED_SCHEMA_ISSUES = Object.values(IssueType).filter((type) => SCHEMA_ISSUES.has(type));
+const CRAWL_ISSUE_PAGE_SIZE = 500;
 
 /**
  * Whether a MISSING_SCHEMA issue is actually about missing markup.
@@ -91,6 +95,52 @@ function schemaTypeOf(issue: { details?: unknown }): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+type CrawlEvidenceIssue = {
+  type: string;
+  severity: string;
+  schemaAbsence: boolean;
+  schemaType: string | null;
+};
+
+async function readCrawlIssuesByUrl(db: BackfillDb, crawlId: string) {
+  const issuesByUrl = new Map<string, CrawlEvidenceIssue[]>();
+  // Duplicate issue details can make a single Prisma result too large to decode.
+  // Read both disjoint partitions to exhaustion; only schema needs its JSON.
+  for (const includeDetails of [false, true]) {
+    let afterId: string | undefined;
+    for (;;) {
+      const page = await db.crawlIssue.findMany({
+        where: {
+          crawlId,
+          type: includeDetails ? { in: STORED_SCHEMA_ISSUES } : { notIn: STORED_SCHEMA_ISSUES },
+          ...(afterId === undefined ? {} : { id: { gt: afterId } }),
+        },
+        orderBy: { id: "asc" },
+        take: CRAWL_ISSUE_PAGE_SIZE,
+        select: { id: true, url: true, type: true, severity: true, ...(includeDetails ? { details: true } : {}) },
+      });
+      const nextId = page.at(-1)?.id;
+      if (page.length >= CRAWL_ISSUE_PAGE_SIZE && (!nextId || nextId === afterId)) {
+        throw new Error("Crawl issue pagination did not advance");
+      }
+      for (const issue of page) {
+        const evidenceIssue = {
+          type: issue.type,
+          severity: issue.severity,
+          schemaAbsence: includeDetails && isSchemaAbsence(issue),
+          schemaType: includeDetails ? schemaTypeOf(issue) : null,
+        };
+        const urlIssues = issuesByUrl.get(issue.url);
+        if (urlIssues) urlIssues.push(evidenceIssue);
+        else issuesByUrl.set(issue.url, [evidenceIssue]);
+      }
+      if (page.length < CRAWL_ISSUE_PAGE_SIZE) break;
+      afterId = nextId;
+    }
+  }
+  return issuesByUrl;
+}
+
 export async function backfillSiteEvidence(
   db: BackfillDb,
   siteId: string,
@@ -106,14 +156,7 @@ export async function backfillSiteEvidence(
   if (!crawl || !crawl.finishedAt) {
     result.skipped.push("no completed crawl");
   } else {
-    const issues = await db.crawlIssue.findMany({
-      where: { crawlId: crawl.id },
-      select: { url: true, type: true, severity: true, message: true, details: true },
-    });
-    const issuesByUrl = new Map<string, typeof issues>();
-    for (const issue of issues) {
-      issuesByUrl.set(issue.url, [...(issuesByUrl.get(issue.url) ?? []), issue]);
-    }
+    const issuesByUrl = await readCrawlIssuesByUrl(db, crawl.id);
     const pages = await db.auditPage.findMany({
       where: { crawlId: crawl.id },
       select: { url: true, title: true, hasSchema: true, statusCode: true, responseTimeMs: true, h1Count: true },
@@ -132,7 +175,7 @@ export async function backfillSiteEvidence(
         RESPONSE_ISSUES.has(issue.type) ||
         (assessed && (
           CRAWLABILITY_ISSUES.has(issue.type) ||
-          (SCHEMA_ISSUES.has(issue.type) && isSchemaAbsence(issue))
+          issue.schemaAbsence
         ))
       );
 
@@ -155,7 +198,7 @@ export async function backfillSiteEvidence(
             // The page's own declared type, when the crawl recorded one. Assuming
             // LocalBusiness for every page turned a blog post into a business-schema
             // defect.
-            schemaType: isSchema ? schemaTypeOf(issue) : null,
+            schemaType: issue.schemaType,
           },
           metrics: {
             "first_party:issueCount": { value: 1, unit: "count", source: "first_party" },
