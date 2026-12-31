@@ -11,6 +11,10 @@ const mocks = vi.hoisted(() => ({
   reapStaleResearchRuns: vi.fn(async () => ({ examined: 0, reconciled: 0, failed: 0, claimsReleased: 0, details: [] })),
 }));
 
+vi.hoisted(() => {
+  vi.stubEnv("JOB_WORKER_POLL_MS", "1000");
+});
+
 vi.mock("@next/env", () => ({ loadEnvConfig: vi.fn() }));
 vi.mock("@/lib/db", () => ({ db: { $disconnect: mocks.disconnect } }));
 vi.mock("@/lib/jobs/queue", () => ({
@@ -58,15 +62,22 @@ const job = {
 } as never;
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  process.env.CRAWLSEO_WORKER_DRAIN_ONLY = "1";
+  vi.resetAllMocks();
+  mocks.claimNextJob.mockResolvedValue(null);
+  vi.useFakeTimers();
+  vi.stubEnv("MONTHLY_CYCLE_INTERVAL_MS", "60000");
 });
 
 afterEach(() => {
-  delete process.env.CRAWLSEO_WORKER_DRAIN_ONLY;
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 describe("worker drain-only mode", () => {
+  beforeEach(() => {
+    vi.stubEnv("CRAWLSEO_WORKER_DRAIN_ONLY", "1");
+  });
+
   it("exits when the queue is empty without scheduling a site cycle or recovery", async () => {
     mocks.claimNextJob.mockResolvedValueOnce(null);
 
@@ -88,5 +99,210 @@ describe("worker drain-only mode", () => {
     expect(mocks.runSiteCycle).not.toHaveBeenCalled();
     expect(mocks.reapStaleResearchRuns).not.toHaveBeenCalled();
     expect(mocks.disconnect).toHaveBeenCalledTimes(1);
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function watchWorker() {
+  const term = process.listeners("SIGTERM");
+  const interrupt = process.listeners("SIGINT");
+  const urgency = process.listeners("SIGURG");
+  const running = main();
+  return {
+    running,
+    requestDrain() {
+      const listeners = process.listeners("SIGURG").filter((listener) => !urgency.includes(listener));
+      expect(listeners).toHaveLength(1);
+      listeners[0]("SIGURG");
+    },
+    stop(signal: "SIGTERM" | "SIGINT" = "SIGTERM") {
+      // Exercise only the worker's registered handler, not the test runner's.
+      const listeners = process.listeners(signal).filter(
+        (listener) => !(signal === "SIGTERM" ? term : interrupt).includes(listener),
+      );
+      expect(listeners).toHaveLength(1);
+      listeners[0](signal);
+    },
+    expectClean() {
+      expect(process.listeners("SIGTERM")).toEqual(term);
+      expect(process.listeners("SIGINT")).toEqual(interrupt);
+      expect(process.listeners("SIGURG")).toEqual(urgency);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(mocks.disconnect).toHaveBeenCalledTimes(1);
+    },
+  };
+}
+
+const recoveryResult = { examined: 0, reconciled: 0, failed: 0, claimsReleased: 0, details: [] };
+
+describe("scheduled worker lifecycle", () => {
+  beforeEach(() => {
+    vi.stubEnv("CRAWLSEO_WORKER_DRAIN_ONLY", undefined);
+  });
+
+  describe.skipIf(process.platform !== "linux")("cooperative idle drain", () => {
+    it("discards a request during a cycle, then checks the queue again on a fresh request", async () => {
+      const cycle = deferred<[]>();
+      mocks.runSiteCycle.mockReturnValueOnce(cycle.promise);
+      const worker = watchWorker();
+      await vi.advanceTimersByTimeAsync(0);
+      worker.requestDrain();
+      cycle.resolve([]);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(mocks.disconnect).not.toHaveBeenCalled();
+      const claims = mocks.claimNextJob.mock.calls.length;
+      worker.requestDrain();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(mocks.claimNextJob).toHaveBeenCalledTimes(claims + 1);
+      await worker.running;
+      worker.expectClean();
+    });
+
+    it("cancels an idle exit if the cycle starts while confirming the empty queue", async () => {
+      const claim = deferred<null>();
+      const worker = watchWorker();
+      await vi.advanceTimersByTimeAsync(58_000);
+      mocks.claimNextJob.mockReturnValueOnce(claim.promise);
+      worker.requestDrain();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(mocks.runSiteCycle).toHaveBeenCalledTimes(2);
+      claim.resolve(null);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(mocks.disconnect).not.toHaveBeenCalled();
+      worker.stop();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await worker.running;
+      worker.expectClean();
+    });
+
+    it("forgets a request on new work or recovery", async () => {
+      const worker = watchWorker();
+      await vi.advanceTimersByTimeAsync(0);
+      worker.requestDrain();
+      mocks.claimNextJob.mockResolvedValueOnce(job);
+      await vi.advanceTimersByTimeAsync(2_000);
+      // Even a rejected claim (this fixture lacks its site) invalidates the idle observation.
+      expect(mocks.failJob).toHaveBeenCalledTimes(1);
+      expect(mocks.disconnect).not.toHaveBeenCalled();
+      worker.requestDrain();
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(mocks.reapStaleResearchRuns).toHaveBeenCalledTimes(2);
+      expect(mocks.disconnect).not.toHaveBeenCalled();
+      worker.stop();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await worker.running;
+      worker.expectClean();
+    });
+  });
+
+  it("keeps polling without overlapping cycles, then waits for an active cycle on stop", async () => {
+    const firstCycle = deferred<[]>();
+    const secondCycle = deferred<[]>();
+    mocks.runSiteCycle.mockReturnValueOnce(firstCycle.promise).mockReturnValueOnce(secondCycle.promise);
+    const worker = watchWorker();
+
+    await vi.advanceTimersByTimeAsync(0);
+    const firstClaimCount = mocks.claimNextJob.mock.calls.length;
+    expect(firstClaimCount).toBeGreaterThan(0);
+    expect(mocks.runSiteCycle).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(mocks.claimNextJob.mock.calls.length).toBeGreaterThan(firstClaimCount);
+    expect(mocks.runSiteCycle).toHaveBeenCalledTimes(1);
+
+    firstCycle.resolve([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mocks.runSiteCycle).toHaveBeenCalledTimes(2);
+
+    worker.stop();
+    const stoppedClaimCount = mocks.claimNextJob.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mocks.claimNextJob).toHaveBeenCalledTimes(stoppedClaimCount);
+    expect(mocks.runSiteCycle).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(mocks.disconnect).not.toHaveBeenCalled();
+
+    secondCycle.resolve([]);
+    await worker.running;
+    worker.expectClean();
+  });
+
+  it("preserves a fatal polling error but waits for the active cycle before disconnecting", async () => {
+    const cycle = deferred<[]>();
+    const claim = deferred<null>();
+    const error = new Error("polling failed");
+    mocks.runSiteCycle.mockReturnValueOnce(cycle.promise);
+    mocks.claimNextJob.mockReturnValueOnce(claim.promise);
+    const worker = watchWorker();
+    const rejected = expect(worker.running).rejects.toBe(error);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.claimNextJob).toHaveBeenCalledTimes(1);
+
+    claim.reject(error);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mocks.claimNextJob).toHaveBeenCalledTimes(1);
+    expect(mocks.runSiteCycle).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(mocks.disconnect).not.toHaveBeenCalled();
+
+    cycle.reject(new Error("site cycle failed"));
+    await rejected;
+    worker.expectClean();
+  });
+
+  it("does not schedule a cycle or claim a job after a stop during startup recovery", async () => {
+    const recovery = deferred<typeof recoveryResult>();
+    mocks.reapStaleResearchRuns.mockReturnValueOnce(recovery.promise);
+    const worker = watchWorker();
+    expect(mocks.reapStaleResearchRuns).toHaveBeenCalledTimes(1);
+    worker.stop("SIGINT");
+    expect(mocks.disconnect).not.toHaveBeenCalled();
+
+    recovery.resolve(recoveryResult);
+    await worker.running;
+    expect(mocks.runSiteCycle).not.toHaveBeenCalled();
+    expect(mocks.claimNextJob).not.toHaveBeenCalled();
+    worker.expectClean();
+  });
+
+  it("does not claim or start another cycle after a stop during periodic recovery", async () => {
+    const recovery = deferred<typeof recoveryResult>();
+    mocks.reapStaleResearchRuns.mockResolvedValueOnce(recoveryResult).mockReturnValueOnce(recovery.promise);
+    const worker = watchWorker();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.claimNextJob).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    await vi.advanceTimersToNextTimerAsync();
+    expect(mocks.reapStaleResearchRuns).toHaveBeenCalledTimes(2);
+    const cycleCount = mocks.runSiteCycle.mock.calls.length;
+    worker.stop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mocks.disconnect).not.toHaveBeenCalled();
+
+    recovery.resolve(recoveryResult);
+    await worker.running;
+    expect(mocks.claimNextJob).toHaveBeenCalledTimes(1);
+    expect(mocks.runSiteCycle).toHaveBeenCalledTimes(cycleCount);
+    worker.expectClean();
+  });
+
+  it("removes signal handlers even when disconnect fails, without retrying disconnect", async () => {
+    vi.stubEnv("CRAWLSEO_WORKER_DRAIN_ONLY", "1");
+    const error = new Error("disconnect failed");
+    mocks.disconnect.mockRejectedValueOnce(error);
+    const worker = watchWorker();
+
+    await expect(worker.running).rejects.toBe(error);
+    worker.expectClean();
   });
 });

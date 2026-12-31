@@ -108,7 +108,23 @@ The web app and the authenticated MCP endpoint run as PM2 processes (`crawlseo`,
 with its `.timer`, `-wake.timer` and `-drain.timer` units). The `crawlseo-worker`
 app in `ecosystem.config.cjs` is not started in production. The web process uses immutable release slots. Build from an
 isolated checkout, stage a new release, atomically move the `current` symlink,
-then reload only the web process:
+then reload only the web process.
+
+The Linux nightly worker handles `SIGURG` from the host drain checker as a
+request to exit when idle. The host first checks job counts, inactivity and
+uptime. The worker accepts the request only between empty polls with no site
+cycle running. It checks the queue again; a new job, recovery or cycle cancels
+the request. The checker can retry on its next timer tick. The wake worker
+still exits on an empty queue. Explicit TERM/INT stops await in-flight work
+before disconnecting Prisma, subject to systemd's separate stop timeout.
+
+While inactive, install the cooperative checker in
+`weareheadless/headless-platform#1` before activating the worker. An older
+worker ignores the advisory signal and may reach its 12-hour backstop.
+Leave the cooperative checker in place during a worker rollback; the original
+checker can interrupt a running cycle. No timer changes are needed.
+
+Web release:
 
 ```bash
 # In an isolated official source checkout, not /SEO while its server is live:
