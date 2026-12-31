@@ -152,6 +152,7 @@ it("restores the matching proposal when the last review covered different work",
   const view = strategyView(result, scope);
   expect(view.strategy?.objective).toBe("Demand");
   expect(view.investigations?.find(i => i.role === "search")).toEqual({ role: "search", findings: first.cycles[0].reports.search.findings });
+  expect(view.investigationCycle).toBe("monthly");
   expect(view.items.find(i => i.id === "O2")?.contributors).toEqual([]);
   expect(view.items.find(i => i.id === "O2")?.objective).toBe("Repeat bookings");
   expect(view.items.find(i => i.id === "O1")?.objective).toBe("Demand");

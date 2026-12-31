@@ -46,7 +46,7 @@ export function strategyView(history: History, mapping: Scope) {
     strategy: direction && { objective: direction.objective, audience: direction.audience,
       offer: direction.offer, channels: direction.channels, rationale: direction.rationale,
       measure: direction.measure, window: direction.window, continuity: direction.continuity, cutoff: full?.cutoff },
-    items, questions, investigations,
+    items, questions, investigations, investigationCycle: full?.key,
     acceptedPlans: history.acceptedPlans ?? [], outcomes: history.outcomes, thisMonth: [],
   });
 }
