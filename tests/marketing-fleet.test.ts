@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +8,7 @@ import { captureDigest, historyPath, historyStore, type History } from "@/lib/re
 import { newTeam } from "@/lib/research/marketing-team";
 import { strategyView } from "@/lib/research/marketing-runtime";
 import { dashboardHistory } from "@/lib/platform/marketing-history";
+import { attemptFile, mappingDigest } from "@/lib/platform/marketing-attempt";
 import {
   acquireLock, ATTEMPTS_PER_CAPTURE, ATTEMPTS_PER_RUN, discoverMappings, FLEET_DIRECTOR, readCapture,
   RESUME_WINDOW_MS, runFleet, scopeKey, type Registry, type Runner,
@@ -15,6 +18,9 @@ import { collections, optionalSources } from "@/lib/research/opportunity-session
 let base: string;
 let state: string, history: string, dashboard: string;
 const CUTOFF = "2027-01-04T06:00:00.000Z";
+const NEXT = "2027-01-11T06:00:00.000Z";
+const target = { business: "b1", project: "P1", site: "S1" };
+const attemptPath = () => join(dashboard, attemptFile(mappingDigest({ ...target, siteRef: "r1" })));
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), "fleet-"));
@@ -24,8 +30,9 @@ beforeEach(() => {
     return dir;
   });
   chmodSync(dashboard, 0o750);
+  vi.spyOn(Date, "now").mockReturnValue(Date.parse("2027-02-01T00:00:00.000Z"));
 });
-afterEach(() => { vi.unstubAllEnvs(); rmSync(base, { recursive: true, force: true }); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(base, { recursive: true, force: true }); });
 
 type Row = { id: string; externalProjectId: string; sites: { id: string; siteRef: string | null }[] };
 function registry(projects: Row[], crawled: string[] = []): Registry {
@@ -134,14 +141,16 @@ it("keeps a legacy view readable when staging fails, and still publishes a sibli
   writeFileSync(join(dashboard, "bindings.json"), JSON.stringify([{ ...scope, version: 2 }]));
   writeFileSync(historyPath(dashboard, scope, 2), readFileSync(historyPath(history, scope, 2)));
   vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
-  const good = await dashboardHistory(target);
+  const good = await dashboardHistory(target, "r1");
   expect(good?.status).toBe("reviewed");
   writeFileSync(historyPath(dashboard, scope, 3) + ".snapshot", "invalid");
   const two = projects.slice(0, 2);
   const next = "2027-01-11T06:00:00.000Z";
   const { run } = runner(evidence([["P1", "S1"], ["P2", "S2"]], next), two);
   expect(await fleet(registry(two), run, new Date(next))).toMatchObject({ failed: 1, published: 1 });
-  expect(await dashboardHistory(target)).toEqual(good);
+  expect(await dashboardHistory(target, "r1")).toEqual({ ...good, refresh: {
+    state: "failed", cutoff: next, attemptedAt: next, attempt: 1,
+  } });
 });
 
 it("recovers an interrupted legacy upgrade and rejects a divergent bound snapshot", async () => {
@@ -161,15 +170,17 @@ it("recovers an interrupted legacy upgrade and rejects a divergent bound snapsho
   chmodSync(bindings, 0o600);
   writeFileSync(bindings, legacy);
   vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
-  expect(await dashboardHistory(target)).toMatchObject({ cutoff: CUTOFF });
+  expect(await dashboardHistory(target, "r1")).toMatchObject({ cutoff: CUTOFF });
   expect(await runAt(next)).toMatchObject({ published: 1 });
-  const good = await dashboardHistory(target);
+  const good = await dashboardHistory(target, "r1");
   expect(good).toMatchObject({ cutoff: next });
   const privateHead = historyPath(history, scope, 3);
   chmodSync(privateHead, 0o600);
   writeFileSync(privateHead, readFileSync(privateHead, "utf8") + "\n");
   expect(await runAt("2027-01-18T06:00:00.000Z")).toMatchObject({ failed: 1, published: 0 });
-  expect(await dashboardHistory(target)).toEqual(good);
+  expect(await dashboardHistory(target, "r1")).toEqual({ ...good, refresh: {
+    state: "failed", cutoff: "2027-01-18T06:00:00.000Z", attemptedAt: "2027-01-18T06:00:00.000Z", attempt: 1,
+  } });
 });
 
 it("publishes complete reviews, accounts for gaps and leaves other bindings untouched", async () => {
@@ -185,7 +196,7 @@ it("publishes complete reviews, accounts for gaps and leaves other bindings unto
   const bindings = JSON.parse(readFileSync(join(dashboard, "bindings.json"), "utf8"));
   expect(bindings).toEqual([other, { business: "b1", project: "P1", site: "S1", owner: null, version: 2, snapshot: true }]);
   vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
-  const view = await dashboardHistory({ business: "b1", project: "P1", site: "S1" });
+  const view = await dashboardHistory(target, "r1");
   expect(view).toMatchObject({ status: "reviewed", cutoff: CUTOFF });
   // Only history files and bindings reach the dashboard; no capture, cache or log.
   expect(readdirSync(dashboard).sort()).toEqual([
@@ -198,15 +209,33 @@ it("keeps the last good review when a later assessment fails, within bounded att
   await fleet(registry(one), runner(evidence([["P1", "S1"]]), one).run);
   const before = readFileSync(join(dashboard, "bindings.json"), "utf8");
   vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
-  const good = await dashboardHistory({ business: "b1", project: "P1", site: "S1" });
+  const good = await dashboardHistory(target, "r1");
   const files = readdirSync(dashboard).sort();
   const { run, calls } = runner(evidence([["P1", "S1"]], "2027-01-11T06:00:00.000Z"), one, new Set(["S1"]));
   const result = await fleet(registry(one), run, new Date("2027-01-11T06:00:00.000Z"));
   expect(result).toMatchObject({ failed: 1, published: 0 });
   expect(calls.filter(c => c.script === "assess")).toHaveLength(ATTEMPTS_PER_RUN);
   expect(readFileSync(join(dashboard, "bindings.json"), "utf8")).toBe(before);
-  expect(readdirSync(dashboard).sort()).toEqual(files);
-  expect(await dashboardHistory({ business: "b1", project: "P1", site: "S1" })).toEqual(good);
+  expect(readdirSync(dashboard).sort()).toEqual([...files, attemptFile(mappingDigest({ ...target, siteRef: "r1" }))].sort());
+  expect(await dashboardHistory(target, "r1")).toEqual({ ...good, refresh: {
+    state: "failed", cutoff: NEXT, attemptedAt: NEXT, attempt: ATTEMPTS_PER_RUN,
+  } });
+  const stored = JSON.parse(readFileSync(attemptPath(), "utf8"));
+  chmodSync(attemptPath(), 0o600);
+  for (const bytes of [
+    "{",
+    JSON.stringify({ ...stored, refresh: { ...stored.refresh, cutoff: CUTOFF } }),
+    JSON.stringify({ ...stored, refresh: { ...stored.refresh, cutoff: "2027-01-03T06:00:00.000Z" } }),
+    JSON.stringify({ ...stored, refresh: { ...stored.refresh, attempt: 0 } }),
+    JSON.stringify({ ...stored, refresh: { ...stored.refresh, state: "running" } }),
+    JSON.stringify({ ...stored, refresh: { ...stored.refresh, attemptedAt: "2028-01-11T06:00:00.000Z" } }),
+    JSON.stringify({ ...stored, refresh: { ...stored.refresh, attemptedAt: CUTOFF } }),
+  ]) {
+    writeFileSync(attemptPath(), bytes);
+    expect(await dashboardHistory(target, "r1")).toEqual(good);
+  }
+  rmSync(attemptPath());
+  expect(await dashboardHistory(target, "r1")).toEqual(good);
   // The private history keeps every attempt.
   expect(historyStore(history, { business: "b1", project: "P1", site: "S1", owner: null }).load().version).toBeGreaterThan(2);
 });
@@ -271,9 +300,54 @@ it("rejects a successful exit that did not record this capture's complete review
     return 0;
   };
   expect(await fleet(registry(one), run)).toMatchObject({ failed: 1, published: 0 });
-  expect(existsSync(join(dashboard, "bindings.json"))).toBe(false);
+  expect(readFileSync(join(dashboard, "bindings.json"), "utf8")).toBe("[]");
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  expect(await dashboardHistory(target, "r1")).toEqual({ scope: target, status: "failed", planRevision: 0, items: [], questions: [], refresh: {
+    state: "failed", cutoff: CUTOFF, attemptedAt: CUTOFF, attempt: 1,
+  } });
   expect(strategyView(historyStore(history, { business: "b1", project: "P1", site: "S1", owner: null }).load().history!,
     { business: "b1", project: "P1", site: "S1", owner: null }).status).toBe("unreviewed");
+});
+
+it("keeps a failure private if the subprocess leaves unreadable history", async () => {
+  const run: Runner = async (script, args) => {
+    if (script === "evidence") { evidence([["P1", "S1"]])(args[0]); return 0; }
+    writeFileSync(historyPath(history, { ...target, owner: null }, 1), "{");
+    return 0;
+  };
+  const db = registry([projects[0]]);
+  expect(await fleet(db, run)).toMatchObject({ failed: 1, published: 0 });
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  expect(await dashboardHistory(target, "r1")).toBeNull();
+  expect(existsSync(attemptPath())).toBe(false);
+});
+
+it("does not recreate a missing registry over an orphaned attempt", async () => {
+  const db = registry([projects[0]]);
+  const first = runner(evidence([["P1", "S1"]]), [projects[0]], new Set(["S1"]));
+  await fleet(db, first.run);
+  expect(existsSync(attemptPath())).toBe(true);
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  rmSync(join(dashboard, "bindings.json"));
+  const retry = vi.fn<Runner>(async (script, args) => {
+    expect(script).toBe("evidence");
+    evidence([["P1", "S1"]], NEXT)(args[0]);
+    return 0;
+  });
+  expect(await fleet(db, retry, new Date(NEXT))).toMatchObject({ failed: 1, published: 0 });
+  expect(retry).toHaveBeenCalledTimes(1);
+  await expect(dashboardHistory(target, "r1")).rejects.toThrow("ENOENT");
+});
+
+it("refuses an ambiguous or foreign binding before invoking the assessment", async () => {
+  const row = { ...target, version: 1, owner: null };
+  for (const rows of [[row, row], [{ ...row, business: "other" }]]) {
+    writeFileSync(join(dashboard, "bindings.json"), JSON.stringify(rows));
+    const { run, calls } = runner(evidence([["P1", "S1"]]), [projects[0]]);
+    expect(await fleet(registry([projects[0]]), run)).toMatchObject({ failed: 1, published: 0 });
+    expect(calls.map(c => c.script)).toEqual(["evidence"]);
+    expect(existsSync(attemptPath())).toBe(false);
+  }
 });
 
 it("retries only the failed mapping on the original capture and keeps the original report and sibling snapshot", async () => {
@@ -283,13 +357,22 @@ it("retries only the failed mapping on the original capture and keeps the origin
   const report = readFileSync(runFile(runId, "report.json"));
   const bindings = join(dashboard, "bindings.json");
   const [sibling] = JSON.parse(readFileSync(bindings, "utf8"));
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  const failedTarget = { business: "b2", project: "P2", site: "S2" };
+  expect(await dashboardHistory(failedTarget, "r2")).toMatchObject({ refresh: { state: "failed", attempt: 3 } });
   const retry = runner(() => { throw Error("must not recapture"); }, projects);
-  const result = await fleet(registry(projects.slice(0, 3)), retry.run, retryNow, runId);
+  const result = await fleet(registry(projects.slice(0, 3)), async (...args) => {
+    expect(await dashboardHistory(failedTarget, "r2")).toMatchObject({ refresh: {
+      state: "started", cutoff: CUTOFF, attemptedAt: retryNow.toISOString(), attempt: 4,
+    } });
+    return retry.run(...args);
+  }, retryNow, runId);
   expect(result).toMatchObject({ runId, retry: true, published: 1, failed: 0, mapped: 1, cutoff: CUTOFF });
   const originalAssessment = first.calls.find(c => c.script === "assess" && c.args[3] === "r2");
   expect(retry.calls).toEqual([originalAssessment]);
   expect(JSON.parse(readFileSync(bindings, "utf8"))[0]).toEqual(sibling);
   expect(readFileSync(runFile(runId, "report.json"))).toEqual(report);
+  expect(await dashboardHistory(failedTarget, "r2")).not.toHaveProperty("refresh");
   expect(JSON.parse(readFileSync(runFile(runId, "retry-report.json"), "utf8"))).toMatchObject({ published: 1 });
   expect(await fleet(registry(projects), retry.run, retryNow, runId)).toMatchObject({ mapped: 0 });
   // A crash after switching the binding but before saving the scope status
@@ -302,6 +385,53 @@ it("retries only the failed mapping on the original capture and keeps the origin
   expect(await fleet(registry(projects), retry.run, retryNow, runId)).toMatchObject({ unchanged: 1, published: 0 });
   expect(readFileSync(bindings)).toEqual(published);
   expect(retry.calls).toHaveLength(1);
+});
+
+it("leaves a dated start when the process dies during an assessment, then resumes the same capture", async () => {
+  const one = [projects[0]];
+  const fixture = join(base, "fixture");
+  evidence([["P1", "S1"]])(fixture);
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import { cpSync } from "node:fs";
+    import { runFleet } from "./lib/research/marketing-fleet.ts";
+    const [state, history, dashboard, fixture, cutoff, projects] = process.argv.slice(1);
+    await runFleet({ state, history, dashboard, checkout: process.cwd(), now: () => new Date(cutoff),
+      db: { project: { findMany: async () => JSON.parse(projects) }, crawl: { count: async () => 0 } },
+      run: async (script, args) => {
+        if (script === "evidence") { cpSync(fixture, args[0], { recursive: true }); return 0; }
+        process.kill(process.pid, "SIGKILL");
+      },
+    });
+  `, state, history, dashboard, fixture, CUTOFF, JSON.stringify(one)], { stdio: "inherit" });
+  expect(await once(child, "exit")).toEqual([null, "SIGKILL"]);
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  expect(await dashboardHistory(target, "r1")).toEqual({ scope: target, status: "unreviewed", planRevision: 0, items: [], questions: [], refresh: {
+    state: "started", cutoff: CUTOFF, attemptedAt: CUTOFF, attempt: 1,
+  } });
+  const run = runner(() => { throw Error("must not recapture"); }, one);
+  expect(await fleet(registry(one), run.run, retryNow)).toMatchObject({ resumed: true, published: 1 });
+  expect(run.calls.map(call => call.script)).toEqual(["assess"]);
+  expect(await dashboardHistory(target, "r1")).not.toHaveProperty("refresh");
+});
+
+it("records a thrown assessment without exposing its error, and clears it when the scope becomes owner-protected", async () => {
+  const one = [projects[0]];
+  const run = vi.fn<Runner>(async (script, args) => {
+    if (script === "evidence") { evidence([["P1", "S1"]])(args[0]); return 0; }
+    throw Error("private subprocess output");
+  });
+  const { runId } = await fleet(registry(one), run);
+  vi.stubEnv("MARKETING_DASHBOARD_ROOT", dashboard);
+  expect(readFileSync(attemptPath(), "utf8")).not.toContain("private subprocess output");
+  expect(await dashboardHistory(target, "r1")).toMatchObject({ refresh: { state: "failed", attempt: 1 } });
+  const scope = { ...target, owner: null };
+  const team = newTeam(scope, 0, []);
+  team.planRevision = 1;
+  historyStore(history, scope).commit(0, { team, cycles: [], outcomes: [] });
+  run.mockClear();
+  expect(await fleet(registry(one), run, retryNow, runId)).toMatchObject({ ownerBound: 1 });
+  expect(run).not.toHaveBeenCalled();
+  expect(await dashboardHistory(target, "r1")).toBeNull();
 });
 
 it("refuses missing, nonlatest, incomplete, mismatched and expired retry captures before running anything", async () => {
@@ -337,6 +467,7 @@ it("does not assess a failed scope if its ref changed, its binding gained an own
   const first = runner(evidence([["P1", "S1"], ["P2", "S2"], ["P3", "S3"], ["P9", "S9"]]), three,
     new Set(["S1", "S2", "S3"]));
   const { runId } = await fleet(registry(three), first.run);
+  chmodSync(join(dashboard, "bindings.json"), 0o600);
   writeFileSync(join(dashboard, "bindings.json"), JSON.stringify([
     { business: "b2", project: "P2", site: "S2", owner: "owner", version: 1 },
   ]));
