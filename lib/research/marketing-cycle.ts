@@ -136,7 +136,19 @@ export function validateDirection(team: Team, raw: unknown) {
       indexes.add(d.proposalIndex);
     }
   }
-  if (remaining.size || indexes.size !== response.opportunities.length) throw Error("Unresolved strategy references");
+  if (remaining.size || indexes.size !== response.opportunities.length) {
+    // The single correction turn sees only this message, so name the exact defects. A bare
+    // "unresolved" let the director resubmit the same structure, and a replay of the same capture
+    // then repeats the same answer. The rule itself is unchanged and nothing is inferred here.
+    const unlinked = response.opportunities.map((_, i) => i).filter(i => !indexes.has(i));
+    const defects = [
+      ...(unlinked.length ? [`opportunities at proposalIndex ${unlinked.join(", ")} are linked by no decision`] : []),
+      ...(remaining.size ? [`current recommendations ${[...remaining.keys()].join(", ")} have no decision`] : []),
+    ];
+    throw Error(`Unresolved strategy references: ${defects.join("; ")}. Decide once for each current recommendation. ` +
+      "Link every opportunity by exactly one continue or change decision; a hold or stop has proposalIndex null " +
+      "and no opportunity, so link or remove each unlinked opportunity and keep the indexes zero-based and contiguous.");
+  }
   if (response.strategy.questions?.length) {
     const candidate = { ...structuredClone(team), recommendations: successors(response.strategy) };
     for (const request of response.strategy.questions)
