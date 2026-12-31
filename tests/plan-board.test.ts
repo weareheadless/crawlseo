@@ -3,11 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   buildAcceptedPlanQueue,
   buildPlanBoard,
-  MONTHLY_FOCUS_MAX_JOBS,
   PLAN_HOLE_STEP,
   PLAN_LADDER,
   planStepForHole,
-  selectThisMonthJobs,
 } from "@/lib/plan/board";
 import type {
   PlanCardView,
@@ -172,7 +170,7 @@ describe("board ladder and order", () => {
     expect(jobB.otherSteps.map((step) => step.key)).toEqual(["ranks"]);
   });
 
-  it("picks This month as the first 3-5 open jobs in board order and folds the rest", () => {
+  it("keeps every open job in inventory without proposing priorities", () => {
     const items = [
       item({ key: "not_ranking:job:done-first", jobSlug: "done-first", status: "done" }),
       ...["one", "two", "three", "four", "five", "six"].map((slug) =>
@@ -180,18 +178,10 @@ describe("board ladder and order", () => {
       ),
     ];
     const board = buildPlanBoard(plan({ items, plan: items }));
-    expect(board.thisMonth).toHaveLength(MONTHLY_FOCUS_MAX_JOBS);
-    expect(board.thisMonth.map((entry) => entry.jobSlug)).toEqual(["one", "two", "three", "four", "five"]);
-    expect(board.rest.map((entry) => entry.jobSlug)).toEqual(["six"]);
+    expect(board.thisMonth).toEqual([]);
+    expect(board.rest.map((entry) => entry.jobSlug)).toEqual(["one", "two", "three", "four", "five", "six"]);
     expect(board.finished.map((entry) => entry.jobSlug)).toEqual(["done-first"]);
-    for (const picked of board.thisMonth) {
-      expect(picked.thisMonthWhy).toContain("first open jobs in plan order");
-      expect(picked.thisMonthWhy).toContain("monthly review");
-    }
-    // Selection is a pure slice of board order, never a re-rank.
-    expect(selectThisMonthJobs(board.cards).map((entry) => entry.jobSlug)).toEqual(
-      board.thisMonth.map((entry) => entry.jobSlug)
-    );
+    expect(board.cards.every((entry) => !entry.thisMonth && entry.thisMonthWhy === null)).toBe(true);
   });
 
   it("places Opportunity cards under their job, folds duplicates and shows flags and outside work folded", () => {

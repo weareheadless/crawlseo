@@ -1,4 +1,5 @@
 import type { OpportunityType, PrismaClient } from "@prisma/client";
+import type { SiteOwner } from "@/lib/projects/site-ownership";
 
 import { storeEvidenceRecord, type EvidenceDb } from "@/lib/funnel/evidence";
 import { currentPerformanceWindow, readPagePerformance, readQueryPagePerformance } from "@/lib/funnel/gsc-performance";
@@ -6,9 +7,9 @@ import { previousWindow } from "@/lib/funnel/performance-window";
 import { bridgeBusinessKnowledgeToEvidence } from "@/lib/projects/business-knowledge-evidence";
 import { bridgeQuestionCoverageToEvidence } from "@/lib/research/question-coverage-evidence";
 import { brandTermsFromDomain, runDetectors, type DisabledDetector } from "@/lib/funnel/detectors";
-import { ALL_CAPABILITIES, capabilitiesOwnedBy } from "@/lib/funnel/capabilities";
+import { activeTopicMapTypes, capabilitiesOwnedBy, detectorCapabilityStatus, detectorCoverage } from "@/lib/funnel/capabilities";
 import { reassessLegacyFindings } from "@/lib/research/reassess-findings";
-import type { OpportunityDb } from "@/lib/funnel/opportunity";
+import { detectorScope, type OpportunityDb } from "@/lib/funnel/opportunity";
 
 /**
  * Evidence backfill.
@@ -91,6 +92,68 @@ function schemaTypeOf(issue: { details?: unknown }): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+/** Project only a persisted, explicit mismatch verdict; unknown is not a mismatch. */
+export function projectBusinessSchemaMismatch(issue: {
+  id: string;
+  details?: unknown;
+}): {
+  field: string;
+  stableKey: string | null;
+  expected: string | null;
+  observed: string | null;
+  sourceIssueId: string;
+} | null {
+  const details = issue.details as {
+    kind?: unknown;
+    status?: unknown;
+    field?: unknown;
+    stableKey?: unknown;
+    expected?: unknown;
+    observed?: unknown;
+  } | null;
+  if (
+    details?.kind !== "business_schema_semantics" ||
+    details.status !== "mismatch" ||
+    typeof details.field !== "string" ||
+    !details.field.trim()
+  ) return null;
+  return {
+    field: details.field,
+    stableKey: typeof details.stableKey === "string" ? details.stableKey : null,
+    expected: typeof details.expected === "string" ? details.expected : null,
+    observed: typeof details.observed === "string" ? details.observed : null,
+    sourceIssueId: issue.id,
+  };
+}
+
+/** Positive closure evidence exists only for an explicit crawler field comparison. */
+export function projectBusinessSchemaMatch(issue: {
+  id: string;
+  details?: unknown;
+}): { field: string; stableKey: string; sourceIssueId: string } | null {
+  const details = issue.details as {
+    kind?: unknown;
+    status?: unknown;
+    field?: unknown;
+    stableKey?: unknown;
+    expected?: unknown;
+    observed?: unknown;
+  } | null;
+  if (
+    details?.kind !== "business_schema_semantics" ||
+    details.status !== "match" ||
+    typeof details.field !== "string" ||
+    !details.field.trim() ||
+    typeof details.stableKey !== "string" ||
+    !details.stableKey.trim() ||
+    typeof details.expected !== "string" ||
+    !details.expected.trim() ||
+    typeof details.observed !== "string" ||
+    !details.observed.trim()
+  ) return null;
+  return { field: details.field, stableKey: details.stableKey, sourceIssueId: issue.id };
+}
+
 export async function backfillSiteEvidence(
   db: BackfillDb,
   siteId: string,
@@ -108,7 +171,7 @@ export async function backfillSiteEvidence(
   } else {
     const issues = await db.crawlIssue.findMany({
       where: { crawlId: crawl.id },
-      select: { url: true, type: true, severity: true, message: true, details: true },
+      select: { id: true, url: true, type: true, severity: true, message: true, details: true },
     });
     const issuesByUrl = new Map<string, typeof issues>();
     for (const issue of issues) {
@@ -116,8 +179,16 @@ export async function backfillSiteEvidence(
     }
     const pages = await db.auditPage.findMany({
       where: { crawlId: crawl.id },
-      select: { url: true, title: true, hasSchema: true, statusCode: true, responseTimeMs: true, h1Count: true },
-    });
+      select: { url: true, title: true, hasSchema: true, statusCode: true, responseTimeMs: true, h1Count: true, schemaAssessments: true },
+    }) as Array<{
+      url: string;
+      title: string | null;
+      hasSchema: boolean;
+      statusCode: number;
+      responseTimeMs: number;
+      h1Count: number;
+      schemaAssessments?: unknown;
+    }>;
 
     // One evidence record per (page, issue): an opportunity must be able to
     // cite the exact observation that produced it, so a title can never say
@@ -128,6 +199,71 @@ export async function backfillSiteEvidence(
       // anti-bot challenge into a list of website defects.
       const assessed = isAssessedPage(page);
       const pageIssues = issuesByUrl.get(page.url) ?? [];
+      const semanticIssues = assessed ? pageIssues.flatMap((issue) => {
+        const finding = projectBusinessSchemaMismatch(issue);
+        return finding ? [finding] : [];
+      }) : [];
+      // This is a projection of the crawler's persisted verdict, not a second
+      // comparison or a guess based on page text. Unknown audits never become O6.
+      for (const finding of semanticIssues) {
+        await storeEvidenceRecord(db, {
+          projectId: opts.projectId,
+          siteId,
+          kind: "onpage_crawl",
+          observedAt: crawl.finishedAt,
+          producer: "crawler",
+          dimensions: {
+            url: page.url,
+            crawlId: crawl.id,
+            issueType: "BUSINESS_SCHEMA_SEMANTICS",
+            impact: "business_fact_mismatch",
+            factMismatch: "true",
+            field: finding.field,
+            question: finding.field,
+            semanticStatus: "mismatch",
+            sourceIssueId: finding.sourceIssueId,
+            stableKey: finding.stableKey,
+            expected: finding.expected,
+            observed: finding.observed,
+          },
+          metrics: {
+            "first_party:issueCount": { value: 1, unit: "count", source: "first_party" },
+          },
+        });
+        result.crawlEvidence += 1;
+      }
+      const assessments = assessed && Array.isArray(page.schemaAssessments)
+        ? page.schemaAssessments
+        : [];
+      for (const [index, assessment] of assessments.entries()) {
+        const finding = projectBusinessSchemaMatch({
+          id: `auditPage:${crawl.id}:${page.url}:${index}`,
+          details: assessment,
+        });
+        if (!finding) continue;
+        await storeEvidenceRecord(db, {
+          projectId: opts.projectId,
+          siteId,
+          kind: "onpage_crawl",
+          observedAt: crawl.finishedAt,
+          producer: "crawler",
+          dimensions: {
+            url: page.url,
+            crawlId: crawl.id,
+            issueType: "BUSINESS_SCHEMA_SEMANTICS",
+            impact: "business_fact_match",
+            factMatch: "true",
+            field: finding.field,
+            question: finding.field,
+            semanticStatus: "match",
+            sourceIssueId: finding.sourceIssueId,
+            stableKey: finding.stableKey,
+          },
+          metrics: {},
+        });
+        result.crawlEvidence += 1;
+      }
+
       const reported = pageIssues.filter((issue) =>
         RESPONSE_ISSUES.has(issue.type) ||
         (assessed && (
@@ -190,6 +326,10 @@ export async function backfillSiteEvidence(
         result.crawlEvidence += 1;
       }
     }
+
+    // The crawler persists mismatch and unknown findings, but no positive
+    // per-field success verdict. Silence in this table therefore cannot close a
+    // prior mismatch, even when the page itself was assessed.
   }
 
   // Search Console performance, aggregated over an explicit window.
@@ -301,33 +441,30 @@ export type RefreshDb = BackfillDb & OpportunityDb & Pick<PrismaClient, "demandM
  * opportunities dedupe by key). Reads only; makes no paid calls.
  */
 /**
- * The demand map has one owner. When the model has already stored topics for
- * this project, lexical discovery would retire them and invent a second map
- * from the same evidence; the job map owns the topics, so discovery does not
- * run and its untracked legacy rows are retired. A project with no model topics
- * still bootstraps through discovery. Returns `modelled: 0` when the caller
- * should run discovery, and `retired: -1` when it did not touch the table.
+ * Retire untracked legacy clusters only when an active topic-map cluster exists
+ * for this site. Cluster discovery is retired; an empty map is left empty for
+ * the topic-map pipeline to propose.
  */
 export async function retireLegacyClustersForTopicMap(
   db: Pick<PrismaClient, "demandMapCluster">,
-  projectId: string
+  projectId: string,
+  siteId: string
 ): Promise<{ modelled: number; retired: number }> {
+  if (!siteId) throw new Error("Cluster retirement requires a site");
   const modelled = await db.demandMapCluster.count({
-    where: { projectId, supersededAt: null, proposedBy: "topic-map-v1" },
+    where: { projectId, siteId, supersededAt: null, proposedBy: "topic-map-v1" },
   });
   if (modelled === 0) return { modelled, retired: -1 };
   const retired = await db.demandMapCluster.updateMany({
-    where: { projectId, supersededAt: null, tracked: false, proposedBy: { not: "topic-map-v1" } },
+    where: { projectId, siteId, supersededAt: null, tracked: false, proposedBy: { not: "topic-map-v1" } },
     data: { supersededAt: new Date() },
   });
   return { modelled, retired: retired.count };
 }
 
 /**
- * The topic map owns the opportunities too. When the project has model topics,
- * the legacy detectors must not add a parallel board beside the one the job map
- * produced; their detected rows are parked with a stated reason, and a human
- * decision (accepted, in progress, rejected) is never touched.
+ * Active topic-map drafts transfer only their own declared types. Detectors
+ * retain every other capability, including map types absent from a partial draft.
  */
 /**
  * The opportunity types the topic map's producer can emit.
@@ -342,14 +479,12 @@ export async function retireLegacyClustersForTopicMap(
  */
 export const TYPES_THE_TOPIC_MAP_PRODUCES: readonly OpportunityType[] = capabilitiesOwnedBy("topic-map");
 
-const TOPIC_MAP_TYPES: readonly OpportunityType[] = TYPES_THE_TOPIC_MAP_PRODUCES;
-
 /**
- * The topic map owns the opportunities it can express.
+ * Active detected phase-3 proposal types transfer ownership individually, scoped
+ * to this project and site; an absent type remains detector-owned.
  *
- * When the project has model topics, the legacy detectors must not add a parallel board
- * beside the one the job map produced; their rows are parked with a stated reason, and a
- * human decision (accepted, in progress, rejected) is never touched.
+ * A detector-owned type cannot be parked because another capability has an active
+ * draft. Human decisions are never touched.
  *
  * ## Retirement is per capability, not per producer
  *
@@ -367,22 +502,15 @@ const TOPIC_MAP_TYPES: readonly OpportunityType[] = TYPES_THE_TOPIC_MAP_PRODUCES
  */
 export async function retireLegacyOpportunitiesForTopicMap(
   db: Pick<PrismaClient, "demandMapCluster" | "opportunity">,
-  projectId: string
-): Promise<{ modelled: number; parked: number; unreplaced: number }> {
-  const modelled = await db.demandMapCluster.count({
-    where: { projectId, supersededAt: null, proposedBy: "topic-map-v1" },
-  });
-  if (modelled === 0) return { modelled, parked: 0, unreplaced: 0 };
+  projectId: string,
+  siteId: string
+): Promise<{ modelled: number; parked: number; unreplaced: number; topicMapTypes: OpportunityType[] }> {
+  const candidate = { ...detectorScope({ projectId, siteId }), status: "detected" as const };
+  const topicMapTypes = await activeTopicMapTypes(db, projectId, siteId);
 
-  const candidate = {
-    projectId,
-    status: "detected" as const,
-    detectedBy: { notIn: ["phase3:topic-map", "phase5:weekly"] },
-  };
-
-  // Only the types the replacement can actually produce.
-  const parked = await db.opportunity.updateMany({
-    where: { ...candidate, type: { in: [...TOPIC_MAP_TYPES] } },
+  // Park only legacy rows for capabilities currently represented by active drafts.
+  const parked = topicMapTypes.length === 0 ? { count: 0 } : await db.opportunity.updateMany({
+    where: { ...candidate, type: { in: topicMapTypes } },
     data: {
       status: "parked",
       parkReason: "superseded by the topic-map pipeline",
@@ -392,18 +520,16 @@ export async function retireLegacyOpportunitiesForTopicMap(
   });
 
   /**
-   * The rest are left alone and counted.
+   * All other types are left alone and counted.
    *
-   * Deliberately not parked. They are the detectors' remaining output, and a board that shows
-   * them beside the map's rows is telling the truth: two producers, one of which has no
-   * replacement for this kind of finding yet. Silently dropping them is what made the board
-   * look complete while missing whole classes of work.
+   * Deliberately not parked: those capabilities have no active topic-map draft and remain
+   * detector-owned. A board that shows them beside map proposals is telling the truth.
    */
   const unreplaced = await db.opportunity.count({
-    where: { ...candidate, type: { notIn: [...TOPIC_MAP_TYPES] } },
+    where: { ...candidate, type: { notIn: topicMapTypes } },
   });
 
-  return { modelled, parked: parked.count, unreplaced };
+  return { modelled: topicMapTypes.length, parked: parked.count, unreplaced, topicMapTypes };
 }
 
 /**
@@ -415,13 +541,25 @@ export async function retireLegacyOpportunitiesForTopicMap(
 export async function refreshEvidenceForSite(
   db: RefreshDb,
   siteId: string,
-  opts: { projectId?: string } = {}
+  opts: Partial<SiteOwner> = {}
 ): Promise<{ backfill: BackfillResult; knowledgeFacts: number; questionCoverage: number }> {
-  const site = await db.site.findUnique({ where: { id: siteId }, select: { projectId: true } });
-  const projectId = opts.projectId ?? site?.projectId;
+  const site = await db.site.findUnique({
+    where: { id: siteId, retiredAt: null, project: { retiredAt: null } },
+    select: { projectId: true, domain: true },
+  });
+  const projectId = site?.projectId;
+  if (opts.projectId && opts.projectId !== projectId) throw new Error("Site project changed before evidence refresh");
+  if (opts.domain !== undefined && opts.domain !== site?.domain) throw new Error("Site domain changed before evidence refresh");
   if (!projectId) {
     return {
-      backfill: { projectId: null, crawlEvidence: 0, rankEvidence: 0, pageEvidence: 0, window: null, skipped: ["site is not attached to a project"] },
+      backfill: {
+        projectId: null,
+        crawlEvidence: 0,
+        rankEvidence: 0,
+        pageEvidence: 0,
+        window: null,
+        skipped: [site ? "site is not attached to a project" : "site is missing, retired, detached, or attached to a retired project"],
+      },
       knowledgeFacts: 0,
       questionCoverage: 0,
     };
@@ -443,7 +581,7 @@ export async function refreshEvidenceForSite(
   // 2026-11-25: every cluster it ever wrote is superseded, and all 103 live
   // clusters come from `topic-map-v1`. It is retired rather than fixed, because
   // proposing a taxonomy is the model's decision, not code's (AGENTS.md).
-  const modelled = await retireLegacyClustersForTopicMap(db, projectId);
+  const modelled = await retireLegacyClustersForTopicMap(db, projectId, siteId);
   backfill.skipped.push(
     modelled.modelled > 0
       ? `demand map is owned by the topic map${modelled.retired > 0 ? `, ${modelled.retired} legacy clusters retired` : ""}`
@@ -455,7 +593,7 @@ export async function refreshEvidenceForSite(
 export async function refreshFunnelForSite(
   db: RefreshDb,
   siteId: string,
-  opts: { detectedBy?: string } = {}
+  opts: { detectedBy?: string; expectedSite?: SiteOwner } = {}
 ): Promise<
   BackfillResult & {
     created: number;
@@ -477,7 +615,13 @@ export async function refreshFunnelForSite(
     disabled: DisabledDetector[];
   }
 > {
-  const site = await db.site.findUnique({ where: { id: siteId }, select: { projectId: true, domain: true } });
+  const site = await db.site.findUnique({
+    where: { id: siteId, retiredAt: null, project: { retiredAt: null } },
+    select: { projectId: true, domain: true },
+  });
+  if (opts.expectedSite && (site?.projectId !== opts.expectedSite.projectId || site.domain !== opts.expectedSite.domain)) {
+    throw new Error("Site changed or retired before detector refresh");
+  }
   if (!site?.projectId) {
     return {
       projectId: null,
@@ -485,7 +629,7 @@ export async function refreshFunnelForSite(
       rankEvidence: 0,
       pageEvidence: 0,
       window: null,
-      skipped: ["site is not attached to a project"],
+      skipped: [site ? "site is not attached to a project" : "site is missing, retired, detached, or attached to a retired project"],
       created: 0,
       updated: 0,
       parked: 0,
@@ -497,9 +641,22 @@ export async function refreshFunnelForSite(
   }
   // The why leg, question coverage and clusters all have to exist before
   // detection; refreshEvidenceForSite owns that order.
-  const evidence = await refreshEvidenceForSite(db, siteId, { projectId: site.projectId });
+  const evidence = await refreshEvidenceForSite(db, siteId, { projectId: site.projectId, domain: site.domain });
+  if (!evidence.backfill.projectId) {
+    return {
+      ...evidence.backfill,
+      created: 0,
+      updated: 0,
+      parked: 0,
+      hygieneOnly: 0,
+      knowledgeFacts: 0,
+      questionCoverage: 0,
+      disabled: [],
+    };
+  }
   /**
-   * One board per project — but one board is *both* producers, not whichever ran last.
+   * The board is shared by both producers, with active topic-map capabilities
+   * withheld individually from detectors.
    *
    * This used to return early whenever the project had modelled clusters, on the reading that a
    * modelled project's board is the topic map's. The map emits 5 of the 14 declared capabilities,
@@ -510,32 +667,29 @@ export async function refreshFunnelForSite(
    * of them — and the run reported success, because the missing work was missing rather than
    * failed.
    *
-   * The detectors now always run, for the capabilities they own. The map keeps its own, so the
-   * "no second, differently-reasoned list of the same finding" rule still holds; it is
-   * `CAPABILITY_PRODUCER` that decides which is which, in one place.
+   * The detectors run for every capability not represented by an active topic-map
+   * draft. The capability table declares producer eligibility; active draft types
+   * determine the site-scoped transfer for this refresh.
    */
-  const owned = await retireLegacyOpportunitiesForTopicMap(db, site.projectId);
-  const topicMapOwnsBoard = owned.modelled > 0;
-  if (topicMapOwnsBoard) {
-    evidence.backfill.skipped.push(
-      `the topic map owns ${TYPES_THE_TOPIC_MAP_PRODUCES.length} capabilities; detectors ran for the other ${ALL_CAPABILITIES.length - TYPES_THE_TOPIC_MAP_PRODUCES.length}${owned.parked > 0 ? `, ${owned.parked} superseded legacy opportunities parked` : ""}`
-    );
-  }
-  // Grouping is share-based as well as count-based: the denominator is the
-  // pages the latest completed crawl actually assessed, not the pages that
-  // happened to have an issue.
-  const latestCompletedCrawl = await db.crawl.findFirst({
-    where: { siteId, status: "COMPLETED" },
-    orderBy: { finishedAt: "desc" },
-    select: { pagesFound: true },
-  });
+  if (opts.expectedSite && !await db.site.findUnique({
+    where: { id: siteId, ...opts.expectedSite, retiredAt: null, project: { retiredAt: null } },
+    select: { id: true },
+  })) throw new Error("Site changed or retired during evidence refresh");
+  const owned = await retireLegacyOpportunitiesForTopicMap(db, site.projectId, siteId);
   const detection = await runDetectors(db, site.projectId, {
+    siteId,
     detectedBy: opts.detectedBy ?? "funnel-refresh",
     // The site's own name is not an opportunity: a brand query already ranks.
     brandTerms: brandTermsFromDomain(site.domain),
-    topicMapOwnsBoard,
-    ...(latestCompletedCrawl?.pagesFound ? { crawledPages: latestCompletedCrawl.pagesFound } : {}),
+    topicMapTypes: owned.topicMapTypes,
+    ...await detectorCoverage(db, siteId),
   });
+  const detectorStatus = detectorCapabilityStatus(owned.topicMapTypes, detection.disabled);
+  const noProducer = detectorStatus.declaredNoProducer
+    .map((gap) => `${gap.kind} (${gap.type})`);
+  evidence.backfill.skipped.push(
+    `active topic-map drafts own ${owned.topicMapTypes.length} capabilities; detectors enabled for ${detectorStatus.enabled.length} of ${detectorStatus.eligible.length} remaining capabilities, ${detectorStatus.disabled.length} disabled for unavailable inputs${noProducer.length ? `; declared evidence without a producer: ${noProducer.join(", ")}` : ""}${owned.parked > 0 ? `; ${owned.parked} superseded legacy opportunities parked` : ""}`
+  );
   return {
     ...evidence.backfill,
     knowledgeFacts: evidence.knowledgeFacts,

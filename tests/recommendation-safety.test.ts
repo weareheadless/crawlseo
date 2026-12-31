@@ -94,7 +94,7 @@ function fixture(pageCount = 1) {
       ]),
     },
     researchFinding: { findUnique: vi.fn(async () => ({ ...finding(), evidenceSourceIds: ["s1"], createdAt: at })) },
-    evidenceRecord: {
+    evidenceRecord: { findUnique: vi.fn(async ({ where }: { where: { id?: string } }) => rows.find(row => row.id === where.id) ?? null),
       findMany: vi.fn(async (args?: { where?: { kind?: unknown } }) =>
         args?.where?.kind === "research_finding" ? rows : []
       ),

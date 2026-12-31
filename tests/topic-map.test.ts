@@ -248,6 +248,12 @@ describe("topic map build", () => {
 });
 
 describe("topic map storage", () => {
+  it("rejects unscoped maps before querying or retiring any existing clusters", async () => {
+    const map = buildTopicMap(data({ queries: [] }), taxonomy);
+    await expect(storeTopicMap({} as never, { ...map, siteId: "" })).rejects.toThrow("require a project and site");
+    await expect(storeTopicMap({} as never, { ...map, projectId: "" })).rejects.toThrow("require a project and site");
+  });
+
   it("upserts clusters and writes memberships without a new table", async () => {
     const state: {
       clusters: Array<Record<string, unknown>>;
@@ -269,6 +275,7 @@ describe("topic map storage", () => {
         },
       },
       evidenceRecord: {
+        findUnique: async () => null,
         findMany: async ({
           where,
         }: {
@@ -337,6 +344,7 @@ describe("topic map storage", () => {
         },
       },
       evidenceRecord: {
+        findUnique: async () => null,
         findMany: async () => [],
         update: async () => ({}),
         upsert: async ({ create }: { create: Record<string, unknown> }) => {
@@ -384,26 +392,37 @@ describe("distinct demand", () => {
     expect(clusterMetrics([q("a", 100)]).windowDays).toBeNull();
   });
 
-  it("treats plural and spacing variants as one query", () => {
-    expect(canonicalKeyword("freediving course")).toBe(canonicalKeyword("freediving courses"));
-    expect(canonicalKeyword("ocean vibes")).toBe(canonicalKeyword("oceanvibes"));
-    expect(canonicalKeyword("Ocean Vibes")).toBe(canonicalKeyword("ocean-vibes"));
+  it("normalizes only case, accents, and whitespace while preserving other distinctions", () => {
+    expect(canonicalKeyword("  ÉCOLE   CAFÉ  ")).toBe("ecole cafe");
+    expect(canonicalKeyword("École café")).toBe(canonicalKeyword("ecole   cafe"));
+    expect(canonicalKeyword("東京・カフェ")).toBe("東京・カフェ");
+    expect(canonicalKeyword("東京・カフェ")).not.toBe(canonicalKeyword("東京 カフェ"));
+    expect(canonicalKeyword("कल")).not.toBe(canonicalKeyword("काल"));
+    expect(canonicalKeyword("が")).toBe(canonicalKeyword("か\u3099"));
+    expect(canonicalKeyword("が")).not.toBe(canonicalKeyword("か"));
+    expect(canonicalKeyword("freediving course")).not.toBe(canonicalKeyword("freediving courses"));
+    expect(canonicalKeyword("ocean vibes")).not.toBe(canonicalKeyword("oceanvibes"));
+    expect(canonicalKeyword("Ocean Vibes")).not.toBe(canonicalKeyword("ocean-vibes"));
   });
 
-  it("counts near-duplicates once at their own volume", () => {
+  it("counts only exact normalized keys once at their maximum valid volume", () => {
     const queries = [
-      q("freediving course", 1300),
-      q("freediving courses", 1300),
+      q(" École  café ", 1300),
+      q("ecole café", 1100),
+      q("東京・カフェ", 0),
+      q("東京 カフェ", 50),
       q("padi freediving course", 1300),
       q("freediving course near me", 390),
+      q("invalid negative", -5),
+      q("invalid NaN", Number.NaN),
+      q("invalid infinity", Number.POSITIVE_INFINITY),
     ];
-    // Four reported rows sum to 4,290; there are three distinct phrases.
-    expect(distinctVolume(queries)).toBe(1300 + 1300 + 390);
+    expect(distinctVolume(queries)).toBe(1300 + 0 + 50 + 1300 + 390);
   });
 
-  it("reports the summed volume beside the distinct demand", () => {
+  it("reports distinct volume beside the raw sum without merging word boundaries", () => {
     const metrics = clusterMetrics([q("ocean vibes", 1300), q("oceanvibes", 1300)]);
-    expect(metrics.volume).toBe(1300);
+    expect(metrics.volume).toBe(2600);
     expect(metrics.volumeSum).toBe(2600);
   });
 });

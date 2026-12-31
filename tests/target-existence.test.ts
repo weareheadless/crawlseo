@@ -306,6 +306,7 @@ describe("the shared selector and board enforce target existence", () => {
     const opportunity = {
       id: "op-1",
       projectId: "p1",
+      siteId: "site-1",
       status: "detected",
       type: "O3_content_gap",
       title: "Create it",
@@ -332,6 +333,7 @@ describe("the shared selector and board enforce target existence", () => {
         title: "Create it",
         assignedTo: "dana",
         expectedProjectId: "p1",
+        expectedSiteId: "site-1",
       }),
     ).rejects.toThrow(/already exists/);
     expect(updateMany).not.toHaveBeenCalled();
@@ -345,6 +347,7 @@ describe("grouped acceptance and delivery cannot bypass target existence", () =>
     return {
       id,
       projectId: "p1",
+      siteId: "site-1",
       status,
       title: `Card ${id}`,
       summary: "s",

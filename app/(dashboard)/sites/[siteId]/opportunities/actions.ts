@@ -45,14 +45,14 @@ export async function decideOpportunityAction(
   const userId = await getUserIdFromCookies();
   if (!userId) redirect("/login");
   const site = await requireSiteAccess(siteId);
-  const opportunity = await db.opportunity.findFirst({ where: { id: opportunityId, projectId: site.projectId } });
+  const opportunity = await db.opportunity.findFirst({ where: { id: opportunityId, projectId: site.projectId, siteId } });
   if (!opportunity) throw new Error("Opportunity does not belong to this site's project");
   if (decision === "accepted") throw new Error("Accept this opportunity through the task-creation gate");
   if (!["detected", "parked"].includes(opportunity.status)) throw new Error("Active work cannot be parked or rejected");
   const user = await db.user.findUnique({ where: { id: userId }, select: { email: true, name: true } });
   const decidedBy = user?.name || user?.email || userId;
   await decideOpportunity(db, opportunityId, decision, decidedBy, reason,
-    { projectId: site.projectId, expectedUpdatedAt: opportunity.updatedAt });
+    { projectId: site.projectId, siteId, expectedUpdatedAt: opportunity.updatedAt });
   revalidatePath(`/sites/${siteId}/opportunities`);
   revalidatePath(`/sites/${siteId}/opportunities/${opportunityId}`);
   revalidatePath(`/sites/${siteId}/work`);
@@ -193,7 +193,7 @@ export async function confirmTaskStepAction(
   if (!userId) redirect("/login");
   const site = await requireSiteAccess(siteId);
   await confirmHumanStep(db, taskId, { status, confirmedBy: userId,
-    expectedProjectId: site.projectId, opportunityId });
+    expectedProjectId: site.projectId, expectedSiteId: siteId, opportunityId });
   revalidatePath(`/sites/${siteId}/opportunities/${opportunityId}`);
   revalidatePath(`/sites/${siteId}/work`);
 }
@@ -202,9 +202,8 @@ export async function attachAgentPlanAction(siteId: string, opportunityId: strin
   const userId = await getUserIdFromCookies();
   if (!userId) redirect("/login");
   const site = await requireSiteAccess(siteId);
-  const task = await db.task.findFirst({ where: { id: taskId, opportunityId, opportunity: { projectId: site.projectId } } });
-  if (!task) throw new Error("Task does not belong to this site's opportunity");
-  await recordAgentPreparation(db as never, taskId, {
+  await recordAgentPreparation(db, taskId, {
+    projectId: site.projectId, siteId, opportunityId,
     agentId: "crawlseo-agent",
     plan: { note: "Plan drafted by the funnel agent; awaiting human confirmation.", draftedAt: new Date().toISOString() },
   });

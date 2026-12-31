@@ -1,7 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { decisionView } from "@/lib/opportunities/decision-view";
-import { ExecutionError, withExecutions, type ExecutionRecord } from "@/lib/opportunities/external-execution";
+import { ExecutionError, listExecutionsForOpportunities, withExecutions, type ExecutionRecord } from "@/lib/opportunities/external-execution";
 import {
   decisionReady,
   readReviewDecisionContext,
@@ -202,8 +202,7 @@ export async function readPageEvidence(
  * `requireConnectorSite`, which demands an *active* `ConnectorBinding` with a specific
  * executor. An MCP client is not that executor, and tying the board to one integration's
  * binding state would mean the board went dark whenever the binding was transferred or
- * suspended. The read is therefore project-scoped, which is the boundary the credential
- * actually carries.
+ * suspended. The credential authorizes the project; the caller resolves the live site.
  *
  * ## What it adds over the connector list
  *
@@ -299,7 +298,7 @@ export type BoardRow = {
 /**
  * The whole board's shape, in one call.
  *
- * `counts` is the project, not the page and not the filter: a client shows "42 new, 827 set
+ * `counts` covers the whole site before filtering: a client shows "42 new, 827 set
  * aside" beside a list of 25, and a count of the page would make those labels lie. `matched`
  * is the number the current filter matches, so "showing 25 of 42" is arithmetic rather than a
  * guess.
@@ -312,7 +311,7 @@ export type Board = {
   opportunities: BoardRow[];
   counts: {
     total: number;
-    /** Rows a person can act on now, across the whole project. */
+    /** Rows a person can act on now, across the whole site. */
     ready: number;
     byStatus: Record<string, number>;
     byClass: Record<string, number>;
@@ -340,6 +339,7 @@ export async function readOpportunityBoard(
   projectId: string,
   filters: BoardFilters
 ): Promise<Board> {
+  if (!filters.siteId) throw new ExecutionError("Site is required", 400);
   const site = await db.site.findFirst({
     where: { id: filters.siteId, projectId, retiredAt: null },
     select: { id: true, domain: true },
@@ -357,10 +357,10 @@ export async function readOpportunityBoard(
   // Postgres enum order, and the enum's own order is alphabetical rather than best-first.
   // The filters are applied after the sort for the same reason — a filtered page must be a
   // slice of the board's own order, never a re-sorted subset. The whole set is read so the
-  // counts and the "ready" tally are the project's, not the page's.
+  // counts and the "ready" tally cover the site.
   const excluded = new Set(filters.excludeIds ?? []);
   const rows = (await db.opportunity.findMany({
-    where: { projectId },
+    where: { projectId, siteId: site.id },
     select: {
       id: true,
       title: true,
@@ -480,7 +480,7 @@ export async function readOpportunityBoard(
   // made the board take seconds on a project with a thousand findings; the list shows a page.
   const deliveries = page.length
     ? await db.opportunityExecution.findMany({
-        where: { opportunityId: { in: page.map((row) => row.id) } },
+        where: { projectId, siteId: site.id, opportunityId: { in: page.map((row) => row.id) } },
         orderBy: { createdAt: "desc" },
         select: {
           id: true, opportunityId: true, executorKind: true, executorId: true, workKind: true,
@@ -600,10 +600,12 @@ export async function readWorkBrief(
   db: Pick<PrismaClient, "opportunity" | "opportunityExecution" | "keyword" | "site"> &
     Partial<Pick<PrismaClient, "businessKnowledgeDocument" | "siteProfile">>,
   projectId: string,
+  siteId: string,
   opportunityId: string
 ): Promise<WorkBrief> {
+  if (!siteId) throw new ExecutionError("Site is required", 400);
   const row = await db.opportunity.findFirst({
-    where: { id: opportunityId, projectId },
+    where: { id: opportunityId, projectId, siteId },
     select: {
       id: true,
       title: true,
@@ -622,30 +624,23 @@ export async function readWorkBrief(
   const anchored = withExecutions(row, []);
   // Three decision shapes exist in the table; this is the one reader that knows them all.
   const view = decisionView(row.recommendationDecision);
-  // The queries belong to the page, and the measurement is keyed by site, so the site is
-  // resolved from the opportunity's project rather than passed in by the caller.
   const site = await db.site.findFirst({
-    where: { projectId },
+    where: { projectId, id: siteId, retiredAt: null },
     select: { id: true, domain: true },
-    orderBy: { createdAt: "asc" },
   });
-  const reviewContext = await readReviewDecisionContext(
-    db,
-    site ? { projectId, siteId: site.id, siteDomain: site.domain } : { projectId },
-  );
+  if (!site) throw new ExecutionError("Project site not found", 404);
+  const reviewContext = await readReviewDecisionContext(db, { projectId, siteId, siteDomain: site.domain });
   const selection = selectReviewCard(reviewContext, row);
   const executable = selection.executable;
-  const measured = site
-    ? await readPageQueries(db, site.id, anchored.pageUrl)
-    : { queries: [], windowDays: 28, totalQueries: 0 };
+  const measured = await readPageQueries(db, siteId, anchored.pageUrl ?? view.pageUrl);
   const worth = ((row.scoreInputs ?? {}) as { worth?: Record<string, unknown> }).worth ?? {};
-  const executions = await listExecutions(db, projectId, opportunityId);
+  const executions = await listExecutionsForOpportunities(db, projectId, siteId, [opportunityId], 20);
   const doneWhen = executable
     ? text((row.recommendationDecision as { doneWhen?: unknown } | null)?.doneWhen)
     : null;
   const action = executable ? view.action : null;
   const successMeasure = executable ? view.successMeasure ?? text(worth.successMeasure) : null;
-  const storyContext = await loadStoryContext(db, { projectId, siteId: site?.id ?? null });
+  const storyContext = await loadStoryContext(db, { projectId, siteId });
   const storyPageUrl = anchored.pageUrl ?? view.pageUrl;
   const storyNewPage = anchored.newPage ?? view.newPage;
   const storyJob = storyJobSlug(row.recommendationDecision);
@@ -674,7 +669,7 @@ export async function readWorkBrief(
     title: row.title,
     summary: row.summary,
     status: row.status,
-    pageUrl: anchored.pageUrl,
+    pageUrl: storyPageUrl,
     newPage: anchored.newPage ?? view.newPage,
     queries: anchored.queries,
     action,
@@ -683,7 +678,7 @@ export async function readWorkBrief(
     decisionReady: decisionReady(
       {
         status: row.status,
-        pageUrl: anchored.pageUrl,
+        pageUrl: storyPageUrl,
         newPage: anchored.newPage ?? view.newPage,
         action,
         successMeasure,
@@ -702,28 +697,4 @@ export async function readWorkBrief(
     brandscript,
     executions,
   };
-}
-
-async function listExecutions(
-  db: Pick<PrismaClient, "opportunityExecution">,
-  projectId: string,
-  opportunityId: string
-): Promise<ExecutionRecord[]> {
-  const rows = await db.opportunityExecution.findMany({
-    where: { opportunityId, projectId },
-    orderBy: { createdAt: "desc" },
-    take: 20,
-  });
-  return rows.map((row) => ({
-    id: row.id,
-    executorKind: row.executorKind,
-    executorId: row.executorId,
-    workKind: row.workKind,
-    commitSha: row.commitSha,
-    pullRequestUrl: row.pullRequestUrl,
-    deployedUrl: row.deployedUrl,
-    note: row.note,
-    resultingStatus: row.resultingStatus,
-    createdAt: row.createdAt.toISOString(),
-  }));
 }

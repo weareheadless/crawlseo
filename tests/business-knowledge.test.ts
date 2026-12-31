@@ -3,47 +3,67 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import Ajv from "ajv";
 
+type MockRow = Record<string, unknown>;
+type MockWhere = { id: string; revision: number };
+type RevisionSelector = { documentId_revision: { documentId: string; revision: number } };
+type ReceiptSelector = {
+  projectId_operation_idempotencyKey: { projectId: string; operation: string; idempotencyKey: string };
+};
+type AcceptanceSelector = {
+  documentId_idempotencyKey: { documentId: string; idempotencyKey: string };
+};
+
 const state = vi.hoisted(() => ({
   project: { id: "project-1", workspaceId: "workspace-1", workspace: { externalOrganizationId: "helloada:owner-1" }, sites: [{ id: "site-1" }] },
-  head: null as any, actions: [{ id: "action-1", siteId: "site-1" }],
-  revisions: new Map<string, any>(), receipts: new Map<string, any>(), acceptances: new Map<string, any>(), events: [] as any[], sequence: 0,
+  head: null as MockRow | null, actions: [{ id: "action-1", siteId: "site-1" }], dispatchActive: true,
+  revisions: new Map<string, MockRow>(), receipts: new Map<string, MockRow>(), acceptances: new Map<string, MockRow>(), events: [] as MockRow[], sequence: 0,
 }));
 const key = (documentId: string, revision: number) => `${documentId}:${revision}`;
+const currentHead = () => {
+  const head = state.head;
+  if (!head || typeof head.id !== "string" || typeof head.logicalId !== "string" || typeof head.revision !== "number") {
+    throw new Error("expected a complete business knowledge head");
+  }
+  return { ...head, id: head.id, logicalId: head.logicalId, revision: head.revision };
+};
 const receiptKey = (projectId: string, operation: string, idempotencyKey: string) => `${projectId}:${operation}:${idempotencyKey}`;
 vi.mock("@/lib/db", () => {
   const tx = {
     project: { findUnique: vi.fn(async () => ({ id: state.project.id, workspaceId: state.project.workspaceId })), findFirst: vi.fn(async () => state.project) },
     businessKnowledgeDocument: {
       findUnique: vi.fn(async () => state.head ? { ...state.head, revisions: [...state.revisions.values()] } : null),
-      create: vi.fn(async ({ data }: any) => (state.head = { ...data, acceptedRevision: null, updatedAt: new Date() })),
-      update: vi.fn(async ({ where, data }: any) => (state.head = { ...state.head, ...data, updatedAt: new Date() })),
-      updateMany: vi.fn(async ({ where, data }: any) => { if (!state.head || state.head.id !== where.id || state.head.revision !== where.revision) return { count: 0 }; state.head = { ...state.head, ...data, updatedAt: new Date() }; return { count: 1 }; }),
+      create: vi.fn(async ({ data }: { data: MockRow }) => (state.head = { ...data, acceptedRevision: null, updatedAt: new Date() })),
+      update: vi.fn(async ({ data }: { data: MockRow }) => (state.head = { ...state.head, ...data, updatedAt: new Date() })),
+      updateMany: vi.fn(async ({ where, data }: { where: MockWhere; data: MockRow }) => { if (!state.head || state.head.id !== where.id || state.head.revision !== where.revision) return { count: 0 }; state.head = { ...state.head, ...data, updatedAt: new Date() }; return { count: 1 }; }),
       findUniqueOrThrow: vi.fn(async () => state.head),
     },
     businessKnowledgeRevision: {
-      findUnique: vi.fn(async ({ where }: any) => state.revisions.get(key(where.documentId_revision.documentId, where.documentId_revision.revision)) ?? null),
-      findUniqueOrThrow: vi.fn(async ({ where }: any) => state.revisions.get(key(where.documentId_revision.documentId, where.documentId_revision.revision))),
-      findFirst: vi.fn(async ({ where }: any) => {
-        const row = state.head ? state.revisions.get(key(state.head.id, where.revision)) : null;
-        return row ? { ...row, document: { logicalId: state.head.logicalId } } : null;
+      findUnique: vi.fn(async ({ where }: { where: RevisionSelector }) => state.revisions.get(key(where.documentId_revision.documentId, where.documentId_revision.revision)) ?? null),
+      findUniqueOrThrow: vi.fn(async ({ where }: { where: RevisionSelector }) => state.revisions.get(key(where.documentId_revision.documentId, where.documentId_revision.revision))),
+      findFirst: vi.fn(async ({ where }: { where: { revision: number } }) => {
+        const head = state.head;
+        const row = head && typeof head.id === "string" ? state.revisions.get(key(head.id, where.revision)) : null;
+        return row && head && typeof head.logicalId === "string" ? { ...row, document: { logicalId: head.logicalId } } : null;
       }),
-      create: vi.fn(async ({ data }: any) => { const row = { id: `rev-${data.revision}`, ...data, createdAt: new Date() }; state.revisions.set(key(data.documentId, data.revision), row); return row; }),
+      create: vi.fn(async ({ data }: { data: MockRow & { documentId: string; revision: number } }) => { const row = { id: `rev-${data.revision}`, ...data, createdAt: new Date() }; state.revisions.set(key(data.documentId, data.revision), row); return row; }),
     },
     businessKnowledgeReceipt: {
-      findUnique: vi.fn(async ({ where }: any) => state.receipts.get(receiptKey(where.projectId_operation_idempotencyKey.projectId, where.projectId_operation_idempotencyKey.operation, where.projectId_operation_idempotencyKey.idempotencyKey)) ?? null),
-      create: vi.fn(async ({ data }: any) => { state.receipts.set(receiptKey(data.projectId, data.operation, data.idempotencyKey), data); return data; }),
+      findUnique: vi.fn(async ({ where }: { where: ReceiptSelector }) => state.receipts.get(receiptKey(where.projectId_operation_idempotencyKey.projectId, where.projectId_operation_idempotencyKey.operation, where.projectId_operation_idempotencyKey.idempotencyKey)) ?? null),
+      create: vi.fn(async ({ data }: { data: MockRow & { projectId: string; operation: string; idempotencyKey: string } }) => { state.receipts.set(receiptKey(data.projectId, data.operation, data.idempotencyKey), data); return data; }),
     },
     businessKnowledgeAcceptance: {
-      findUnique: vi.fn(async ({ where }: any) => state.acceptances.get(`${where.documentId_idempotencyKey.documentId}:${where.documentId_idempotencyKey.idempotencyKey}`) ?? null),
-      findFirst: vi.fn(async ({ where }: any) => [...state.acceptances.values()].find((row) => row.documentId === where.documentId && row.revision === where.revision) ?? null),
-      create: vi.fn(async ({ data }: any) => { state.acceptances.set(`${data.documentId}:${data.idempotencyKey}`, data); return data; }),
+      findUnique: vi.fn(async ({ where }: { where: AcceptanceSelector }) => state.acceptances.get(`${where.documentId_idempotencyKey.documentId}:${where.documentId_idempotencyKey.idempotencyKey}`) ?? null),
+      findFirst: vi.fn(async ({ where }: { where: { documentId: string; revision: number } }) => [...state.acceptances.values()].find((row) => row.documentId === where.documentId && row.revision === where.revision) ?? null),
+      create: vi.fn(async ({ data }: { data: MockRow & { documentId: string; idempotencyKey: string } }) => { state.acceptances.set(`${data.documentId}:${data.idempotencyKey}`, data); return data; }),
     },
     connectorEventCounter: {
-      upsert: vi.fn(async ({ update }: any) => { state.sequence += update.sequence.increment; return { sequence: state.sequence }; }),
+      upsert: vi.fn(async ({ update }: { update: { sequence: { increment: number } } }) => { state.sequence += update.sequence.increment; return { sequence: state.sequence }; }),
       findUniqueOrThrow: vi.fn(async () => ({ sequence: state.sequence })),
     },
-    connectorEvent: { create: vi.fn(async ({ data }: any) => { state.events.push(data); return data; }) },
+    connectorEvent: { create: vi.fn(async ({ data }: { data: MockRow }) => { state.events.push(data); return data; }) },
     researchAction: { findMany: vi.fn(async () => state.actions) },
+    researchRun: { findUnique: vi.fn(async () => state.dispatchActive ? { id: "run-1" } : null) },
+    $queryRaw: vi.fn(async () => [{ id: "locked" }]),
   };
   return { db: { ...tx, $transaction: vi.fn(async (fn: (client: typeof tx) => unknown) => fn(tx)) } };
 });
@@ -57,10 +77,29 @@ const writeInput = (overrides: Record<string, unknown> = {}) => ({ workspaceId: 
   idempotencyKey: "intake-write-0001", reason: "confirmed intake", changes: { businessName: fact("Acme") }, ...overrides });
 const contractSchema = JSON.parse(readFileSync(resolve(process.cwd(), "contracts/business-knowledge-v1.schema.json"), "utf8"));
 const validateDocument = new Ajv({ allErrors: true }).compile(contractSchema);
-const canonicalFixtures = JSON.parse(readFileSync(resolve(process.cwd(), "examples/business-knowledge-v1-fixtures.json"), "utf8")) as { valid: Array<Record<string, any>> };
+const canonicalFixtures = JSON.parse(readFileSync(resolve(process.cwd(), "examples/business-knowledge-v1-fixtures.json"), "utf8")) as { valid: Array<Record<string, unknown>> };
 
 describe("canonical business knowledge revisions", () => {
-  beforeEach(() => { state.head = null; state.revisions.clear(); state.receipts.clear(); state.acceptances.clear(); state.events.length = 0; state.sequence = 0; state.actions = [{ id: "action-1", siteId: "site-1" }]; });
+  beforeEach(() => { state.head = null; state.revisions.clear(); state.receipts.clear(); state.acceptances.clear(); state.events.length = 0; state.sequence = 0; state.actions = [{ id: "action-1", siteId: "site-1" }]; state.dispatchActive = true; });
+
+  it("locks and rechecks the research dispatch inside the knowledge write transaction", async () => {
+    const { db } = await import("@/lib/db");
+    const dispatch = { runId: "run-1", projectId: "project-1", siteId: "site-1" };
+    const source = { client: db as never, siteId: "site-1", domain: "example.test", dispatch };
+    const written = await writeBusinessKnowledge(writeInput(), principal, undefined, source);
+    expect(written.revision).toBe(1);
+    expect(db.$queryRaw).toHaveBeenCalledTimes(2); // active site and research-run row locks
+  });
+
+  it("does not persist when the research dispatch is lost before the transactional write", async () => {
+    const { db } = await import("@/lib/db");
+    state.dispatchActive = false;
+    const dispatch = { runId: "run-1", projectId: "project-1", siteId: "site-1" };
+    const source = { client: db as never, siteId: "site-1", domain: "example.test", dispatch };
+    await expect(writeBusinessKnowledge(writeInput(), principal, undefined, source))
+      .rejects.toThrow("RESEARCH_RUN_DISPATCH_LOST");
+    expect(state.head).toBeNull();
+  });
 
   it("creates a partial intake, preserves accepted history on correction, and reads pinned historical versions", async () => {
     const first = await writeBusinessKnowledge(writeInput(), principal);
@@ -71,7 +110,7 @@ describe("canonical business knowledge revisions", () => {
     expect(validateDocument(accepted)).toBe(true);
     const correction = await writeBusinessKnowledge(writeInput({ expectedRevision: 1, idempotencyKey: "correction-0001", reason: "corrected name", changes: { businessName: fact("Acme Studio") } }), principal);
     expect(correction).toMatchObject({ revision: 2, state: "working", acceptedRevision: 1 });
-    expect(state.revisions.get(`${state.head.id}:2`)).toMatchObject({ reason: "corrected name", changedFields: ["businessName"], affectedActionIds: ["action-1"], serviceCaller: "principal-1" });
+    expect(state.revisions.get(`${currentHead().id}:2`)).toMatchObject({ reason: "corrected name", changedFields: ["businessName"], affectedActionIds: ["action-1"], serviceCaller: "principal-1" });
     await expect(readBusinessKnowledgeCorrectionImpact("project-1", "document-1", 2)).resolves.toMatchObject({ affectedActionIds: ["action-1"], affectedActionsHaveMore: false });
     await expect(readBusinessKnowledge("project-1", "document-1", 1, "accepted")).resolves.toMatchObject({ revision: 1, state: "accepted", acceptedRevision: 1, fields: { businessName: { value: "Acme" } } });
     await expect(readBusinessKnowledge("project-1", "document-1")).resolves.toMatchObject({ revision: 2, state: "working", acceptedRevision: 1 });
@@ -96,14 +135,14 @@ describe("canonical business knowledge revisions", () => {
     await expect(writeBusinessKnowledge(writeInput({ expectedRevision: 2, idempotencyKey: "dashboard-correct-02", reason: "", changes: { businessName: fact("No reason") } }), principal, { type: "workspace_admin", id: "operator-1" })).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
     await expect(writeBusinessKnowledge(writeInput({ ...correction, acknowledgeOwnerOverride: true }), principal, { type: "workspace_admin", id: "operator-1" })).resolves.toEqual(corrected);
     expect(state.events.at(-1)?.payload).toMatchObject({ ownerOverrideAcknowledged: true });
-    expect(state.head.revision).toBe(2);
+    expect(currentHead().revision).toBe(2);
   });
 
   it("does not resurrect disputed facts as confirmed", async () => {
     const disputed = { ...fact("Old"), provenance: { ...fact("Old").provenance, status: "disputed" as const } };
     await writeBusinessKnowledge(writeInput({ changes: { businessName: disputed } }), principal);
     await expect(writeBusinessKnowledge(writeInput({ expectedRevision: 1, idempotencyKey: "disputed-correction-01", reason: "correction", changes: { businessName: fact("New") } }), principal, { type: "workspace_admin", id: "operator-1" })).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
-    expect(state.head.revision).toBe(1);
+    expect(currentHead().revision).toBe(1);
   });
 
   it("hides documents outside the credential project and enforces write scope", async () => {
@@ -122,9 +161,9 @@ describe("canonical business knowledge revisions", () => {
   });
 
   it("rejects malformed selectors instead of treating them as missing revisions", async () => {
-    await expect(readBusinessKnowledge("project-1", "document-1", 0 as any)).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+    await expect(readBusinessKnowledge("project-1", "document-1", 0 as never)).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
     await expect(readBusinessKnowledge("project-1", "document-1", Number.NaN)).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
-    await expect(readBusinessKnowledge("project-1", "document-1", undefined, "other" as any)).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
+    await expect(readBusinessKnowledge("project-1", "document-1", undefined, "other" as never)).rejects.toMatchObject({ code: "VALIDATION_FAILED" });
   });
 
   it("caps durable correction impact and signals remaining pending work", async () => {

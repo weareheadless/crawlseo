@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { agentTimeouts } from "@/lib/agent-tasks/timeouts";
 import { buildAgentPrompt } from "@/lib/agent-tasks/prompt";
 import { isTechnicalSeoAction, isWixBlogTarget, resolveAgentTarget } from "@/lib/agent-tasks/targets";
 import { ResearchServiceError } from "@/lib/research/service";
@@ -7,6 +8,8 @@ import { autoAgentDecision } from "@/lib/research/automation";
 import { preflightTechnicalTarget, type TargetPreflight } from "@/lib/delivery/preflight";
 import { createWixPageTaskForAction } from "@/lib/agent-tasks/wix-page";
 import { createWixArticleTaskForAction } from "@/lib/agent-tasks/wix-article";
+import { assertPreparation, checkPreparationDispatch, latestReadyDraft, preparationGuard, savePreparedTask, type PreparationGuard } from "@/lib/research/local-preparation";
+import { resolveSiteAuthority } from "@/lib/research/execution-authority";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -14,36 +17,95 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+type PreparationOptions = PreparationGuard & {
+  preflight?: TargetPreflight;
+  lane?: "page" | "article" | "component";
+  route?: string | null;
+};
+
+function loadAction(actionId: string) {
+  return db.researchAction.findUnique({
+    where: { id: actionId, site: { retiredAt: null } },
+    include: {
+      site: { select: { id: true, projectId: true, domain: true, connectorBinding: { select: { executor: true, status: true, generation: true } } } },
+      agentTasks: {
+        where: { status: { notIn: ["CLOSED", "COMPLETED", "FAILED", "CANCELLED"] } },
+        select: { actionRevision: true },
+      },
+    },
+  });
+}
+
 export async function createAgentTaskForAction(
   actionId: string,
   operatorInstructions?: string,
-  options: {
-    preflight?: TargetPreflight;
-    /**
-     * Which delivery lane the work belongs to. Content work defaults to the
-     * page lane; an article proposal goes to Wix Blog. Technical fixes keep
-     * the repository lane because they change site code, not page content.
-     */
-    lane?: "page" | "article" | "component";
-    route?: string | null;
-  } = {},
+  options: PreparationOptions = {},
 ) {
-  const action = await db.researchAction.findUnique({
-    where: { id: actionId },
-    include: {
-      site: { select: { id: true, domain: true, connectorBinding: { select: { executor: true, status: true, generation: true } } } },
-      drafts: { orderBy: { createdAt: "desc" }, take: 1 },
-      agentTasks: { where: { status: { in: ["READY", "RUNNING"] } }, take: 1 },
-    },
-  });
+  const action = await loadAction(actionId);
   if (!action) throw new ResearchServiceError("Research action not found", 404);
-  if (action.site.connectorBinding?.status === "ACTIVE" && action.site.connectorBinding.executor !== "crawlseo-agent") {
+  const needsClaim = action.source === "opportunity" || action.source === "monthly_review";
+  // Only a fresh claimant can replace an expired lease, via the conditional
+  // update below. An in-flight preparer must still present its original lease.
+  assertPreparation(action, options, { reclaimExpired: needsClaim && options.expectedLease === undefined });
+  await checkPreparationDispatch(action, options);
+  if ((action.projectId && action.projectId !== action.site.projectId) || (await resolveSiteAuthority(action.site)).managed) {
     throw new ResearchServiceError("This site is owned by another execution connector", 409);
   }
-  if (action.status !== "APPROVED" && action.status !== "DRAFT_READY" && !["ELIGIBLE", "QUEUED"].includes(action.preparationStatus)) {
+  if (action.status !== "APPROVED" && action.status !== "DRAFT_READY" &&
+      !(action.status === "PROPOSED" && ["ELIGIBLE", "QUEUED"].includes(action.preparationStatus))) {
     throw new ResearchServiceError("The action is not eligible for preparation", 409);
   }
 
+  if (!needsClaim) {
+    return dispatchAction(action, operatorInstructions, options);
+  }
+  // These lanes can start remote draft generation before inserting AgentTask.
+  // Claim the revision first, without holding a transaction open across I/O.
+  const now = new Date();
+  const until = new Date(now.getTime() + agentTimeouts({ batch: false }).maxRuntimeMs);
+  const claimed = await db.researchAction.updateMany({
+    where: {
+      id: actionId, revision: action.revision, siteId: action.siteId, projectId: action.projectId,
+      site: {
+        projectId: action.projectId, retiredAt: null,
+        connectorBinding: { isNot: { status: "ACTIVE", executor: { not: "crawlseo-agent" } } },
+      },
+      status: { equals: action.status, in: ["APPROVED", "DRAFT_READY"] },
+      preparationStatus: { equals: action.preparationStatus, not: "CANCELLED" },
+      preparationRequestId: null,
+      OR: [
+        { localPreparationUntil: null },
+        { localPreparationUntil: { lte: now } },
+      ],
+    },
+    data: { localPreparationUntil: until },
+  });
+  if (!claimed.count) throw new ResearchServiceError("This action changed or is already being prepared", 409);
+  try {
+    const previous = await db.agentTask.findUnique({
+      where: { actionId_actionRevision: { actionId, actionRevision: action.revision } },
+    });
+    if (previous && options.expectedRevision !== undefined) {
+      if (previous.siteId !== action.siteId || ["FAILED", "CANCELLED"].includes(previous.status)) {
+        throw new ResearchServiceError("The previous task cannot be reused; review it before retrying", 409);
+      }
+      return previous;
+    }
+    return await dispatchAction({ ...action, localPreparationUntil: until }, operatorInstructions, options);
+  } finally {
+    await db.researchAction.updateMany({
+      where: { id: actionId, revision: action.revision, localPreparationUntil: until },
+      data: { localPreparationUntil: null },
+    });
+  }
+}
+
+async function dispatchAction(
+  action: NonNullable<Awaited<ReturnType<typeof loadAction>>>,
+  operatorInstructions: string | undefined,
+  options: PreparationOptions,
+) {
+  const actionId = action.id;
   // A new page has no target yet, so it takes the page lane. An action that
   // already names a page is an update to that page and keeps the component
   // lane, which edits the page's own source instead of replacing it.
@@ -57,12 +119,14 @@ export async function createAgentTaskForAction(
   if (lane === "page") {
     return createWixPageTaskForAction({
       actionId,
+      ...preparationGuard(action),
+      dispatch: options.dispatch,
       operatorInstructions,
       route: options.route ?? null,
     });
   }
   if (lane === "article") {
-    return createWixArticleTaskForAction({ actionId, operatorInstructions });
+    return createWixArticleTaskForAction({ actionId, operatorInstructions, ...preparationGuard(action), dispatch: options.dispatch });
   }
 
   const evidence = record(action.evidence);
@@ -86,7 +150,7 @@ export async function createAgentTaskForAction(
   if (!action.targetUrl) {
     throw new ResearchServiceError("Agent tasks require a mapped page route", 409);
   }
-  if (action.agentTasks.length > 0) {
+  if (action.agentTasks.some((task) => task.actionRevision === action.revision)) {
     throw new ResearchServiceError("An open agent task already exists for this action", 409);
   }
 
@@ -95,7 +159,7 @@ export async function createAgentTaskForAction(
     throw new ResearchServiceError("No agent target is configured for this site", 409);
   }
 
-  const draft = action.drafts[0] ?? null;
+  const draft = await latestReadyDraft(action);
   const prompt = buildAgentPrompt({
     target,
     siteDomain: action.site.domain,
@@ -120,8 +184,7 @@ export async function createAgentTaskForAction(
     operatorInstructions,
   });
 
-  return db.agentTask.create({
-    data: {
+  return savePreparedTask(action, {
       siteId: action.siteId,
       actionId: action.id,
       actionRevision: action.revision,
@@ -134,8 +197,7 @@ export async function createAgentTaskForAction(
       repoPath: target.repoPath,
       route: action.targetUrl,
       branch: `agent/${action.id}`,
-    },
-  });
+  }, options);
 }
 
 export async function createAgentTaskIfEligible(
@@ -146,8 +208,9 @@ export async function createAgentTaskIfEligible(
   | { created: false; reason: string }
 > {
   const action = await db.researchAction.findUnique({
-    where: { id: actionId },
+    where: { id: actionId, site: { retiredAt: null } },
     select: {
+      revision: true,
       siteId: true,
       targetUrl: true,
       format: true,
@@ -158,7 +221,7 @@ export async function createAgentTaskIfEligible(
       site: { select: { domain: true, siteDeliveryConfig: { select: { enabled: true } } } },
       agentTasks: {
         where: { status: { notIn: ["CLOSED", "COMPLETED", "FAILED", "CANCELLED"] } },
-        select: { id: true },
+        select: { actionRevision: true },
       },
     },
   });
@@ -171,7 +234,7 @@ export async function createAgentTaskIfEligible(
   });
   if (preflight.supported && !preflight.deliverable) {
     await db.researchAction.update({
-      where: { id: actionId },
+      where: { id: actionId, revision: action.revision, status: action.status, site: { retiredAt: null } },
       data: {
         status: "DISMISSED",
         evidence: { ...evidence, preflight } as never,
@@ -181,7 +244,7 @@ export async function createAgentTaskIfEligible(
   }
   if (preflight.supported) {
     await db.researchAction.update({
-      where: { id: actionId },
+      where: { id: actionId, revision: action.revision, status: action.status, site: { retiredAt: null } },
       data: { evidence: { ...evidence, preflight } as never },
     });
   }
@@ -192,14 +255,14 @@ export async function createAgentTaskIfEligible(
     status: action.status,
     source: action.source,
     kind: action.kind,
-    hasOpenTask: action.agentTasks.length > 0,
+    hasOpenTask: action.agentTasks.some((task) => task.actionRevision === action.revision),
     hasDelivery: Boolean(action.site.siteDeliveryConfig?.enabled),
   });
   if (!decision.eligible) return { created: false, reason: decision.reason };
 
   return {
     created: true,
-    task: await createAgentTaskForAction(actionId, operatorInstructions, { preflight }),
+    task: await createAgentTaskForAction(actionId, operatorInstructions, { preflight, expectedRevision: action.revision }),
   };
 }
 
@@ -245,15 +308,16 @@ export async function updateAgentTask(
     bridgeReceiptId?: string | null;
     route?: string | null;
   },
+  expected?: { kind: string; status: import("@prisma/client").AgentTaskStatus; updatedAt: Date },
 ) {
-  const task = await db.agentTask.findUnique({ where: { id: taskId }, select: { id: true, status: true } });
+  const task = expected ?? await db.agentTask.findUnique({ where: { id: taskId }, select: { id: true, status: true } });
   if (!task) throw new ResearchServiceError("Agent task not found", 404);
   if (input.status && !canTransitionAgentTask(task.status, input.status)) {
     throw new ResearchServiceError(`Cannot move agent task from ${task.status} to ${input.status}`, 409);
   }
   const now = new Date();
   return db.agentTask.update({
-    where: { id: taskId },
+    where: { id: taskId, status: task.status, kind: expected?.kind, updatedAt: expected?.updatedAt },
     data: {
       ...(input.status ? { status: input.status } : {}),
       ...(input.result !== undefined ? { result: input.result as never } : {}),
@@ -270,5 +334,10 @@ export async function updateAgentTask(
         ? { completedAt: now }
         : {}),
     },
+  }).catch((error) => {
+    if (expected && error?.code === "P2025") {
+      throw new ResearchServiceError("The task changed. Refresh before trying again.", 409);
+    }
+    throw error;
   });
 }

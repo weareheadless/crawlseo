@@ -3,6 +3,9 @@ import type { PrismaClient } from "@prisma/client";
 import { knowledgeFieldList, knowledgeFieldText } from "@/lib/projects/business-knowledge-facts";
 import { readBrandscriptStory, trustedStorySegments } from "@/lib/brandscript/story";
 import { demandCandidateSince, researchCandidateQueries } from "@/lib/research/demand-candidates";
+import { bundleKey, matchesBundleDomain } from "@/lib/research/schedule";
+import { matchesMapScope } from "@/lib/research/map-staleness";
+import { lockActiveSite, type SiteOwner } from "@/lib/projects/site-ownership";
 import {
   buildQueryLandingPages,
   evaluateJobMapRefreshGate,
@@ -48,6 +51,7 @@ import { cleanQuery } from "@/lib/funnel/query-hygiene";
 
 export type RunTopicMapInput = {
   siteId: string;
+  expectedSite?: SiteOwner;
   month?: string;
   mode: "dry-run" | "execute";
   /** Stored with the run. `auto:` prefixes are treated as not human-reviewed. */
@@ -116,7 +120,7 @@ export async function buildJobMapProposalContext(
   previous: JobMap | null,
   options: { noSearchConsole?: boolean } = {}
 ): Promise<JobMapProposalContext> {
-  const rawData = await loadTopicMapData(db, site.id, month, null);
+  const rawData = await loadTopicMapData(db, site.id, month, null, site);
   // A new site has no measured query and still knows what buyers ask: the research
   // findings already named it. They enter the job map as unmeasured hypotheses
   // (zero impressions, no volume), so the first taxonomy is not blocked on a
@@ -126,7 +130,7 @@ export async function buildJobMapProposalContext(
     siteId: site.id,
     since: demandCandidateSince(now),
     taxonomy: null,
-    limit: 200,
+    limit: Infinity,
   });
   const formQueries = [...researchForms.candidates, ...researchForms.unclaimed];
   // `--no-search-console` simulates a new site: measured GSC queries are dropped
@@ -240,17 +244,36 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
   const now = input.now ?? new Date();
   const month = monthOf(input.month, now);
   const site = await db.site.findUnique({
-    where: { id: input.siteId },
-    select: { id: true, domain: true, projectId: true, retiredAt: true },
+    where: { id: input.siteId, project: { is: { retiredAt: null } } },
+    select: {
+      id: true,
+      domain: true,
+      projectId: true,
+      retiredAt: true,
+      siteProfile: { select: { projectId: true } },
+    },
   });
   if (!site) throw new TopicMapRunError(`site ${input.siteId} not found`, 2);
   if (site.retiredAt) throw new TopicMapRunError(`site ${site.domain} is retired`, 2);
   if (!site.projectId) throw new TopicMapRunError(`site ${site.domain} is not attached to a project`, 2);
+  if (input.expectedSite && (input.expectedSite.projectId !== site.projectId || input.expectedSite.domain !== site.domain)) {
+    throw new TopicMapRunError("topic map site changed before mapping", 2);
+  }
+  if (site.siteProfile?.projectId && site.siteProfile.projectId !== site.projectId) {
+    throw new TopicMapRunError("site profile belongs to another project", 2);
+  }
 
   const siteRef = { id: site.id, domain: site.domain, projectId: site.projectId };
+  const scope = { siteId: site.id, projectId: site.projectId, domain: site.domain, month };
   const key = topicMapKey(site.id, month);
   const existing = await db.researchRun.findFirst({ where: { siteId: site.id, idempotencyKey: key } });
+  if (existing && existing.projectId !== site.projectId) {
+    throw new TopicMapRunError("topic map belongs to another project");
+  }
   if (existing && existing.status === "COMPLETED" && !input.refresh) {
+    if (!matchesMapScope((existing.report as { map?: TopicMap } | null)?.map, scope)) {
+      throw new TopicMapRunError("stored topic map does not match the active site", 2);
+    }
     return {
       status: "existing", month, site: siteRef, jobMap: null, taxonomy: null, map: null,
       runId: existing.id, report: existing.report ?? null, stored: null,
@@ -265,8 +288,13 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
   const proposalContext = await buildJobMapProposalContext(db, siteRef, month, now, jobMap);
   const rawData: TopicMapData = proposalContext.rawData;
   const formQueries = proposalContext.formQueries;
+  const priorInputs = (existing?.report as { map?: TopicMap } | null)?.map?.inputs;
+  const newMeasurements = rawData.bundle && (
+    priorInputs?.bundleRunId !== rawData.bundle.runId ||
+    priorInputs?.bundleCompletedAt !== rawData.bundle.completedAt?.toISOString()
+  );
   let jobMapRefresh: JobMapRefreshGate | null = null;
-  if (!jobMap || input.refreshJobMap) {
+  if (!jobMap || input.refreshJobMap || newMeasurements) {
     const proposed = await proposeJobMap(proposalContext.input);
     const settlement = proposed.jobMap
       ? await settleStoryMapJobs({
@@ -330,12 +358,12 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     if (gate.status === "refused") {
       const detail = gate.issues.map((row) => `${row.title} — ${row.reason}`).join("; ");
       warnings.push(`job map refresh refused (${gate.issues.length} issues): ${detail}`);
-      if (previousJobMap) {
+      if (previousJobMap && !rawData.bundle) {
         // Keep the stored map and still build this month's taxonomy and topic
         // map from it, so the completed run stops the cycle re-proposing.
         jobMap = previousJobMap;
       } else {
-        throw new TopicMapRunError(`could not propose a job map for ${site.domain}: ${detail || "job map refresh refused"}`);
+        throw new TopicMapRunError(`job map refresh refused for ${site.domain}: ${detail || "no usable job map"}`);
       }
     } else {
       const finalMap = settlement?.jobMap ?? proposed.jobMap;
@@ -343,7 +371,6 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
         throw new TopicMapRunError(`could not propose a job map for ${site.domain}: no usable job map`);
       }
       jobMap = finalMap;
-      if (input.mode === "execute") await saveJobMap(db, site.id, jobMap);
     }
   }
   if (!jobMap) {
@@ -357,10 +384,13 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
   }
 
   const taxonomy = projectTopicTaxonomy(jobMap);
-  if (input.mode === "execute") await saveTopicTaxonomy(db, site.id, taxonomy);
-
-  const data = await loadTopicMapData(db, site.id, month, taxonomy);
+  const data = await loadTopicMapData(db, site.id, month, taxonomy, siteRef);
+  if (rawData.bundle?.runId !== data.bundle?.runId ||
+      rawData.bundle?.completedAt?.getTime() !== data.bundle?.completedAt?.getTime()) {
+    throw new TopicMapRunError("bundle changed while judging demand; retry against the current revision");
+  }
   const map = buildTopicMap(data, taxonomy.topics, undefined, jobMap);
+  if (!matchesMapScope(map, scope)) throw new TopicMapRunError("site changed while mapping demand");
 
   if (input.mode === "dry-run") {
     return {
@@ -374,15 +404,14 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     if (!map.ai.available) warnings.push(`AI review unavailable: ${map.ai.error ?? "unknown error"}`);
   }
 
-  const stored = await storeTopicMap(db, map);
-  const report = {
+  const automatic = input.approval?.startsWith("auto:") || input.approval?.startsWith("scheduled:site-cycle:");
+  const reportBase = {
     version: 1,
     // How the job map was seeded, so "the taxonomy came from research" is visible
     // in the run rather than inferred from the topics.
     demandInput: { measuredQueries: rawData.queries.length, researchForms: formQueries.length },
     map,
     checksum: topicMapChecksum(map),
-    stored,
     approvalReference: input.approval ?? null,
     ai: map.ai,
     note: map.ai.available
@@ -393,7 +422,7 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     siteId: site.id,
     projectId: site.projectId,
     kind: "SEO" as const,
-    trigger: (input.approval?.startsWith("auto:") ? "SCHEDULED" : "MANUAL") as "SCHEDULED" | "MANUAL",
+    trigger: (automatic ? "SCHEDULED" : "MANUAL") as "SCHEDULED" | "MANUAL",
     status: "COMPLETED" as const,
     title: `Topic map — ${month}`,
     brief: {
@@ -407,33 +436,66 @@ export async function runTopicMap(db: TopicMapRunDb, input: RunTopicMapInput): P
     recencyDays: 31,
     promptVersion: "topic-map-v1",
     idempotencyKey: key,
-    requestedBy: input.approval?.startsWith("auto:") ? "site-cycle" : "research-topic-map-cli",
+    requestedBy: automatic ? "site-cycle" : "research-topic-map-cli",
     startedAt: now,
     completedAt: now,
-    report: report as never,
     sourceCount: map.counts.news,
     findingCount: 0,
     actionCount: 0,
     costMicros: 0,
   };
-  const runId = existing
-    ? (await db.researchRun.update({ where: { id: existing.id }, data: { ...runData, status: "COMPLETED" }, select: { id: true } })).id
-    : (await db.researchRun.create({ data: runData, select: { id: true } })).id;
-
-  // A stored taxonomy is usable immediately, but an automatic approval says a
-  // person should still look at it. The marker is what the UI reads.
-  await recordTaxonomyApproval(db, site.id, {
-    approvedBy: input.approval ?? "cli",
-    runId,
-    month,
-    generatedAt: taxonomy.generatedAt,
-    now,
-  });
+  // All model calls finish before taking locks. Share the bundle's first-claim
+  // lock for an absent receipt and lock an existing receipt against resume.
+  const { runId, stored, report } = await db.$transaction(async (tx) => {
+    const receiptKey = bundleKey(site.id, month);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${receiptKey}))`;
+    const receipts = await tx.$queryRaw<Array<{
+      id: string; completedAt: Date | null; status: string; projectId: string | null; report: unknown; brief: unknown;
+    }>>`
+      SELECT id, "completedAt", status, "projectId", report, brief FROM "ResearchRun"
+      WHERE "siteId" = ${site.id} AND "idempotencyKey" = ${receiptKey} FOR UPDATE`;
+    const receipt = receipts[0];
+    if (receipts.length > 1 || (receipt && (
+      receipt.projectId !== siteRef.projectId || !matchesBundleDomain(receipt, siteRef.domain) || !receipt.completedAt ||
+      (receipt.status !== "COMPLETED" && receipt.status !== "PARTIAL")
+    )) || rawData.bundle?.runId !== receipt?.id ||
+        rawData.bundle?.completedAt?.getTime() !== receipt?.completedAt?.getTime()) {
+      throw new TopicMapRunError("bundle changed while judging demand; retry against the current revision");
+    }
+    if (!await lockActiveSite(tx, site.id, siteRef)) throw new TopicMapRunError("site changed or retired while mapping demand");
+    const profiles = await tx.$queryRaw<Array<{ id: string; projectId: string | null }>>`
+      SELECT id, "projectId" FROM "SiteProfile" WHERE "siteId" = ${site.id} FOR UPDATE`;
+    if (profiles[0]?.projectId && profiles[0].projectId !== siteRef.projectId) {
+      throw new TopicMapRunError("site profile ownership changed while mapping demand");
+    }
+    const current = await loadJobMap(tx, site.id);
+    if (current?.generatedAt !== previousJobMap?.generatedAt) {
+      throw new TopicMapRunError("job map changed while judging demand; retry against the current map");
+    }
+    if (jobMapRefresh?.status === "saved") await saveJobMap(tx, site.id, jobMap);
+    await saveTopicTaxonomy(tx, site.id, taxonomy);
+    const stored = await storeTopicMap(tx, map);
+    const report = { ...reportBase, stored };
+    const data = { ...runData, report: report as never };
+    const run = existing
+      ? await tx.researchRun.update({
+          where: { id: existing.id, siteId: site.id, projectId: siteRef.projectId, updatedAt: existing.updatedAt },
+          data, select: { id: true },
+        })
+      : await tx.researchRun.create({ data, select: { id: true } });
+    await recordTaxonomyApproval(tx, site.id, {
+      approvedBy: input.approval ?? "cli", runId: run.id, month, generatedAt: taxonomy.generatedAt, now,
+    });
+    return { runId: run.id, stored, report };
+  }, { timeout: 120_000 });
 
   // The job map is the plan's input: keep its hole items current after a
   // successful execute-mode refresh. A plan failure never fails the map run.
   try {
-    const plan = await refreshPlanForSite(db, site.id, { now });
+    const plan = await db.$transaction(async (tx) => {
+      if (!await lockActiveSite(tx, site.id, siteRef)) throw new TopicMapRunError("site changed or retired before plan refresh");
+      return refreshPlanForSite(tx, site.id, { now, expectedSite: siteRef });
+    }, { timeout: 120_000 });
     for (const collision of plan.collisions) {
       warnings.push(`plan collision ${formatPlanCollision(collision)}`);
     }

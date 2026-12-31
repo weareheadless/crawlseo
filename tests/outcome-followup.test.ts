@@ -60,7 +60,7 @@ function mockDb(input: { existing?: { id: string } | null; clusterId?: string | 
       task: {
         findUnique: vi.fn(async () => ({
           title: "Point the Puerto Morelos page at the queries it ranks for",
-          opportunity: { clusterId: input.clusterId ?? null },
+          opportunity: { projectId: "p1", siteId: "s1", clusterId: input.clusterId ?? null },
         })),
       },
       opportunity: {
@@ -110,27 +110,46 @@ describe("which results deserve follow-up work", () => {
 });
 
 describe("the follow-up row", () => {
+  const owner = { projectId: "p1", siteId: "s1", taskId: "t1" };
   it("opens exactly one row, deduped on the task it came from", async () => {
     const { db, created } = mockDb();
-    const first = await openOutcomeFollowUp(db as never, { projectId: "p1", taskId: "t1", measurement: measurement() });
+    const first = await openOutcomeFollowUp(db as never, { ...owner, measurement: measurement() });
     expect(first.created).toBe(true);
     expect(created).toHaveLength(1);
     expect(created[0].dedupKey).toBe(followUpDedupKey("t1"));
+    expect(created[0].siteId).toBe("s1");
     // A person still decides: the machine noticed, it did not accept.
     expect(created[0].status).toBe("detected");
     expect(created[0].detectedBy).toBe("outcome-review");
   });
 
+  it("rechecks active ownership and rejects a measurement for another task", async () => {
+    const { db, created } = mockDb();
+    const result = await openOutcomeFollowUp(db as never, { ...owner, measurement: measurement({ taskId: "other" }) });
+    expect(result.created).toBe(false);
+    expect(db.task.findUnique).not.toHaveBeenCalled();
+    db.task.findUnique.mockResolvedValueOnce(null as never);
+    const retired = await openOutcomeFollowUp(db as never, { ...owner, measurement: measurement() });
+    expect(retired.created).toBe(false);
+    expect(db.task.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        id: "t1", status: "delivered",
+        opportunity: { projectId: "p1", siteId: "s1", site: { projectId: "p1", retiredAt: null } },
+      },
+    }));
+    expect(created).toEqual([]);
+  });
+
   it("does not stack a second row on a re-run", async () => {
     const { db, created } = mockDb({ existing: { id: "already" } });
-    const result = await openOutcomeFollowUp(db as never, { projectId: "p1", taskId: "t1", measurement: measurement() });
+    const result = await openOutcomeFollowUp(db as never, { ...owner, measurement: measurement() });
     expect(result).toEqual({ created: false, reason: "a follow-up already exists for this delivery" });
     expect(created).toHaveLength(0);
   });
 
   it("carries the samples, the judgement and the next step", async () => {
     const { db, created } = mockDb();
-    await openOutcomeFollowUp(db as never, { projectId: "p1", taskId: "t1", measurement: measurement() });
+    await openOutcomeFollowUp(db as never, { ...owner, measurement: measurement() });
     const row = created[0];
     const inputs = row.scoreInputs as { followUp: Record<string, unknown> };
     expect(inputs.followUp.verdict).toBe("declined");
@@ -145,15 +164,14 @@ describe("the follow-up row", () => {
 
   it("keeps the original proposal's cluster", async () => {
     const { db, created } = mockDb({ clusterId: "cluster-7" });
-    await openOutcomeFollowUp(db as never, { projectId: "p1", taskId: "t1", measurement: measurement() });
+    await openOutcomeFollowUp(db as never, { ...owner, measurement: measurement() });
     expect(created[0].clusterId).toBe("cluster-7");
   });
 
   it("names a page when the measurement was page-scoped", async () => {
     const { db, created } = mockDb();
     await openOutcomeFollowUp(db as never, {
-      projectId: "p1",
-      taskId: "t1",
+      ...owner,
       measurement: measurement({
         scope: "page",
         query: null,

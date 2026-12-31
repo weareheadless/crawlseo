@@ -18,6 +18,18 @@ describe("chat client backoff", () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    [{ cost: 0 }, 0], [{ cost: 0.000123 }, 123], [{ total_cost: 0.000123 }, 123],
+    [{ cost: { total_cost: 0.000123 } }, 123], [{}, undefined],
+  ] as const)("preserves reported costs for %j", async (usage, expected) => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse({
+      choices: [{ message: { content: '{"ok":true}' } }], usage,
+    }));
+    const onUsage = vi.fn();
+    await chatJson({ config, system: "s", user: "u", onUsage });
+    expect(onUsage.mock.calls[0][0].costMicros).toBe(expected);
+  });
+
   it("retries a 429 and returns the parsed object", async () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")

@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 
 import { chatJson } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { upsertOpportunity, type OpportunityDb } from "@/lib/funnel/opportunity";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 import { ctrAtPosition, type ScoreInputs } from "@/lib/funnel/scoring";
 import { resolveDemand, TARGET_POSITION } from "@/lib/funnel/impact";
 import { queryFromDedupKey } from "@/lib/funnel/cluster-resolver";
@@ -87,6 +88,7 @@ export type ProposalGenerationDb = OpportunityDb &
   Pick<
     PrismaClient,
     | "site"
+    | "$transaction"
     | "researchRun"
     | "researchSource"
     | "demandMapCluster"
@@ -113,7 +115,7 @@ async function readSearchConsoleWindow(
   // than throwing and losing the whole run.
   if (typeof db.evidenceRecord?.findMany !== "function") return null;
   const rows = await db.evidenceRecord.findMany({
-    where: { projectId: input.projectId, siteId: input.siteId, supersededById: null, kind: "keyword_rank" as never },
+    where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "keyword_rank" as never },
     select: { dimensions: true },
   });
   let windowDays: number | null = null;
@@ -137,12 +139,13 @@ async function readSearchConsoleWindow(
 async function queryFromCitedEvidence(
   db: ProposalGenerationDb,
   projectId: string,
+  siteId: string,
   evidenceRefs: string[]
 ): Promise<string | null> {
   if (evidenceRefs.length === 0) return null;
   if (typeof db.evidenceRecord?.findMany !== "function") return null;
   const rows = await db.evidenceRecord.findMany({
-    where: { id: { in: evidenceRefs }, projectId },
+    where: { ...activeSiteEvidence(projectId, siteId), id: { in: evidenceRefs } },
     select: { kind: true, dimensions: true },
   });
   for (const row of rows) {
@@ -171,12 +174,12 @@ function foldQuery(value: string): string {
  */
 async function readMeasurableQueries(
   db: ProposalGenerationDb,
-  projectId: string
+  input: { projectId: string; siteId: string }
 ): Promise<Set<string>> {
   // Same rule: no evidence table means nothing is known to be sampled.
   if (typeof db.evidenceRecord?.findMany !== "function") return new Set();
   const rows = await db.evidenceRecord.findMany({
-    where: { projectId, supersededById: null, kind: "competitor_rank" as never },
+    where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "competitor_rank" as never },
     select: { dimensions: true },
   });
   const queries = new Set<string>();
@@ -283,7 +286,7 @@ async function withMeasuredWinnability(
   const query =
     queryFromDedupKey(input.dedupKey) ??
     input.query ??
-    (await queryFromCitedEvidence(db, input.projectId, input.evidenceRefs ?? []));
+    (await queryFromCitedEvidence(db, input.projectId, input.siteId, input.evidenceRefs ?? []));
   const resolved = await resolveWinProbability(db as never, {
     projectId: input.projectId,
     siteId: input.siteId,
@@ -749,6 +752,10 @@ export async function storeProposals(
     map: TopicMap;
     topicMapRunId: string;
     proposals: Proposal[];
+    /** Lock the source revision inside the write when drafting from a monthly receipt. */
+    checkRevision?: (tx: Prisma.TransactionClient) => Promise<void>;
+    /** Preserve owner edits made after the input was read, including pending rows. */
+    startedAt?: Date;
     evidenceIds: Set<string>;
     firstPartyEvidenceIds?: Set<string>;
     /** Which phase owns these proposals; the weekly sweep and the monthly pass
@@ -781,7 +788,10 @@ export async function storeProposals(
     projectId: input.projectId,
     siteId: input.siteId,
   });
-  const measurableQueries = await readMeasurableQueries(db, input.projectId);
+  const measurableQueries = await readMeasurableQueries(db, {
+    projectId: input.projectId,
+    siteId: input.siteId,
+  });
 
   for (const proposal of input.proposals) {
     const invalid = validateProposal(proposal, {
@@ -803,105 +813,151 @@ export async function storeProposals(
     // the drafting did not cite one, the leg stays empty rather than repeating
     // the same knowledge row on every card.
     const whyEvidenceIds = proposal.evidenceRefs
-      .filter((id) => input.knowledgeEvidenceIds.includes(id))
-      .slice(0, 3);
+      .filter((id) => input.knowledgeEvidenceIds.includes(id));
     const howEvidenceIds = proposal.evidenceRefs
-      .filter((id) => !input.knowledgeEvidenceIds.includes(id))
-      .slice(0, 8);
+      .filter((id) => !input.knowledgeEvidenceIds.includes(id));
+    const unchanged = Symbol("proposal unchanged");
     try {
-      // A refresh replaces the evidence this generated proposal rests on. Old
-      // membership-only edges must not linger next to the new query/SERP edges.
-      const existing = await db.opportunity.findUnique({
-        where: { projectId_dedupKey: { projectId: input.projectId, dedupKey: proposal.dedupKey } },
-        select: { id: true, status: true, parkReason: true },
+      // Resolve measured inputs before opening the short write transaction.
+      const scoreInputs = await withMeasuredWinnability(db, {
+        projectId: input.projectId,
+        siteId: input.siteId,
+        dedupKey: proposal.dedupKey,
+        targetUrl: proposal.target.url ?? null,
+        query: leadQueryFor(cluster, measurableQueries),
+        evidenceRefs: proposal.evidenceRefs,
+        windowDays: searchConsoleWindowDays,
+        inputs: proposalScoreInputs(proposal, cluster, readOfferValues(input.offers)),
       });
-      const wasClosed = existing?.status === "closed";
-      if (existing && (existing.status === "accepted" || existing.status === "in_progress" || existing.status === "rejected")) {
-        // An accepted or rejected proposal is a human decision, and for accepted
-        // work it is the task's brief. A later draft must not rewrite it.
-        continue;
-      }
-      if (existing) {
-        // A proposal that was merely not re-proposed on a previous run comes
-        // back when it is proposed again. It was parked, never closed: closure
-        // means verified fixed. A human rejection is never reopened.
+      const producer = input.detectedBy ?? "phase3:topic-map";
+      const result = await db.$transaction(async (tx) => {
+        await input.checkRevision?.(tx);
+        const evidenceRefs = [...new Set(proposal.evidenceRefs)];
+        if (evidenceRefs.length > 0) {
+          const currentEvidence = await tx.evidenceRecord.findMany({
+            where: {
+              ...activeSiteEvidence(input.projectId, input.siteId),
+              id: { in: evidenceRefs },
+            },
+            select: { id: true },
+          });
+          const currentIds = new Set(currentEvidence.map((row) => row.id));
+          if (currentIds.size !== evidenceRefs.length || evidenceRefs.some((id) => !currentIds.has(id))) {
+            throw new Error("proposal evidence changed or no longer belongs to the active site");
+          }
+        }
+        const existing = await tx.opportunity.findUnique({
+          where: {
+            projectId_siteId_dedupKey: {
+              projectId: input.projectId,
+              siteId: input.siteId,
+              dedupKey: proposal.dedupKey,
+            },
+          },
+          select: { id: true, status: true, parkReason: true, detectedBy: true, updatedAt: true },
+        });
+        if (
+          existing &&
+          (existing.status === "accepted" ||
+            existing.status === "in_progress" ||
+            existing.status === "delivered" ||
+            existing.status === "closed" ||
+            existing.status === "rejected")
+        ) {
+          return { kind: existing.status === "closed" ? "closed" : "skip" } as const;
+        }
+
+        if (existing && existing.detectedBy !== producer) return { kind: "skip" } as const;
+        if (existing && !(existing.updatedAt instanceof Date)) return { kind: "skip" } as const;
+        if (existing && input.startedAt && existing.updatedAt >= input.startedAt) return { kind: "skip" } as const;
         const autoParked =
-          existing.status === "parked" &&
+          existing?.status === "parked" &&
           (existing.parkReason === "superseded by refreshed proposal" ||
+            existing.parkReason === "superseded by refreshed timely sweep" ||
             existing.parkReason === "merged into another proposal" ||
             existing.parkReason === "dropped by critique");
-        if (autoParked) {
-          await db.opportunity.update({
-            where: { id: existing.id },
-            data: { status: "detected", parkReason: null },
+        if (existing?.status === "parked" && !autoParked) return { kind: "skip" } as const;
+
+        if (existing) {
+          const guard = await tx.opportunity.updateMany({
+            where: {
+              id: existing.id,
+              projectId: input.projectId,
+              siteId: input.siteId,
+              status: existing.status,
+              detectedBy: producer,
+              updatedAt: existing.updatedAt,
+              parkReason: existing.parkReason,
+            },
+            data: autoParked
+              ? { status: "detected", parkReason: null }
+              : { parkReason: existing.parkReason },
+          });
+          if (guard.count !== 1) return { kind: "skip" } as const;
+
+          // Replace only this producer's supporting edges. Any later failure
+          // rolls back this deletion together with every other write below.
+          await tx.evidenceEdge.deleteMany({
+            where: {
+              toType: "opportunity",
+              toId: existing.id,
+              relation: "supporting",
+              createdBy: producer,
+            },
           });
         }
-        await db.evidenceEdge.deleteMany({
-          where: {
-            toType: "opportunity",
-            toId: existing.id,
-            relation: "supporting",
-            createdBy: { in: ["phase3:topic-map", "phase5:weekly"] },
-          },
-        });
-      }
-      const record = await upsertOpportunity(db, {
-        projectId: input.projectId,
-        type,
-        dimension: DIMENSION_FOR_TYPE[type],
-        title: proposal.title,
-        summary: proposal.summary,
-        dedupKey: proposal.dedupKey,
-        detectedBy: input.detectedBy ?? "phase3:topic-map",
-        clusterId: proposal.topicSlug ? clusterIdBySlug.get(proposal.topicSlug) ?? null : null,
-        // CMP-012: the generated inputs are a starting point; the winnability inputs are
-        // replaced by stored facts at this single place, so a proposal cannot carry a
-        // literal into a score. A proposal whose query has no stored difficulty, no
-        // referring-domain sets and no crawled target page gets nulls, and the row is
-        // visibly low-confidence rather than a fabricated fair fight.
-        scoreInputs: await withMeasuredWinnability(db, {
+        const record = await upsertOpportunity(tx as unknown as OpportunityDb, {
           projectId: input.projectId,
           siteId: input.siteId,
-          dedupKey: proposal.dedupKey,
-          targetUrl: proposal.target.url ?? null,
-          query: leadQueryFor(cluster, measurableQueries),
-          // A proposal with no topic still knows its query through what it cites.
-          evidenceRefs: proposal.evidenceRefs,
-          windowDays: searchConsoleWindowDays,
-          inputs: proposalScoreInputs(proposal, cluster, readOfferValues(input.offers)),
-        }) as never,
-        whyEvidenceIds,
-        howEvidenceIds: howEvidenceIds.length > 0 ? howEvidenceIds : proposal.evidenceRefs.slice(0, 4),
-        recommendationDecision: {
-          schemaVersion: "phase3-v1",
-          source: "phase3-topic-map",
-          readiness: proposal.kind === "business" ? "needs_investigation" : "actionable",
-          lane: proposal.lane,
-          kind: proposal.kind,
+          type,
+          dimension: DIMENSION_FOR_TYPE[type],
           title: proposal.title,
           summary: proposal.summary,
-          whyNow: proposal.whyNow,
-          evidenceRefs: proposal.evidenceRefs,
-          target: proposal.target,
-          action: proposal.action,
-          expectedOutcome: proposal.expectedOutcome,
-          effort: proposal.effort,
-          confidence: proposal.confidence,
-          confidenceReason: proposal.confidenceReason,
-          expiresAt: proposal.expiresAt,
-          topicSlug: proposal.topicSlug,
-          sources: proposal.sources,
-          critique: proposal.critique ?? null,
-          pageDecision: proposal.pageDecision ?? null,
-          topicMapRunId: input.topicMapRunId,
-        },
-        recommendationVersion: "phase3-v1",
-        recommendationFingerprint: proposalHash(proposal),
-        recommendationEvidenceId: proposal.evidenceRefs[0] ?? null,
+          dedupKey: proposal.dedupKey,
+          detectedBy: producer,
+          clusterId: proposal.topicSlug ? clusterIdBySlug.get(proposal.topicSlug) ?? null : null,
+          scoreInputs: scoreInputs as never,
+          whyEvidenceIds,
+          howEvidenceIds,
+          recommendationDecision: {
+            schemaVersion: "phase3-v1",
+            source: "phase3-topic-map",
+            readiness: proposal.kind === "business" ? "needs_investigation" : "actionable",
+            lane: proposal.lane,
+            kind: proposal.kind,
+            title: proposal.title,
+            summary: proposal.summary,
+            whyNow: proposal.whyNow,
+            evidenceRefs: proposal.evidenceRefs,
+            target: proposal.target,
+            action: proposal.action,
+            expectedOutcome: proposal.expectedOutcome,
+            effort: proposal.effort,
+            confidence: proposal.confidence,
+            confidenceReason: proposal.confidenceReason,
+            expiresAt: proposal.expiresAt,
+            topicSlug: proposal.topicSlug,
+            sources: proposal.sources,
+            critique: proposal.critique ?? null,
+            pageDecision: proposal.pageDecision ?? null,
+            topicMapRunId: input.topicMapRunId,
+          },
+          recommendationVersion: "phase3-v1",
+          recommendationFingerprint: proposalHash(proposal),
+          recommendationEvidenceId: proposal.evidenceRefs[0] ?? null,
+        });
+        if ("unchanged" in record && record.unchanged === true) throw unchanged;
+        return { kind: "stored", record } as const;
       });
-      stored.push({ id: record.id, dedupKey: proposal.dedupKey });
-      if (wasClosed) reproposedClosed.push(proposal.title);
+
+      if (result.kind === "closed") {
+        reproposedClosed.push(proposal.title);
+        continue;
+      }
+      if (result.kind !== "stored") continue;
+      stored.push({ id: result.record.id, dedupKey: proposal.dedupKey });
     } catch (error) {
+      if (error === unchanged) continue;
       dropped.push({
         title: proposal.title,
         reason: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
@@ -924,7 +980,10 @@ export function renderProposalBoard(input: {
   dropped: Array<{ title: string; reason: string }>;
   critique: { available: boolean; model: string | null; summary: string | null; error: string | null };
   /** The drafting call's own note, including why it proposed nothing. */
-  drafting?: { model: string | null; summary: string | null; errors: string[]; truncations?: string[] } | null;
+  drafting?: {
+    model: string | null; summary: string | null; errors: string[];
+    notes?: string[]; truncations?: string[]; undecided?: string[];
+  } | null;
   /** What changed against the previous run of this month. */
   changes?: { updated: number; added: string[]; noLongerProposed: string[] } | null;
   /** Proposals the model drafted again although a verified closure covers them. */
@@ -1043,11 +1102,12 @@ export function renderProposalBoard(input: {
     for (const error of input.drafting?.errors ?? []) lines.push(`\n- ${error}`);
     lines.push("");
   }
-  if ((input.drafting?.truncations?.length ?? 0) > 0) {
-    lines.push("## Data omitted from the drafting call");
-    lines.push("");
-    for (const row of input.drafting?.truncations ?? []) lines.push(`- ${row}`);
-    lines.push("");
+  for (const [heading, rows] of [
+    ["Evidence coverage", input.drafting?.notes],
+    ["Data omitted from the drafting call", input.drafting?.truncations],
+    ["Undecided topics", input.drafting?.undecided],
+  ] as const) {
+    if (rows?.length) lines.push(`## ${heading}`, "", ...rows.map((row) => `- ${row}`), "");
   }
   lines.push("## Critique");
   if (input.reproposedClosed && input.reproposedClosed.length > 0) {

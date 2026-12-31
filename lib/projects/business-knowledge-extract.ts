@@ -4,9 +4,12 @@ import type { PrismaClient } from "@prisma/client";
 
 import { businessKnowledgeFieldDefinitions, writeBusinessKnowledge } from "@/lib/projects/business-knowledge";
 import { hasUsableKnowledgeFields } from "@/lib/projects/business-knowledge-facts";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
+import { fullestStoredCopyBy } from "@/lib/crawler/stored-copy";
 import { buildPageInventory } from "@/lib/research/page-inventory";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { chatJson } from "@/lib/ai/chat";
+import { requireResearchDispatch, rethrowDispatchLoss, type ResearchDispatch } from "@/lib/research/dispatch-authority";
 
 /**
  * Business knowledge extracted from the live site.
@@ -26,6 +29,7 @@ import { chatJson } from "@/lib/ai/chat";
 
 const MAX_PAGES = 10;
 const MAX_CHARS_PER_PAGE = 6_000;
+const MAX_REDIRECTS = 5;
 
 export function htmlToText(html: string): string {
   return html
@@ -39,18 +43,42 @@ export function htmlToText(html: string): string {
     .trim();
 }
 
-async function fetchPage(url: string): Promise<{ url: string; text: string; title: string } | null> {
-  try {
-    const res = await fetch(url, {
-      redirect: "follow",
+async function fetchOnSite(
+  url: string,
+  belongsToSite: (url: string) => boolean,
+  beforeAttempt?: () => void | Promise<void>,
+) {
+  const signal = AbortSignal.timeout(20_000);
+  for (let hop = 0; hop <= MAX_REDIRECTS && belongsToSite(url); hop++) {
+    await beforeAttempt?.();
+    const response = await fetch(url, {
+      redirect: "manual",
       headers: { "User-Agent": "CrawlSEO business knowledge extractor (+https://crawlseo.app)" },
-      signal: AbortSignal.timeout(20_000),
+      signal,
     });
-    if (!res.ok) return null;
-    const html = await res.text();
+    if (response.ok && belongsToSite(response.url || url)) return { url: response.url || url, body: await response.text() };
+    await response.body?.cancel();
+    const location = response.headers.get("location");
+    if (!location || ![301, 302, 303, 307, 308].includes(response.status)) break;
+    url = new URL(location, url).href;
+  }
+  return null;
+}
+
+async function fetchPage(
+  url: string,
+  belongsToSite: (url: string) => boolean,
+  beforeAttempt?: () => void | Promise<void>,
+) {
+  try {
+    const page = await fetchOnSite(url, belongsToSite, beforeAttempt);
+    if (!page) return null;
+    const html = page.body;
     const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.trim() ?? "";
-    return { url: res.url || url, text: htmlToText(html).slice(0, MAX_CHARS_PER_PAGE), title };
-  } catch {
+    const text = htmlToText(html);
+    return text ? { url: page.url, text, title } : null;
+  } catch (error) {
+    rethrowDispatchLoss(error);
     return null;
   }
 }
@@ -93,7 +121,17 @@ Rules: invent nothing. If a fact does not appear explicitly on the pages, omit t
 Values must be short, factual, in the language of the site content, and quoted verbatim when they are a name.
 Always return a JSON object. Return {} when the pages contain no extractable business fact.`;
 
-export type ExtractBusinessKnowledgeResult = {
+export type ExtractionCoverage = {
+  pagesRead: number;
+  pagesFromCrawl: number;
+  crawlPagesNotSent: number;
+  fetchCandidatesNotSent: number;
+  pagesFetched: number;
+  pagesUnreadable: number;
+  charactersNotSent: number;
+};
+
+export type ExtractBusinessKnowledgeResult = ExtractionCoverage & {
   /**
    * The language the pages are written in, which is the only source of a language
    * for a site whose profile and TLD say nothing.
@@ -105,16 +143,12 @@ export type ExtractBusinessKnowledgeResult = {
   fields: Extracted;
   /** Fields no page contains verbatim: written without an evidence URI. */
   unattributed: string[];
-  /** Pages the extractor read, with their retrieved text. */
+  /** Pages the extractor read. */
   pageUrls: string[];
   documentId: string;
   revision: number;
   state: string;
-  pagesRead: number;
-  /** Where the pages came from, so a thin extraction is not mistaken for an empty site. */
-  pagesFromCrawl: number;
-  pagesFetched: number;
-  pagesUnreadable: number;
+  preserved: string[];
 };
 
 type ExtractDb = PrismaClient;
@@ -127,7 +161,8 @@ type ExtractDb = PrismaClient;
  * extraction prompt rather than a second copy for tests.
  */
 export async function extractBusinessKnowledgeFromPages(
-  pages: Array<{ url: string; text: string; title: string }>
+  pages: Array<{ url: string; text: string; title: string }>,
+  beforeAttempt?: () => void | Promise<void>,
 ): Promise<ExtractedKnowledge> {
   if (pages.length === 0) throw new Error("no page could be fetched");
 
@@ -148,8 +183,10 @@ export async function extractBusinessKnowledgeFromPages(
       system: SYSTEM,
       user: userPrompt,
       attempts: 4,
+      beforeAttempt,
     })) as Extracted;
   } catch (error) {
+    rethrowDispatchLoss(error);
     if (!/empty response/i.test(error instanceof Error ? error.message : "")) throw error;
   }
 
@@ -181,59 +218,97 @@ function sectionOf(url: string): string {
  * is the crawl's page-type inventory, so this reads the same pages the
  * synthesizer sees rather than a second, different selection.
  */
-async function crawlExtractionPages(db: ExtractDb, siteId: string, limit: number) {
+async function crawlExtractionPages(db: ExtractDb, scope: ReturnType<typeof activeSiteEvidence>, limit: number, belongsToSite: (url: string) => boolean) {
   const crawl = await db.crawl.findFirst({
-    where: { siteId, status: "COMPLETED" },
+    where: { siteId: scope.siteId, site: scope.site, status: "COMPLETED" },
     orderBy: { finishedAt: "desc" },
     select: { id: true },
   });
-  if (!crawl) return [];
-  const inventory = buildPageInventory(
-    await db.auditPage.findMany({ where: { crawlId: crawl.id }, select: { url: true, contentScore: true } }),
-    limit
-  );
-  if (inventory.sampled.length === 0) return [];
+  if (!crawl) return { pages: [], total: 0 };
+  const entries = await db.auditPage.findMany({ where: { crawlId: crawl.id }, select: { url: true, contentScore: true } });
+  // Rank unique URLs first, then retrieve bodies for just the sample, including
+  // any retry copies. A second copy must never take another page's slot.
+  const scores = new Map<string, number>();
+  for (const { url, contentScore } of entries) {
+    if (belongsToSite(url)) scores.set(url, Math.max(scores.get(url) ?? 0, contentScore ?? 0));
+  }
+  const { sampled } = buildPageInventory(Array.from(scores, ([url, contentScore]) => ({ url, contentScore })), limit);
+  if (!sampled.length) return { pages: [], total: 0 };
   const stored = await db.auditPage.findMany({
-    where: { crawlId: crawl.id, url: { in: inventory.sampled }, contentText: { not: null } },
-    select: { url: true, title: true, contentText: true },
+    where: { crawlId: crawl.id, url: { in: sampled }, contentText: { not: null } },
+    select: { id: true, url: true, title: true, contentText: true, wordCount: true },
   });
-  return stored
-    .map((page) => ({ url: page.url, title: page.title ?? "", text: (page.contentText ?? "").slice(0, MAX_CHARS_PER_PAGE) }))
-    .filter((page) => page.text.trim().length > 0);
+  const copies = fullestStoredCopyBy(stored, (page) => page.url);
+  const pages = sampled.flatMap((url) => {
+    const page = copies.get(url);
+    return page?.contentText?.trim() ? [{ url, title: page.title ?? "", text: page.contentText }] : [];
+  });
+  return { pages, total: scores.size };
 }
 
-/**
- * Read the site's own pages and write a working business-knowledge revision.
- *
- * Pages come from the latest completed crawl first (its text is already stored
- * and its sample covers every page type), then one representative per top-level
- * sitemap section the crawl did not reach, then the root. Traffic evidence ranks
- * the candidates only when the site has never been crawled. Every source is
- * counted in the result, so a thin extraction says why it was thin.
- */
-export async function extractBusinessKnowledgeFromSite(
-  db: ExtractDb,
-  opts: { projectId: string; /** The site to read; without it, the project's first site. */ siteId?: string; dryRun?: boolean }
-): Promise<ExtractBusinessKnowledgeResult> {
+async function knowledgeSource(db: ExtractDb, opts: { projectId: string; siteId: string }) {
+  const scope = activeSiteEvidence(opts.projectId, opts.siteId);
   const project = await db.project.findUniqueOrThrow({
-    where: { id: opts.projectId },
+    where: { id: opts.projectId, retiredAt: null },
     select: {
       id: true,
       workspaceId: true,
-      name: true,
       sites: {
-        where: opts.siteId ? { id: opts.siteId } : undefined,
+        where: { id: opts.siteId, retiredAt: null },
         select: { id: true, domain: true },
-        take: 1,
-        orderBy: { createdAt: "asc" },
       },
     },
   });
   const site = project.sites[0];
-  if (!site) throw new Error(opts.siteId ? `project has no site ${opts.siteId}` : "project has no site");
+  if (project.sites.length !== 1 || site.id !== opts.siteId) throw new Error("Project does not own the requested active site");
+  const head = await db.businessKnowledgeDocument.findUnique({
+    where: { projectId: project.id },
+    select: {
+      logicalId: true, revision: true,
+      revisions: { orderBy: { revision: "desc" }, take: 1, select: { revision: true, fields: true } },
+    },
+  });
+  if (head && head.revisions[0]?.revision !== head.revision) throw new Error("Current document revision is missing");
+  const existing = head ? head.revisions[0].fields : {};
+  if (!existing || typeof existing !== "object" || Array.isArray(existing)) {
+    throw new Error("Invalid current document fields");
+  }
+  return { project, site, scope, head, existing };
+}
 
-  const crawlEvidence = await db.evidenceRecord.findMany({
-    where: { projectId: project.id, kind: "gsc_page", supersededById: null },
+type ExtractionOptions = { projectId: string; siteId: string; dryRun?: boolean; languageOnly?: boolean; dispatch?: ResearchDispatch };
+
+/** Read the active site's own pages. Pin the document before any fetch or inference. */
+export async function extractBusinessKnowledgeFromSite(db: ExtractDb, opts: ExtractionOptions) {
+  if (opts.dispatch && (opts.dispatch.projectId !== opts.projectId || opts.dispatch.siteId !== opts.siteId)) {
+    throw new Error("RESEARCH_RUN_DISPATCH_MISMATCH");
+  }
+  return extractFromSource(db, opts, await knowledgeSource(db, opts), opts.dispatch);
+}
+
+async function extractFromSource(
+  db: ExtractDb,
+  opts: ExtractionOptions,
+  { project, site, scope, head, existing }: Awaited<ReturnType<typeof knowledgeSource>>,
+  dispatch?: ResearchDispatch,
+): Promise<ExtractBusinessKnowledgeResult> {
+
+  const origin = `https://${site.domain.replace(/^https?:\/\//, "").replace(/\/$/, "")}`;
+  const host = new URL(origin).host.replace(/^www\./, "");
+  // A domain property may contain other sites on sibling subdomains.
+  const belongsToSite = (url: string) => {
+    try {
+      const parsed = new URL(url);
+      return !parsed.username && !parsed.password && ["https:", "http:"].includes(parsed.protocol) && parsed.host.replace(/^www\./, "") === host;
+    } catch {
+      return false;
+    }
+  };
+  const beforeAttempt = dispatch ? () => requireResearchDispatch(db as never, dispatch) : undefined;
+  const { pages, total } = await crawlExtractionPages(db, scope, MAX_PAGES, belongsToSite);
+  const fromCrawl = pages.length;
+  const crawlEvidence = fromCrawl ? [] : await db.evidenceRecord.findMany({
+    where: { ...scope, kind: "gsc_page" },
     select: { dimensions: true, metrics: true },
   });
   const ranked = crawlEvidence
@@ -241,28 +316,27 @@ export async function extractBusinessKnowledgeFromSite(
       url: (row.dimensions as { url?: string } | null)?.url ?? "",
       impressions: Number((row.metrics as Record<string, { value?: number }> | null)?.["first_party:impressions"]?.value ?? 0),
     }))
-    .filter((row) => row.url)
+    .filter((row) => belongsToSite(row.url))
     .sort((a, b) => b.impressions - a.impressions)
     .map((row) => row.url);
 
-  const origin = `https://${site.domain.replace(/^https?:\/\//, "").replace(/\/$/, "")}`;
   const sitemapSections: string[] = [];
   try {
-    const xml = await (await fetch(`${origin}/sitemap.xml`, { signal: AbortSignal.timeout(15_000) })).text();
+    const xml = (await fetchOnSite(`${origin}/sitemap.xml`, belongsToSite, beforeAttempt))?.body ?? "";
     const locs = [...xml.matchAll(/<loc>\s*([^<]+)\s*<\/loc>/gi)].map((match) => match[1].trim());
     const seen = new Set<string>();
     for (const loc of locs) {
+      if (!belongsToSite(loc)) continue;
       const path = new URL(loc).pathname.replace(/^\/+/, "");
       const section = path.split("/")[0] || "/";
       if (seen.has(section)) continue;
       seen.add(section);
       sitemapSections.push(loc);
     }
-  } catch {
+  } catch (error) {
+    rethrowDispatchLoss(error);
     // No sitemap: traffic pages and the root are still enough to start.
   }
-  const pages = await crawlExtractionPages(db, site.id, MAX_PAGES);
-  const fromCrawl = pages.length;
   const coveredSections = new Set(pages.map((page) => sectionOf(page.url)));
   // Without a crawl, traffic pages rank the fetch order; with one, the crawl's
   // page-type sample already leads and only uncovered sections are fetched.
@@ -273,17 +347,36 @@ export async function extractBusinessKnowledgeFromSite(
   ];
   let pagesFetched = 0;
   let pagesUnreadable = 0;
-  for (const url of [...new Set(candidates)]) {
-    if (pages.length >= MAX_PAGES) break;
+  const remaining = [...new Set(candidates)].filter((url) => !pages.some((page) => page.url === url));
+  let candidatesNotSent = 0;
+  for (const url of remaining) {
     if (pages.some((page) => page.url === url)) continue;
-    const page = await fetchPage(url);
+    if (pages.length >= MAX_PAGES) {
+      candidatesNotSent++;
+      continue;
+    }
+    const page = await fetchPage(url, belongsToSite, beforeAttempt);
     pagesFetched += 1;
-    if (page) pages.push(page);
-    else pagesUnreadable += 1;
+    if (!page) pagesUnreadable += 1;
+    else if (!pages.some(({ url }) => url === page.url)) pages.push(page);
   }
   if (pages.length === 0) throw new Error("no page could be read: the crawl stored no text and no page could be fetched");
+  let charactersNotSent = 0;
+  for (const page of pages) {
+    charactersNotSent += Math.max(0, page.text.length - MAX_CHARS_PER_PAGE);
+    page.text = page.text.slice(0, MAX_CHARS_PER_PAGE);
+  }
+  const coverage: ExtractionCoverage = {
+    pagesRead: pages.length,
+    charactersNotSent,
+    pagesFromCrawl: fromCrawl,
+    crawlPagesNotSent: total - fromCrawl,
+    fetchCandidatesNotSent: candidatesNotSent,
+    pagesFetched,
+    pagesUnreadable,
+  };
 
-  const knowledge = await extractBusinessKnowledgeFromPages(pages);
+  const knowledge = await extractBusinessKnowledgeFromPages(pages, beforeAttempt);
   const parsed = knowledge.fields;
   const normalise = (value: string) => value.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
   const attribute = (value: string | string[] | undefined): string | null => {
@@ -312,12 +405,12 @@ export async function extractBusinessKnowledgeFromSite(
     evidenceUri: attribute(parsed.businessName) ?? attribute(parsed.location) ?? pages[0].url,
   };
   const fact = (value: string | string[] | undefined, locale?: string) => {
-    if (value === undefined) return undefined;
+    if (value == null) return undefined;
     const clean = Array.isArray(value)
-      ? value.map((entry) => String(entry).trim()).filter(Boolean).slice(0, 30)
-      : String(value).trim();
-    if (Array.isArray(clean) ? clean.length === 0 : clean.length === 0) return undefined;
-    const source = attribute(value);
+      ? value.map((entry) => entry.trim()).filter(Boolean)
+      : value.trim();
+    if (!clean.length) return undefined;
+    const source = attribute(clean);
     return {
       value: clean,
       // A field is attributed only to a page that actually contains its value.
@@ -328,7 +421,7 @@ export async function extractBusinessKnowledgeFromSite(
     };
   };
 
-  const changes = Object.fromEntries(
+  const proposed = Object.fromEntries(
     Object.entries({
       businessName: fact(parsed.businessName),
       services: fact(parsed.services),
@@ -342,29 +435,23 @@ export async function extractBusinessKnowledgeFromSite(
     }).filter(([, value]) => value !== undefined)
   );
 
-  const contentLanguage = knowledge.contentLanguage;
-
-  if (opts.dryRun) {
-    return {
-      contentLanguage,
-      extracted: Object.keys(changes),
-      unattributed: Object.keys(changes).filter((field) => !attribute(parsed[field as keyof Extracted])),
-      fields: parsed,
-      pageUrls: pages.map((page) => page.url),
-      documentId: "",
-      revision: 0,
-      state: "dry-run",
-      pagesRead: pages.length,
-      pagesFromCrawl: fromCrawl,
-      pagesFetched,
-      pagesUnreadable,
-    };
+  const preserved = Object.keys(proposed).filter((key) => Object.hasOwn(existing, key));
+  const changes = Object.fromEntries(Object.entries(proposed).filter(([key]) => !preserved.includes(key)));
+  const report = {
+    contentLanguage: knowledge.contentLanguage,
+    extracted: Object.keys(proposed),
+    preserved,
+    unattributed: Object.keys(proposed).filter((key) => !proposed[key]?.provenance.evidenceUri),
+    fields: parsed,
+    pageUrls: pages.map((page) => page.url),
+    documentId: head?.logicalId ?? "",
+    revision: head?.revision ?? 0,
+    ...coverage,
+  };
+  if (opts.dryRun || opts.languageOnly || !Object.keys(changes).length) {
+    return { ...report, state: opts.dryRun ? "dry-run" : "unchanged" };
   }
 
-  const head = await db.businessKnowledgeDocument.findUnique({
-    where: { projectId: project.id },
-    select: { logicalId: true, revision: true },
-  });
   const documentId = head?.logicalId ?? `business-${project.id}`;
   const result = await writeBusinessKnowledge(
     {
@@ -372,7 +459,7 @@ export async function extractBusinessKnowledgeFromSite(
       projectId: project.id,
       documentId,
       expectedRevision: head?.revision ?? 0,
-      idempotencyKey: `crawler-extract:${project.id}:${now}`,
+      idempotencyKey: `crawler-extract:${site.id}:${now}`,
       reason: "Extracted from the live site by the crawler extractor; unverified",
       changes,
     },
@@ -382,24 +469,16 @@ export async function extractBusinessKnowledgeFromSite(
       workspaceId: project.workspaceId,
       projectId: project.id,
       scopes: ["document:write"],
-    }
+    },
+    undefined,
+    { client: db, siteId: site.id, domain: site.domain, dispatch },
   );
 
   return {
-    contentLanguage,
-    extracted: Object.keys(changes),
-    // The same page-attribution test the fact writer used: a field with no page
-    // that contains it is written with no evidence URI, and reported here.
-    unattributed: Object.keys(changes).filter((field) => !attribute(parsed[field as keyof Extracted])),
-    fields: parsed,
-    pageUrls: pages.map((page) => page.url),
+    ...report,
     documentId: result.documentId,
     revision: result.revision,
     state: result.state,
-    pagesRead: pages.length,
-    pagesFromCrawl: fromCrawl,
-    pagesFetched,
-    pagesUnreadable,
   };
 }
 
@@ -416,6 +495,7 @@ export type EnsureBusinessKnowledgeResult = {
   state: "existing" | "extracted";
   extracted: string[];
   contentLanguage: string | null;
+  coverage: ExtractionCoverage | null;
 };
 
 /**
@@ -428,34 +508,37 @@ export type EnsureBusinessKnowledgeResult = {
  */
 export async function ensureBusinessKnowledge(
   db: ExtractDb,
-  opts: { projectId: string; siteId?: string }
+  opts: { projectId: string; siteId: string; dispatch?: ResearchDispatch }
 ): Promise<EnsureBusinessKnowledgeResult> {
-  const head = await db.businessKnowledgeDocument.findUnique({
-    where: { projectId: opts.projectId },
-    select: {
-      logicalId: true,
-      revision: true,
-      revisions: { orderBy: { revision: "desc" }, take: 1, select: { fields: true } },
-    },
-  });
-  if (head && hasUsableKnowledgeFields(head.revisions[0]?.fields)) {
-    return { documentId: head.logicalId, revision: head.revision, state: "existing", extracted: [], contentLanguage: null };
+  if (opts.dispatch) {
+    if (opts.dispatch.projectId !== opts.projectId || opts.dispatch.siteId !== opts.siteId) {
+      throw new Error("RESEARCH_RUN_DISPATCH_MISMATCH");
+    }
+    await requireResearchDispatch(db as never, opts.dispatch);
+  }
+  const source = await knowledgeSource(db, opts);
+  const { head, existing } = source;
+  if (head && hasUsableKnowledgeFields(existing)) {
+    return { documentId: head.logicalId, revision: head.revision, state: "existing", extracted: [], contentLanguage: null, coverage: null };
   }
 
   let extracted: ExtractBusinessKnowledgeResult;
   try {
-    extracted = await extractBusinessKnowledgeFromSite(db, opts);
+    extracted = await extractFromSource(db, opts, source, opts.dispatch);
   } catch (error) {
+    rethrowDispatchLoss(error);
     throw new BusinessKnowledgeMissingError(error instanceof Error ? error.message.slice(0, 200) : "extraction failed");
   }
-  if (extracted.extracted.length === 0) {
+  if (extracted.state === "unchanged") {
     throw new BusinessKnowledgeMissingError(`no business fact could be extracted from ${extracted.pagesRead} page(s)`);
   }
+  const { pagesRead, pagesFromCrawl, crawlPagesNotSent, fetchCandidatesNotSent, pagesFetched, pagesUnreadable, charactersNotSent } = extracted;
   return {
     documentId: extracted.documentId,
     revision: extracted.revision,
     state: "extracted",
-    extracted: extracted.extracted,
+    extracted: extracted.extracted.filter((key) => !extracted.preserved.includes(key)),
     contentLanguage: extracted.contentLanguage,
+    coverage: { pagesRead, pagesFromCrawl, crawlPagesNotSent, fetchCandidatesNotSent, pagesFetched, pagesUnreadable, charactersNotSent },
   };
 }

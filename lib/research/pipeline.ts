@@ -1,8 +1,9 @@
 import type { PrismaClient } from "@prisma/client";
 
-import { bundleKey, findBundleRun, runMonthlyBundle, type BundleResult } from "@/lib/research/monthly-bundle";
+import { BundleError, bundleKey, findBundleRun, runMonthlyBundle, type BundleRunSummary } from "@/lib/research/monthly-bundle";
 import { runTopicMapStage } from "@/lib/research/topic-map-stage";
-import { readTopicMapStaleness } from "@/lib/research/map-staleness";
+import { consumesBundle } from "@/lib/research/map-staleness";
+import { topicMapKey, type TopicMap } from "@/lib/research/topic-map";
 import { runOpportunitiesStage } from "@/lib/research/opportunities-stage";
 import { rescoreProjectOpportunities } from "@/lib/funnel/rescore";
 
@@ -51,6 +52,8 @@ export type PipelineStageResult = {
   status: PipelineStageStatus;
   runId: string | null;
   detail: string;
+  /** A stored failure or refusal needs an explicit decision before trying again. */
+  terminal?: boolean;
 };
 
 export type PipelineResult = {
@@ -110,12 +113,16 @@ export type PipelineInput = {
    * repair must not buy data again.
    */
   refreshJobMap?: boolean;
-  /**
-   * Re-buy the paid bundle even when a completed one exists. This is the only
-   * flag that spends, and it is separate from `refresh` on purpose: one flag
-   * that did both would make every map repair a purchase.
-   */
+  /** Explicit authority to resume an incomplete bundle within its remaining allowance. */
   refreshBundle?: boolean;
+  /** Queue retries and derived repairs can only read existing receipts. */
+  reuseOnly?: boolean;
+  checkScheduledPurchase?: () => Promise<boolean>;
+  /** Bind queued work to the identity that earned its approval. */
+  projectId?: string;
+  domain?: string;
+  /** Scheduled work retains the existing detector lifecycle. */
+  opportunityProducer?: "detectors" | "drafts";
   /** Continue past a `PARTIAL` bundle. Explicit, never implicit. */
   allowPartial?: boolean;
   /** Provider caps for the bundle, when a caller wants to bound it. */
@@ -151,28 +158,27 @@ function normalizeMonth(month: string | undefined, now: Date): string {
   return month.trim();
 }
 
-/**
- * Map a bundle receipt onto a pipeline status.
- *
- * `existing` is a completed run being reused, which satisfies the gate; it is
- * not the same thing as "this call did the work", and the detail says so.
- */
-function bundleStatus(result: BundleResult): { status: PipelineStageStatus; detail: string } {
-  switch (result.status) {
-    case "completed":
-      return { status: "completed", detail: `bundle stored, ${result.paidCalls} paid calls, $${(result.totalCostMicros / 1_000_000).toFixed(4)}` };
-    case "existing":
-      return { status: "skipped", detail: `completed bundle ${result.runId} reused; nothing paid` };
-    case "planned":
-      return { status: "completed", detail: `dry run: ${result.plan.selected ? "plan built" : "plan built"}, nothing paid` };
-    case "partial":
-      return { status: "partial", detail: `bundle incomplete: ${result.error ?? "a section failed, was partial, or the cap was reached"}` };
-    case "refused":
-      return { status: "blocked", detail: result.error ?? "bundle refused" };
-    case "failed":
-    default:
-      return { status: "failed", detail: `bundle failed: ${result.error ?? "unknown error"}` };
+type Receipt = Pick<BundleRunSummary, "id" | "status" | "completedAt">;
+
+/** A competing claim can return any receipt state, including a run still in flight. */
+function receiptStage(receipt: Receipt, stored?: string, error?: string): PipelineStageResult {
+  const base = { stage: "bundle" as const, runId: receipt.id };
+  if (receipt.status === "RUNNING" || receipt.status === "QUEUED") {
+    return { ...base, status: "blocked", detail: `bundle ${receipt.id} is ${receipt.status.toLowerCase()}; no new purchase` };
   }
+  if (receipt.status === "FAILED") {
+    return { ...base, status: "failed", terminal: true, detail: `bundle failed: ${error ?? "explicit resume required"}` };
+  }
+  if (!receipt.completedAt || !Number.isFinite(Date.parse(receipt.completedAt))) {
+    return { ...base, status: "blocked", detail: "bundle has no usable completion timestamp" };
+  }
+  if (receipt.status === "PARTIAL") {
+    return { ...base, status: "partial", detail: `bundle incomplete: ${error ?? "explicit resume required"}` };
+  }
+  if (receipt.status !== "COMPLETED") {
+    return { ...base, status: "blocked", detail: `unrecognised bundle status: ${receipt.status}` };
+  }
+  return { ...base, status: stored ? "completed" : "skipped", detail: stored ?? `completed bundle ${receipt.id} reused; nothing paid` };
 }
 
 /**
@@ -183,10 +189,11 @@ function bundleStatus(result: BundleResult): { status: PipelineStageStatus; deta
  */
 async function rescoreStage(
   db: Parameters<typeof runOpportunitiesStage>[0],
-  projectId: string
+  projectId: string,
+  siteId: string
 ): Promise<string> {
   try {
-    const result = await rescoreProjectOpportunities(db as never, { projectId });
+    const result = await rescoreProjectOpportunities(db, { projectId, siteId, dryRun: false });
     if (result.changed === 0) return "no opportunity score changed";
     const top = result.movements[0];
     return `re-scored ${result.changed} opportunit${result.changed === 1 ? "y" : "ies"}${
@@ -207,12 +214,15 @@ export async function runResearchPipeline(
   const stages: PipelineStageResult[] = [];
 
   const site = await db.site.findUnique({
-    where: { id: input.siteId },
+    where: { id: input.siteId, project: { is: { retiredAt: null } } },
     select: { id: true, domain: true, projectId: true, retiredAt: true },
   });
   if (!site) throw new Error(`site ${input.siteId} not found`);
   if (site.retiredAt) throw new Error(`site ${site.domain} is retired`);
   if (!site.projectId) throw new Error(`site ${site.domain} is not attached to a project`);
+  if (input.projectId && input.projectId !== site.projectId) throw new Error("pipeline project changed");
+  if (input.domain !== undefined && input.domain !== site.domain) throw new Error("pipeline domain changed");
+  const expectedSite = { projectId: site.projectId, domain: site.domain };
 
   /**
    * Always report all three stages. A pipeline that returns two rows because it
@@ -237,82 +247,45 @@ export async function runResearchPipeline(
     return { siteId: site.id, month, mode: input.mode, stages, blockedBy };
   };
 
-  // ---- 1. bundle -----------------------------------------------------------
-  //
-  // A stage whose own preconditions are missing is a finding about the site, not
-  // a crash: inmersionfreediving has no market or country in any of business
-  // knowledge, the site profile or its domain, so the bundle cannot even plan.
-  // That must read as `failed` with the reason, so a reader sees the site needs
-  // its market filled in rather than the pipeline appearing to be broken.
-  const existingBundle = await findBundleRun(db, site.id, bundleKey(site.id, month));
-  if (input.mode === "dry-run") {
-    try {
-      const plan = await deps.bundle(db, {
-        siteId: site.id,
-        month,
-        mode: "dry-run",
-        caps: input.caps,
-        country: input.country,
-        language: input.language,
+  const key = bundleKey(site.id, month);
+  const approval = input.approval?.trim();
+  let receipt: Receipt | null = null;
+  try {
+    receipt = await findBundleRun(db, site.id, key, site.projectId, site.domain);
+    const resume = Boolean(!input.reuseOnly && input.refreshBundle &&
+      (receipt?.status === "PARTIAL" || receipt?.status === "FAILED"));
+    if (receipt && !resume) {
+      stages.push(receiptStage(receipt));
+    } else if (input.reuseOnly || (input.mode === "execute" && !approval)) {
+      stages.push({ stage: "bundle", status: "blocked", runId: receipt?.id ?? null,
+        detail: input.reuseOnly ? "no receipt to reuse; a retry cannot purchase evidence" : "execute requires an approval reference" });
+    } else {
+      const result = await deps.bundle(db, {
+        siteId: site.id, ...expectedSite, month, mode: input.mode, approval, resume,
+        checkScheduledPurchase: input.checkScheduledPurchase,
+        caps: input.caps, country: input.country, language: input.language,
       });
-      const mapped = bundleStatus(plan);
-      stages.push({ stage: "bundle", status: mapped.status, runId: plan.runId, detail: mapped.detail });
-    } catch (error) {
-      stages.push({
-        stage: "bundle",
-        status: "failed",
-        runId: null,
-        detail: `bundle cannot be planned: ${error instanceof Error ? error.message : String(error)}`,
-      });
-      return finish("bundle");
+      const row = result.receipt;
+      const base = { stage: "bundle" as const, runId: result.runId };
+      if (result.status === "planned" && input.mode === "dry-run") {
+        stages.push({ ...base, status: "completed", detail: "dry run: plan built, nothing paid" });
+      } else if (result.status === "refused" || result.status === "failed") {
+        stages.push({ ...base, status: result.status === "failed" ? "failed" : "blocked",
+          terminal: true, detail: `bundle ${result.status}: ${result.error ?? "see receipt"}` });
+      } else if (!row || !row.runId || row.runId !== result.runId || row.idempotencyKey !== key ||
+        (row.month && row.month !== month) || (receipt && receipt.id !== row.runId) ||
+        (result.status !== "existing" && result.status.toUpperCase() !== row.status)) {
+        stages.push({ ...base, status: "blocked", detail: "missing or inconsistent bundle receipt" });
+      } else {
+        receipt = { id: row.runId, status: row.status, completedAt: row.completedAt };
+        stages.push(receiptStage(receipt, result.status === "existing" ? undefined :
+          `bundle stored, ${result.paidCalls} paid calls, $${(result.totalCostMicros / 1_000_000).toFixed(4)}`, result.error));
+      }
     }
-  } else if (existingBundle?.status === "COMPLETED" && !input.refreshBundle) {
-    // The receipt is the gate. Reusing it is what stops paying twice for one
-    // month, which is the whole reason the bundle records a key.
-    stages.push({
-      stage: "bundle",
-      status: "skipped",
-      runId: existingBundle.id,
-      detail: `completed bundle ${existingBundle.id} reused; nothing paid (pass refresh to re-buy)`,
-    });
-  } else {
-    const approval = input.approval?.trim();
-    if (!approval) {
-      // No approval means no paid call. Reported, not silently skipped: a
-      // pipeline that appears to have run is worse than one that says why not.
-      stages.push({
-        stage: "bundle",
-        status: "blocked",
-        runId: null,
-        detail: "execute requires an approval reference for the paid bundle; nothing was bought and no later stage ran",
-      });
-      return finish("bundle");
-    }
-    try {
-      const bundle = await deps.bundle(db, {
-        siteId: site.id,
-        month,
-        mode: "execute",
-        approval,
-        resume: Boolean(input.refreshBundle && existingBundle),
-        caps: input.caps,
-        country: input.country,
-        language: input.language,
-      });
-      const mapped = bundleStatus(bundle);
-      stages.push({ stage: "bundle", status: mapped.status, runId: bundle.runId, detail: mapped.detail });
-    } catch (error) {
-      // A refused or failed bundle is the gate's job to report, not to throw
-      // past: the pipeline stops at this stage either way, and the caller needs
-      // the reason in the same shape as every other stage.
-      stages.push({
-        stage: "bundle",
-        status: "failed",
-        runId: null,
-        detail: `bundle did not run: ${error instanceof Error ? error.message : String(error)}`,
-      });
-      return finish("bundle");
-    }
+  } catch (error) {
+    const refused = error instanceof BundleError;
+    stages.push({ stage: "bundle", status: refused ? "blocked" : "failed", terminal: refused,
+      runId: receipt?.id ?? null, detail: `${refused ? `bundle refused (${error.exitCode})` : "bundle did not run"}: ${error instanceof Error ? error.message : String(error)}` });
   }
 
   const bundleStage = stages[0];
@@ -324,86 +297,59 @@ export async function runResearchPipeline(
     return finish("bundle");
   }
 
-  // ---- 2. topic map --------------------------------------------------------
+  const scope = { siteId: site.id, ...expectedSite, month };
+  const expected = receipt?.completedAt
+    ? { ...scope, bundleRunId: receipt.id, bundleCompletedAt: receipt.completedAt }
+    : null;
+  const existing = await db.researchRun.findFirst({
+    where: { siteId: site.id, projectId: site.projectId, idempotencyKey: topicMapKey(site.id, month) },
+    select: { id: true, status: true, report: true },
+  });
+  const priorMap = (existing?.report as { map?: TopicMap } | null)?.map;
+  const needsJudgment = !expected || existing?.status !== "COMPLETED" || !consumesBundle(priorMap, expected);
+  const refresh = Boolean(input.refresh || input.refreshJobMap || needsJudgment);
   if (input.mode === "dry-run") {
-    // Selecting queries is free; building the map is not (the job map is one
-    // model call when none is stored). A dry run reports the stage and does not
-    // start it, so the plan never spends.
-    const mapRun = await db.researchRun.findFirst({
-      where: { siteId: site.id, idempotencyKey: `topic-map:${site.id}:${month}` },
-      select: { id: true, status: true },
-    });
     stages.push({
       stage: "topic-map",
-      status: mapRun?.status === "COMPLETED" && !input.refresh ? "skipped" : "blocked",
-      runId: mapRun?.id ?? null,
-      detail:
-        mapRun?.status === "COMPLETED" && !input.refresh
-          ? `completed map ${mapRun.id} would be reused`
-          : "dry run: the topic map would run after the bundle completes; it is not started here because it costs a model call",
+      status: refresh ? "blocked" : "skipped",
+      runId: existing?.id ?? null,
+      detail: refresh ? "dry run: mapping may require a model call" : "the current map would be reused",
     });
-  } else {
-    const topicStage = await deps.topicMap(db, {
-      siteId: site.id,
-      month,
-      mode: "execute",
-      approval: input.approval,
-      refresh: input.refresh,
-      refreshJobMap: input.refreshJobMap,
-      onNote: note,
-    });
-    stages.push({
-      stage: "topic-map",
-      status:
-        topicStage.status === "completed" ? "completed" : topicStage.status === "skipped" ? "skipped" : "failed",
-      runId: topicStage.runId,
-      detail: topicStage.detail,
-    });
+    stages.push({ stage: "opportunities", status: "blocked", runId: null, detail: "dry run: proposals are not evaluated" });
+    return finish(refresh ? "topic-map" : null);
   }
-
-  const mapStage = stages[1];
-  if (!satisfiesGate(mapStage.status)) {
-    note(`topic map did not complete, so no proposals are drafted`);
+  if (!expected) return finish("bundle");
+  if (refresh && existing) note(`rebuilding map ${existing.id} against bundle ${expected.bundleRunId} at ${expected.bundleCompletedAt}`);
+  const topic = await deps.topicMap(db, {
+    siteId: site.id, expectedSite, month, mode: "execute", approval, refresh,
+    refreshJobMap: needsJudgment || input.refreshJobMap, onNote: note,
+  });
+  const { map, runId } = topic;
+  if (topic.jobMapRefresh?.status === "refused" || topic.status === "failed" || !runId || !consumesBundle(map, expected)) {
+    stages.push({ stage: "topic-map", status: "failed", runId,
+      detail: topic.jobMapRefresh?.status === "refused" ? `job map refresh refused: ${topic.detail}`
+        : topic.status === "failed" ? topic.detail : "no usable map for this site and bundle revision" });
     return finish("topic-map");
   }
+  stages.push({ stage: "topic-map", status: topic.status, runId, detail: topic.detail });
 
-  // A reused map that predates its bundle still satisfies the gate — its
-  // clusters are real, just older than the evidence — but the staleness follows
-  // the result, so drafting over an out-of-date map is stated rather than left
-  // buried in a detail string a reader has to parse.
-  let mapIsStale = false;
-  if (input.mode === "execute" && mapStage.status === "skipped") {
-    const staleness = await readTopicMapStaleness(db, { siteId: site.id, month });
-    if (staleness && staleness.state !== "current") {
-      mapIsStale = true;
-      note(`topic map is ${staleness.state}: ${staleness.detail}`);
-    }
-  }
-
-  // ---- 3. opportunities ----------------------------------------------------
-  if (input.mode === "dry-run") {
-    const opportunityRun = await db.researchRun.findFirst({
-      where: { siteId: site.id, idempotencyKey: `opportunities:${site.id}:${month}` },
-      select: { id: true, status: true },
-    });
-    stages.push({
-      stage: "opportunities",
-      status: opportunityRun?.status === "COMPLETED" && !input.refresh ? "skipped" : "blocked",
-      runId: opportunityRun?.id ?? null,
-      detail:
-        opportunityRun?.status === "COMPLETED" && !input.refresh
-          ? `completed proposals ${opportunityRun.id} would be reused`
-          : "dry run: proposals would be drafted after the topic map completes; not started here because it costs a model call",
-    });
+  if (input.opportunityProducer === "detectors") {
+    const { refreshFunnelForSite } = await import("@/lib/funnel/backfill");
+    const detection = await refreshFunnelForSite(db, site.id, { detectedBy: "bundle-job", expectedSite });
+    stages.push({ stage: "opportunities", status: "completed", runId: null,
+      detail: `detectors: ${detection.created} created, ${detection.updated} updated, ${detection.disabled.length} unavailable` });
     return finish(null);
   }
 
   const opportunityStage = await deps.opportunities(db, {
     siteId: site.id,
+    expectedSite,
     month,
     mode: "execute",
     approval: input.approval,
     refresh: input.refresh,
+    allowPartial: input.allowPartial,
+    expectedMap: { runId, generatedAt: map.generatedAt, bundleRunId: expected.bundleRunId, bundleCompletedAt: expected.bundleCompletedAt },
     onNote: note,
   });
   // Re-score before reporting, so a board read seconds after the pipeline is current.
@@ -412,7 +358,7 @@ export async function runResearchPipeline(
   // it. A re-score failure must not fail the pipeline — the work is drafted and the
   // board is merely stale, which the nightly sweep will fix — so it is reported on the
   // stage's detail rather than thrown.
-  const rescore = await rescoreStage(db, site.projectId);
+  const rescore = opportunityStage.status === "completed" ? await rescoreStage(db, site.projectId, site.id) : null;
 
   stages.push({
     stage: "opportunities",
@@ -423,12 +369,7 @@ export async function runResearchPipeline(
           ? "skipped"
           : "failed",
     runId: opportunityStage.runId,
-    detail: [
-      mapIsStale
-        ? `${opportunityStage.detail}; drafted from a topic map that is older than its bundle`
-        : opportunityStage.detail,
-      rescore,
-    ]
+    detail: [opportunityStage.detail, rescore]
       .filter(Boolean)
       .join("; "),
   });

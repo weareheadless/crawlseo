@@ -265,6 +265,9 @@ describe("canonical recommendation integrity", () => {
     }));
     const updates: Array<{ data: { status?: string; parkReason?: string } }> = [];
     const db = {
+      evidenceRecord: { findUnique: async () => ({ dimensions: {
+        findingId: "f1", recommendationDecisionJson: JSON.stringify(decision), recommendationFinalPacketJson: JSON.stringify(p),
+      } }) },
       opportunity: {
         findUnique: async () => ({ id: "op-1", status: "detected" }),
         update: async (args: { data: { status?: string; parkReason?: string } }) => {
@@ -274,7 +277,7 @@ describe("canonical recommendation integrity", () => {
       },
       evidenceEdge: { findMany: async () => [] },
     } as never;
-    await publishDecision(db, { projectId: "p1", decision, findingType: "CONCERN", evidenceId: "e1" });
+    await publishDecision(db, { projectId: "p1", siteId: "s1", decision, findingType: "CONCERN", evidenceId: "e1" });
     expect(updates[0]?.data.status).toBe("parked");
     expect(updates[0]?.data.parkReason).toBe("decision_rejected");
   });

@@ -416,6 +416,7 @@ export async function persistMonthlyInterventions(input: {
   siteDomain?: string;
   now?: Date;
 }): Promise<InterventionWriteResult> {
+  if (!input.projectId || !input.siteId) throw new Error("Monthly intervention writes require a project and site");
   const result: InterventionWriteResult = {
     created: 0,
     updated: 0,
@@ -484,7 +485,7 @@ export async function persistMonthlyInterventions(input: {
   const projectId = input.projectId;
   const dedupKeys = [...new Set(plans.map((plan) => plan.dedupKey))];
   const existingRows = (await input.db.opportunity.findMany({
-    where: { projectId, dedupKey: { in: dedupKeys } },
+    where: { projectId, siteId: input.siteId, dedupKey: { in: dedupKeys } },
     select: {
       id: true,
       dedupKey: true,
@@ -523,6 +524,7 @@ export async function persistMonthlyInterventions(input: {
         data: {
           ...plan.data,
           projectId,
+          siteId: input.siteId,
           dedupKey: plan.dedupKey,
           status: "detected",
           scoreValue: null,
@@ -569,6 +571,7 @@ export async function persistMonthlyInterventions(input: {
           where: {
             id: existing.id,
             projectId,
+            siteId: input.siteId,
             status: "detected",
             decidedBy: null,
             decidedAt: null,
@@ -613,7 +616,7 @@ export async function persistMonthlyInterventions(input: {
   }
   if (reasonsByCard.size > 0) {
     const sourceRows = (await input.db.opportunity.findMany({
-      where: { projectId, id: { in: [...reasonsByCard.keys()] } },
+      where: { projectId, siteId: input.siteId, id: { in: [...reasonsByCard.keys()] } },
       select: {
         id: true,
         status: true,
@@ -631,6 +634,7 @@ export async function persistMonthlyInterventions(input: {
         where: {
           id: row.id,
           projectId,
+          siteId: input.siteId,
           status: "detected",
           decidedBy: null,
           decidedAt: null,

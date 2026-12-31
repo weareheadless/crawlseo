@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { TYPES_THE_TOPIC_MAP_PRODUCES } from "@/lib/funnel/backfill";
+import { retireLegacyOpportunitiesForTopicMap, TYPES_THE_TOPIC_MAP_PRODUCES } from "@/lib/funnel/backfill";
+import { ALL_CAPABILITIES, activeTopicMapTypes, detectorTypes } from "@/lib/funnel/capabilities";
 import { opportunityTypesTheTopicMapCanProduce } from "@/lib/research/opportunity-generation";
 
 /**
@@ -63,5 +64,89 @@ describe("the topic map's coverage is a checked claim, not an assumption", () =>
     // would write the same findings and the board would show each one twice.
     expect(TYPES_THE_TOPIC_MAP_PRODUCES.length).toBeGreaterThan(0);
     expect(TYPES_THE_TOPIC_MAP_PRODUCES).toContain("O3_content_gap");
+  });
+});
+
+describe("topic-map ownership requires active site drafts, not clusters", () => {
+  it("does not retire detector types when the site has clusters but no phase-3 draft", async () => {
+    const opportunity = {
+      findMany: vi.fn(async () => []),
+      count: vi.fn(async () => 0),
+      updateMany: vi.fn(async () => ({ count: 0 })),
+    };
+    const result = await retireLegacyOpportunitiesForTopicMap({
+      demandMapCluster: { count: async () => 20 },
+      opportunity,
+    } as never, "project", "site-one");
+    expect(result).toEqual({ modelled: 0, parked: 0, unreplaced: 0, topicMapTypes: [] });
+    expect(detectorTypes(result.topicMapTypes)).toEqual(ALL_CAPABILITIES);
+  });
+
+  it("transfers and parks only the active detected type for the exact project/site", async () => {
+    const findMany = vi.fn(async (args: { where: Record<string, unknown> }) =>
+      args.where.siteId === "site-one" ? [{ type: "O3_content_gap" as const }] : []);
+    const updateMany = vi.fn(async () => ({ count: 2 }));
+    const count = vi.fn(async () => 13);
+    const result = await retireLegacyOpportunitiesForTopicMap({
+      demandMapCluster: { count: async () => 20 },
+      opportunity: { findMany, count, updateMany },
+    } as never, "project", "site-one");
+    expect(result.modelled).toBe(1);
+    expect(result.topicMapTypes).toEqual(["O3_content_gap"]);
+    expect(findMany).toHaveBeenCalledWith({
+      where: {
+        projectId: "project",
+        siteId: "site-one",
+        detectedBy: "phase3:topic-map",
+        status: "detected",
+        type: { in: [...TYPES_THE_TOPIC_MAP_PRODUCES] },
+      },
+      select: { type: true },
+      distinct: ["type"],
+    });
+    expect(result.parked).toBe(2);
+    expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        projectId: "project",
+        siteId: "site-one",
+        detectedBy: { notIn: ["phase3:topic-map", "phase5:weekly", "monthly-review", "outcome-review"] },
+        type: { in: ["O3_content_gap"] },
+      }),
+    }));
+    expect(detectorTypes(result.topicMapTypes)).toEqual(ALL_CAPABILITIES.filter((type) => type !== "O3_content_gap"));
+    expect(await activeTopicMapTypes({ opportunity: { findMany } } as never, "project", "site-two")).toEqual([]);
+    expect(count).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ type: { notIn: ["O3_content_gap"] } }),
+    }));
+  });
+
+  it("does not suppress unrepresented overlap detectors after a partial nonempty draft", async () => {
+    // A partial run can persist a valid proposal while leaving other map types undecided.
+    const findMany = vi.fn(async () => [{ type: "O3_content_gap" as const }]);
+    const active = await activeTopicMapTypes({ opportunity: { findMany } } as never, "project", "site-one");
+    const detectorOwned = detectorTypes(active);
+    expect(active).toEqual(["O3_content_gap"]);
+    expect(detectorOwned).toContain("O4_aeo_citation_gap");
+    expect(detectorOwned).toContain("O7_technical_defect");
+    expect(detectorOwned).toContain("O11_freshness_decay");
+    expect(detectorOwned).toContain("O14_offer_positioning_gap");
+    expect(detectorOwned).not.toContain("O3_content_gap");
+  });
+
+  it("keeps all nine detector capabilities when all five map types are active", async () => {
+    const findMany = vi.fn(async () => TYPES_THE_TOPIC_MAP_PRODUCES.map((type) => ({ type })));
+    const updateMany = vi.fn(async () => ({ count: 5 }));
+    const result = await retireLegacyOpportunitiesForTopicMap({
+      demandMapCluster: { count: async () => 0 },
+      opportunity: { findMany, count: vi.fn(async () => 9), updateMany },
+    } as never, "project", "site-one");
+    expect(result.topicMapTypes).toEqual(TYPES_THE_TOPIC_MAP_PRODUCES);
+    expect(detectorTypes(result.topicMapTypes)).toEqual(
+      ALL_CAPABILITIES.filter((type) => !TYPES_THE_TOPIC_MAP_PRODUCES.includes(type))
+    );
+    expect(detectorTypes(result.topicMapTypes)).toHaveLength(9);
+    expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ type: { in: TYPES_THE_TOPIC_MAP_PRODUCES } }),
+    }));
   });
 });

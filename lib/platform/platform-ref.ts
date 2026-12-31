@@ -7,8 +7,8 @@ import { PlatformHttpError } from "@/lib/platform/http-error";
  * A project is `platform:<customerId>`: the external id CrawlSEO already stores on every
  * project the platform registered. A site is `platform:<customerId>:<siteRef>`, where the
  * siteRef is the platform's own site id; `platform:<customerId>` alone, used where a site is
- * expected, means the project's oldest live site, exactly as the board and brief routes pick
- * one. A customer that has no site of its own on the platform has no siteRef yet and is still
+ * expected, means the project's oldest live site on legacy routes. Opportunity routes require
+ * an unambiguous live site. A customer without a site on the platform has no siteRef yet and is still
  * reachable at project level.
  *
  * Anything that does not start with `platform:` is CrawlSEO's own id and is returned as-is,

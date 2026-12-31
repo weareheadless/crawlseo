@@ -178,19 +178,17 @@ describe("plan board UI", () => {
     expect(html).toContain("Done when every product page can be found and is linked from the job&#x27;s main page.");
     expect(html).toContain("Now: 1 · When added: 2");
     expect(html).toContain("What is counted: Product pages not reachable from the job&#x27;s main page");
-    expect(html).toContain("Why this month:");
-    expect(html).toContain("One of the first open jobs in plan order");
+    expect(html).not.toContain("Why this month:");
     expect(html).toContain("monthly review");
     expect(html).toContain("Details for agents");
     // Later step (ranks) is collapsed under the card, not the active step.
     expect(html).toContain("Other steps · 1");
     expect(html).toContain("Accept / Dismiss (proposed)");
-    // The rest of the board is folded, not in This month's open list first.
-    expect(html.indexOf("This month")).toBeLessThan(html.indexOf("Rest of the board"));
-    expect(html).toContain("Rest of the board · 1");
+    const text = html.replace(/<[^>]+>/g, "");
+    expect(text).toContain("Open jobs· 6");
     expect(html).toContain("Job B");
     expect(html).toContain("job-h");
-    expect(html).toContain("Done, closed or dismissed · 2");
+    expect(text).toContain("Done, closed or dismissed · 2");
     expect(html).toContain("Closed — no longer seen");
     expect(html).toContain("Done");
     // Opportunity cards sit under their job; duplicates folded with flags in
@@ -217,7 +215,7 @@ describe("plan board UI", () => {
     expect(details).toContain("crawl:c1");
     expect(details).toContain("&quot;role&quot;: &quot;offer&quot;");
     // Outside the plan is folded with off-story reasons and outside cards.
-    expect(html).toContain("Outside the plan · 2");
+    expect(text).toContain("Outside the plan · 2");
     expect(html).toContain("Travellers looking for a hospital.");
     expect(html).toContain("Update the rental page");
     expect(html).toContain("rental searches serve no segment");

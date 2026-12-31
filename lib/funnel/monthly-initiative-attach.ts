@@ -119,7 +119,7 @@ export async function attachDetectedCardsToInitiatives(
 
   const kept = keptCardIds(review.review);
   const cards = await db.opportunity.findMany({
-    where: { projectId: input.projectId, status: "detected", initiativeId: null },
+    where: { projectId: input.projectId, siteId: input.siteId, status: "detected", initiativeId: null },
     select: {
       id: true,
       type: true,
@@ -142,7 +142,13 @@ export async function attachDetectedCardsToInitiatives(
     const initiativeId = byPage.get(key);
     if (!initiativeId) continue;
     const written = await db.opportunity.updateMany({
-      where: { id: card.id, projectId: input.projectId, status: "detected", initiativeId: null },
+      where: {
+        id: card.id,
+        projectId: input.projectId,
+        siteId: input.siteId,
+        status: "detected",
+        initiativeId: null,
+      },
       data: { initiativeId },
     });
     attached += written.count;

@@ -6,6 +6,7 @@ const h = vi.hoisted(() => {
     events: [] as string[],
     config: { enabled: true, bridgeAlias: "example", repoPath: "/tmp/repo" },
     site: { domain: "example.com", siteProfile: { language: "fr" } },
+    publishStatus: "verified" as "verified" | "pending" | "failed",
   };
   return { state };
 });
@@ -64,7 +65,7 @@ vi.mock("@/lib/delivery/wix-early-packet", () => ({
     h.state.events.push("live-check:packet:start");
     await new Promise((resolve) => setTimeout(resolve, 0));
     h.state.events.push("live-check:packet:end");
-    return { status: "verified", attempts: 1, publishes: 1, packetKey: "key1", seo: null, pages: [] };
+    return { status: h.state.publishStatus, attempts: 1, publishes: 1, packetKey: "key1", seo: null, pages: [] };
   }),
   deliverWixPageComponent: vi.fn(),
   checkComponentPlacement: vi.fn(),
@@ -72,24 +73,17 @@ vi.mock("@/lib/delivery/wix-early-packet", () => ({
 
 import { finalizeDeliveredPage } from "@/lib/agent-tasks/wix-page";
 
+const input = {
+  alias: "example", route: "/agenda", url: "https://example.com/agenda",
+  siteName: "example.com", html: "<h1>Agenda</h1>", beforeWrite: vi.fn(async () => {}),
+};
+const pages = [{ url: input.url, packetKey: "key1" }];
+
 describe("finalizeDeliveredPage", () => {
   it("runs packet writes, seo-tags, publish and live check in order", async () => {
     // Packet writes happen in deliver(), before finalizeDeliveredPage starts.
     h.state.events = ["writes"];
-    const result = await finalizeDeliveredPage(
-      { id: "task-1", siteId: "site-1", route: "/agenda" },
-      {
-        delivery: {
-          variants: [{
-            route: "/agenda",
-            url: "https://example.com/agenda",
-            packetKey: "key1",
-            isDefault: true,
-            seoHead: null,
-          }],
-        },
-      },
-    );
+    const result = await finalizeDeliveredPage(input, pages);
 
     expect(result.error).toBeNull();
     expect(result.publish?.status).toBe("verified");
@@ -107,5 +101,13 @@ describe("finalizeDeliveredPage", () => {
     ]);
     // Nothing writes tags after the publish.
     expect(h.state.events.slice(h.state.events.indexOf("publish:start"))).not.toContain("seo-tags:start");
+  });
+
+  it("reports a non-verified publish instead of treating delivery as complete", async () => {
+    h.state.publishStatus = "pending";
+    const result = await finalizeDeliveredPage(input, pages);
+
+    expect(result.publish?.status).toBe("pending");
+    expect(result.error).toMatch(/Publication non confirmée/);
   });
 });

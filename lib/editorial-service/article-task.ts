@@ -1,7 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ResearchServiceError } from "@/lib/research/service";
-import { updateAgentTask } from "@/lib/agent-tasks/service";
+import { assertPreparation, checkPreparationDispatch, verifyPreparation, type PreparationGuard } from "@/lib/research/local-preparation";
 import { addAgentMessage } from "@/lib/agent-tasks/chat";
 import { enqueueJob } from "@/lib/jobs/queue";
 import { JobKind } from "@prisma/client";
@@ -10,7 +10,6 @@ import {
   editorialTerminal,
   getEditorialPost,
   type EditorialArtifact,
-  type EditorialPost,
 } from "@/lib/editorial-service/client";
 import { buildEditorialBrief } from "@/lib/editorial-service/brief";
 
@@ -29,78 +28,51 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
-export async function startEditorialArticleTask(input: {
+export async function startEditorialArticleTask(input: PreparationGuard & {
   actionId: string;
   operatorInstructions?: string;
 }) {
   const action = await db.researchAction.findUnique({
-    where: { id: input.actionId },
-    select: {
-      id: true,
-      siteId: true,
-      revision: true,
-      title: true,
-      recommendation: true,
-      targetUrl: true,
-      evidence: true,
-      site: { select: { projectId: true } },
-      agentTasks: {
-        where: { status: { notIn: ["CLOSED", "COMPLETED", "FAILED", "CANCELLED"] } },
-        select: { id: true },
-      },
-    },
+    where: { id: input.actionId, revision: input.expectedRevision, site: { retiredAt: null } },
+    include: { site: { select: { projectId: true } } },
   });
   if (!action) throw new ResearchServiceError("Research action not found", 404);
-  if (action.agentTasks.length > 0) {
-    throw new ResearchServiceError("An open agent task already exists for this action", 409);
-  }
+  assertPreparation(action, input);
+  await checkPreparationDispatch(action, input);
 
   // One task per action revision. A failed attempt on the same revision is
   // reopened rather than duplicated, so a held or errored article can be retried
   // after the human fixes the brief.
   const previous = await db.agentTask.findUnique({
     where: { actionId_actionRevision: { actionId: action.id, actionRevision: action.revision } },
-    select: { id: true, status: true },
+    select: { id: true, status: true, kind: true, siteId: true, updatedAt: true },
   });
-  if (previous && !["FAILED", "CANCELLED"].includes(previous.status)) {
+  if (previous && (previous.siteId !== action.siteId || previous.kind !== "wix_article" ||
+      !["FAILED", "CANCELLED"].includes(previous.status))) {
     throw new ResearchServiceError(`An agent task for revision ${action.revision} already exists`, 409);
   }
 
   const { brief, tenant, locale } = await buildEditorialBrief({
     actionId: action.id,
     operatorInstructions: input.operatorInstructions,
-    fresh: Boolean(previous),
+    retryOf: previous?.updatedAt,
+    expectedRevision: action.revision,
   });
+  await verifyPreparation(db, action);
+  // The brief may take long enough for this dispatch attempt to be superseded.
+  // Revalidate at the external boundary, then lock again with task/job creation.
+  await checkPreparationDispatch(action, input);
   const created = await createEditorialPost(brief);
+  const intent = record(action.evidence).intent;
   const result = {
     editorial: { post_id: created.postId, tenant, locale, state: created.state },
     action_revision: action.revision,
-    intent: typeof record(action.evidence).intent === "string"
-      ? record(action.evidence).intent
-      : "informational",
+    intent: typeof intent === "string" ? intent : "informational",
   };
 
-  if (previous) {
-    await updateAgentTask(previous.id, { status: "READY" });
-    await updateAgentTask(previous.id, {
-      status: "RUNNING",
-      result: result as never,
-      errorCode: null,
-      route: action.targetUrl ?? null,
-    });
-    await enqueueJob({
-      siteId: action.siteId,
-      projectId: action.site.projectId,
-      kind: JobKind.EDITORIAL_ARTICLE,
-      payload: { agentTaskId: previous.id, postId: created.postId },
-      idempotencyKey: `editorial:${created.postId}`,
-      maxAttempts: 10,
-    });
-    return db.agentTask.findUniqueOrThrow({ where: { id: previous.id } });
-  }
-
-  const task = await db.agentTask.create({
-    data: {
+  return db.$transaction(async (tx) => {
+    await verifyPreparation(tx, action, input);
+    const data = {
       siteId: action.siteId,
       actionId: action.id,
       actionRevision: action.revision,
@@ -117,28 +89,33 @@ export async function startEditorialArticleTask(input: {
       repoPath: "",
       route: action.targetUrl ?? null,
       branch: null,
-      status: "RUNNING",
+      status: "RUNNING" as const,
       startedAt: new Date(),
-      result: result as never,
-    },
-  });
-
-  await enqueueJob({
-    siteId: action.siteId,
-    projectId: action.site.projectId,
-    kind: JobKind.EDITORIAL_ARTICLE,
-    payload: { agentTaskId: task.id, postId: created.postId },
-    idempotencyKey: `editorial:${created.postId}`,
-    // Editorial can take several minutes. A claim that is lost to a restart
-    // must not consume the whole budget before a worker finishes the poll.
-    maxAttempts: 10,
-  });
-
-  return task;
-}
-
-function artifactOf(post: EditorialPost, locale: string): EditorialArtifact | null {
-  return post.artifacts[locale] ?? Object.values(post.artifacts)[0] ?? null;
+      result,
+    };
+    const task = previous
+      ? await tx.agentTask.update({
+          where: {
+            id: previous.id, siteId: action.siteId, actionId: action.id, actionRevision: action.revision,
+            kind: previous.kind, status: previous.status, updatedAt: previous.updatedAt,
+          },
+          data: { ...data, completedAt: null, draftId: null, errorCode: null },
+        })
+      : await tx.agentTask.create({ data });
+    const job = await enqueueJob({
+      siteId: action.siteId,
+      projectId: action.site.projectId,
+      kind: JobKind.EDITORIAL_ARTICLE,
+      payload: { agentTaskId: task.id, postId: created.postId },
+      idempotencyKey: `editorial:${created.postId}`,
+      maxAttempts: 10,
+    }, tx);
+    if (job.projectId !== action.site.projectId || record(job.payload).agentTaskId !== task.id ||
+        record(job.payload).postId !== created.postId || !["PENDING", "RUNNING"].includes(job.status)) {
+      throw new ResearchServiceError("Editorial poll job does not match the current task", 409);
+    }
+    return task;
+  }, { isolationLevel: "Serializable" });
 }
 
 function claimCounts(artifact: EditorialArtifact) {
@@ -157,84 +134,79 @@ function claimCounts(artifact: EditorialArtifact) {
  */
 export async function reconcileEditorialArticleTask(
   agentTaskId: string,
+  expected?: { siteId: string; postId: string },
 ): Promise<"waiting" | "review" | "failed"> {
   const task = await db.agentTask.findUnique({
-    where: { id: agentTaskId },
-    select: { id: true, kind: true, status: true, siteId: true, actionId: true, result: true },
+    where: { id: agentTaskId, siteId: expected?.siteId, site: { retiredAt: null } },
+    include: { action: true },
   });
-  if (!task || task.kind !== "wix_article") return "failed";
-  if (task.status !== "RUNNING") return task.status === "AWAITING_REVIEW" ? "review" : "failed";
-
+  if (!task || task.kind !== "wix_article" || !task.action) return "failed";
+  const action = task.action;
   const editorial = record(record(task.result).editorial);
   const postId = typeof editorial.post_id === "string" ? editorial.post_id : "";
-  const locale = typeof editorial.locale === "string" ? editorial.locale : "en";
-  const actionRevision = typeof record(task.result).action_revision === "number"
-    ? record(task.result).action_revision
-    : null;
+  const locale = typeof editorial.locale === "string" ? editorial.locale : "";
+  if ((expected && postId !== expected.postId) || task.siteId !== action.siteId ||
+      task.actionRevision !== action.revision || record(task.result).action_revision !== action.revision) return "failed";
+  if (task.status !== "RUNNING") return task.status === "AWAITING_REVIEW" ? "review" : "failed";
+  if (!["APPROVED", "DRAFTING", "DRAFT_READY", "PROPOSED"].includes(action.status)) return "failed";
+  // A fast worker can claim the job before its dispatcher has released the preparation lease.
+  if (action.localPreparationUntil && action.localPreparationUntil.getTime() > Date.now()) return "waiting";
+  assertPreparation(action, {});
   const storedIntent = record(task.result).intent;
   const intent = typeof storedIntent === "string" ? storedIntent : "informational";
-  if (!postId) {
-    await updateAgentTask(task.id, {
-      status: "FAILED",
-      errorCode: "EDITORIAL_POST_ID_MISSING",
-      result: { ...record(task.result), editorialError: "The task has no editorial post id" } as never,
-    });
-    return "failed";
+  const post = postId ? await getEditorialPost(postId) : null;
+  if (post && (post.id !== postId || post.tenant !== editorial.tenant)) {
+    throw new ResearchServiceError("Editorial returned a different post or tenant", 409);
   }
+  const where = {
+    id: task.id, siteId: task.siteId, kind: task.kind, status: "RUNNING", updatedAt: task.updatedAt,
+    actionId: action.id, actionRevision: action.revision, result: { equals: task.result ?? Prisma.DbNull },
+  } satisfies Prisma.AgentTaskWhereUniqueInput;
+  const outcome = await db.$transaction(async (tx) => {
+    await verifyPreparation(tx, action);
+    const progress = { ...editorial, state: post?.state ?? "failed" };
+    if (post && !editorialTerminal(post.state)) {
+      await tx.agentTask.update({
+        where, data: { result: { ...record(task.result), editorial: progress } as Prisma.InputJsonValue },
+      });
+      return { status: "waiting", message: null } as const;
+    }
+    const artifact = post?.artifacts[locale];
+    if (!post || !["ready", "published"].includes(post.state) || !artifact || artifact.locale !== locale ||
+        !["verified", "published"].includes(artifact.status) || !artifact.content_hash) {
+      const code = !post ? "POST_ID_MISSING" : ["ready", "published"].includes(post.state)
+        ? "ARTIFACT_INVALID" : post.state.toUpperCase();
+      const reason = post?.error || code;
+      await tx.agentTask.update({
+        where, data: {
+          status: "FAILED", completedAt: new Date(), errorCode: `EDITORIAL_${code}`,
+          result: {
+            ...record(task.result), editorial: { ...progress, error: reason }, editorialError: reason,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      return { status: "failed", message: `Editorial: ${reason}. No verified draft is available for review.` } as const;
+    }
 
-  const post = await getEditorialPost(postId);
-  if (!editorialTerminal(post.state)) {
-    await updateAgentTask(task.id, {
-      result: { ...record(task.result), editorial: { ...editorial, state: post.state } } as never,
+    // An interrupted older worker may have stored a draft before linking it.
+    const existing = await tx.contentDraft.findFirst({
+      where: {
+        siteId: task.siteId, actionId: action.id, provider: "editorial", format: "article",
+        AND: [
+          { brief: { path: ["action", "id"], equals: action.id } },
+          { brief: { path: ["action", "revision"], equals: action.revision } },
+          { brief: { path: ["editorial", "post_id"], equals: post.id } },
+          { brief: { path: ["editorial", "content_hash"], equals: artifact.content_hash } },
+        ],
+      },
+      orderBy: { createdAt: "desc" },
+      select: { id: true },
     });
-    return "waiting";
-  }
-
-  if (post.state === "held" || post.state === "failed" || post.state === "cancelled") {
-    const reason = post.error || post.state;
-    await updateAgentTask(task.id, {
-      status: "FAILED",
-      errorCode: `EDITORIAL_${post.state.toUpperCase()}`,
-      result: {
-        ...record(task.result),
-        editorial: { ...editorial, state: post.state, error: reason },
-        editorialError: reason,
-      } as never,
-    });
-    await addAgentMessage(
-      task.id,
-      `Editorial ${post.state}: ${reason}. Nothing was drafted, so there is no review to approve.`,
-      "SYSTEM",
-    ).catch(() => undefined);
-    return "failed";
-  }
-
-  const artifact = artifactOf(post, locale);
-  if (!artifact) {
-    await updateAgentTask(task.id, {
-      status: "FAILED",
-      errorCode: "EDITORIAL_ARTIFACT_MISSING",
-      result: { ...record(task.result), editorial: { ...editorial, state: post.state } } as never,
-    });
-    return "failed";
-  }
-
-  const existing = await db.contentDraft.findFirst({
-    where: { actionId: task.actionId ?? undefined, provider: "editorial" },
-    orderBy: { createdAt: "desc" },
-    select: { id: true, brief: true },
-  });
-  const alreadyStored = existing
-    ? record(record(existing.brief).editorial).content_hash === artifact.content_hash
-    : false;
-
-  const draft = existing && alreadyStored
-    ? existing
-    : await db.contentDraft.create({
+    const draft = existing ?? await tx.contentDraft.create({
         data: {
           siteId: task.siteId,
-          actionId: task.actionId,
-          opportunityKey: task.actionId ?? post.id,
+          actionId: action.id,
+          opportunityKey: action.id,
           actionKind: "article",
           format: "article",
           primaryQuery: artifact.primary_keyword,
@@ -253,7 +225,7 @@ export async function reconcileEditorialArticleTask(
           brief: {
             schema_version: 2,
             source: "editorial",
-            action: { id: task.actionId, revision: actionRevision },
+            action: { id: action.id, revision: action.revision },
             editorial: {
               post_id: post.id,
               content_hash: artifact.content_hash,
@@ -273,33 +245,27 @@ export async function reconcileEditorialArticleTask(
         },
       });
 
-  await db.agentTask.update({
-    where: { id: task.id },
-    data: { draftId: draft.id, title: artifact.title, route: null },
-  });
-  await updateAgentTask(task.id, {
-    status: "AWAITING_REVIEW",
-    result: {
-      ...record(task.result),
-      editorial: {
-        ...editorial,
-        state: post.state,
-        content_hash: artifact.content_hash,
-        title: artifact.title,
-        slug: artifact.slug,
-        claims: claimCounts(artifact),
-        sources: artifact.sources.map((source) => source.url),
+    const claims = claimCounts(artifact);
+    await tx.agentTask.update({
+      where,
+      data: {
+        draftId: draft.id, title: artifact.title, route: null, status: "AWAITING_REVIEW",
+        result: {
+          ...record(task.result),
+          editorial: {
+            ...progress, content_hash: artifact.content_hash, title: artifact.title, slug: artifact.slug,
+            claims, sources: artifact.sources.map((source) => source.url),
+          },
+          draftId: draft.id,
+        } as Prisma.InputJsonValue,
       },
-      draftId: draft.id,
-    } as never,
-  });
-  await addAgentMessage(
-    task.id,
-    `Editorial finished at ${post.state}: ${artifact.title}. ` +
-      `${claimCounts(artifact).supported} supported claim(s), ` +
-      `${claimCounts(artifact).removed} removed, ${claimCounts(artifact).unsupported} unsupported.`,
-    "SYSTEM",
-  ).catch(() => undefined);
-
-  return "review";
+    });
+    return {
+      status: "review",
+      message: `Editorial finished at ${post.state}: ${artifact.title}. ` +
+        `${claims.supported} supported claim(s), ${claims.removed} removed, ${claims.unsupported} unsupported.`,
+    } as const;
+  }, { isolationLevel: "Serializable" });
+  if (outcome.message) await addAgentMessage(task.id, outcome.message, "SYSTEM").catch(() => undefined);
+  return outcome.status;
 }

@@ -1,15 +1,16 @@
 import { cleanQuery } from "@/lib/funnel/query-hygiene";
+import { canonicalKeyword } from "@/lib/research/keyword-identity";
 import { type DemandMapCluster, type EvidenceRecord, type EvidenceRecordKind, type OpportunityDimension, type OpportunityType, type PrismaClient } from "@prisma/client";
 
-import { capabilitiesOwnedBy, ALL_CAPABILITIES } from "@/lib/funnel/capabilities";
+import { detectorTypes } from "@/lib/funnel/capabilities";
 import { compareRankWindows, latestWindowPerIdentity, partitionByWindowRole, rankOf } from "@/lib/funnel/evidence";
-import { upsertOpportunity, applyHysteresis } from "@/lib/funnel/opportunity";
+import { upsertOpportunity, applyHysteresis, detectorScope } from "@/lib/funnel/opportunity";
 import type { ScoreInputs } from "@/lib/funnel/scoring";
 import { ctrAtPosition, rankDistanceFactor, freshnessFactor } from "@/lib/funnel/scoring";
 import { TARGET_POSITION } from "@/lib/funnel/impact";
 import { clusterByQuery, queryFromDedupKey, resolveCluster } from "@/lib/funnel/cluster-resolver";
 import { buildClickValue, readOfferValues } from "@/lib/funnel/offer-values";
-import { decisionFingerprint, parsePersistedDecision, type RecommendationDecision } from "@/lib/recommendation/contracts";
+import { decisionFingerprint, readDecisionArchive, type RecommendationDecision } from "@/lib/recommendation/contracts";
 import { scoreInputsFromDecision } from "@/lib/recommendation/publish";
 import { resolveWinProbability } from "@/lib/funnel/win-probability";
 import { opportunityOrder } from "@/lib/funnel/opportunity-order";
@@ -433,6 +434,7 @@ type Detector = {
 
 type DetectContext = {
   now: Date;
+  scope: { projectId: string; siteId: string };
   /** The site's own name, so a brand query is not offered as a win. */
   brandTerms?: string[];
   /**
@@ -448,6 +450,8 @@ type DetectContext = {
   crawledPages?: number;
   /** CMP-010: days the two compared rank windows share, so O11 can state it. */
   comparisonOverlapDays?: number | null;
+  /** Uncollapsed scoped history for O6's explicit field-assessment lineage. */
+  allEvidence?: Evidence[];
 };
 
 /**
@@ -582,6 +586,18 @@ function group<T>(rows: T[], key: (row: T) => string): Map<string, T[]> {
 const byQuery = (row: Evidence) => `${dim(row, "query") ?? ""}`;
 const byQuestion = (row: Evidence) => `${dim(row, "question") ?? ""}`;
 
+function archivedFindingDecision(row: Evidence, { projectId, siteId }: { projectId: string; siteId: string }) {
+  return readDecisionArchive(row.dimensions as Record<string, unknown> | null, {
+    projectId, siteId,
+    findingId: dim(row, "findingId") ?? "",
+    dedupKey: dim(row, "recommendationDedupKey") ?? "",
+  })?.decision ?? null;
+}
+
+function hasStoredDecision(row: Evidence) {
+  return (row.dimensions as Record<string, unknown> | null)?.recommendationDecisionJson != null;
+}
+
 /**
  * Project the canonical decision; do not decide again here.
  *
@@ -591,15 +607,15 @@ const byQuestion = (row: Evidence) => `${dim(row, "question") ?? ""}`;
 function canonicalDecisionCandidates(
   evidence: Evidence[],
   type: "O13_user_pain_point" | "O14_offer_positioning_gap",
-  now: Date
+  now: Date,
+  scope: { projectId: string; siteId: string }
 ): DetectorCandidate[] {
   const rows = byKind(evidence, "research_finding").filter((row) =>
     type === "O13_user_pain_point" ? dim(row, "painPoint") === "true" : dim(row, "positioningGap") === "true"
   );
   const candidates: DetectorCandidate[] = [];
   for (const row of rows) {
-    const decision = parsePersistedDecision(dim(row, "recommendationDecisionJson"));
-    if (!decision) {
+    if (!hasStoredDecision(row)) {
       // A legacy lexical verdict is diagnostic. It must not suppress canonical
       // assessment; the row stays visible as explicitly unassessed backlog.
       const theme = dim(row, "theme") ?? dim(row, "title") ?? "Unassessed research finding";
@@ -629,6 +645,10 @@ function canonicalDecisionCandidates(
       });
       continue;
     }
+    // A stored decision without a matching, scoped archive is corrupt or stale;
+    // it is neither an actionable projection nor genuine legacy backlog.
+    const decision = archivedFindingDecision(row, scope);
+    if (!decision) continue;
     if (decision.readiness === "rejected" || decision.readiness === "no_action") continue;
     candidates.push({
       type,
@@ -807,27 +827,66 @@ const DETECTORS: Detector[] = [
   {
     type: "O3_content_gap",
     detect: (evidence, ctx) => {
-      const ourRanks = new Set(byKind(evidence, "keyword_rank").map(byQuery));
+      const ourRanks = new Set(
+        byKind(evidence, "keyword_rank").map(byQuery).map(canonicalKeyword).filter(Boolean)
+      );
+      const volumeByQueryAndLocale = new Map<string, { row: Evidence; volume: number }>();
+      for (const row of byKind(evidence, "keyword_metrics")) {
+        const query = dim(row, "query");
+        const locale = dim(row, "locale");
+        if (!query || !locale) continue;
+        const volume = num(row, "provider:volume");
+        if (volume == null || !Number.isFinite(volume) || volume < 0) continue;
+        const key = `${canonicalKeyword(query)}|${locale}`;
+        if (key.startsWith("|")) continue;
+        const previous = volumeByQueryAndLocale.get(key);
+        if (
+          !previous ||
+          volume > previous.volume ||
+          (volume === previous.volume && row.id.localeCompare(previous.row.id) < 0)
+        ) {
+          volumeByQueryAndLocale.set(key, { row, volume });
+        }
+      }
       return byKind(evidence, "serp_snapshot")
         .filter((row) => {
           const covered = dim(row, "competitorCovered");
-          return covered === "true" && !ourRanks.has(byQuery(row));
+          return covered === "true" && !ourRanks.has(canonicalKeyword(byQuery(row)));
         })
-        .map((row) => ({
-          type: "O3_content_gap" as const,
-          title: `Content gap: competitors answer "${dim(row, "query")}", we do not rank`,
-          summary: `SERP analysis shows competing URLs covering this subtopic; we have no ranking page for it.`,
-          dedupKey: `O3:${dim(row, "query")}`,
-          clusterSlug: dim(row, "cluster"),
-          whyEvidenceIds: [],
-          howEvidenceIds: [row.id],
-          scoreInputs: scoreDefaults({
-            worth: { volume: num(row, "provider:volume") ?? 0, ctrAtPosition: ctrAtPosition(5), businessValue: 0.6 },
-            winProbability: { rankDistance: rankDistanceFactor(11), serpCompetition: 0.4 },
-            effort: { playTypeBase: 16, sizeFactor: 1 },
-            freshness: freshnessFactor(row.observedAt, ctx.now),
-          }),
-        }));
+        .map((row) => {
+          const query = dim(row, "query") ?? "";
+          const locale = dim(row, "locale");
+          const demand = locale
+            ? volumeByQueryAndLocale.get(`${canonicalKeyword(query)}|${locale}`)
+            : undefined;
+          const volume = demand?.volume ?? null;
+          const measured = demand !== undefined;
+          const targetPosition = TARGET_POSITION.O3_content_gap;
+          return {
+            type: "O3_content_gap" as const,
+            title: `Content gap: competitors answer "${query}", we do not rank`,
+            summary: `SERP analysis shows competing URLs covering this subtopic; we have no ranking page for it.`,
+            dedupKey: `O3:${canonicalKeyword(query)}`,
+            clusterSlug: dim(row, "cluster"),
+            whyEvidenceIds: measured ? [demand.row.id] : [],
+            howEvidenceIds: [row.id],
+            scoreInputs: scoreDefaults({
+              worth: {
+                volume: measured ? volume : null,
+                ctrAtPosition: ctrAtPosition(targetPosition),
+                businessValue: 0.6,
+                ...(measured ? { volumeSource: "provider" } : {}),
+                targetPosition,
+                intervention: "create_asset",
+                measurement: measured ? "observed_baseline" : "unquantified",
+                unmeasured: !measured,
+              },
+              winProbability: { rankDistance: rankDistanceFactor(11), serpCompetition: 0.4 },
+              effort: { playTypeBase: 16, sizeFactor: 1 },
+              freshness: freshnessFactor(row.observedAt, ctx.now),
+            }),
+          };
+        });
     },
   },
   {
@@ -909,8 +968,32 @@ const DETECTORS: Detector[] = [
         byKind(evidence, "knowledge_fact").filter((row) => byQuestion(row) !== ""),
         byQuestion
       );
-      return byKind(evidence, "onpage_crawl")
-        .filter((row) => dim(row, "factMismatch") === "true")
+      const scopedRows = ctx.allEvidence ?? evidence;
+      const latestAssessment = new Map<string, Evidence>();
+      for (const row of byKind(scopedRows, "onpage_crawl")) {
+        const status = dim(row, "semanticStatus");
+        const stableKey = dim(row, "stableKey");
+        if (
+          !stableKey ||
+          (status !== "mismatch" && !(status === "match" && dim(row, "factMatch") === "true"))
+        ) continue;
+        const key = JSON.stringify([dim(row, "url"), dim(row, "field"), stableKey]);
+        const previous = latestAssessment.get(key);
+        if (
+          !previous ||
+          row.observedAt > previous.observedAt ||
+          (row.observedAt.getTime() === previous.observedAt.getTime() && status === "mismatch")
+        ) latestAssessment.set(key, row);
+      }
+      const latestMismatches = [...latestAssessment.values()].filter(
+        (row) => dim(row, "semanticStatus") === "mismatch" && dim(row, "factMismatch") === "true"
+      );
+      // Legacy mismatch records without a stable comparison key cannot be
+      // positively closed; keep their existing behavior rather than guessing.
+      const unkeyedMismatches = byKind(scopedRows, "onpage_crawl").filter(
+        (row) => dim(row, "factMismatch") === "true" && !dim(row, "stableKey")
+      );
+      return [...latestMismatches, ...unkeyedMismatches]
         .map((row) => {
           const question = dim(row, "question") ?? "";
           const why = knowledgeByQuestion.get(question)?.map((r) => r.id) ?? [];
@@ -1324,11 +1407,11 @@ const DETECTORS: Detector[] = [
     type: "O13_user_pain_point",
     // A customer need becomes work only through the canonical decision. Legacy
     // findings without one are visible as unassessed backlog, never actionable.
-    detect: (evidence, ctx) => canonicalDecisionCandidates(evidence, "O13_user_pain_point", ctx.now),
+    detect: (evidence, ctx) => canonicalDecisionCandidates(evidence, "O13_user_pain_point", ctx.now, ctx.scope),
   },
   {
     type: "O14_offer_positioning_gap",
-    detect: (evidence, ctx) => canonicalDecisionCandidates(evidence, "O14_offer_positioning_gap", ctx.now),
+    detect: (evidence, ctx) => canonicalDecisionCandidates(evidence, "O14_offer_positioning_gap", ctx.now, ctx.scope),
   },
 ];
 
@@ -1342,13 +1425,14 @@ export type DetectorDb = Pick<
 /** Cluster play: when a tracked cluster is under-covered but has enough
  * tracked queries, emit a topical-authority opportunity that one delivery
  * can close for several atomic gaps. */
-export async function clusterPlayDetector(db: DetectorDb, projectId: string, now = new Date()): Promise<DetectorCandidate[]> {
-  const clusters = (await db.demandMapCluster.findMany({ where: { projectId } })) as DemandMapCluster[];
+export async function clusterPlayDetector(db: DetectorDb, projectId: string, now: Date, siteId: string): Promise<DetectorCandidate[]> {
+  const siteScope = { siteId };
+  const clusters = (await db.demandMapCluster.findMany({ where: { projectId, siteId, supersededAt: null } })) as DemandMapCluster[];
   void now;
   const candidates: DetectorCandidate[] = [];
   for (const cluster of clusters) {
     const membership = await db.evidenceRecord.findMany({
-      where: { projectId, kind: "keyword_universe_membership", supersededById: null, dimensions: { path: ["cluster"], equals: cluster.slug } },
+      where: { projectId, ...siteScope, kind: "keyword_universe_membership", supersededById: null, dimensions: { path: ["cluster"], equals: cluster.slug } },
       select: { id: true, dimensions: true },
     });
     if (membership.length < DETECTOR_THRESHOLDS.minClusterQueries) continue;
@@ -1361,7 +1445,7 @@ export async function clusterPlayDetector(db: DetectorDb, projectId: string, now
         .filter((query): query is string => Boolean(query))
     );
     const ranked = await db.evidenceRecord.findMany({
-      where: { projectId, kind: "keyword_rank", supersededById: null },
+      where: { projectId, ...siteScope, kind: "keyword_rank", supersededById: null },
       select: { dimensions: true },
     });
     const rankedQueries = new Set(
@@ -1447,44 +1531,42 @@ export type DetectorRunResult = {
  *
  * ## Which detectors run
  *
- * The topic map and the detectors are complementary, not alternatives. The map owns the five
- * capabilities its proposal pipeline can express; the detectors own the nine that only exist as
- * arithmetic over stored evidence. When the map owns the board, the detectors run for their own
- * nine and stay out of the map's five — that is the "one board per project" rule, and it is
- * right, because two producers reasoning differently about the same finding would show it twice.
- *
- * What was wrong is that "the map owns the board" was implemented as "the detectors do not run",
- * which deleted nine capabilities instead of dividing fourteen. Measured 2026-11-25: all 8
- * tenants had modelled clusters, so no detector ran in production for any of them.
- *
- * A project with no modelled topics still bootstraps through every detector, so an unmodelled
- * tenant is not left with an empty board.
+ * Active topic-map drafts transfer only their represented capabilities. The
+ * detectors run for every other capability, including topic-map capabilities
+ * not represented by an active draft. This prevents duplicate reasoning while
+ * keeping uncovered work with its detector.
  */
 export async function runDetectors(
   db: DetectorDb,
   projectId: string,
   opts: {
     detectedBy?: string;
+    siteId?: string | null;
     now?: Date;
     dryRun?: boolean;
     brandTerms?: string[];
     crawledPages?: number;
-    /**
-     * The topic map has modelled this project and owns the capabilities it can express.
-     *
-     * The detectors then produce only their own. Ownership comes from `CAPABILITY_PRODUCER`,
-     * the single declared table, so this flag cannot become a second opinion about which
-     * capabilities exist.
-     */
-    topicMapOwnsBoard?: boolean;
+    /** Active, site-scoped topic-map capabilities; all other detector types remain enabled. */
+    topicMapTypes?: OpportunityType[];
   } = {}
 ): Promise<DetectorRunResult> {
   const detectedBy = opts.detectedBy ?? "funnel-detectors";
   const now = opts.now ?? new Date();
-  const ownedTypes = opts.topicMapOwnsBoard ? capabilitiesOwnedBy("detectors") : ALL_CAPABILITIES;
+  let siteId = opts.siteId ?? null;
+  if (!siteId && typeof db.site?.findMany === "function") {
+    // A project-only production invocation is safe only when exactly one site
+    // exists. Retired sites count too: legacy project-owned rows remain
+    // ambiguous after retirement and must not be reassigned to the survivor.
+    const sites = await db.site.findMany({ where: { projectId }, select: { id: true } });
+    if (sites.length > 1) throw new Error(`runDetectors requires siteId for multi-site project ${projectId}`);
+    siteId = sites[0]?.id ?? null;
+  }
+  if (!siteId) throw new Error(`runDetectors requires siteId for project ${projectId}`);
+  const siteScope = { siteId };
+  const ownedTypes = detectorTypes(opts.topicMapTypes ?? []);
   const owned = new Set<OpportunityType>(ownedTypes);
   const loadedEvidence = (await db.evidenceRecord.findMany({
-    where: { projectId, supersededById: null },
+    where: { projectId, ...siteScope, supersededById: null },
   })) as Evidence[];
   // Stored rows written before query hygiene carry funnel labels. Clean the
   // query dimension here so every detector reads the buyer query, and drop a
@@ -1504,7 +1586,7 @@ export async function runDetectors(
   // One resolver, built once per run. Which cluster a query belongs to is a
   // stored fact (an accepted membership row), not an inference, so it is read
   // here and never guessed from the query's words.
-  const byQuery = await clusterByQuery(db, projectId);
+  const byQuery = await clusterByQuery(db, projectId, siteId);
   const slugToId = new Map<string, string>();
   for (const resolution of byQuery.values()) slugToId.set(resolution.slug, resolution.clusterId);
 
@@ -1515,14 +1597,10 @@ export async function runDetectors(
    * with no declared values produces `unknown` click values, and every row scores on intent
    * alone and says so — which is the honest outcome, not a reason to fall back to a default.
    */
-  const siteForOffers =
-    typeof db.site?.findFirst === "function"
-      ? await db.site.findFirst({ where: { projectId }, select: { id: true } })
-      : null;
   const constraints =
-    siteForOffers && typeof db.siteProfile?.findUnique === "function"
+    typeof db.siteProfile?.findUnique === "function"
       ? (
-          await db.siteProfile.findUnique({ where: { siteId: siteForOffers.id }, select: { constraints: true } })
+          await db.siteProfile.findUnique({ where: { siteId }, select: { constraints: true } })
         )?.constraints
       : null;
   const declaredOffers = readOfferValues(constraints);
@@ -1532,7 +1610,7 @@ export async function runDetectors(
     (
       typeof db.demandMapCluster?.findMany === "function"
         ? await db.demandMapCluster.findMany({
-            where: { projectId, supersededAt: null },
+            where: { projectId, ...siteScope, supersededAt: null },
             select: { id: true, slug: true, intent: true, businessRelevance: true },
           })
         : []
@@ -1549,11 +1627,10 @@ export async function runDetectors(
   /**
    * Capabilities this run owns but cannot produce, with the input that is missing.
    *
-   * Only owned types are reported: a capability the topic map owns is not this run's business,
-   * and saying "O3 disabled, no SERP snapshot" beside a board full of the map's O3 rows would be
-   * a false alarm. Scoped this way the list is the honest one — absence of *this* producer's
-   * work, which is the number that has to exist for a missing capability to be visible rather
-   * than silent.
+   * Only detector-owned types are reported: an active topic-map type is not this
+   * run's business, and reporting it disabled would be a false alarm. Scoped this
+   * way the list makes missing detector inputs visible without claiming work owned
+   * by another producer.
    */
   const disabled: DisabledDetector[] = DETECTORS.flatMap((detector) => {
     if (!owned.has(detector.type)) return [];
@@ -1629,11 +1706,6 @@ export async function runDetectors(
   // The `typeof` guard is not defensive noise: a caller that passes a narrower client (a
   // test double, a connector) simply cannot measure page strength, and that is reported as
   // "not measured" downstream instead of throwing here and losing the whole detector run.
-  const siteId =
-    typeof db.site?.findFirst === "function"
-      ? ((await db.site.findFirst({ where: { projectId }, select: { id: true } }))?.id ?? null)
-      : null;
-
   const withMeasuredWinnability = async (candidate: DetectorCandidate): Promise<DetectorCandidate> => {
     const resolved = await resolveWinProbability(db, {
       projectId,
@@ -1699,10 +1771,12 @@ export async function runDetectors(
     if (disabledTypes.has(detector.type)) continue;
     for (const rawCandidate of detector.detect(evidence, {
       now,
+      scope: { projectId, siteId },
       previousRank,
       brandTerms: opts.brandTerms,
       crawledPages: opts.crawledPages,
       comparisonOverlapDays: comparison.overlapDays,
+      allEvidence,
     })) {
       const candidate = await withMeasuredWinnability(rawCandidate);
       const clusterId = clusterIdFor(candidate);
@@ -1723,6 +1797,7 @@ export async function runDetectors(
       }
       const result = await upsertOpportunity(db, {
         projectId,
+        siteId,
         type: candidate.type,
         dimension: dimensionFor(candidate.type),
         title: candidate.title,
@@ -1739,10 +1814,10 @@ export async function runDetectors(
         recommendationEvidenceId: candidate.recommendationEvidenceId,
       });
       if (result.created) created += 1;
-      else updated += 1;
+      else if (!result.unchanged) updated += 1;
     }
   }
-  for (const rawCandidate of await clusterPlayDetector(db, projectId, now)) {
+  for (const rawCandidate of await clusterPlayDetector(db, projectId, now, siteId)) {
     // Not this run's capability. `clusterPlayDetector` emits `O3_content_gap`, which belongs to
     // the topic map whenever the map has modelled the project; producing it here would give the
     // same finding two differently-reasoned rows on one board.
@@ -1761,6 +1836,7 @@ export async function runDetectors(
     }
     const result = await upsertOpportunity(db, {
       projectId,
+      siteId,
       type: candidate.type,
       dimension: dimensionFor(candidate.type),
       title: candidate.title,
@@ -1773,19 +1849,33 @@ export async function runDetectors(
       howEvidenceIds: candidate.howEvidenceIds,
     });
     if (result.created) created += 1;
-    else updated += 1;
+    else if (!result.unchanged) updated += 1;
   }
 
   if (hygieneParked.length > 0) {
     // Park by id, like every other system park, so one shape covers hysteresis, the
     // cap and this. A dedupKey filter would be a second way to address the same rows.
     const gated = await db.opportunity.findMany({
-      where: { projectId, status: "detected", detectedBy, dedupKey: { in: hygieneParked } },
+      where: {
+        projectId,
+        ...siteScope,
+        status: "detected",
+        detectedBy,
+        type: { in: ownedTypes },
+        dedupKey: { in: hygieneParked },
+      },
       select: { id: true },
     });
     if (gated.length > 0) {
       await db.opportunity.updateMany({
-        where: { id: { in: gated.map((row) => row.id) } },
+        where: {
+          id: { in: gated.map((row) => row.id) },
+          projectId,
+          siteId,
+          detectedBy,
+          status: "detected",
+          type: { in: ownedTypes },
+        },
         data: { status: "parked", parkReason: "hygiene_only", decidedBy: detectedBy, decidedAt: now },
       });
     }
@@ -1793,8 +1883,7 @@ export async function runDetectors(
   /**
    * A dry run performs no writes at all.
    *
-   * Only `applyDecisionSuppression` used to be guarded, so the three sweeps above it ran on
-   * every "shadow" comparison: `dryRun` skipped creating and updating rows, then parked the
+    * Lifecycle sweeps must be skipped on every "shadow" comparison: `dryRun` skips creating and updating rows, then otherwise parks the
    * ones already there. Measured 2026-11-25 on susimacdonald, a dry run taken to *measure* what
    * turning the detectors back on would do parked 35 live rows as `superseded` before anything
    * was decided. `scripts/shadow-analysis.ts` has the same shape, so every shadow run it ever
@@ -1807,14 +1896,30 @@ export async function runDetectors(
   if (opts.dryRun) {
     return { created, updated, parked: [], hygieneOnly, disabled, candidates };
   }
-  const parked = await applyHysteresis(db, { projectId, threshold: DETECTOR_THRESHOLDS.hysteresis, detectedBy, ownedTypes });
-  const superseded = await retireStaleDetected(db, { projectId, produced, detectedBy });
-  const capped = await applyOpenCap(db, { projectId, cap: DETECTOR_THRESHOLDS.openCap, detectedBy, ownedTypes });
-  const suppressed = await applyDecisionSuppression(db, { projectId, detectedBy, evidence });
+  const parked = await applyHysteresis(db, { projectId, siteId, threshold: DETECTOR_THRESHOLDS.hysteresis, detectedBy, ownedTypes });
+  const brokenCanonicalFindingIds = new Set(
+    evidence
+      .filter((row) => row.kind === "research_finding" && hasStoredDecision(row))
+      .filter((row) => !archivedFindingDecision(row, { projectId, siteId }))
+      .map((row) => row.id)
+  );
+  // Absence from this run is never evidence of a corrected business fact.
+  const stillMismatched = produced.get("O6_business_fact_mismatch") ?? new Set<string>();
+  produced.delete("O6_business_fact_mismatch");
+  const superseded = await retireStaleDetected(db, { projectId, siteId, produced, detectedBy, protectedRecommendationEvidenceIds: brokenCanonicalFindingIds });
+  const resolvedO6 = owned.has("O6_business_fact_mismatch") ? await retireResolvedBusinessFactMismatches(db, {
+    projectId,
+    siteId,
+    allEvidence,
+    stillMismatched,
+    detectedBy,
+  }) : [];
+  const capped = await applyOpenCap(db, { projectId, siteId, cap: DETECTOR_THRESHOLDS.openCap, detectedBy, ownedTypes });
+   const suppressed = await applyDecisionSuppression(db, { projectId, siteId, detectedBy, evidence, ownedTypes });
   return {
     created,
     updated,
-    parked: [...parked, ...superseded, ...capped, ...suppressed],
+    parked: [...parked, ...superseded, ...resolvedO6, ...capped, ...suppressed],
     hygieneOnly,
     disabled,
   };
@@ -1827,11 +1932,13 @@ export async function runDetectors(
  */
 export async function applyDecisionSuppression(
   db: DetectorDb,
-  opts: { projectId: string; detectedBy: string; evidence: Evidence[] }
+  opts: { projectId: string; siteId: string; detectedBy: string; evidence: Evidence[]; ownedTypes: OpportunityType[] }
 ): Promise<string[]> {
+  if (opts.ownedTypes.length === 0) return [];
   const suppressed = new Map<string, string>();
   for (const row of opts.evidence) {
-    const decision = parsePersistedDecision(dim(row, "recommendationDecisionJson"));
+    if (row.kind !== "research_finding") continue;
+    const decision = archivedFindingDecision(row, opts);
     if (!decision) continue;
     if (decision.readiness === "rejected" || decision.readiness === "no_action") {
       suppressed.set(decision.dedupKey, decision.readiness);
@@ -1839,12 +1946,17 @@ export async function applyDecisionSuppression(
   }
   if (suppressed.size === 0) return [];
   const existing = await db.opportunity.findMany({
-    where: { projectId: opts.projectId, status: "detected", dedupKey: { in: [...suppressed.keys()] } },
-    select: { id: true, dedupKey: true },
+    where: {
+      ...detectorScope(opts),
+      status: "detected",
+      type: { in: opts.ownedTypes },
+      dedupKey: { in: [...suppressed.keys()] },
+    },
+    select: { id: true, type: true, dedupKey: true },
   });
   for (const row of existing) {
     await db.opportunity.update({
-      where: { id: row.id },
+      where: { id: row.id, ...detectorScope(opts), status: "detected", type: { in: opts.ownedTypes } },
       data: {
         status: "parked",
         parkReason: `decision_${suppressed.get(row.dedupKey) ?? "rejected"}`,
@@ -1866,31 +1978,112 @@ export async function applyDecisionSuppression(
  */
 export async function retireStaleDetected(
   db: DetectorDb,
-  opts: { projectId: string; produced: Map<OpportunityType, Set<string>>; detectedBy: string }
+  opts: { projectId: string; siteId: string; produced: Map<OpportunityType, Set<string>>; detectedBy: string; protectedRecommendationEvidenceIds?: Set<string> }
 ): Promise<string[]> {
   if (opts.produced.size === 0) return [];
   /**
    * Only the types this run actually produced, across every writer.
    *
-   * Scoping by capability rather than by `detectedBy` is deliberate. A type the topic map owns
-   * must not be retired because a detector did not re-produce it — `produced` only holds the
-   * types this run emitted, so that is already excluded. But a type this run *did* emit is this
+ * Scoping by capability rather than by `detectedBy` is deliberate. A type transferred to an
+ * active topic-map draft must not be retired by the detector; `produced` contains only types
+ * this run owns and emitted. But a type this run *did* emit is this
    * capability's current state, and rows of it left behind by an older writer (`batch-reanalysis`,
    * `cmp-005-verify`, and 21 other producers that will never run again) have to be maintained by
    * whoever owns the capability now. Otherwise they stay `detected` forever: stale work shown
    * as current, which is the same defect as hiding work.
    */
   const existing = await db.opportunity.findMany({
-    where: { projectId: opts.projectId, status: "detected", type: { in: [...opts.produced.keys()] } },
-    select: { id: true, type: true, dedupKey: true },
+    where: { ...detectorScope(opts), status: "detected", type: { in: [...opts.produced.keys()] } },
+    select: { id: true, type: true, dedupKey: true, recommendationEvidenceId: true },
   });
-  const stale = existing.filter((row) => !(opts.produced.get(row.type)?.has(row.dedupKey) ?? false));
+  const protectedIds = opts.protectedRecommendationEvidenceIds ?? new Set<string>();
+  const stale = existing.filter((row) =>
+    !protectedIds.has(row.recommendationEvidenceId ?? "") &&
+    !(opts.produced.get(row.type)?.has(row.dedupKey) ?? false)
+  );
   if (stale.length === 0) return [];
   await db.opportunity.updateMany({
-    where: { id: { in: stale.map((row) => row.id) }, status: "detected" },
+    where: { id: { in: stale.map((row) => row.id) }, ...detectorScope(opts), status: "detected" },
     data: { status: "parked", parkReason: "superseded", decidedBy: opts.detectedBy, decidedAt: new Date() },
   });
   return stale.map((row) => row.id);
+}
+
+/**
+ * Close a detected O6 proposal only when a positive assessment supersedes the
+ * exact mismatch evidence supporting that proposal. Generic detector retirement
+ * cannot safely infer this from a missing candidate: older evidence may be
+ * absent from the current read. Accepted work is excluded by the status filter.
+ */
+async function retireResolvedBusinessFactMismatches(
+  db: DetectorDb,
+  opts: { projectId: string; siteId: string; allEvidence: Evidence[]; detectedBy: string; stillMismatched: Set<string> }
+): Promise<string[]> {
+  const matches = new Map<string, number>();
+  for (const row of opts.allEvidence) {
+    if (row.kind !== "onpage_crawl" || dim(row, "semanticStatus") !== "match" || dim(row, "factMatch") !== "true") continue;
+    const key = JSON.stringify([dim(row, "url"), dim(row, "field"), dim(row, "stableKey")]);
+    matches.set(key, Math.max(matches.get(key) ?? -Infinity, row.observedAt.getTime()));
+  }
+  if (!matches.size) return [];
+  const open = await db.opportunity.findMany({
+    where: {
+      projectId: opts.projectId,
+      siteId: opts.siteId,
+      type: "O6_business_fact_mismatch",
+      status: "detected",
+    },
+    select: { id: true, dedupKey: true },
+  });
+  if (open.length === 0) return [];
+  const keys = new Map(open.map(row => [row.id, row.dedupKey]));
+  const edges = await db.evidenceEdge.findMany({
+    where: {
+      fromType: "evidence_record",
+      toType: "opportunity",
+      toId: { in: open.map((row) => row.id) },
+      relation: "supporting",
+    },
+    select: { fromId: true, toId: true },
+  });
+  const evidenceById = new Map(opts.allEvidence.map((row) => [row.id, row]));
+  const resolved = new Set<string>();
+  const unresolved = new Set<string>();
+  for (const edge of edges) {
+    const mismatch = evidenceById.get(edge.fromId);
+    if (!mismatch) {
+      unresolved.add(edge.toId);
+      continue;
+    }
+    if (mismatch.kind !== "onpage_crawl" || dim(mismatch, "factMismatch") !== "true") continue;
+    const stableKey = dim(mismatch, "stableKey");
+    const url = dim(mismatch, "url");
+    const field = dim(mismatch, "field");
+    const key = keys.get(edge.toId);
+    const latest = matches.get(JSON.stringify([url, field, stableKey]));
+    if (!stableKey || !url || !field || dim(mismatch, "semanticStatus") !== "mismatch" ||
+        key !== `O6:${url}:${field}` || opts.stillMismatched.has(key) ||
+        latest === undefined || latest <= mismatch.observedAt.getTime()) unresolved.add(edge.toId);
+    else resolved.add(edge.toId);
+  }
+  const ids = [...resolved].filter(id => !unresolved.has(id));
+  if (ids.length === 0) return [];
+  await db.opportunity.updateMany({
+    where: {
+      id: { in: ids },
+      projectId: opts.projectId,
+      siteId: opts.siteId,
+      type: "O6_business_fact_mismatch",
+      status: "detected",
+    },
+    data: {
+      status: "parked",
+      parkReason: "superseded",
+      decidedBy: opts.detectedBy,
+      decidedAt: new Date(),
+    },
+  });
+  return ids;
 }
 
 /**
@@ -1899,7 +2092,7 @@ export async function retireStaleDetected(
  */
 export async function applyOpenCap(
   db: DetectorDb,
-  opts: { projectId: string; cap: number; detectedBy: string; ownedTypes: OpportunityType[] }
+  opts: { projectId: string; siteId: string; cap: number; detectedBy: string; ownedTypes: OpportunityType[] }
 ): Promise<string[]> {
   /**
    * Only machine-detected work is capped, and only work this producer owns.
@@ -1912,7 +2105,7 @@ export async function applyOpenCap(
    * overflow.
    */
   const open = await db.opportunity.findMany({
-    where: { projectId: opts.projectId, status: "detected", type: { in: opts.ownedTypes } },
+    where: { ...detectorScope(opts), status: "detected", type: { in: opts.ownedTypes } },
     select: { id: true, scoreValue: true, recommendationDecision: true },
     orderBy: opportunityOrder(),
   });
@@ -1921,7 +2114,7 @@ export async function applyOpenCap(
   const overflow = capped.slice(opts.cap);
   if (overflow.length === 0) return [];
   await db.opportunity.updateMany({
-    where: { id: { in: overflow.map((row) => row.id) }, status: "detected" },
+    where: { id: { in: overflow.map((row) => row.id) }, ...detectorScope(opts), status: "detected" },
     data: { status: "parked", parkReason: "cap", decidedBy: opts.detectedBy, decidedAt: new Date() },
   });
   return overflow.map((row) => row.id);

@@ -48,8 +48,8 @@ async function main(): Promise<void> {
 
   const db = new PrismaClient();
   try {
-    const site = await db.site.findUnique({
-      where: { id: args.siteId },
+    const site = await db.site.findFirst({
+      where: { id: args.siteId, retiredAt: null, project: { retiredAt: null } },
       select: { id: true, domain: true, projectId: true },
     });
     if (!site || !site.projectId) throw new Error(`no site with a project for ${args.siteId}`);
@@ -59,7 +59,7 @@ async function main(): Promise<void> {
     // competitor row names both the query and the page, so it is a stronger source
     // for this purpose. Both are used, and a query nobody has work on is not fetched.
     const opportunities = await db.opportunity.findMany({
-      where: { projectId: site.projectId, status: { in: ["detected", "accepted", "in_progress"] } },
+      where: { projectId: site.projectId, siteId: site.id, status: { in: ["detected", "accepted", "in_progress"] } },
       select: { dedupKey: true, clusterId: true },
       orderBy: opportunityOrder(),
       take: args.limit,
@@ -80,7 +80,7 @@ async function main(): Promise<void> {
     // exactly what this stage needs. Restricted to clusters that hold live work when
     // any exist, so the boundary still holds.
     const competitorQueryRows = await db.evidenceRecord.findMany({
-      where: { projectId: site.projectId, kind: "competitor_rank", supersededById: null },
+      where: { projectId: site.projectId, siteId: site.id, kind: "competitor_rank", supersededById: null },
       select: { dimensions: true },
     });
     const liveClusterSlugs = new Set<string>();
@@ -123,11 +123,11 @@ async function main(): Promise<void> {
     const samples: string[] = [];
 
     for (const query of queries) {
-      const references = await competitorReferences(db, { projectId: site.projectId, query });
+      const references = await competitorReferences(db, { projectId: site.projectId, siteId: site.id, query });
       if (references.length === 0) continue;
 
       // Both sides of the comparison: our crawled page and the pages above it.
-      const ours = await ourPageProfile(db, { projectId: site.projectId, query });
+      const ours = await ourPageProfile(db, { projectId: site.projectId, siteId: site.id, query });
       const result = await competitorPageGap(db, {
         projectId: site.projectId,
         siteId: site.id,

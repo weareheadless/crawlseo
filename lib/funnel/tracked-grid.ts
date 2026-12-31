@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
 
-import { storeEvidenceRecord } from "@/lib/funnel/evidence";
+import { activeSiteEvidence, storeEvidenceRecord } from "@/lib/funnel/evidence";
 
 /**
  * CMP-004: declaring which queries a cluster is *tracked* on.
@@ -71,12 +71,14 @@ type Membership = {
  * first-party rows it read; a membership with neither has no measured demand and
  * cannot be ranked against its siblings.
  */
-export async function clusterGridMembers(db: GridDb, input: { projectId: string; slug: string }): Promise<Membership[]> {
+export async function clusterGridMembers(
+  db: GridDb,
+  input: { projectId: string; siteId: string; slug: string },
+): Promise<Membership[]> {
   const rows = await db.evidenceRecord.findMany({
     where: {
-      projectId: input.projectId,
+      ...activeSiteEvidence(input.projectId, input.siteId),
       kind: "keyword_universe_membership",
-      supersededById: null,
     },
     select: { id: true, dimensions: true, metrics: true },
   });
@@ -166,15 +168,21 @@ export function orderGridMembers(
  */
 export async function declareTrackedGrid(
   db: GridDb,
-  input: { projectId: string; clusterSlug: string; queries?: string[]; size?: number }
+  input: { projectId: string; siteId: string; clusterSlug: string; queries?: string[]; size?: number }
 ): Promise<GridDeclaration> {
   const cluster = await db.demandMapCluster.findFirst({
-    where: { projectId: input.projectId, slug: input.clusterSlug },
+    where: {
+      projectId: input.projectId,
+      siteId: input.siteId,
+      project: { retiredAt: null },
+      site: { projectId: input.projectId, retiredAt: null, project: { retiredAt: null } },
+      slug: input.clusterSlug,
+    },
     select: { id: true, slug: true, identityKey: true },
   });
   if (!cluster) throw new Error(`no cluster "${input.clusterSlug}" in this project`);
 
-  const members = await clusterGridMembers(db, { projectId: input.projectId, slug: cluster.slug });
+  const members = await clusterGridMembers(db, { projectId: input.projectId, siteId: input.siteId, slug: cluster.slug });
   if (members.length === 0) {
     return { clusterId: cluster.id, slug: cluster.slug, tracked: [], untracked: [], empty: true };
   }
@@ -217,7 +225,7 @@ export async function declareTrackedGrid(
     // not change what the query's demand is.
     const stored = await storeEvidenceRecord(db, {
       projectId: input.projectId,
-      siteId: null,
+      siteId: input.siteId,
       kind: "keyword_universe_membership",
       observedAt: new Date(),
       producer: "cmp-004:grid",
@@ -226,9 +234,21 @@ export async function declareTrackedGrid(
     });
     // The old membership is replaced, not deleted: superseding keeps the history
     // of what the grid said when, and every reader already ignores superseded rows.
-    await db.evidenceRecord.update({ where: { id: member.id }, data: { supersededById: stored.id } });
+    await db.evidenceRecord.update({
+      where: { id: member.id, ...activeSiteEvidence(input.projectId, input.siteId) },
+      data: { supersededById: stored.id },
+    });
   }
 
-  await db.demandMapCluster.update({ where: { id: cluster.id }, data: { tracked: true } });
+  await db.demandMapCluster.update({
+    where: {
+      id: cluster.id,
+      projectId: input.projectId,
+      siteId: input.siteId,
+      project: { retiredAt: null },
+      site: { projectId: input.projectId, retiredAt: null, project: { retiredAt: null } },
+    },
+    data: { tracked: true },
+  });
   return { clusterId: cluster.id, slug: cluster.slug, tracked: selected, untracked, empty: false };
 }

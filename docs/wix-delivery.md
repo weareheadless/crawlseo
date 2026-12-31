@@ -29,22 +29,28 @@ The lane is chosen from the recommendation target in
 ## Page task states
 
 ```
-READY → RUNNING → AWAITING_REVIEW → APPROVED → PUBLISHING → PUBLISHED
-                        ↓               ↓
-              CHANGES_REQUESTED   AWAITING_TARGET → PUBLISHING
+READY → RUNNING → AWAITING_REVIEW → PUBLISHING → PUBLISHED
+                        ↓                ↕
+              CHANGES_REQUESTED    AWAITING_TARGET
 ```
 
 - `RUNNING`: the agent writes one fragment per locale (`page.html`, or
   `page.<locale>.html`) in a temporary workspace; it is not a repository change.
 - `AWAITING_REVIEW`: the fragment is stored as a task artifact (`page_html`, or
-  `page_html:<code>` for a non-default locale) and shown in the task page.
-- `CHANGES_REQUESTED`: the fragment failed `pageProblems`; the task returns to
-  the agent with the reasons.
-- `APPROVED`: every locale's route is probed. A 200 for all locales goes on to
-  delivery.
-- `AWAITING_TARGET`: a route does not answer yet. The task shows the page route
-  to create; a worker re-probes every 15 minutes for up to 96 attempts (24 h),
-  then parks the task, and the task page's check button resumes it.
+  `page_html:<code>` for a non-default locale) and shown in the browser task
+  review. Review is versioned over the exact locale fragments, navigation edit,
+  action revision, destination and task state (`pageReview`).
+- `CHANGES_REQUESTED`: the reviewer requested a revision (or the artifact fails
+  its structural checks); the task returns to preparation with the reasons.
+- Approval is an explicit human confirmation against the displayed review
+  version. A changed fragment/action/destination invalidates it; stale review
+  cannot be delivered (`wix-page-approval.ts`).
+- The approval claim moves directly to `PUBLISHING`. It records the human
+  approver, task version, content digest and delivery destination.
+- `AWAITING_TARGET`: a route or element placement is missing. A worker checks
+  every 15 minutes for up to 96 attempts (24 h), then parks the task. The
+  check button can resume it. Resumes retain the original approval, verify
+  staged packet hashes and skip source edits that have already been staged.
 - `PUBLISHING`: the app writes each locale's component source and HEAD early
   packet, and disables any older HTML embed for the route because it would
   replace the page container.
@@ -52,6 +58,10 @@ READY → RUNNING → AWAITING_REVIEW → APPROVED → PUBLISHING → PUBLISHED
   contains the element tag. A missing element parks the task in
   `AWAITING_TARGET` instead of failing, because Wix may still serve a cached
   document; the worker re-checks and disables an older embed when it appears.
+- A successful task result means the current reviewed destination and source
+  were applied and live-verified; a publish attempt or API success alone is not
+  delivery. Unavailable browser rendering is reported unverified, not treated as
+  a match.
 - `FAILED`: delivery threw; the error is kept on the task alongside the reviewed
   fragment.
 
@@ -63,7 +73,11 @@ READY → RUNNING → AWAITING_REVIEW → APPROVED → PUBLISHING → PUBLISHED
 | component source | the app | `<repoPath>/src/public/custom-elements/<tag>.js`, committed and pushed |
 | early packet | the bridge, via the app | Custom Code, HEAD, ESSENTIAL, all pages, load-once off, route-guarded |
 | `design-notes.md` | the agent | task artifact |
-| `navigation.md` + `navigation.json` | the agent | task artifacts; `navigation.json` is applied by `applyNavigationEdit` |
+| `navigation.md` + `navigation.json` | the agent | the app validates the exact edits and adds hashes of the original and edited source before review |
+
+`applyNavigationEdit` accepts the reviewed source or the complete reviewed
+output on retry. A different file, an ambiguous match or an older edit without
+review hashes requires fresh preparation and review.
 
 The component renders the copy into the light DOM so it stays in the document
 for crawlers; JSON-LD is moved to `document.head` on connect because structured
@@ -126,8 +140,8 @@ own title and meta description instead of inheriting a page-type pattern:
 - Wix writes SEO tags for the primary language only. A translated page sets its
   own title, description and `og:*` tags from its component and is verified in a
   rendered document;
-- a failure is reported on the delivery result (task error code `SEO_NOT_SET`)
-  and never hides a page that already rendered.
+- a preparation failure stops publication. A live SEO verification failure
+  leaves the task unverified and prevents funnel closure.
 
 `publishDeliveredPages` calls `publish-site --apply` after the page's `seo-tags`
 are written, reads the live documents for each page's packet key, republishes
@@ -135,6 +149,12 @@ up to three rounds if an older revision is still served, and reports `pending`
 rather than success when it cannot confirm. The publish runs last among writes
 and the live check runs after it. `wix publish` is never this operation: it
 pushes the local UI snapshot.
+
+For reviewed page tasks, the browser review and approval bind the exact content
+and navigation bytes to the action revision and delivery destination. The
+delivery claim revalidates those inputs; do not equate task preparation,
+approval, or a saved Wix revision with verified delivery. `pageReview`,
+`claimPage`, and the Wix publish/readback path are the relevant gates.
 
 ## Repair and locales
 

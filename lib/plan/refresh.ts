@@ -24,6 +24,7 @@ import type { PlanReasonCode } from "@/lib/plan/types";
 export type PlanRefreshOptions = {
   now?: Date;
   noSearchConsole?: boolean;
+  expectedSite?: { projectId: string; domain: string };
   jobMapOverride?: LoadPlanContextInput["jobMapOverride"];
   hasJobMapOverride?: boolean;
   segmentOrderOverride?: readonly string[] | null;
@@ -385,9 +386,31 @@ export async function refreshPlanForSite(
 ): Promise<RefreshPlanResult> {
   const site = await db.site.findUnique({
     where: { id: siteId },
-    select: { id: true, projectId: true },
+    select: {
+      id: true,
+      projectId: true,
+      ...(options.expectedSite
+        ? { domain: true, retiredAt: true, project: { select: { retiredAt: true } } }
+        : {}),
+    },
   });
   if (!site) throw new Error(`site ${siteId} not found`);
+  if (options.expectedSite) {
+    const current = site as typeof site & {
+      domain?: string;
+      retiredAt?: Date | null;
+      project?: { retiredAt: Date | null } | null;
+    };
+    if (
+      current.retiredAt ||
+      !current.project ||
+      current.project?.retiredAt ||
+      current.projectId !== options.expectedSite.projectId ||
+      current.domain !== options.expectedSite.domain
+    ) {
+      throw new Error(`site ${siteId} is inactive or no longer matches the expected project and domain`);
+    }
+  }
   if (!site.projectId) {
     return blockedResult(
       "no_trusted_story",
@@ -406,7 +429,8 @@ export async function refreshPlanForSite(
   if (!loaded.ok) return blockedResult(loaded.code, loaded.reason);
 
   const analysis = analyzeHoles(loaded.context);
-  const existing = await db.planItem.findMany({ where: { siteId } });
+  const ownerScope = { projectId: site.projectId, siteId };
+  const existing = await db.planItem.findMany({ where: ownerScope });
 
   // Job retirements are read from the saved job map, so every refresh path
   // (job-map end, CLI, and the end of a CRAWL job) moves open items the same way.
@@ -440,7 +464,7 @@ export async function refreshPlanForSite(
     const survivor = participants[0]!;
     const discardedRows = participants.slice(1);
     for (const loser of discardedRows) {
-      await db.planItem.delete({ where: { id: loser.id } });
+      await db.planItem.delete({ where: { id: loser.id, ...ownerScope } });
       deletedIds.add(loser.id);
     }
     if (discardedRows.length > 0) {
@@ -458,7 +482,7 @@ export async function refreshPlanForSite(
     }
     if (candidateTarget.has(survivor.id)) {
       await db.planItem.update({
-        where: { id: survivor.id },
+        where: { id: survivor.id, ...ownerScope },
         data: { key: targetKey, jobSlug: group.slug },
       });
       survivor.key = targetKey;
@@ -479,7 +503,10 @@ export async function refreshPlanForSite(
     if (operation.kind === "create") {
       await db.planItem.create({ data: operation.data as never });
     } else {
-      await db.planItem.update({ where: { id: operation.id }, data: operation.data as never });
+      await db.planItem.update({
+        where: { id: operation.id, ...ownerScope },
+        data: operation.data as never,
+      });
     }
   }
 

@@ -1,13 +1,17 @@
 import { cleanQuery } from "@/lib/funnel/query-hygiene";
 import { randomUUID } from "node:crypto";
 
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
+import { lockActiveSite } from "@/lib/projects/site-ownership";
 
 import { resolveDataForSeoLocale } from "@/lib/dataforseo/client";
 import {
   collectKeywordDiscovery,
   collectKeywordMetrics,
   collectSerpSnapshots,
+  DISCOVERY_PRODUCTS,
+  type DiscoveryProduct,
+  type BundleCollectionContext,
   type CollectionInput,
   type CollectionOutput,
 } from "@/lib/dataforseo/collection";
@@ -24,13 +28,16 @@ import {
   type BusinessKnowledgeBridgeResult,
 } from "@/lib/projects/business-knowledge-evidence";
 import { demandCandidateSince, researchCandidateQueries } from "@/lib/research/demand-candidates";
-import { bundleKey } from "@/lib/research/schedule";
+import { collectCompetitiveMeasurements } from "@/lib/research/competitive-collection";
+import { activeBundleWhere, requireBundlePurchase, type BundleAuthority } from "./bundle-authority";
+import { bundleKey, matchesBundleDomain } from "@/lib/research/schedule";
 import { fetchGoogleNewsRssSearch } from "@/lib/research/providers/google-news-rss";
 import type { ResearchProviderSource } from "@/lib/research/providers/types";
 import { saveResearchSources } from "@/lib/research/service";
 import type { ResearchSourceInput } from "@/lib/research/types";
 import { effectiveMonthlyAllowance, usesDefaultAllowance } from "@/lib/billing/budget-defaults";
 import { businessKnowledgeFields, providerCountry, resolveSiteContext, type SiteContext } from "@/lib/site/context";
+import { parseMarketScope } from "@/lib/site/market-scope";
 import { alpha2ForGscCountry, countrySplit, measureMarket, type MeasuredMarket } from "@/lib/research/measured-market";
 import {
   proposeDiscoverySeeds,
@@ -39,13 +46,13 @@ import {
 } from "@/lib/research/discovery-seeds";
 import {
   isBrandTopic,
-  loadTopicTaxonomy,
+  taxonomyFromConstraints,
   queryMatchesTaxonomy,
   queryMatchesTopics,
-  stabilizeTopicTaxonomy,
   type TopicTaxonomy,
 } from "@/lib/research/topic-taxonomy";
 import { canonicalKeyword } from "@/lib/research/keyword-identity";
+import { attributedSerp, type AeoQuestionEvidence } from "./search-observations";
 import { TIMELY_WINDOW_DAYS as TIMELY_NEWS_DAYS } from "@/lib/research/opportunity-drafting";
 
 /**
@@ -107,7 +114,7 @@ export const BUNDLE_COST_ESTIMATES = {
   // bundle passes its own check and then overspends.
   serpPerQueryMicros: 4_000,
   aiOverviewPerQuestionMicros: 2_500,
-  discoveryPerSeedMicros: 24_000,
+  discoveryPerSourceMicros: 12_000,
 } as const;
 
 export type BundleLocale = {
@@ -148,6 +155,7 @@ export type BundleRunSummary = {
   id: string;
   status: string;
   createdAt: string | null;
+  updatedAt: string | null;
   completedAt: string | null;
   costMicros: number;
   sourceCount: number;
@@ -163,6 +171,9 @@ export type BundleBudget = {
   /** True when the project sets no allowance and the default applies. */
   defaulted: boolean;
 };
+
+type DiscoveryCall = { seed: string; product: DiscoveryProduct };
+type ApprovedSelections = Pick<BundlePlan["selected"], "keywordQueries" | "serpQueries" | "discoverySeeds" | "aeoQuestions">;
 
 export type PlannedPaidCall = {
   section: "keyword_metrics" | "keyword_discovery" | "serp_snapshots" | "aeo_geo";
@@ -182,20 +193,29 @@ export type BundlePlan = {
   brand: string | null;
   selected: {
     keywordQueries: string[];
+    researchCandidateEvidence: Array<{ query: string; evidenceId: string; locale: string }>;
     discoverySeeds: string[];
     serpQueries: string[];
     aeoQuestions: string[];
+    aeoQuestionEvidence: Array<{ question: string; evidenceId: string; rawResponseId: string; query: string }>;
     newsQueries: string[];
   };
+  /** Deferred from the research reserve. Other channels can observe the same phrase. */
+  researchDeferred: Array<{
+    query: string;
+    reason: "no_approved_topic_claim" | "scope_or_provenance_excluded";
+  }>;
   reuse: {
     keywordQueries: string[];
     discoverySeeds: string[];
+    discoverySources: DiscoveryCall[];
     serpQueries: string[];
     aeoQuestions: string[];
   };
   missing: {
     keywordQueries: string[];
     discoverySeeds: string[];
+    discoverySources: DiscoveryCall[];
     serpQueries: string[];
     aeoQuestions: string[];
   };
@@ -208,11 +228,13 @@ export type BundlePlan = {
     keywordQueriesOmitted: number;
     serpQueriesOmitted: number;
     discoverySeedsOmitted: number;
+    discoverySeedsExcluded: number;
     queriesDroppedTooLong: number;
     /** Audience markets the owner declared that this bundle did not measure. */
     unmeasuredMarkets: string[];
-    /** Ranked queries the approved taxonomy does not claim, kept behind in-market ones. */
+    /** Candidate queries excluded by the approved taxonomy or the map review. */
     offTopicQueries: number;
+    reviewExcludedQueries: number;
     /** False when no taxonomy is approved yet, so every query was ranked. */
     taxonomyApplied: boolean;
     /** Demand forms research observed in the window, before the taxonomy gate. */
@@ -225,6 +247,17 @@ export type BundlePlan = {
     researchCandidatesReserved: number;
     /** Claimed forms the named reserve bound left out. */
     researchCandidatesOmitted: number;
+    researchCandidatesScopeExcluded: number;
+    /** Attributed, scoped People Also Ask questions available before the AEO cap. */
+    aeoQuestionsAvailable: number;
+    /** Eligible PAA questions omitted by the AEO cap. */
+    aeoQuestionsOmitted: number;
+    /** Question candidates rejected for missing/invalid provider, locale or query attribution. */
+    aeoQuestionEvidenceExcluded: number;
+    /** Attributed questions rejected by the approved topic taxonomy. */
+    aeoQuestionsOffTopic: number;
+    /** Duplicate question strings folded before applying the cap. */
+    aeoQuestionsDeduplicated: number;
   };
   paidCalls: PlannedPaidCall[];
   estimatedMicros: number;
@@ -243,6 +276,7 @@ export type BundleSectionName =
   | "keyword_discovery"
   | "serp_snapshots"
   | "aeo_geo"
+  | "competitive"
   | "news_events";
 
 export type BundleSectionResult = {
@@ -250,7 +284,11 @@ export type BundleSectionResult = {
   status: "stored" | "reused" | "skipped" | "failed";
   stored: number;
   reused: number;
+  /** Requests dispatched by this section in this attempt, including unknown charges. */
+  paidCalls?: number;
   costMicros: number;
+  /** Included in the budget debit while provider costs are unknown. */
+  uncertainMicros?: number;
   evidenceIds: string[];
   /** Some units failed or were skipped, but the section still stored evidence. */
   partial?: boolean;
@@ -269,6 +307,9 @@ export type BundleReceipt = {
   report: unknown;
 };
 
+/** Maximum UTF-8 JSON size of a receipt returned to a caller (stored reports are not changed). */
+export const BUNDLE_RECEIPT_MAX_BYTES = 64 * 1024;
+
 export type BundleResult = {
   status: "planned" | "completed" | "partial" | "failed" | "existing" | "refused";
   exitCode: number;
@@ -282,6 +323,7 @@ export type BundleResult = {
 };
 
 export type BundleDeps = {
+  collectCompetitive: typeof collectCompetitiveMeasurements;
   proposeDiscoverySeeds: (input: DiscoverySeedInput) => Promise<DiscoverySeedResult>;
   collectKeywordMetrics: (db: BundleDb, input: CollectionInput) => Promise<CollectionOutput>;
   collectKeywordDiscovery: (db: BundleDb, input: CollectionInput) => Promise<CollectionOutput>;
@@ -302,7 +344,7 @@ export type BundleDeps = {
     country?: string;
     recencyDays?: number;
   }) => Promise<ResearchProviderSource[]>;
-  saveNews: (runId: string, sources: ResearchSourceInput[]) => Promise<Array<{ id: string }>>;
+  saveNews: (runId: string, sources: ResearchSourceInput[], authority: BundleAuthority) => Promise<Array<{ id: string }>>;
   resolveLocale: (
     projectId: string,
     language: string,
@@ -318,6 +360,7 @@ export type BundleDeps = {
 };
 
 export const defaultBundleDeps: BundleDeps = {
+  collectCompetitive: collectCompetitiveMeasurements,
   proposeDiscoverySeeds,
   collectKeywordMetrics,
   collectKeywordDiscovery,
@@ -418,7 +461,7 @@ export function estimateKeywordBatchMicros(count: number): number {
 
 export function planPaidCalls(input: {
   keywordQueries: string[];
-  discoverySeeds?: string[];
+  discoverySources?: DiscoveryCall[];
   serpQueries: string[];
   aeoQuestions: string[];
 }): PlannedPaidCall[] {
@@ -431,12 +474,12 @@ export function planPaidCalls(input: {
       estimatedMicros: estimateKeywordBatchMicros(batch.length),
     });
   }
-  for (const seed of input.discoverySeeds ?? []) {
+  for (const { seed, product } of input.discoverySources ?? []) {
     calls.push({
       section: "keyword_discovery",
-      operation: "dataforseo:keyword_discovery",
+      operation: `dataforseo:${product}`,
       units: [seed],
-      estimatedMicros: BUNDLE_COST_ESTIMATES.discoveryPerSeedMicros,
+      estimatedMicros: BUNDLE_COST_ESTIMATES.discoveryPerSourceMicros,
     });
   }
   for (const query of input.serpQueries) {
@@ -531,14 +574,11 @@ export function selectQueriesForBundle(
  *
  * A named share of the cap is reserved for forms research observed, because a
  * site with more Search Console queries than the cap would otherwise never buy
- * one. The rest of the pool is unchanged: proven in-market demand, then the
- * remaining claimed research forms, then off-topic queries. Duplicates collapse
- * to one entry.
+ * one. The remaining places go to in-market demand and other eligible forms.
  */
 export function planKeywordCandidates(input: {
   researchClaimed: string[];
   inMarket: string[];
-  offTopic: string[];
   cap: number;
 }): { ordered: string[]; researchReserved: number; researchOmitted: number } {
   const reserve = Math.min(
@@ -548,7 +588,7 @@ export function planKeywordCandidates(input: {
   const reserved = input.researchClaimed.slice(0, reserve);
   const remaining = input.researchClaimed.slice(reserve);
   const seen = new Set<string>();
-  const ordered = [...reserved, ...input.inMarket, ...remaining, ...input.offTopic].filter((query) => {
+  const ordered = [...reserved, ...input.inMarket, ...remaining].filter((query) => {
     const key = normalizePhrase(query);
     if (!key || seen.has(key)) return false;
     seen.add(key);
@@ -557,42 +597,7 @@ export function planKeywordCandidates(input: {
   return { ordered, researchReserved: reserved.length, researchOmitted: remaining.length };
 }
 
-/**
- * Words that mark a query as someone trying to buy, not to read. Deliberately
- * domain-neutral: this module cannot know one business's services, so the
- * markers are generic buying signals ("price", "hire", "vs"). "near me" is a
- * location modifier, not a buying signal, and the taxonomy already decides
- * whether a query is in-market.
- */
-const COMMERCIAL_INTENT_MARKERS = [
-  "buy", "price", "prices", "cost", "costs", "cheap", "hire",
-  "rent", "rental", "book", "booking", "quote", "service", "services", "review",
-  "reviews", "vs", "alternative", "alternatives", "comparison", "deal", "deals",
-  "discount", "package", "packages",
-];
-
-export function commercialIntentScore(query: string): number {
-  const text = query
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-  let score = 0;
-  for (const marker of COMMERCIAL_INTENT_MARKERS) {
-    if (new RegExp(`(^| )${marker}( |$)`).test(text)) score += 1;
-  }
-  return score;
-}
-
-/**
- * Which queries deserve a paid SERP snapshot.
- *
- * The old order was Search Console impressions, which bought the brand terms:
- * a brand SERP says who outranks the owner for their own name, not who owns the
- * market. Snapshots now go to in-market queries with commercial intent, then to
- * the largest demand, and two variants of one query buy one snapshot, not two.
- */
+/** Rotate unmeasured market queries first. Stable ties retain the input order. */
 export function selectSerpQueries(input: {
   ranked: string[];
   measured: Set<string>;
@@ -602,81 +607,89 @@ export function selectSerpQueries(input: {
   isBrand: (query: string) => boolean;
 }): { selected: string[]; omitted: number; brandSkipped: number; unmeasuredBefore: number } {
   const nonBrand = input.ranked.filter((query) => !input.isBrand(query));
-  // A site with no market queries yet still needs its brand SERP; the fallback
-  // is explicit rather than silently buying nothing.
-  const candidates = nonBrand.length > 0 ? nonBrand : input.ranked;
-  const scored = candidates
-    .map((query) => ({
-      query,
-      commercial: commercialIntentScore(query),
-      volume: input.volume(query),
-      impressions: input.impressions(query),
-    }))
-    .sort(
-      (a, b) =>
-        b.commercial - a.commercial ||
-        b.volume - a.volume ||
-        b.impressions - a.impressions ||
-        a.query.length - b.query.length ||
-        a.query.localeCompare(b.query)
-    );
-  const unmeasured = scored.filter((entry) => !input.measured.has(normalizePhrase(entry.query)));
-  const alreadyMeasured = scored.filter((entry) => input.measured.has(normalizePhrase(entry.query)));
-  const selected: string[] = [];
-  const seen = new Set<string>();
-  for (const entry of [...unmeasured, ...alreadyMeasured]) {
-    if (selected.length >= input.cap) break;
-    // "freediving course" and "freediving courses" are one SERP; paying twice
-    // buys the same answer.
-    const key = canonicalKeyword(entry.query);
-    if (key && seen.has(key)) continue;
-    if (key) seen.add(key);
-    selected.push(entry.query);
-  }
+  const candidates = distinctPhrases(nonBrand).sort((a, b) =>
+    input.volume(b) - input.volume(a) || input.impressions(b) - input.impressions(a));
   return {
-    selected,
-    omitted: Math.max(0, candidates.length - selected.length),
-    brandSkipped: input.ranked.length - candidates.length,
-    unmeasuredBefore: unmeasured.length,
+    ...selectQueriesForBundle(candidates, input.measured, input.cap),
+    brandSkipped: input.ranked.length - nonBrand.length,
   };
 }
 
-export function selectAeoQuestions(
-  coverageQuestions: string[],
-  fallbackQueries: string[],
-  cap: number,
-  language?: string
-): string[] {
-  const output: string[] = [];
+function distinctPhrases(phrases: string[]): string[] {
   const seen = new Set<string>();
-  const add = (value: string) => {
-    if (output.length >= cap) return;
-    const question = value.trim();
-    if (!question || question.length > 300) return;
-    const key = normalizePhrase(question);
-    if (seen.has(key)) return;
+  return phrases.filter((phrase) => {
+    const key = canonicalKeyword(phrase);
+    if (!key || seen.has(key)) return false;
     seen.add(key);
-    output.push(question);
-  };
-  const wanted = language?.toLowerCase().slice(0, 2);
-  for (const question of coverageQuestions) {
-    // An English template question asked against a French market is not a
-    // measurement of that market. Keep the question set only when it is written
-    // in the site's language; otherwise the real queries below are the honest
-    // input.
-    if (wanted && detectLanguage(question) !== "unknown" && detectLanguage(question) !== wanted) continue;
-    add(question);
+    return true;
+  });
+}
+
+export type { AeoQuestionEvidence } from "./search-observations";
+
+export type SelectedAeoQuestion = {
+  question: string;
+  evidenceId: string;
+  rawResponseId: string;
+  query: string;
+};
+
+export function selectAeoQuestions(
+  evidence: AeoQuestionEvidence[],
+  locale: string,
+  cap: number,
+  taxonomy: TopicTaxonomy | null,
+  allowedByReview: (query: string) => boolean = () => true,
+  approvedQuestions?: ReadonlySet<string>,
+): {
+  selected: SelectedAeoQuestion[];
+  available: number;
+  omitted: number;
+  evidenceExcluded: number;
+  offTopic: number;
+  deduplicated: number;
+} {
+  const attributed: SelectedAeoQuestion[] = [];
+  let evidenceExcluded = 0;
+  let offTopic = 0;
+  let deduplicated = 0;
+  const seen = new Set<string>();
+  const rows = [...evidence].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  for (const row of rows) {
+    const serp = attributedSerp(row, locale);
+    if (!serp || !Array.isArray(serp.payload.peopleAlsoAsk)) {
+      evidenceExcluded += 1;
+      continue;
+    }
+    const { query, rawResponseId } = serp;
+    // A vetoed source must not claim a duplicate seen in an eligible SERP.
+    if (!allowedByReview(query)) continue;
+    for (const item of serp.payload.peopleAlsoAsk) {
+      const question = stringValue(asRecord(item).question);
+      if (!question?.trim()) continue;
+      if (!allowedByReview(question) || (approvedQuestions && !approvedQuestions.has(question))) continue;
+      if (taxonomy && !queryMatchesTaxonomy(taxonomy, question)) {
+        offTopic += 1;
+        continue;
+      }
+      const key = normalizePhrase(question);
+      if (!key || seen.has(key)) {
+        if (key) deduplicated += 1;
+        continue;
+      }
+      seen.add(key);
+      attributed.push({ question, evidenceId: row.id, rawResponseId, query });
+    }
   }
-  const questionLike = fallbackQueries.filter(
-    (query) =>
-      /\?$/.test(query) ||
-      /^(how|what|why|when|where|which|who|is|are|can|do|does|comment|pourquoi|quel|quelle|quels|quelles|où|quand|qui|est|sont|peut|faut)\b/i.test(
-        query
-      )
-  );
-  for (const query of questionLike) add(query);
-  for (const query of fallbackQueries) add(query);
-  return output;
+  const selected = attributed.slice(0, Math.max(0, cap));
+  return {
+    selected,
+    available: attributed.length,
+    omitted: Math.max(0, attributed.length - selected.length),
+    evidenceExcluded,
+    offTopic,
+    deduplicated,
+  };
 }
 
 export function buildNewsQueries(
@@ -762,7 +775,6 @@ async function discoveryPageVocabulary(db: BundleDb, siteId: string): Promise<st
     where: { crawlId: crawl.id, statusCode: 200 },
     select: { title: true, h1s: true },
     orderBy: { wordCount: "desc" },
-    take: 60,
   });
   const h1s = (value: unknown): string[] =>
     Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
@@ -851,6 +863,8 @@ export async function resolveBundleLocale(input: {
   context: SiteContext;
   language?: string;
   country?: string;
+  /** Skip market inference for previews and receipt-only reuse. */
+  inferMarket?: boolean;
   deps: BundleDeps;
 }): Promise<BundleLocale> {
   const language = (input.language ?? input.context.language).toLowerCase().slice(0, 2);
@@ -871,7 +885,8 @@ export async function resolveBundleLocale(input: {
   // Stated sources come first on purpose. An inferred market must never override the
   // owner saying where they sell, and it must never be indistinguishable from it — hence
   // `marketSource: "measured"`.
-  const measured: MeasuredMarket | null = country ? null : await measureAudienceMarket(input.db, input.siteId);
+  const measured: MeasuredMarket | null =
+    country || input.inferMarket === false ? null : await measureAudienceMarket(input.db, input.siteId);
   if (!country && measured && measured.countries.length > 0) {
     // Search Console spells countries alpha-3 (`usa`); the location map is alpha-2.
     // An unmapped country is not a market we can buy, so it stays unnamed rather than
@@ -946,11 +961,18 @@ export async function buildBundlePlan(input: {
   now: Date;
   deps: BundleDeps;
   existingRun: BundleRunSummary | null;
+  /** Do not call discovery inference for a preview or an existing receipt. */
+  inferDiscovery?: boolean;
+  /** A resume can narrow the original selection, never expand it. */
+  original?: ApprovedSelections;
   /** Every market the owner declared; the first is the one measured. */
   contextMarkets?: string[];
+  /** The actual market label used for research in this locale. */
+  contextMarket?: string | null;
 }): Promise<BundlePlan> {
   const { db, site, locale, caps } = input;
   const monthStart = monthStartUtc(input.month);
+  const monthEnd = monthEndUtc(input.month);
   const localeKey = `${locale.languageCode}:${locale.locationCode}`;
   const warnings: string[] = [];
 
@@ -975,7 +997,7 @@ export async function buildBundlePlan(input: {
         kind: "keyword_metrics",
         supersededById: null,
       },
-      select: { dimensions: true, metrics: true },
+      select: { dimensions: true, metrics: true, observedAt: true },
     }),
     db.evidenceRecord.findMany({
       where: {
@@ -984,25 +1006,43 @@ export async function buildBundlePlan(input: {
         kind: "serp_snapshot",
         supersededById: null,
       },
-      select: { dimensions: true },
+      select: {
+        id: true,
+        rawResponseId: true,
+        dimensions: true,
+        rawResponse: {
+          select: { provider: true, product: true, endpoint: true, locale: true, status: true, payload: true },
+        },
+      },
     }),
   ]);
 
+  // A keyword/SERP measurement is reusable only for the exact provider
+  // language + market that the current bundle will measure. A volume row from
+  // another locale must not make a candidate look previously measured.
+  const localeKeywords = measuredKeywords.filter((row) => asRecord(row.dimensions).locale === localeKey);
+  const measuredKeywordsForLocale = localeKeywords.filter((row) => {
+    const volume = asRecord(asRecord(row.metrics)["provider:volume"]).value;
+    return typeof volume === "number" && Number.isFinite(volume) && volume >= 0;
+  });
+  const measuredSerpsForLocale = measuredSerps.filter(
+    (row) => asRecord(row.dimensions).locale === localeKey
+  );
   const { queries: rankedQueries, droppedTooLong } = rankQueriesWithStats(ranks);
   const measuredKeywordSet = new Set(
-    measuredKeywords
+    measuredKeywordsForLocale
       .map((row) => cleanQuery(stringValue(asRecord(row.dimensions).query) ?? ""))
       .filter((query): query is string => Boolean(query))
       .map((query) => normalizePhrase(query))
   );
   const measuredSerpSet = new Set(
-    measuredSerps
+    measuredSerpsForLocale
       .map((row) => cleanQuery(stringValue(asRecord(row.dimensions).query) ?? ""))
       .filter((query): query is string => Boolean(query))
       .map((query) => normalizePhrase(query))
   );
   const volumeByQuery = new Map<string, number>();
-  for (const row of measuredKeywords) {
+  for (const row of measuredKeywordsForLocale) {
     const dimensions = asRecord(row.dimensions);
     const query = stringValue(dimensions.query);
     if (!query) continue;
@@ -1013,6 +1053,7 @@ export async function buildBundlePlan(input: {
   }
   const impressionsByQuery = new Map<string, number>();
   for (const row of ranks) {
+    if (asRecord(row.dimensions).windowRole === "previous") continue;
     const query = stringValue(asRecord(row.dimensions).query);
     if (!query) continue;
     const impressions = Number(asRecord(asRecord(row.metrics)["first_party:impressions"]).value ?? 0);
@@ -1020,42 +1061,20 @@ export async function buildBundlePlan(input: {
     const key = normalizePhrase(query);
     impressionsByQuery.set(key, (impressionsByQuery.get(key) ?? 0) + impressions);
   }
-  // Relevance decides order, not existence: queries the approved taxonomy
-  // claims are bought first, and queries it does not claim still fill the cap
-  // when the site has fewer in-market queries than the cap allows. This is why
-  // a property site no longer spends its paid cap on "hospital near me".
-  const storedTaxonomy = await loadTopicTaxonomy(db, site.id);
-  // The candidate pool is every query the site has demand for, not only the
-  // Search Console rows: a site with two GSC queries still discovered 62
-  // market keywords, and a SERP snapshot on "freediving course" teaches more
-  // than a second snapshot on its own brand name.
-  const measuredKeywordQueries = measuredKeywords
+  const profile = await db.siteProfile.findUnique({
+    where: {
+      siteId: site.id, OR: [{ projectId: null }, { projectId: site.projectId }],
+      site: { projectId: site.projectId, domain: site.domain, retiredAt: null },
+    },
+    select: { constraints: true },
+  });
+  const constraints = asRecord(profile?.constraints);
+  const taxonomy = taxonomyFromConstraints(constraints);
+  // A provider phrase without a volume is still a candidate for measurement.
+  const measuredKeywordQueries = localeKeywords
     .map((row) => cleanQuery(stringValue(asRecord(row.dimensions).query) ?? ""))
     .filter((query): query is string => Boolean(query));
-  const candidateQueries = [...new Set([...rankedQueries, ...measuredKeywordQueries])];
-  // The bundle must see the same taxonomy the map shows: merged owners and the
-  // head term claimed by one topic. Without this, "freediving record" still
-  // looks in-market because the stored topic still lists "freediving".
-  const taxonomy: TopicTaxonomy | null = storedTaxonomy
-    ? {
-        ...storedTaxonomy,
-        topics: stabilizeTopicTaxonomy({
-          topics: storedTaxonomy.topics,
-          queries: candidateQueries.map((query) => ({
-            query,
-            impressions: impressionsByQuery.get(normalizePhrase(query)) ?? 0,
-            volume: volumeByQuery.get(normalizePhrase(query)) ?? 0,
-          })),
-          brandKey: site.domain.replace(/^www\./, "").split(".")[0],
-        }).topics,
-      }
-    : null;
-  const inMarket = taxonomy
-    ? candidateQueries.filter((query) => queryMatchesTaxonomy(taxonomy, query))
-    : candidateQueries;
-  const offTopic = taxonomy
-    ? candidateQueries.filter((query) => !queryMatchesTaxonomy(taxonomy, query))
-    : [];
+  const candidateQueries = distinctPhrases([...rankedQueries, ...measuredKeywordQueries]);
   // Research sees the need in the buyer's words; the bundle decides whether it is
   // real demand. Claimed forms are bought from a named share of the cap, so the
   // proven Search Console rotation still gets the rest.
@@ -1064,23 +1083,17 @@ export async function buildBundlePlan(input: {
     siteId: site.id,
     since: demandCandidateSince(input.now),
     taxonomy,
-    limit: caps.keywordQueries,
+    market: input.contextMarket ?? "",
+    language: locale.languageCode,
+    locale: localeKey,
+    locationCode: locale.locationCode,
+    // Apply the purchase cap after comparing all candidates with stored measurements.
+    limit: Infinity,
   });
-  const keywordPool = planKeywordCandidates({
-    researchClaimed: researchSelection.candidates,
-    inMarket,
-    offTopic,
-    cap: caps.keywordQueries,
-  });
-  const orderedQueries = keywordPool.ordered;
-
-  const keywordSelection = selectQueriesForBundle(orderedQueries, measuredKeywordSet, caps.keywordQueries);
   const brandTopics = taxonomy ? taxonomy.topics.filter((topic) => isBrandTopic(topic)) : [];
-  // The map's review has already decided which queries are outside the service
-  // area (Florida and San Diego for a Playa del Carmen school). A paid SERP for
-  // those teaches nothing the owner can act on.
+  // The current review can veto a purchase even on an explicitly approved resume.
   const mapRun = await db.researchRun.findFirst({
-    where: { siteId: site.id, idempotencyKey: `topic-map:${site.id}:${input.month}` },
+    where: { siteId: site.id, projectId: site.projectId, idempotencyKey: `topic-map:${site.id}:${input.month}` },
     select: { report: true },
   });
   const mapReport = asRecord(asRecord(mapRun?.report).map);
@@ -1092,15 +1105,34 @@ export async function buildBundlePlan(input: {
       if (query) excludedByReview.add(normalizePhrase(query));
     }
   }
-  // Off-topic queries do not fill the SERP cap: a snapshot of "freediving
-  // record" is paid-for research noise, not market intelligence. The fallback
-  // keeps a brand-new site from buying nothing.
-  const inMarketForSerp = (inMarket.length > 0 ? inMarket : orderedQueries).filter(
-    (query) => !excludedByReview.has(normalizePhrase(query))
-  );
-  const serpCandidates = inMarketForSerp.length > 0 ? inMarketForSerp : inMarket.length > 0 ? inMarket : orderedQueries;
+  const reviewed = new Set<string>();
+  const allowedByReview = (query: string) => {
+    const key = canonicalKeyword(query);
+    if (!excludedByReview.has(key)) return true;
+    reviewed.add(key);
+    return false;
+  };
+  const candidates = candidateQueries.filter(allowedByReview);
+  const inMarket = taxonomy ? candidates.filter((query) => queryMatchesTaxonomy(taxonomy, query)) : candidates;
+  const offTopic = candidates.length - inMarket.length;
+  const researchForms = researchSelection.purchases.filter(({ query }) =>
+    allowedByReview(query) && !measuredKeywordSet.has(canonicalKeyword(query)));
+  const keywordPool = planKeywordCandidates({
+    researchClaimed: researchForms.map(({ query }) => query),
+    inMarket,
+    cap: caps.keywordQueries,
+  });
+  // Intersect before the cap so a new high-volume result cannot displace an
+  // approved item. Preserve the exact wording and order in the original brief.
+  const eligible = (current: string[], original?: string[]) => {
+    if (!original) return current;
+    const keys = new Set(current.map(canonicalKeyword));
+    return distinctPhrases(original).filter((query) => keys.has(canonicalKeyword(query)));
+  };
+  const keywordCandidates = eligible(keywordPool.ordered, input.original?.keywordQueries);
+  const keywordSelection = selectQueriesForBundle(keywordCandidates, measuredKeywordSet, caps.keywordQueries);
   const serpSelection = selectSerpQueries({
-    ranked: serpCandidates,
+    ranked: eligible(inMarket, input.original?.serpQueries),
     measured: measuredSerpSet,
     cap: caps.serpQueries,
     volume: (query) => volumeByQuery.get(normalizePhrase(query)) ?? 0,
@@ -1108,64 +1140,90 @@ export async function buildBundlePlan(input: {
     isBrand: (query) => queryMatchesTopics(brandTopics, query),
   });
   const keywordQueries = keywordSelection.selected;
+  const selectedKeys = new Set(keywordQueries.map(canonicalKeyword));
   const serpQueries = serpSelection.selected;
-  const allCoverageQuestions = coverage
-    .map((row) => stringValue(asRecord(row.dimensions).question))
-    .filter((question): question is string => Boolean(question));
-  // Prefer queries that are not already bought as SERP snapshots: the AI
-  // Overview call is a SERP call too, and measuring a different slice of demand
-  // is more useful than paying twice for the same query.
-  const aeoFallback = [...orderedQueries.slice(caps.serpQueries), ...orderedQueries];
-  // A question the business does not serve is not an AEO target: the AI
-  // Overview call costs money and its answer describes someone else's market.
-  const coverageQuestions = taxonomy
-    ? allCoverageQuestions.filter((question) => queryMatchesTaxonomy(taxonomy, question))
-    : allCoverageQuestions;
-  const excludedCoverageQuestions = allCoverageQuestions.length - coverageQuestions.length;
-  if (excludedCoverageQuestions > 0) {
-    warnings.push(
-      `${excludedCoverageQuestions} of ${allCoverageQuestions.length} stored coverage questions match no approved topic and were not measured`
-    );
-  }
-  const aeoQuestions = selectAeoQuestions(
-    coverageQuestions,
-    aeoFallback,
-    caps.aeoQuestions,
-    locale.languageCode
+  // Only verbatim questions observed in the scoped DataForSEO PAA payload are
+  // paid AEO inputs. Coverage-set templates and ranked queries are not demand.
+  // The selector checks both locales and counts every excluded response.
+  const aeoSelection = selectAeoQuestions(
+    measuredSerps, localeKey, caps.aeoQuestions, taxonomy, allowedByReview,
+    input.original && new Set(input.original.aeoQuestions),
   );
+  const aeoQuestionEvidence = aeoSelection.selected;
+  const aeoQuestions = aeoQuestionEvidence.map((entry) => entry.question);
+  if (input.original) {
+    const missing = input.original.keywordQueries.length - keywordQueries.length +
+      input.original.serpQueries.length - serpQueries.length + input.original.aeoQuestions.length - aeoQuestions.length;
+    if (missing > 0) warnings.push(`${missing} original keyword, SERP or AEO selections no longer eligible or outside the requested caps`);
+  }
+  if (coverage.length > 0) {
+    warnings.push(`${coverage.length} generated or unverified question_coverage row(s) were excluded from paid AEO inputs`);
+  }
+  if (aeoSelection.evidenceExcluded > 0) {
+    warnings.push(`${aeoSelection.evidenceExcluded} SERP evidence row(s) were excluded from AEO for missing or mismatched provider, locale or query attribution`);
+  }
+  if (aeoSelection.offTopic > 0) {
+    warnings.push(`${aeoSelection.offTopic} observed PAA question(s) matched no approved topic and were excluded from paid AEO inputs`);
+  }
+  if (aeoSelection.deduplicated > 0) {
+    warnings.push(`${aeoSelection.deduplicated} duplicate observed PAA question(s) were folded before the AEO cap`);
+  }
+  if (aeoSelection.omitted > 0) {
+    warnings.push(`${aeoSelection.omitted} eligible observed PAA question(s) were omitted by the ${caps.aeoQuestions}-question AEO cap`);
+  }
+  if (aeoQuestions.length === 0) {
+    warnings.push("no eligible, attributed People Also Ask questions are available for paid AEO this month");
+  }
 
   const fields = await businessKnowledgeFields(db, site.projectId);
   // Seeds are a judgement about the business, so the model proposes them from
   // the owner's services and the site's own page titles. Ask for a few more than
   // the cap so the cap is a choice between seeds, and report what it left out.
-  const discoveryPageTitles = await discoveryPageVocabulary(db, site.id);
-  const proposed = await input.deps.proposeDiscoverySeeds({
-    domain: site.domain,
-    language: locale.language,
-    businessName: fieldText(fields, "businessName"),
-    services: fieldList(fields, "services"),
-    location: fieldText(fields, "location"),
-    serviceArea: fieldList(fields, "serviceArea"),
-    audience: fieldText(fields, "audienceMotivations"),
-    pageTitles: discoveryPageTitles,
-    knownQueries: rankedQueries,
-    limit: Math.min(20, caps.discoverySeeds + 4),
-  });
+  const proposed: DiscoverySeedResult = input.original
+    ? { seeds: input.original.discoverySeeds, source: "model" as const, model: null, error: null }
+    : input.inferDiscovery === false
+    ? { seeds: [] as string[], source: "none" as const, model: null, error: "not run for this mode" }
+    : await input.deps.proposeDiscoverySeeds({
+        domain: site.domain,
+        language: locale.language,
+        market: { country: locale.country, locationCode: locale.locationCode },
+        offers: parseMarketScope(constraints.marketScope).offers,
+        businessName: fieldText(fields, "businessName"),
+        services: fieldList(fields, "services"),
+        location: fieldText(fields, "location"),
+        serviceArea: fieldList(fields, "serviceArea"),
+        audience: fieldText(fields, "audienceMotivations"),
+        pageTitles: await discoveryPageVocabulary(db, site.id),
+        knownQueries: distinctPhrases([...rankedQueries, ...measuredKeywordSet]),
+        limit: Math.min(20, caps.discoverySeeds + 4),
+      });
+  const eligibleSeeds = proposed.seeds.filter(allowedByReview);
   const discovery = {
-    seeds: proposed.seeds.slice(0, caps.discoverySeeds),
-    available: proposed.seeds.length,
-    omitted: Math.max(0, proposed.seeds.length - caps.discoverySeeds),
+    seeds: eligibleSeeds.slice(0, caps.discoverySeeds),
+    available: eligibleSeeds.length,
+    omitted: Math.max(0, eligibleSeeds.length - caps.discoverySeeds),
   };
-  const reusedSeeds = await reusableValues(db, {
-    projectId: site.projectId,
-    siteId: site.id,
-    kind: "keyword_metrics",
-    since: monthStart,
-    key: "seed",
-    match: (dimensions) => dimensions.product === "keyword_related" && dimensions.locale === localeKey,
-  });
-  const discoveryReuse = discovery.seeds.filter((seed) => reusedSeeds.has(normalizePhrase(seed)));
-  const missingSeeds = discovery.seeds.filter((seed) => !reusedSeeds.has(normalizePhrase(seed)));
+  if (reviewed.size) warnings.push(`${reviewed.size} queries excluded from paid measurement by the map review`);
+  if (proposed.excluded) warnings.push(`${proposed.excluded} invalid, duplicate or already measured discovery seed(s) excluded`);
+  const reusedSources: DiscoveryCall[] = [];
+  const missingSources: DiscoveryCall[] = [];
+  const discoveryReuse: string[] = [];
+  const missingSeeds: string[] = [];
+  const observedSources = new Set<string>();
+  for (const row of localeKeywords) {
+    if (row.observedAt < monthStart || row.observedAt >= monthEnd) continue;
+    const { product, seed } = asRecord(row.dimensions);
+    if (typeof seed === "string") observedSources.add(`${product}:${normalizePhrase(seed)}`);
+  }
+  for (const seed of discovery.seeds) {
+    let complete = true;
+    for (const product of DISCOVERY_PRODUCTS) {
+      const seen = observedSources.has(`${product}:${normalizePhrase(seed)}`);
+      (seen ? reusedSources : missingSources).push({ seed, product });
+      if (!seen) complete = false;
+    }
+    (complete ? discoveryReuse : missingSeeds).push(seed);
+  }
 
   const newsQueries = buildNewsQueriesForSite({
     businessName: fieldText(fields, "businessName"),
@@ -1185,7 +1243,7 @@ export async function buildBundlePlan(input: {
   }
   if (keywordSelection.omitted > 0) {
     warnings.push(
-      `${keywordSelection.omitted} of ${candidateQueries.length} queries get no paid call this month (cap ${caps.keywordQueries}); the bundle takes unmeasured queries first, so the rest rotate in over following months`
+      `${keywordSelection.omitted} of ${keywordCandidates.length} eligible queries get no paid call this month (cap ${caps.keywordQueries}); the bundle takes unmeasured queries first`
     );
   }
   if (researchSelection.unclaimed.length > 0) {
@@ -1197,6 +1255,9 @@ export async function buildBundlePlan(input: {
     warnings.push(
       `${keywordPool.researchOmitted} claimed demand form(s) stayed outside this month's ${keywordPool.researchReserved}-query research reserve`
     );
+  }
+  if (researchSelection.scopeExcluded > 0) {
+    warnings.push(`${researchSelection.scopeExcluded} claimed research form(s) excluded from measurement for missing or mismatched finding, source, market or language attribution`);
   }
   if (serpSelection.brandSkipped > 0) {
     warnings.push(
@@ -1219,17 +1280,19 @@ export async function buildBundlePlan(input: {
     );
   }
   if (proposed.source === "none") {
-    warnings.push(
-      `no discovery seeds this month: the model proposed none${proposed.error ? ` (${proposed.error})` : ""}, so only measured queries were bought`
-    );
+    if (input.inferDiscovery === false) {
+      warnings.push("discovery seeds were not planned because inference is disabled for this mode");
+    } else {
+      warnings.push(`discovery seed proposal unavailable${proposed.error ? `: ${proposed.error}` : ""}`);
+    }
   }
   if (!taxonomy) {
     warnings.push(
       "no approved topic taxonomy: every query was ranked by impressions, so off-business queries can take the paid cap"
     );
-  } else if (offTopic.length > 0) {
+  } else if (offTopic > 0) {
     warnings.push(
-      `${offTopic.length} of ${candidateQueries.length} queries match no approved topic and were ranked behind in-market ones`
+      `${offTopic} of ${candidateQueries.length} queries match no approved topic and were excluded from paid measurement`
     );
   }
   const unmeasuredMarkets = (input.contextMarkets ?? []).filter((code) => code !== locale.country);
@@ -1238,26 +1301,16 @@ export async function buildBundlePlan(input: {
       `audience markets ${unmeasuredMarkets.join(", ")} were not measured this month; the bundle measured ${locale.country} only`
     );
   }
-  if (aeoQuestions.length < caps.aeoQuestions) {
-    warnings.push(
-      `only ${aeoQuestions.length} AEO questions are available for a ${caps.aeoQuestions}-question cap`
-    );
-  }
-
-  const reusedKeywords = await reusableValues(db, {
-    projectId: site.projectId,
-    siteId: site.id,
-    kind: "keyword_metrics",
-    since: monthStart,
-    key: "query",
-    match: (dimensions) =>
-      dimensions.product === "keyword_overview" && dimensions.locale === localeKey,
-  });
+  const reusedKeywords = new Set(measuredKeywordsForLocale
+    .filter((row) => row.observedAt >= monthStart && row.observedAt < monthEnd &&
+      asRecord(row.dimensions).product === "keyword_overview")
+    .map((row) => normalizePhrase(stringValue(asRecord(row.dimensions).query) ?? "")));
   const reusedSerp = await reusableValues(db, {
     projectId: site.projectId,
     siteId: site.id,
     kind: "serp_snapshot",
     since: monthStart,
+    until: monthEnd,
     key: "query",
     match: (dimensions) =>
       dimensions.device === "desktop" && dimensions.locale === localeKey,
@@ -1267,6 +1320,7 @@ export async function buildBundlePlan(input: {
     siteId: site.id,
     kind: "ai_visibility_observation",
     since: monthStart,
+    until: monthEnd,
     key: "question",
     match: (dimensions) =>
       dimensions.surface === "google_ai_overview" && dimensions.locale === localeKey,
@@ -1281,7 +1335,7 @@ export async function buildBundlePlan(input: {
 
   const paidCalls = planPaidCalls({
     keywordQueries: missingKeywords,
-    discoverySeeds: missingSeeds,
+    discoverySources: missingSources,
     serpQueries: missingSerp,
     aeoQuestions: missingAeo,
   });
@@ -1313,25 +1367,47 @@ export async function buildBundlePlan(input: {
     locale,
     caps,
     brand: fieldText(fields, "businessName"),
-    selected: { keywordQueries, discoverySeeds: discovery.seeds, serpQueries, aeoQuestions, newsQueries },
-    reuse: { keywordQueries: keywordReuse, discoverySeeds: discoveryReuse, serpQueries: serpReuse, aeoQuestions: aeoReuse },
-    missing: { keywordQueries: missingKeywords, discoverySeeds: missingSeeds, serpQueries: missingSerp, aeoQuestions: missingAeo },
+    selected: {
+      keywordQueries,
+      researchCandidateEvidence: researchForms.filter(({ query }) => selectedKeys.has(canonicalKeyword(query))),
+      discoverySeeds: discovery.seeds, serpQueries, aeoQuestions, aeoQuestionEvidence, newsQueries,
+    },
+    researchDeferred: [
+      ...researchSelection.unclaimed.map((query) => ({
+        query,
+        reason: "no_approved_topic_claim" as const,
+      })),
+      ...researchSelection.scopeExcludedQueries.map((query) => ({
+        query,
+        reason: "scope_or_provenance_excluded" as const,
+      })),
+    ],
+    reuse: { keywordQueries: keywordReuse, discoverySeeds: discoveryReuse, discoverySources: reusedSources, serpQueries: serpReuse, aeoQuestions: aeoReuse },
+    missing: { keywordQueries: missingKeywords, discoverySeeds: missingSeeds, discoverySources: missingSources, serpQueries: missingSerp, aeoQuestions: missingAeo },
     discovery: { source: proposed.source, model: proposed.model, error: proposed.error },
     coverage: {
-      keywordQueriesAvailable: rankedQueries.length,
+      keywordQueriesAvailable: keywordCandidates.length,
       unmeasuredKeywordQueries: keywordSelection.unmeasuredBefore,
       keywordQueriesOmitted: keywordSelection.omitted,
       serpQueriesOmitted: serpSelection.omitted,
       discoverySeedsOmitted: discovery.omitted,
+      discoverySeedsExcluded: proposed.excluded ?? 0,
       queriesDroppedTooLong: droppedTooLong,
       unmeasuredMarkets: (input.contextMarkets ?? []).filter((code) => code !== locale.country),
-      offTopicQueries: offTopic.length,
+      offTopicQueries: offTopic,
+      reviewExcludedQueries: reviewed.size,
       taxonomyApplied: Boolean(taxonomy),
       researchCandidateQueries: researchSelection.available,
       researchCandidatesClaimed: researchSelection.candidates.length,
       researchCandidatesUnclaimed: researchSelection.unclaimed.length,
       researchCandidatesReserved: keywordPool.researchReserved,
-      researchCandidatesOmitted: researchSelection.omitted + keywordPool.researchOmitted,
+      researchCandidatesOmitted: researchForms.filter(({ query }) => !selectedKeys.has(canonicalKeyword(query))).length,
+      researchCandidatesScopeExcluded: researchSelection.scopeExcluded,
+      aeoQuestionsAvailable: aeoSelection.available,
+      aeoQuestionsOmitted: aeoSelection.omitted,
+      aeoQuestionEvidenceExcluded: aeoSelection.evidenceExcluded,
+      aeoQuestionsOffTopic: aeoSelection.offTopic,
+      aeoQuestionsDeduplicated: aeoSelection.deduplicated,
     },
     paidCalls,
     estimatedMicros,
@@ -1349,15 +1425,29 @@ export async function buildBundlePlan(input: {
   };
 }
 
+function checkBundleOwner(
+  run: { projectId: string | null; report: unknown; brief: unknown },
+  projectId?: string,
+  domain?: string,
+) {
+  if (projectId && run.projectId !== projectId) throw new BundleError("monthly bundle belongs to another project", 2);
+  if (domain !== undefined && !matchesBundleDomain(run, domain)) {
+    throw new BundleError("monthly bundle belongs to another domain", 2);
+  }
+}
+
 export async function findBundleRun(
   db: BundleDb,
   siteId: string,
-  idempotencyKey: string
+  idempotencyKey: string,
+  projectId?: string,
+  domain?: string,
 ): Promise<BundleRunSummary | null> {
   const run = await db.researchRun.findFirst({
     where: { siteId, idempotencyKey },
     orderBy: { createdAt: "desc" },
   });
+  if (run) checkBundleOwner(run, projectId, domain);
   return run ? summarizeRun(run) : null;
 }
 
@@ -1376,7 +1466,7 @@ export function receiptFromRun(run: {
   const brief = asRecord(run.brief);
   const report = asRecord(run.report);
   const bundle = asRecord(report.bundle);
-  return {
+  const receipt: BundleReceipt = {
     runId: run.id,
     status: run.status,
     idempotencyKey: run.idempotencyKey ?? "",
@@ -1386,6 +1476,102 @@ export function receiptFromRun(run: {
     sourceCount: run.sourceCount,
     report: run.report ?? null,
   };
+  if (serializedBytes(receipt) <= BUNDLE_RECEIPT_MAX_BYTES) {
+    return receipt;
+  }
+
+  const coverage = asRecord(report.coverage);
+  const sections = Array.isArray(report.sections) ? report.sections : [];
+  const sectionFieldCounts: number[] = [];
+  const scalarCoverage = Object.fromEntries(
+    Object.entries(coverage).filter(([, value]) =>
+      value === null || typeof value === "number" || typeof value === "boolean",
+    ),
+  );
+  const compactSections = sections.map((section) => {
+    const row = asRecord(section);
+    const compact = Object.fromEntries(
+      ["name", "status", "stored", "reused", "costMicros", "uncertainMicros", "paidCalls"]
+        .filter((key) => key in row && (typeof row[key] === "number" || typeof row[key] === "string" || row[key] === null))
+        .map((key) => [key, row[key]]),
+    );
+    const omittedFieldCount = Math.max(0, Object.keys(row).length - Object.keys(compact).length);
+    sectionFieldCounts.push(omittedFieldCount);
+    return { ...compact, omittedFieldCount };
+  });
+  // The persisted history is a linked chain. Older imports can end in an array.
+  let previousAttempt = report.previousAttempt;
+  let previousAttemptCount = 0;
+  while (previousAttempt != null) {
+    if (Array.isArray(previousAttempt)) {
+      previousAttemptCount += previousAttempt.length;
+      break;
+    }
+    previousAttemptCount++;
+    previousAttempt = asRecord(previousAttempt).previousAttempt;
+  }
+  const representedReportFields = ["bundle", "coverage", "sections"].filter((key) => key in report).length;
+  const omittedFieldCounts = {
+    report: Math.max(run.report != null && report !== run.report ? 1 : 0, Object.keys(report).length - representedReportFields),
+    bundle: 0,
+    coverage: Math.max(0, Object.keys(coverage).length - Object.keys(scalarCoverage).length),
+    previousAttempts: previousAttemptCount,
+    sections: sectionFieldCounts.reduce((total, count) => total + count, 0),
+  };
+  const compactBundle = Object.fromEntries(
+    ["status", "estimatedMicros", "actualMicros", "committedMicros", "uncertainMicros", "paidCalls",
+      "attemptMicros", "attemptPaidCalls"]
+      .filter((key) => key in bundle && (typeof bundle[key] === "number" ||
+        (key === "status" && bundle[key] === run.status) || bundle[key] === null))
+      .map((key) => [key, bundle[key]]),
+  );
+  omittedFieldCounts.bundle = Math.max(0, Object.keys(bundle).length - Object.keys(compactBundle).length);
+  const summaryReport = {
+    receiptSummary: true,
+    completeReportRunId: run.id,
+    bundle: compactBundle,
+    coverage: scalarCoverage,
+    sections: compactSections,
+    omittedCount: Object.values(omittedFieldCounts).reduce((total, count) => total + count, 0),
+    omittedFieldCounts,
+    researchDeferredOmitted: Array.isArray(report.researchDeferred) ? report.researchDeferred.length : 0,
+    omittedSections: 0,
+    omittedReceiptFields: [] as string[],
+  };
+  summaryReport.omittedCount += summaryReport.researchDeferredOmitted;
+  receipt.report = summaryReport;
+
+  // Drop entire optional groups in a bounded number of passes. Re-serializing
+  // once per item would make an oversized legacy report quadratic to read.
+  if (serializedBytes(receipt) > BUNDLE_RECEIPT_MAX_BYTES) {
+    const removed = Object.keys(scalarCoverage).length;
+    summaryReport.coverage = {};
+    omittedFieldCounts.coverage += removed;
+    summaryReport.omittedCount += removed;
+  }
+  if (serializedBytes(receipt) > BUNDLE_RECEIPT_MAX_BYTES) {
+    summaryReport.sections = [];
+    summaryReport.omittedSections = sections.length;
+    summaryReport.omittedCount += sections.length;
+  }
+  for (const key of ["month", "idempotencyKey", "completedAt"] as const) {
+    if (serializedBytes(receipt) <= BUNDLE_RECEIPT_MAX_BYTES) break;
+    if (!receipt[key]) continue;
+    if (key === "idempotencyKey") receipt.idempotencyKey = "";
+    else receipt[key] = null;
+    summaryReport.omittedReceiptFields.push(key);
+    summaryReport.omittedCount++;
+  }
+  if (serializedBytes(receipt) > BUNDLE_RECEIPT_MAX_BYTES) {
+    // The database identity fields are preserved verbatim. If those alone exceed
+    // the public bound, fail rather than silently rewriting an identity value.
+    throw new Error(`bundle receipt identity exceeds ${BUNDLE_RECEIPT_MAX_BYTES} bytes`);
+  }
+  return receipt;
+}
+
+function serializedBytes(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).byteLength;
 }
 
 export function buildBundleReport(input: {
@@ -1407,6 +1593,7 @@ export function buildBundleReport(input: {
   previousAttempt?: unknown;
   attemptCostMicros?: number;
   attemptPaidCalls?: number;
+  uncertainMicros?: number;
 }): Record<string, unknown> {
   return {
     version: 1,
@@ -1423,7 +1610,9 @@ export function buildBundleReport(input: {
       approvalReference: input.approvalReference,
       caps: input.plan.caps,
       estimatedMicros: input.plan.estimatedMicros,
-      actualMicros: input.totalCostMicros,
+      actualMicros: input.uncertainMicros ? null : input.totalCostMicros,
+      committedMicros: input.totalCostMicros,
+      uncertainMicros: input.uncertainMicros ?? 0,
       paidCalls: input.paidCalls,
       attemptMicros: input.attemptCostMicros ?? input.totalCostMicros,
       attemptPaidCalls: input.attemptPaidCalls ?? input.paidCalls,
@@ -1431,6 +1620,8 @@ export function buildBundleReport(input: {
       completedAt: input.completedAt.toISOString(),
     },
     selected: input.plan.selected,
+    researchDeferred: input.plan.researchDeferred,
+    discovery: input.plan.discovery,
     reuse: input.plan.reuse,
     missing: input.plan.missing,
     coverage: input.plan.coverage,
@@ -1450,9 +1641,13 @@ export async function runMonthlyBundle(
   db: BundleDb,
   input: {
     siteId: string;
+    /** Bind the pipeline's authority to the project it validated. */
+    projectId?: string;
+    domain?: string;
     month?: string;
     mode: "dry-run" | "execute";
     approval?: string | null;
+    checkScheduledPurchase?: () => Promise<boolean>;
     /** Explicitly continue a PARTIAL/FAILED bundle. Never implicit. */
     resume?: boolean;
     caps?: Partial<BundleCaps>;
@@ -1467,38 +1662,122 @@ export async function runMonthlyBundle(
   const caps = resolveBundleCaps(input.caps);
 
   const site = await db.site.findUnique({
-    where: { id: input.siteId },
+    where: { id: input.siteId, project: { is: { retiredAt: null } } },
     select: { id: true, domain: true, projectId: true, retiredAt: true },
   });
   if (!site) throw new BundleError(`site ${input.siteId} not found`, 2);
   if (site.retiredAt) throw new BundleError(`site ${site.domain} is retired`, 2);
   if (!site.projectId) throw new BundleError(`site ${site.domain} is not attached to a project`, 2);
+  if (input.projectId && input.projectId !== site.projectId) throw new BundleError("bundle project changed", 2);
+  if (input.domain !== undefined && input.domain !== site.domain) throw new BundleError("bundle domain changed", 2);
 
-  const context = await resolveSiteContext(db, site.id);
-  const locale = await resolveBundleLocale({
-    mode: input.mode,
+  const existingRun = await findBundleRun(db, site.id, bundleKey(site.id, month), site.projectId, site.domain);
+  const approval = input.approval?.trim();
+  if (input.mode === "execute" && !approval) throw new BundleApprovalError();
+  const receiptOnly = input.mode === "execute" &&
+    Boolean(existingRun) &&
+    (!input.resume || (existingRun?.status !== "PARTIAL" && existingRun?.status !== "FAILED"));
+  let priorSpendMicros = 0;
+  let priorPaidCalls = 0;
+  let priorUncertainMicros = 0;
+  let original: ReturnType<typeof originalBundlePlan> | undefined;
+  if (input.mode === "execute" && input.resume && !existingRun) {
+    throw new BundleError("cannot resume without an existing monthly bundle", 2);
+  }
+  if (input.mode === "execute" && input.resume && existingRun &&
+      (existingRun.status === "PARTIAL" || existingRun.status === "FAILED")) {
+    const prior = await db.researchRun.findFirst({ where: { id: existingRun.id } });
+    if (!prior || prior.kind !== "SEO" || prior.promptVersion !== "monthly-bundle-v1") {
+      throw new BundleError("cannot resume without the original monthly bundle", 2);
+    }
+    checkBundleOwner(prior, site.projectId, site.domain);
+    original = originalBundlePlan(prior);
+    if ((input.language && input.language.toLowerCase().slice(0, 2) !== original.locale.language) ||
+        (input.country && input.country.toUpperCase() !== original.locale.country)) {
+      throw new BundleError("requested locale differs from the original bundle", 2);
+    }
+    const priorBundle = latestBundleReceipt(prior.report);
+    const receiptCount = (value: unknown) => {
+      if (value === undefined || value === null) return 0;
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+        throw new BundleError("reconcile invalid amounts or call counts in the original bundle receipt before resuming", 4);
+      }
+      return value;
+    };
+    priorSpendMicros = Math.max(existingRun.costMicros, receiptCount(priorBundle.committedMicros), receiptCount(priorBundle.actualMicros));
+    priorPaidCalls = receiptCount(priorBundle.paidCalls);
+    priorUncertainMicros = receiptCount(priorBundle.uncertainMicros);
+    // An interrupted dispatch can leave a reservation even when no receipt
+    // recorded it. Never infer delivery or release money on a retry.
+    const ledger = await db.researchBudgetReservation.findMany({
+      where: {
+        projectId: site.projectId, siteId: site.id, detail: { path: ["runId"], equals: prior.id },
+        status: { in: ["RESERVED", "UNCERTAIN", "SETTLED"] },
+      },
+      select: { status: true, amountMicros: true, actualCostMicros: true },
+    });
+    // An unknown charge must be covered by the receipt's uncertain amount.
+    // Comparing only totals could hide it behind a larger settled purchase.
+    const settled = ledger.reduce((sum, row) => sum + (row.status === "SETTLED" ? Number(row.actualCostMicros ?? row.amountMicros) : 0), 0);
+    const uncertain = ledger.reduce((sum, row) => sum + (row.status === "UNCERTAIN" ? Number(row.amountMicros) : 0), 0);
+    if (ledger.some(row => row.status === "RESERVED" || (row.status === "SETTLED" && row.actualCostMicros === null)) ||
+        ledger.length > priorPaidCalls ||
+        settled > priorSpendMicros - priorUncertainMicros || uncertain > priorUncertainMicros ||
+        (priorBundle.committedMicros != null && priorBundle.actualMicros != null && priorBundle.committedMicros !== priorBundle.actualMicros) ||
+        (priorUncertainMicros > 0 && (!priorPaidCalls || priorBundle.actualMicros != null)) ||
+        (priorBundle.actualMicros === null && !priorUncertainMicros && priorSpendMicros > 0)) {
+      throw new BundleError("reconcile outstanding bundle reservations with the original receipt before resuming", 4);
+    }
+  }
+  const runCaps = original ? { ...caps, capMicros: Math.min(caps.capMicros, original.capMicros) } : caps;
+  const planCaps = {
+    ...runCaps,
+    capMicros: Math.max(1, runCaps.capMicros - priorSpendMicros),
+  };
+  const receiptRun = receiptOnly && existingRun
+    ? await db.researchRun.findFirst({ where: { id: existingRun.id } })
+    : null;
+  const receiptBundle = latestBundleReceipt(receiptRun?.report);
+  const persistedLocale = bundleLocale(receiptBundle.locale);
+  const context = receiptOnly && persistedLocale
+    ? null
+    : await resolveSiteContext(db, site.id);
+  const locale = persistedLocale ?? await resolveBundleLocale({
+    // Old receipts without locale facts still need a display plan. Use the
+    // non-provider path; never resolve a locale against DataForSEO for reuse.
+    mode: receiptOnly ? "dry-run" : input.mode,
     db,
     siteId: site.id,
     projectId: site.projectId,
-    context,
+    context: context!,
     language: input.language,
     country: input.country,
+    inferMarket: input.mode === "execute" && !receiptOnly,
     deps,
   });
-  const existingRun = await findBundleRun(db, site.id, bundleKey(site.id, month));
+  if (original && (original.locale.languageCode !== locale.languageCode ||
+      original.locale.locationCode !== locale.locationCode || original.locale.country !== locale.country)) {
+    throw new BundleError("current provider locale differs from the original bundle", 2);
+  }
   const plan = await buildBundlePlan({
     db,
     site: { id: site.id, domain: site.domain, projectId: site.projectId },
     locale,
     month,
-    caps,
+    caps: planCaps,
     now,
     deps,
     existingRun,
-    contextMarkets: context.audienceCountries,
+    inferDiscovery: input.mode === "execute" && !receiptOnly,
+    original: original?.selected,
+    contextMarkets: context?.audienceCountries ?? [],
+    contextMarket: context && locale.country === context.audienceCountry
+      ? context.audienceMarket
+      : context && locale.country === context.country ? context.market : null,
   });
 
   if (input.mode === "dry-run") {
+    plan.warnings.push("dry run: estimated provider calls were not made; discovery seeds and market inference were not planned; competitive requests are selected only during collection");
     return {
       status: "planned",
       exitCode: 0,
@@ -1510,12 +1789,16 @@ export async function runMonthlyBundle(
       paidCalls: 0,
     };
   }
-
-  const approval = input.approval?.trim();
+  // Keep the execute-only invariant locally visible to TypeScript as well as to
+  // the early guard above (which runs before any context reads or inference).
   if (!approval) throw new BundleApprovalError();
 
   const existingResult = async (summary: BundleRunSummary): Promise<BundleResult> => {
-    const stored = await db.researchRun.findFirst({ where: { id: summary.id } });
+    plan.warnings.push("existing bundle receipt reused; no provider calls were made, and discovery seeds and market inference were not planned");
+    const stored = summary.id === receiptRun?.id
+      ? receiptRun
+      : await db.researchRun.findFirst({ where: { id: summary.id } });
+    if (stored) checkBundleOwner(stored, plan.projectId, plan.domain);
     return {
       status: "existing",
       exitCode: summary.status === "RUNNING" ? 4 : 0,
@@ -1536,15 +1819,17 @@ export async function runMonthlyBundle(
     // A completed bundle is returned as-is. A partial/failed bundle is only
     // continued when the caller explicitly asks with --resume; otherwise the
     // receipt is returned and no paid call is made.
-    if (!input.resume || existingRun.status === "RUNNING" || existingRun.status === "COMPLETED") {
+    if (receiptOnly) {
       return existingResult(existingRun);
     }
   }
 
   if (!plan.credentials) throw new BundleCredentialsError();
-  if (plan.estimatedMicros > caps.capMicros) {
+  if (plan.estimatedMicros > runCaps.capMicros - priorSpendMicros) {
     throw new BundleCapError(
-      `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} exceeds the bundle cap $${(caps.capMicros / 1_000_000).toFixed(4)}`
+      priorSpendMicros > 0
+        ? `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} plus prior committed spend $${(priorSpendMicros / 1_000_000).toFixed(4)} exceeds the cumulative bundle cap $${(runCaps.capMicros / 1_000_000).toFixed(4)}`
+        : `estimated $${(plan.estimatedMicros / 1_000_000).toFixed(4)} exceeds the bundle cap $${(runCaps.capMicros / 1_000_000).toFixed(4)}`
     );
   }
   if (plan.estimatedMicros > plan.budget.remainingMicros) {
@@ -1555,21 +1840,18 @@ export async function runMonthlyBundle(
 
   let run: RunRow;
   let previousAttempt: unknown = null;
-  let previousCostMicros = 0;
-  let previousPaidCalls = 0;
+  const attemptToken = randomUUID();
   if (existingRun) {
-    const resumed = await resumeBundleRun(db, existingRun.id);
+    const resumed = await resumeBundleRun(db, existingRun.id, existingRun.updatedAt, plan, approval, attemptToken);
     run = resumed.run;
     previousAttempt = resumed.previousAttempt;
-    const previousBundle = asRecord(asRecord(previousAttempt).bundle);
-    previousCostMicros = Number(previousBundle.actualMicros ?? 0) || 0;
-    previousPaidCalls = Number(previousBundle.paidCalls ?? 0) || 0;
   } else {
     const claimed = await claimBundleRun(db, {
       siteId: site.id,
       projectId: site.projectId,
       month,
       approval,
+      attemptToken,
       plan,
       now,
     });
@@ -1577,60 +1859,92 @@ export async function runMonthlyBundle(
     run = claimed.run;
   }
   const bundleSite = { id: site.id, projectId: site.projectId, domain: site.domain };
-  const attemptToken = randomUUID();
-  const spend = { totalMicros: 0, calls: 0 };
+  const authority = { projectId: site.projectId, siteId: site.id, domain: site.domain, runId: run.id, month, approval, attemptToken };
+  const purchase = { ...authority, checkScheduledPurchase: input.checkScheduledPurchase };
+  const spend = { totalMicros: 0, calls: 0, uncertain: 0, uncertainMicros: 0 };
   const sections: BundleSectionResult[] = [];
   const errors: string[] = [];
   const warnings = [...plan.warnings];
-  const canSpend = (estimateMicros: number) => withinBundleCap(spend.totalMicros, estimateMicros, caps.capMicros);
+  const remaining = Math.min(runCaps.capMicros - priorSpendMicros, plan.budget.remainingMicros);
+  let dispatchStopped = false;
+  const canSpend = (estimateMicros: number) => !dispatchStopped && withinBundleCap(spend.totalMicros, estimateMicros, remaining);
+  const collect: PaidSection["collect"] = async (estimate, execute) => {
+    const before = spend.calls;
+    const context: BundleCollectionContext = {
+      siteId: site.id, runId: run.id, expectedMicros: estimate,
+      retryReleased: original !== undefined,
+      beforeDispatch: async (micros) => {
+        try {
+          if (!canSpend(micros)) throw new BundleCapError("bundle cap reached before provider dispatch");
+          await requireBundlePurchase(db, purchase);
+        } catch (error) {
+          dispatchStopped = true;
+          throw error;
+        }
+      },
+      // Count dispatched requests even when settlement, storage or a second
+      // discovery source fails before the collector can return an aggregate.
+      recordCharge: (micros, uncertain) => {
+        spend.totalMicros += micros;
+        spend.calls++;
+        if (uncertain) {
+          spend.uncertain++;
+          spend.uncertainMicros += micros;
+        }
+      },
+    };
+    const result = await execute(context).catch((error) => {
+      if (error instanceof BundleError || error instanceof ConnectorError) dispatchStopped = true;
+      throw error;
+    });
+    if (spend.calls === before) {
+      // Injected collectors may only supply an aggregate receipt.
+      spend.totalMicros += result.spentMicros;
+      spend.calls++;
+    }
+    return result;
+  };
 
   sections.push(await collectKnowledgeSection(db, bundleSite, deps));
   sections.push(...(await collectCrawlAndGscSections(db, bundleSite, deps)));
 
-  const keywordSection = await collectKeywordSection(db, {
-    plan,
-    attemptToken,
-    spend,
-    caps,
-    canSpend,
-    deps,
-    errors,
-  });
-  sections.push(keywordSection);
+  const paid = { plan, locale, attemptToken, canSpend, collect, deps, errors };
+  for (const section of [collectKeywordSection, collectDiscoverySection, collectSerpSection, collectAeoSection]) {
+    const before = { ...spend };
+    const result = await section(db, paid);
+    result.paidCalls = spend.calls - before.calls;
+    result.costMicros = spend.totalMicros - before.totalMicros;
+    if (spend.uncertain > before.uncertain) {
+      result.partial = true;
+      result.uncertainMicros = spend.uncertainMicros - before.uncertainMicros;
+      const uncertainCharges = spend.uncertain - before.uncertain;
+      result.detail = { ...asRecord(result.detail), uncertainCharges };
+      errors.push(`${result.name}: ${uncertainCharges} unknown charges; estimates reserved`);
+    }
+    sections.push(result);
+  }
 
-  const discoverySection = await collectDiscoverySection(db, {
-    plan,
-    attemptToken,
-    spend,
-    canSpend,
-    deps,
-    errors,
-  });
-  sections.push(discoverySection);
+  // Investigation uses the new SERP and AI observations. Only the unspent part
+  // of both ceilings is available; the project ledger also checks concurrent work.
+  try {
+    const competitive = await deps.collectCompetitive(db, {
+      ...purchase,
+      languageCode: locale.languageCode, locationCode: locale.locationCode,
+      remainingMicros: dispatchStopped ? 0 : Math.max(0, remaining - spend.totalMicros),
+      resumeMeasurements: original?.measurements,
+    });
+    spend.totalMicros += competitive.costMicros;
+    spend.uncertainMicros += competitive.uncertainMicros ?? 0;
+    spend.calls += competitive.paidCalls;
+    sections.push(competitive);
+    if (competitive.error) errors.push(`competitive: ${competitive.error}`);
+  } catch (error) {
+    const reason = errorMessage(error);
+    errors.push(`competitive: ${reason}`);
+    sections.push({ name: "competitive", status: "failed", stored: 0, reused: 0, costMicros: 0, evidenceIds: [], error: reason });
+  }
 
-  const serpSection = await collectSerpSection(db, {
-    plan,
-    locale,
-    attemptToken,
-    spend,
-    canSpend,
-    deps,
-    errors,
-  });
-  sections.push(serpSection);
-
-  const aeoSection = await collectAeoSection(db, {
-    plan,
-    locale,
-    attemptToken,
-    spend,
-    canSpend,
-    deps,
-    errors,
-  });
-  sections.push(aeoSection);
-
-  const newsSection = await collectNewsSection(run.id, {
+  const newsSection = await collectNewsSection(authority, {
     plan,
     locale,
     caps,
@@ -1639,8 +1953,10 @@ export async function runMonthlyBundle(
   });
   sections.push(newsSection);
 
-  const capReached = sections.some((section) => asRecord(section.detail).capReached === true);
+  const capReached = spend.totalMicros > remaining || sections.some((section) => asRecord(section.detail).capReached === true);
   if (capReached) warnings.push("bundle cap reached during collection; the run is partial");
+  const uncertainMicros = priorUncertainMicros + spend.uncertainMicros;
+  if (priorUncertainMicros) warnings.push(`prior provider charges remain unknown; ${priorUncertainMicros} micros reserved`);
 
   const failedSections = sections.filter((section) => section.status === "failed").length;
   const partialSections = sections.filter((section) => section.partial).length;
@@ -1650,7 +1966,7 @@ export async function runMonthlyBundle(
   const status: "COMPLETED" | "PARTIAL" | "FAILED" =
     storedSections === 0
       ? "FAILED"
-      : failedSections > 0 || partialSections > 0 || capReached
+      : failedSections > 0 || partialSections > 0 || capReached || uncertainMicros > 0
         ? "PARTIAL"
         : "COMPLETED";
 
@@ -1665,9 +1981,9 @@ export async function runMonthlyBundle(
       until: monthEndUtc(month),
     }),
   ]);
-  const totalCostMicros = previousCostMicros + spend.totalMicros;
-  const totalPaidCalls = previousPaidCalls + spend.calls;
-  const report = buildBundleReport({
+  const totalCostMicros = priorSpendMicros + spend.totalMicros;
+  const totalPaidCalls = priorPaidCalls + spend.calls;
+  const reportFor = (sourceCount: number) => buildBundleReport({
     plan,
     runId: run.id,
     status,
@@ -1677,7 +1993,7 @@ export async function runMonthlyBundle(
     evidenceByKind,
     runEvidenceByKind,
     monthEvidenceByKind,
-    newsSources: newsSection.stored,
+    newsSources: sourceCount,
     approvalReference: approval,
     startedAt: run.startedAt ?? now,
     completedAt,
@@ -1686,20 +2002,30 @@ export async function runMonthlyBundle(
     previousAttempt,
     attemptCostMicros: spend.totalMicros,
     attemptPaidCalls: spend.calls,
+    uncertainMicros,
   });
 
-  await db.researchRun.update({
-    where: { id: run.id },
-    data: {
-      status,
-      report: report as never,
-      costMicros: totalCostMicros,
-      completedAt,
-      sourceCount: newsSection.stored,
-      findingCount: 0,
-      actionCount: 0,
-      errorCode: status === "FAILED" ? "BUNDLE_FAILED" : status === "PARTIAL" ? "BUNDLE_PARTIAL" : null,
-    },
+  const { report, sourceCount } = await db.$transaction(async (tx) => {
+    if (!await lockActiveSite(tx, site.id, authority)) throw new BundleError("bundle site changed or retired before completion", 2);
+    // Source writes increment this count, including on earlier attempts. A
+    // deduplicated or failed news fetch must not erase the existing sources.
+    const current = await tx.researchRun.findFirst({ where: activeBundleWhere(authority), select: { sourceCount: true } });
+    if (!current) throw new BundleError("bundle attempt changed before completion", 4);
+    const report = reportFor(current.sourceCount);
+    const result = await tx.researchRun.updateMany({
+      where: { ...activeBundleWhere(authority), sourceCount: current.sourceCount },
+      data: {
+        status,
+        report: report as never,
+        costMicros: totalCostMicros,
+        completedAt,
+        findingCount: 0,
+        actionCount: 0,
+        errorCode: status === "FAILED" ? "BUNDLE_FAILED" : status === "PARTIAL" ? "BUNDLE_PARTIAL" : null,
+      },
+    });
+    if (result.count !== 1) throw new BundleError("bundle attempt changed before completion", 4);
+    return { report, sourceCount: current.sourceCount };
   });
 
   return {
@@ -1712,7 +2038,7 @@ export async function runMonthlyBundle(
       status,
       costMicros: totalCostMicros,
       completedAt,
-      sourceCount: newsSection.stored,
+      sourceCount,
       report,
     }),
     sections,
@@ -1729,6 +2055,7 @@ async function claimBundleRun(
     projectId: string;
     month: string;
     approval: string;
+    attemptToken: string;
     plan: BundlePlan;
     now: Date;
   }
@@ -1745,6 +2072,8 @@ async function claimBundleRun(
       month: input.month,
       idempotencyKey: input.plan.idempotencyKey,
       approvalReference: input.approval,
+      attemptToken: input.attemptToken,
+      domain: input.plan.domain,
       locale: input.plan.locale,
       caps: input.plan.caps,
       selected: input.plan.selected,
@@ -1754,7 +2083,7 @@ async function claimBundleRun(
       estimatedMicros: input.plan.estimatedMicros,
       budget: input.plan.budget,
     } as never,
-    topics: input.plan.selected.keywordQueries.slice(0, 12) as never,
+    topics: input.plan.selected.keywordQueries as never,
     recencyDays: 31,
     promptVersion: "monthly-bundle-v1",
     idempotencyKey: input.plan.idempotencyKey,
@@ -1762,47 +2091,77 @@ async function claimBundleRun(
     startedAt: input.now,
   };
 
-  const attempt = async (client: BundleDb) => {
+  const attempt = async (client: Prisma.TransactionClient) => {
     const existing = await client.researchRun.findFirst({
       where: { siteId: input.siteId, idempotencyKey: input.plan.idempotencyKey },
     });
+    if (existing) checkBundleOwner(existing, input.projectId, input.plan.domain);
     if (existing) return { run: existing as RunRow, created: false };
     const run = await client.researchRun.create({ data });
     return { run: run as RunRow, created: true };
   };
 
-  const transaction = (db as unknown as { $transaction?: unknown }).$transaction;
-  if (typeof transaction !== "function") return attempt(db);
-  return (db as unknown as {
-    $transaction: <T>(fn: (tx: BundleDb) => Promise<T>) => Promise<T>;
-  }).$transaction(async (tx) => {
+  return db.$transaction(async (tx) => {
     // `pg_advisory_xact_lock` returns void, which Prisma cannot deserialize from
     // `$queryRaw`; `$executeRaw` only needs the affected-row count.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${input.plan.idempotencyKey}))`;
+    if (!await lockActiveSite(tx, input.siteId, input.plan)) throw new BundleError("bundle site changed or retired", 2);
     return attempt(tx);
   });
 }
 
 async function resumeBundleRun(
   db: BundleDb,
-  runId: string
+  runId: string,
+  expectedUpdatedAt: string | null,
+  plan: BundlePlan,
+  approval: string,
+  attemptToken: string,
 ): Promise<{ run: RunRow; previousAttempt: unknown }> {
-  const current = await db.researchRun.findFirst({ where: { id: runId } });
-  if (!current) throw new BundleError(`bundle run ${runId} not found`, 2);
-  if (current.status !== "PARTIAL" && current.status !== "FAILED") {
-    throw new BundleError(`bundle run ${runId} is ${current.status}, not resumable`, 4);
-  }
-  const previousAttempt = current.report ?? null;
-  const run = await db.researchRun.update({
-    where: { id: runId },
-    data: {
-      status: "RUNNING",
-      errorCode: null,
-      completedAt: null,
-      report: { previousAttempt } as never,
-    },
+  const resume = async (client: Prisma.TransactionClient) => {
+    const current = await client.researchRun.findFirst({ where: { id: runId } });
+    if (!current) throw new BundleError(`bundle run ${runId} not found`, 2);
+    checkBundleOwner(current, plan.projectId, plan.domain);
+    if (current.status !== "PARTIAL" && current.status !== "FAILED") {
+      throw new BundleError(`bundle run ${runId} is ${current.status}, not resumable`, 4);
+    }
+    if (!expectedUpdatedAt || toIso(current.updatedAt) !== expectedUpdatedAt) {
+      throw new BundleError(`bundle run ${runId} changed after it was read; refusing a stale resume`, 4);
+    }
+    const previousAttempt = current.report ?? null;
+    const changed = await client.researchRun.updateMany({
+      where: {
+        id: runId,
+        siteId: plan.siteId,
+        projectId: plan.projectId,
+        kind: "SEO",
+        promptVersion: "monthly-bundle-v1",
+        idempotencyKey: plan.idempotencyKey,
+        site: { projectId: plan.projectId, domain: plan.domain, retiredAt: null, project: { retiredAt: null } },
+        status: { in: ["PARTIAL", "FAILED"] },
+        updatedAt: new Date(expectedUpdatedAt),
+      },
+      data: {
+        status: "RUNNING",
+        brief: { ...asRecord(current.brief), domain: plan.domain, approvalReference: approval, attemptToken } as never,
+        errorCode: null,
+        completedAt: null,
+        report: { previousAttempt } as never,
+      },
+    });
+    if (changed.count !== 1) {
+      throw new BundleError(`bundle run ${runId} was claimed by another resume; no paid calls were made`, 4);
+    }
+    const run = await client.researchRun.findFirst({ where: { id: runId } });
+    if (!run) throw new BundleError(`bundle run ${runId} disappeared during resume`, 4);
+    return { run: run as RunRow, previousAttempt };
+  };
+
+  return db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`monthly-bundle-resume:${runId}`}))`;
+    if (!await lockActiveSite(tx, plan.siteId, plan)) throw new BundleError("bundle site changed or retired", 2);
+    return resume(tx);
   });
-  return { run: run as RunRow, previousAttempt };
 }
 
 type RunRow = {
@@ -1811,6 +2170,7 @@ type RunRow = {
   idempotencyKey: string | null;
   costMicros: number;
   createdAt: Date;
+  updatedAt: Date;
   completedAt: Date | null;
   sourceCount: number;
   startedAt: Date | null;
@@ -1901,18 +2261,19 @@ function pricedSectionBlocked(locale: BundleLocale): string | null {
   return locale.unresolved ?? "no market is known, so a location-scoped call cannot be made";
 }
 
-async function collectKeywordSection(
-  db: BundleDb,
-  input: {
-    plan: BundlePlan;
-    attemptToken: string;
-    spend: { totalMicros: number; calls: number };
-    caps: BundleCaps;
-    canSpend: (estimateMicros: number) => boolean;
-    deps: BundleDeps;
-    errors: string[];
-  }
-): Promise<BundleSectionResult> {
+type PaidSection = {
+  plan: BundlePlan;
+  locale: BundleLocale;
+  attemptToken: string;
+  canSpend: (estimateMicros: number) => boolean;
+  collect: <T extends { spentMicros: number }>(
+    estimate: number, execute: (bundle: BundleCollectionContext) => Promise<T>,
+  ) => Promise<T>;
+  deps: BundleDeps;
+  errors: string[];
+};
+
+async function collectKeywordSection(db: BundleDb, input: PaidSection): Promise<BundleSectionResult> {
   const missing = input.plan.missing.keywordQueries;
   const reused = input.plan.reuse.keywordQueries.length;
   const blocked = pricedSectionBlocked(input.plan.locale);
@@ -1931,7 +2292,6 @@ async function collectKeywordSection(
   }
 
   let stored = 0;
-  let costMicros = 0;
   const evidenceIds: string[] = [];
   let error: string | undefined;
   let capReached = false;
@@ -1944,17 +2304,15 @@ async function collectKeywordSection(
       break;
     }
     try {
-      const result = await input.deps.collectKeywordMetrics(db, {
+      const result = await input.collect(estimate, (bundle) => input.deps.collectKeywordMetrics(db, {
+        bundle,
         projectId: input.plan.projectId,
         siteId: input.plan.siteId,
         queries: batch,
         languageCode: input.plan.locale.languageCode,
         locationCode: input.plan.locale.locationCode!,
         attempt: input.attemptToken,
-      });
-      input.spend.totalMicros += result.spentMicros;
-      input.spend.calls += 1;
-      costMicros += result.spentMicros;
+      }));
       stored += result.evidence.length;
       evidenceIds.push(...result.evidence.map((row) => row.id));
     } catch (caught) {
@@ -1969,7 +2327,7 @@ async function collectKeywordSection(
     status: error && stored === 0 ? "failed" : stored > 0 ? "stored" : "skipped",
     stored,
     reused,
-    costMicros,
+    costMicros: 0,
     evidenceIds,
     partial: Boolean(error) || capReached,
     detail: { capReached, requested: missing.length },
@@ -1977,19 +2335,14 @@ async function collectKeywordSection(
   };
 }
 
-async function collectDiscoverySection(
-  db: BundleDb,
-  input: {
-    plan: BundlePlan;
-    attemptToken: string;
-    spend: { totalMicros: number; calls: number };
-    canSpend: (estimateMicros: number) => boolean;
-    deps: BundleDeps;
-    errors: string[];
+async function collectDiscoverySection(db: BundleDb, input: PaidSection): Promise<BundleSectionResult> {
+  const missing = input.plan.missing.discoverySources;
+  const reused = input.plan.reuse.discoverySources.length;
+  if (input.plan.discovery.error) {
+    const error = input.plan.discovery.error;
+    input.errors.push(`keyword_discovery: ${error}`);
+    return { name: "keyword_discovery", status: "failed", stored: 0, reused, costMicros: 0, evidenceIds: [], error };
   }
-): Promise<BundleSectionResult> {
-  const missing = input.plan.missing.discoverySeeds;
-  const reused = input.plan.reuse.discoverySeeds.length;
   const blocked = pricedSectionBlocked(input.plan.locale);
   if (blocked) {
     return { name: "keyword_discovery", status: "skipped", stored: 0, reused, costMicros: 0, evidenceIds: [], error: blocked };
@@ -2006,36 +2359,35 @@ async function collectDiscoverySection(
   }
 
   let stored = 0;
-  let costMicros = 0;
   const evidenceIds: string[] = [];
   let error: string | undefined;
   let capReached = false;
 
-  for (const seed of missing) {
-    const estimate = BUNDLE_COST_ESTIMATES.discoveryPerSeedMicros;
+  for (const { seed, product } of missing) {
+    const estimate = BUNDLE_COST_ESTIMATES.discoveryPerSourceMicros;
     if (!input.canSpend(estimate)) {
       capReached = true;
-      error = "bundle cap reached before a discovery seed";
+      error = `bundle cap reached before ${product}`;
       break;
     }
     try {
-      const result = await input.deps.collectKeywordDiscovery(db, {
+      const result = await input.collect(estimate, (bundle) => input.deps.collectKeywordDiscovery(db, {
+        bundle,
+        discoveryProduct: product,
         projectId: input.plan.projectId,
         siteId: input.plan.siteId,
         queries: [seed],
         languageCode: input.plan.locale.languageCode,
         locationCode: input.plan.locale.locationCode!,
         attempt: input.attemptToken,
-      });
-      input.spend.totalMicros += result.spentMicros;
-      input.spend.calls += 2;
-      costMicros += result.spentMicros;
+      }));
       stored += result.evidence.length;
       evidenceIds.push(...result.evidence.map((row) => row.id));
     } catch (caught) {
+      capReached = caught instanceof BundleCapError;
       error = errorMessage(caught);
-      input.errors.push(`keyword_discovery: ${error}`);
-      break;
+      input.errors.push(`keyword_discovery (${product}, ${seed}): ${error}`);
+      if (caught instanceof BundleError || caught instanceof ConnectorError || !input.canSpend(estimate)) break;
     }
   }
 
@@ -2044,7 +2396,7 @@ async function collectDiscoverySection(
     status: error && stored === 0 ? "failed" : stored > 0 ? "stored" : "skipped",
     stored,
     reused,
-    costMicros,
+    costMicros: 0,
     evidenceIds,
     partial: Boolean(error) || capReached,
     detail: { capReached, requested: missing.length },
@@ -2052,18 +2404,7 @@ async function collectDiscoverySection(
   };
 }
 
-async function collectSerpSection(
-  db: BundleDb,
-  input: {
-    plan: BundlePlan;
-    locale: BundleLocale;
-    attemptToken: string;
-    spend: { totalMicros: number; calls: number };
-    canSpend: (estimateMicros: number) => boolean;
-    deps: BundleDeps;
-    errors: string[];
-  }
-): Promise<BundleSectionResult> {
+async function collectSerpSection(db: BundleDb, input: PaidSection): Promise<BundleSectionResult> {
   const missing = input.plan.missing.serpQueries;
   const reused = input.plan.reuse.serpQueries.length;
   const blocked = pricedSectionBlocked(input.plan.locale);
@@ -2082,19 +2423,20 @@ async function collectSerpSection(
   }
 
   let stored = 0;
-  let costMicros = 0;
   const evidenceIds: string[] = [];
   let error: string | undefined;
   let capReached = false;
 
   for (const query of missing) {
-    if (!input.canSpend(BUNDLE_COST_ESTIMATES.serpPerQueryMicros)) {
+    const estimate = BUNDLE_COST_ESTIMATES.serpPerQueryMicros;
+    if (!input.canSpend(estimate)) {
       capReached = true;
       error = "bundle cap reached before a SERP snapshot";
       break;
     }
     try {
-      const result = await input.deps.collectSerpSnapshots(db, {
+      const result = await input.collect(estimate, (bundle) => input.deps.collectSerpSnapshots(db, {
+        bundle,
         projectId: input.plan.projectId,
         siteId: input.plan.siteId,
         queries: [query],
@@ -2102,10 +2444,7 @@ async function collectSerpSection(
         locationCode: input.locale.locationCode!,
         domain: input.plan.domain,
         attempt: input.attemptToken,
-      });
-      input.spend.totalMicros += result.spentMicros;
-      input.spend.calls += 1;
-      costMicros += result.spentMicros;
+      }));
       stored += result.evidence.length;
       evidenceIds.push(...result.evidence.map((row) => row.id));
     } catch (caught) {
@@ -2120,7 +2459,7 @@ async function collectSerpSection(
     status: error && stored === 0 ? "failed" : stored > 0 ? "stored" : "skipped",
     stored,
     reused,
-    costMicros,
+    costMicros: 0,
     evidenceIds,
     partial: Boolean(error) || capReached,
     detail: { capReached, requested: missing.length },
@@ -2128,18 +2467,7 @@ async function collectSerpSection(
   };
 }
 
-async function collectAeoSection(
-  db: BundleDb,
-  input: {
-    plan: BundlePlan;
-    locale: BundleLocale;
-    attemptToken: string;
-    spend: { totalMicros: number; calls: number };
-    canSpend: (estimateMicros: number) => boolean;
-    deps: BundleDeps;
-    errors: string[];
-  }
-): Promise<BundleSectionResult> {
+async function collectAeoSection(db: BundleDb, input: PaidSection): Promise<BundleSectionResult> {
   const missing = input.plan.missing.aeoQuestions;
   const reused = input.plan.reuse.aeoQuestions.length;
   const blocked = pricedSectionBlocked(input.plan.locale);
@@ -2158,7 +2486,6 @@ async function collectAeoSection(
   }
 
   let stored = 0;
-  let costMicros = 0;
   const evidenceIds: string[] = [];
   const absent: string[] = [];
   const failed: Array<{ question: string; error: string }> = [];
@@ -2166,13 +2493,15 @@ async function collectAeoSection(
   let capReached = false;
 
   for (const question of missing) {
-    if (!input.canSpend(BUNDLE_COST_ESTIMATES.aiOverviewPerQuestionMicros)) {
+    const estimate = BUNDLE_COST_ESTIMATES.aiOverviewPerQuestionMicros;
+    if (!input.canSpend(estimate)) {
       capReached = true;
       error = "bundle cap reached before an AI Overview question";
       break;
     }
     try {
-      const result = await input.deps.collectAiOverviews(db, {
+      const result = await input.collect(estimate, (bundle) => input.deps.collectAiOverviews(db, {
+        bundle,
         projectId: input.plan.projectId,
         siteId: input.plan.siteId,
         questions: [question],
@@ -2181,10 +2510,7 @@ async function collectAeoSection(
         domain: input.plan.domain,
         brand: input.plan.brand,
         attempt: input.attemptToken,
-      });
-      input.spend.totalMicros += result.spentMicros;
-      input.spend.calls += 1;
-      costMicros += result.spentMicros;
+      }));
       stored += result.evidence.length;
       evidenceIds.push(...result.evidence.map((row) => row.id));
       absent.push(...result.absent);
@@ -2202,7 +2528,7 @@ async function collectAeoSection(
     status: error ? "failed" : stored > 0 ? "stored" : "skipped",
     stored,
     reused,
-    costMicros,
+    costMicros: 0,
     evidenceIds,
     partial: failed.length > 0 || capReached,
     detail: { absent, failed, capReached, requested: missing.length },
@@ -2211,7 +2537,7 @@ async function collectAeoSection(
 }
 
 async function collectNewsSection(
-  runId: string,
+  authority: BundleAuthority,
   input: {
     plan: BundlePlan;
     locale: BundleLocale;
@@ -2286,7 +2612,7 @@ async function collectNewsSection(
   }
 
   try {
-    const saved = await input.deps.saveNews(runId, sources);
+    const saved = await input.deps.saveNews(authority.runId, sources, authority);
     return {
       name: "news_events",
       status: "stored",
@@ -2346,9 +2672,10 @@ async function reusableValues(
   input: {
     projectId: string;
     siteId: string;
-    kind: "keyword_metrics" | "serp_snapshot" | "ai_visibility_observation";
+    kind: "serp_snapshot" | "ai_visibility_observation";
     since: Date;
-    key: "query" | "question" | "seed";
+    until: Date;
+    key: "query" | "question";
     match: (dimensions: Record<string, unknown>) => boolean;
   }
 ): Promise<Set<string>> {
@@ -2358,7 +2685,7 @@ async function reusableValues(
       siteId: input.siteId,
       kind: input.kind,
       supersededById: null,
-      observedAt: { gte: input.since },
+      observedAt: { gte: input.since, lt: input.until },
     },
     select: { dimensions: true },
   });
@@ -2376,6 +2703,7 @@ function summarizeRun(run: {
   id: string;
   status: string;
   createdAt: Date;
+  updatedAt: Date;
   completedAt: Date | null;
   costMicros: number;
   sourceCount: number;
@@ -2384,6 +2712,7 @@ function summarizeRun(run: {
     id: run.id,
     status: run.status,
     createdAt: toIso(run.createdAt),
+    updatedAt: toIso(run.updatedAt),
     completedAt: toIso(run.completedAt),
     costMicros: run.costMicros,
     sourceCount: run.sourceCount,
@@ -2399,52 +2728,66 @@ function chunk<T>(values: T[], size: number): T[][] {
 }
 
 function normalizePhrase(value: string): string {
-  return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
-}
-
-const ENGLISH_STOPWORDS = new Set([
-  "the", "how", "what", "why", "when", "where", "which", "who", "is", "are", "can",
-  "do", "does", "with", "for", "from", "my", "i", "you", "we", "they", "it", "and",
-  "or", "of", "in", "on", "to", "a", "an", "offers", "right", "needs", "address",
-]);
-const FRENCH_STOPWORDS = new Set([
-  "le", "la", "les", "un", "une", "des", "du", "de", "et", "ou", "comment", "pourquoi",
-  "quel", "quelle", "quels", "quelles", "où", "quand", "qui", "est", "sont", "peut",
-  "faut", "avec", "pour", "dans", "mon", "ma", "mes", "votre", "notre", "ce", "cette",
-  "ces", "je", "tu", "il", "elle", "nous", "vous", "ils", "elles", "ne", "pas", "sur",
-  "au", "aux",
-]);
-
-/** A cheap language check for selecting AEO questions, not a translation. */
-function detectLanguage(value: string): "fr" | "en" | "unknown" {
-  const lower = value.trim().toLowerCase();
-  // The question templates are recognizable by their opening word; counting
-  // stopwords misread "How does … address Ne pas …" as French because the
-  // service or concern name is French.
-  if (/^(how|what|why|when|where|which|who|is|are|can|do|does|should)\b/.test(lower)) return "en";
-  if (/^(comment|pourquoi|quel|quelle|quels|quelles|où|ou|quand|qui|est|sont|faut|peut|dois|doit)\b/.test(lower)) {
-    return "fr";
-  }
-  const tokens = lower
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .split(/[^a-z]+/)
-    .filter(Boolean);
-  let english = 0;
-  let french = 0;
-  for (const token of tokens) {
-    if (ENGLISH_STOPWORDS.has(token)) english += 1;
-    if (FRENCH_STOPWORDS.has(token)) french += 1;
-  }
-  if (french > english) return "fr";
-  if (english > french) return "en";
-  return "unknown";
+  return canonicalKeyword(value);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+function latestBundleReceipt(report: unknown): Record<string, unknown> {
+  let current = asRecord(report);
+  while (true) {
+    const bundle = asRecord(current.bundle);
+    if (Object.keys(bundle).length > 0) return bundle;
+    const previous = current.previousAttempt;
+    if (!previous) return {};
+    current = asRecord(previous);
+  }
+}
+
+function originalBundlePlan(run: { brief: unknown; report: unknown }) {
+  const brief = asRecord(run.brief);
+  let report = asRecord(run.report);
+  // Later receipts describe a narrowed selection and a remaining cap. Only
+  // the original receipt can stand in for a missing field in the brief.
+  while (report.previousAttempt) report = asRecord(report.previousAttempt);
+  const bundle = asRecord(report.bundle);
+  const capMicros = asRecord(brief.caps).capMicros ?? asRecord(bundle.caps).capMicros;
+  const locale = bundleLocale(brief.locale ?? bundle.locale);
+  const selected = asRecord(brief.selected ?? report.selected ?? bundle.selected);
+  const validList = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every(entry => typeof entry === "string" && entry.trim());
+  const { keywordQueries, discoverySeeds, serpQueries, aeoQuestions } = selected;
+  if (!validList(keywordQueries) || !validList(discoverySeeds) || !validList(serpQueries) ||
+      !validList(aeoQuestions) || !locale || !locale.languageCode.trim() ||
+      typeof capMicros !== "number" || !Number.isSafeInteger(capMicros) || capMicros <= 0) {
+    throw new BundleError("resume requires the original selections, locale and positive approved cap", 2);
+  }
+  const competitive = Array.isArray(report.sections)
+    ? report.sections.find(section => asRecord(section).name === "competitive") : undefined;
+  const receipts = asRecord(asRecord(competitive).detail).receipts;
+  return {
+    selected: { keywordQueries, discoverySeeds, serpQueries, aeoQuestions },
+    locale, capMicros,
+    measurements: Array.isArray(receipts) ? receipts.map(row => asRecord(row).measurement) : [],
+  };
+}
+
+function bundleLocale(value: unknown): BundleLocale | null {
+  const locale = asRecord(value);
+  const marketSource = locale.marketSource;
+  if (
+    typeof locale.language !== "string" ||
+    typeof locale.languageCode !== "string" ||
+    !(locale.country === null || typeof locale.country === "string") ||
+    !(locale.locationCode === null || typeof locale.locationCode === "number") ||
+    !["override", "audience", "business", "measured", "unresolved"].includes(String(marketSource)) ||
+    !(locale.unresolved === null || typeof locale.unresolved === "string")
+  ) return null;
+  return locale as BundleLocale;
 }
 
 function stringValue(value: unknown): string | null {

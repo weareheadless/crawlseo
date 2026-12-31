@@ -7,7 +7,7 @@
  * This is the read-only first stage of the research pipeline: it reads the
  * tenant's charter and first-party signals, asks the model for a decision
  * plan, validates the shape and prints it. It writes no research rows and
- * spends no provider money other than the one model call.
+ * spends no provider money other than planning inference.
  */
 import { writeFile } from "node:fs/promises";
 
@@ -16,6 +16,7 @@ import { loadEnvConfig } from "@next/env";
 import { db } from "@/lib/db";
 import { buildResearchPlan } from "@/lib/research/plan";
 import { loadResearchPlanInput } from "@/lib/research/plan-context";
+import { openInvestigation } from "@/lib/research/investigation";
 
 loadEnvConfig(process.cwd());
 
@@ -47,15 +48,21 @@ async function main() {
   });
   if (!site) throw new Error(`No active site matches "${key}"`);
 
-  const result = await buildResearchPlan(await loadResearchPlanInput(site.id, {
+  const input = await loadResearchPlanInput(site.id, {
     requiredQuestions: values("--question"),
-  }));
+  });
+  const projectId = input.brief.projectId;
+  const result = await buildResearchPlan(input, undefined, projectId
+    ? () => openInvestigation(db, { siteId: site.id, projectId, cutoff: input.signals.now })
+    : undefined);
 
   const output = {
     site: site.domain,
     model: result.model,
     attempts: result.attempts,
     dropped: result.dropped,
+    investigation: result.investigation,
+    omissions: result.omissions,
     plan: result.plan,
   };
   const serialised = `${JSON.stringify(output, null, 2)}\n`;

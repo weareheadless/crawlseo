@@ -9,8 +9,7 @@ import { assessFinding, findReusableDecision, type FindingForAssessment } from "
 import type { assessRecommendation } from "@/lib/recommendation/assess";
 import {
   hashValue,
-  parsePersistedDecision,
-  parsePersistedPacket,
+  readDecisionArchive,
   type EvidencePacket,
   type RecommendationDecision,
 } from "@/lib/recommendation/contracts";
@@ -78,7 +77,7 @@ export type ShadowReport = {
   projectId: string;
   siteId: string;
   model: string | null;
-  /** True only when every candidate reached a terminal status. */
+  /** True only when every candidate could be compared. */
   complete: boolean;
   candidateCount: number;
   assessedCount: number;
@@ -119,7 +118,10 @@ export async function shadowRecommendations(
   }
 ): Promise<ShadowReport> {
   if (opts.outPath) assertShadowOutputPath(opts.outPath);
-  const site = await db.site.findUnique({ where: { id: opts.siteId }, select: { domain: true, projectId: true } });
+  const site = await db.site.findUnique({
+    where: { id: opts.siteId, retiredAt: null, project: { retiredAt: null } },
+    select: { domain: true, projectId: true },
+  });
   if (!site || site.projectId !== opts.projectId) throw new Error("shadow site does not belong to the project");
   const ledger = opts.ledger ?? new AnalysisLedger();
   const model = opts.assessor ? null : contentWriterConfig()?.model ?? null;
@@ -129,7 +131,7 @@ export async function shadowRecommendations(
     orderBy: { observedAt: "asc" },
   });
   const existing = await db.opportunity.findMany({
-    where: { projectId: opts.projectId },
+    where: { projectId: opts.projectId, siteId: opts.siteId },
     select: {
       id: true,
       dedupKey: true,
@@ -179,7 +181,7 @@ export async function shadowRecommendations(
       continue;
     }
     const stored = await db.researchFinding.findUnique({
-      where: { id: findingId },
+      where: { id: findingId, run: { projectId: opts.projectId, siteId: opts.siteId } },
       select: { id: true, runId: true, type: true, theme: true, summary: true, evidenceSourceIds: true, createdAt: true },
     });
     if (!stored) {
@@ -242,24 +244,21 @@ export async function shadowRecommendations(
       },
     });
     const opportunity = opportunityByKey.get(dedupKey) ?? null;
-    const current =
-      parsePersistedDecision(opportunity?.recommendationDecision) ??
-      parsePersistedDecision(dimensions.recommendationDecisionJson);
+    const hasPublished = opportunity?.recommendationDecision != null || opportunity?.recommendationEvidenceId != null;
     const publishedEvidence = opportunity?.recommendationEvidenceId
       ? await db.evidenceRecord.findUnique({
-          where: { id: opportunity.recommendationEvidenceId },
+          // The board can still point at a superseded, historical assessment.
+          where: { id: opportunity.recommendationEvidenceId, projectId: opts.projectId, siteId: opts.siteId, kind: "research_finding" },
           select: { dimensions: true },
         })
       : null;
-    const publishedDimensions = (publishedEvidence?.dimensions ?? null) as {
-      recommendationFinalPacketJson?: unknown;
-      recommendationPacketJson?: unknown;
-    } | null;
-    const currentPacket =
-      parsePersistedPacket(publishedDimensions?.recommendationFinalPacketJson) ??
-      parsePersistedPacket(publishedDimensions?.recommendationPacketJson) ??
-      parsePersistedPacket(dimensions.recommendationFinalPacketJson) ??
-      parsePersistedPacket(dimensions.recommendationPacketJson);
+    const owner = { projectId: opts.projectId, siteId: opts.siteId, findingId, dedupKey };
+    const archive = hasPublished
+      ? readDecisionArchive((publishedEvidence?.dimensions ?? null) as Record<string, unknown> | null, owner, opportunity?.recommendationDecision ?? null)
+      : readDecisionArchive(dimensions, owner);
+    const invalidArchive = !archive && (hasPublished || dimensions.recommendationDecisionJson != null);
+    const current = archive?.decision ?? null;
+    const currentPacket = archive?.packet ?? null;
     const currentProjection = current
       ? projectDecision({
           decision: current,
@@ -269,13 +268,15 @@ export async function shadowRecommendations(
           evidenceCompleteness: opportunity?.evidenceCompleteness ?? "none",
         })
       : null;
-    const reusable = await findReusableDecision(db, dimensions, packet, model);
+    const reusable = invalidArchive ? null : await findReusableDecision(db, dimensions, packet, model);
 
     let proposed: RecommendationDecision | null = null;
     let proposedPacket: EvidencePacket | null = null;
     let failure: string | null = null;
     let notAssessed = false;
-    if (reusable) {
+    if (invalidArchive) {
+      failure = "current decision archive is missing, mismatched or invalid; comparison blocked";
+    } else if (reusable) {
       proposed = reusable.decision;
       proposedPacket = reusable.packet;
     } else if (attempts >= maxAssessments) {
@@ -302,7 +303,8 @@ export async function shadowRecommendations(
     const after = decisionSummary(proposed);
     let status: ShadowEntry["status"];
     let preservedHumanWork = false;
-    if (notAssessed) status = "not_assessed";
+    if (invalidArchive) status = "blocked";
+    else if (notAssessed) status = "not_assessed";
     else if (failure) status = "failed";
     else if (!current && proposed) status = after.readiness === "rejected" || after.readiness === "no_action" ? "unchanged" : "added";
     else if (current && !proposed) status = "removed";
@@ -321,10 +323,9 @@ export async function shadowRecommendations(
     }
     if (
       !notAssessed &&
-      !failure &&
       opportunity &&
       (opportunity.status === "accepted" || opportunity.status === "in_progress") &&
-      status === "changed"
+      (status === "changed" || status === "blocked")
     ) {
       preservedHumanWork = true;
     }
@@ -394,7 +395,7 @@ export async function shadowRecommendations(
     not_assessed: 0,
   };
   for (const entry of entries) totals[entry.status] += 1;
-  const notAssessedCount = totals.not_assessed;
+  const notAssessedCount = totals.not_assessed + totals.blocked + totals.failed;
   const report: ShadowReport = {
     schemaVersion: "recommendation-shadow/1",
     generatedAt: new Date().toISOString(),
@@ -409,7 +410,7 @@ export async function shadowRecommendations(
     budget: {
       maxAssessments: requestedAssessments,
       attempts,
-      reason: notAssessedCount > 0 ? "shadow assessment budget exhausted" : null,
+      reason: totals.not_assessed > 0 ? "shadow assessment budget exhausted" : null,
     },
     totals,
     entries,

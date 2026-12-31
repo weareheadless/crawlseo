@@ -4,8 +4,9 @@ import { addEdge, type EdgeDb } from "@/lib/funnel/edges";
 import { completenessLeg } from "@/lib/funnel/opportunity";
 import { computeScore, freshnessFactor, type ScoreInputs } from "@/lib/funnel/scoring";
 import { parseOpportunityProposal } from "@/lib/funnel/proposal";
-import { parsePersistedDecision } from "@/lib/recommendation/contracts";
+import { parsePersistedDecision, readDecisionArchive } from "@/lib/recommendation/contracts";
 import { readBaseline } from "@/lib/funnel/outcome-measurement";
+import { taskTarget } from "@/lib/opportunities/decision-view";
 import {
   loadTargetExistence,
   structuredNewAssetTarget,
@@ -22,7 +23,9 @@ import {
  * stored evidence.
  */
 
-export type JoinDb = EdgeDb & Pick<PrismaClient, "opportunity" | "evidenceRecord">;
+export type JoinDb = EdgeDb & Pick<PrismaClient, "opportunity" | "evidenceRecord"> & {
+  $transaction?: PrismaClient["$transaction"];
+};
 
 export type FollowUpRequest = {
   opportunityId: string;
@@ -48,9 +51,10 @@ const FOLLOW_UP_COLLECTION: Record<string, { why: string; how: string }> = {
   O14_offer_positioning_gap: { why: "", how: "SERP composition evidence for the positioning query" },
 };
 
-export async function computeFollowUps(db: JoinDb, projectId: string): Promise<FollowUpRequest[]> {
+export async function computeFollowUps(db: JoinDb, projectId: string, siteId: string): Promise<FollowUpRequest[]> {
+  if (!projectId || !siteId) throw new Error("join follow-ups require project and site scope");
   const opportunities = await db.opportunity.findMany({
-    where: { projectId, status: { in: ["detected", "accepted"] } },
+    where: { projectId, siteId, status: { in: ["detected", "accepted"] } },
     select: { id: true, type: true, evidenceCompleteness: true, scoreInputs: true, title: true, summary: true, dedupKey: true, dimension: true, detectedBy: true },
   });
   const requests: FollowUpRequest[] = [];
@@ -103,22 +107,27 @@ export async function applyJoin(
   evidence: EvidenceLike,
   leg: "why" | "how",
   scoreInputs: Omit<ScoreInputs, "evidenceCompleteness">,
-  opts: { joinedBy: string; now?: Date } = { joinedBy: "funnel-join" }
+  opts: { joinedBy: string; projectId: string; siteId: string; now?: Date }
 ): Promise<{ scoreValue: number; evidenceCompleteness: string }> {
-  const opportunity = await db.opportunity.findUnique({ where: { id: opportunityId } });
-  if (!opportunity) throw new Error("opportunity not found");
-  await addEdge(db, {
-    fromType: "evidence_record",
-    fromId: evidence.id,
-    toType: "opportunity",
-    toId: opportunity.id,
-    relation: "supporting",
-    createdBy: opts.joinedBy,
+  if (!opts.projectId || !opts.siteId) throw new Error("applying a join requires project and site scope");
+  const opportunity = await db.opportunity.findFirst({
+    where: { id: opportunityId, projectId: opts.projectId, siteId: opts.siteId },
   });
-  const legCounts = await db.evidenceEdge.count({
-    where: { toType: "opportunity", toId: opportunityId, relation: "supporting" },
+  if (!opportunity) throw new Error("opportunity not found in the requested site");
+  if (!["detected", "accepted"].includes(opportunity.status)) {
+    throw new Error("opportunity is no longer eligible for a join");
+  }
+  const persistedEvidence = await db.evidenceRecord.findFirst({
+    where: {
+      id: evidence.id,
+      projectId: opts.projectId,
+      ...(leg === "why"
+        ? { OR: [{ siteId: opts.siteId }, { siteId: null, kind: "knowledge_fact" }] }
+        : { siteId: opts.siteId }),
+    },
   });
-  void legCounts;
+  if (!persistedEvidence) throw new Error("join evidence is not persisted for the requested site");
+  const currentEvidence = persistedEvidence as EvidenceLike;
   const whyCount = leg === "why" ? 1 : 0;
   const howCount = leg === "how" ? 1 : 0;
   // The re-score recomputes completeness from the leg of the record we just
@@ -127,27 +136,43 @@ export async function applyJoin(
     opportunity.evidenceCompleteness === "why" ? 1 : opportunity.evidenceCompleteness === "both" ? 1 : whyCount,
     opportunity.evidenceCompleteness === "how" ? 1 : opportunity.evidenceCompleteness === "both" ? 1 : howCount
   );
-  const overrides = assessmentOverridesFromEvidence(evidence);
+  const overrides = assessmentOverridesFromEvidence(currentEvidence);
   const { scoreValue, inputs, evidenceClass } = computeScore({
     ...(scoreInputs as Omit<ScoreInputs, "evidenceCompleteness">),
     worth: { ...(scoreInputs as Omit<ScoreInputs, "evidenceCompleteness">).worth, ...overrides },
     evidenceCompleteness: joinedLeg,
-    freshness: Math.max(scoreInputs.freshness, freshnessFactor(evidence.observedAt, opts.now ?? new Date())),
+    freshness: Math.max(scoreInputs.freshness, freshnessFactor(currentEvidence.observedAt, opts.now ?? new Date())),
   });
-  const updated = await db.opportunity.update({
-    where: { id: opportunityId },
-    data: {
-      scoreValue,
-      // Joining new evidence can change what the row's priority rests on, and the
-      // board is ordered by that class. Written with the score, never separately.
-      evidenceClass,
-      scoreInputs: inputs as never,
-      evidenceCompleteness: joinedLeg,
-      lastScoredAt: opts.now ?? new Date(),
-    },
-    select: { scoreValue: true, evidenceCompleteness: true },
-  });
-  return { scoreValue: updated.scoreValue ?? scoreValue, evidenceCompleteness: updated.evidenceCompleteness };
+  const write = async (tx: JoinDb) => {
+    const changed = await tx.opportunity.updateMany({
+      where: {
+        id: opportunityId,
+        projectId: opts.projectId,
+        siteId: opts.siteId,
+        status: opportunity.status,
+        updatedAt: opportunity.updatedAt,
+      },
+      data: {
+        scoreValue,
+        evidenceClass,
+        scoreInputs: inputs as never,
+        evidenceCompleteness: joinedLeg,
+        lastScoredAt: opts.now ?? new Date(),
+      },
+    });
+    if (changed.count !== 1) throw new Error("opportunity changed while applying join");
+    await addEdge(tx, {
+      fromType: "evidence_record",
+      fromId: currentEvidence.id,
+      toType: "opportunity",
+      toId: opportunity.id,
+      relation: "supporting",
+      createdBy: opts.joinedBy,
+    });
+    return { scoreValue, evidenceCompleteness: joinedLeg };
+  };
+  if (!db.$transaction) throw new Error("applying a join requires a transaction");
+  return db.$transaction(async (tx) => write(tx as JoinDb));
 }
 
 /**
@@ -562,23 +587,6 @@ export function taskPlanFromOpportunity(opportunity: {
   };
 }
 
-/** The recorded target page of a task plan, for page-scoped baseline capture. */
-function planPageUrl(plan: unknown): string | null {
-  const record = plan && typeof plan === "object" && !Array.isArray(plan) ? (plan as Record<string, unknown>) : null;
-  if (!record) return null;
-  const target = record.target;
-  if (target && typeof target === "object" && !Array.isArray(target)) {
-    const url = (target as Record<string, unknown>).url;
-    if (typeof url === "string" && url.trim()) return url.trim();
-  }
-  const pages = record.targetPages;
-  if (Array.isArray(pages)) {
-    const first = pages.find((value): value is string => typeof value === "string" && value.trim() !== "");
-    if (first) return first.trim();
-  }
-  return null;
-}
-
 /**
  * Accept one opportunity into human work.
  *
@@ -588,6 +596,13 @@ function planPageUrl(plan: unknown): string | null {
  * implementation work. The task and the opportunity transition are written
  * together, with a version precondition that refuses a stale page.
  */
+type TaskScope = { projectId: string; siteId: string };
+
+function activeScope({ projectId, siteId }: TaskScope) {
+  if (!projectId || !siteId) throw new Error("Task requires project and site scope");
+  return { projectId, siteId, site: { projectId, retiredAt: null }, project: { retiredAt: null } };
+}
+
 export async function acceptOpportunityIntoTaskInTransaction(
   db: AcceptDb,
   opportunityId: string,
@@ -600,28 +615,37 @@ export async function acceptOpportunityIntoTaskInTransaction(
     /** The decision version rendered to the person who clicked accept. */
     expectedDecisionId?: string | null;
     /** The project that owns the site the person is acting in. */
-    expectedProjectId?: string | null;
+    expectedProjectId: string;
+    expectedSiteId: string;
   }
 ): Promise<string> {
+  if (!input.expectedProjectId) throw new Error("accepting a recommendation requires its project scope");
+  const scope = activeScope({ projectId: input.expectedProjectId, siteId: input.expectedSiteId });
   const opportunity = await db.opportunity.findUnique({
-    where: { id: opportunityId },
+    where: { id: opportunityId, ...scope },
     select: {
       id: true,
+      updatedAt: true,
       projectId: true,
+      siteId: true,
       status: true,
       type: true,
       title: true,
       summary: true,
       scoreInputs: true,
       recommendationDecision: true,
+      recommendationEvidenceId: true,
       recommendationFingerprint: true,
       // CMP-009: the baseline is read from the query this opportunity is about.
       dedupKey: true,
     },
   });
   if (!opportunity) throw new Error("opportunity not found");
-  if (input.expectedProjectId && opportunity.projectId !== input.expectedProjectId) {
+  if (opportunity.projectId !== input.expectedProjectId) {
     throw new Error("this opportunity does not belong to the site's project");
+  }
+  if (opportunity.siteId !== input.expectedSiteId) {
+    throw new Error("this opportunity does not belong to the requested site");
   }
   if (!["detected", "parked"].includes(opportunity.status)) {
     throw new Error(`opportunity status "${opportunity.status}" cannot be accepted into a task`);
@@ -634,7 +658,7 @@ export async function acceptOpportunityIntoTaskInTransaction(
   // completed crawl shows its target already exists, or when the crawl cannot
   // prove the target absent. Accepted/history rows never reach this gate.
   if (opportunity.status === "detected" && structuredNewAssetTarget(opportunity.recommendationDecision)) {
-    const targetExistence = await loadTargetExistence(db, { projectId: opportunity.projectId });
+    const targetExistence = await loadTargetExistence(db, { projectId: scope.projectId, siteId: scope.siteId });
     const eligibility = targetEligibility(
       { status: opportunity.status, recommendationDecision: opportunity.recommendationDecision },
       targetExistence,
@@ -663,9 +687,6 @@ export async function acceptOpportunityIntoTaskInTransaction(
       }
       throw new Error("the monthly intervention decision is malformed and cannot be accepted");
     }
-    if (!input.expectedProjectId) {
-      throw new Error("accepting a recommendation requires its project scope");
-    }
     if (monthly.canonical) {
       if (MIGRATED_TYPES.has(opportunity.type) && !input.expectedDecisionId) {
         throw new Error("accepting a recommendation requires the decision version shown to the user");
@@ -687,24 +708,12 @@ export async function acceptOpportunityIntoTaskInTransaction(
       }
     }
   } else if (phase3) {
-    if (input.expectedProjectId && opportunity.projectId !== input.expectedProjectId) {
-      throw new Error("this opportunity does not belong to the site's project");
-    }
-    if (!input.expectedProjectId) {
-      throw new Error("accepting a proposal requires its project scope");
-    }
     if (phase3.readiness !== "actionable" && phase3.readiness !== "needs_investigation") {
       throw new Error(`opportunity readiness "${phase3.readiness}" cannot be accepted into work`);
     }
   } else if (MIGRATED_TYPES.has(opportunity.type)) {
     if (!decision) {
       throw new Error("this recommendation has not been assessed under the current contract and cannot become work");
-    }
-    if (input.expectedProjectId && opportunity.projectId !== input.expectedProjectId) {
-      throw new Error("this opportunity does not belong to the site's project");
-    }
-    if (!input.expectedProjectId) {
-      throw new Error("accepting a recommendation requires its project scope");
     }
     if (!input.expectedDecisionId) {
       throw new Error("accepting a recommendation requires the decision version shown to the user");
@@ -720,6 +729,20 @@ export async function acceptOpportunityIntoTaskInTransaction(
       if (!supplied || supplied.decisionId !== decision.decisionId) {
         throw new Error("the recommendation changed since this page was loaded; review the current decision before accepting");
       }
+    }
+    // A historical decision can still be inspected after its evidence changes.
+    // Starting work requires the exact, still-active assessment the owner saw.
+    const evidence = opportunity.recommendationEvidenceId
+      ? await db.evidenceRecord.findUnique({
+          where: { id: opportunity.recommendationEvidenceId, ...scope, kind: "research_finding", supersededById: null },
+          select: { dimensions: true },
+        })
+      : null;
+    const dimensions = evidence?.dimensions as Record<string, unknown> | null | undefined;
+    if (dimensions?.findingId !== decision.candidateId || !readDecisionArchive(dimensions, {
+      projectId: scope.projectId, siteId: scope.siteId, findingId: decision.candidateId, dedupKey: opportunity.dedupKey,
+    }, decision)) {
+      throw new Error("the recommendation no longer has its active finding archive; review it before accepting");
     }
   } else if (input.recommendationDecision != null) {
     const raw = input.recommendationDecision as { readiness?: unknown } | null;
@@ -745,7 +768,13 @@ export async function acceptOpportunityIntoTaskInTransaction(
   const expectedFingerprint = opportunity.recommendationFingerprint ?? null;
 
   const write = async (tx: Pick<PrismaClient, "task" | "opportunity" | "baseline" | "evidenceRecord" | "site">) => {
-    const where = { id: opportunityId, status: opportunity.status, recommendationFingerprint: expectedFingerprint };
+    const where = {
+      id: opportunityId,
+      ...scope,
+      updatedAt: opportunity.updatedAt,
+      status: opportunity.status,
+      recommendationFingerprint: expectedFingerprint,
+    };
     const updated = await tx.opportunity.updateMany({
       where,
       data: { status: "accepted", decidedBy: input.assignedTo, decidedAt: new Date() },
@@ -799,16 +828,18 @@ export async function acceptOpportunityIntoTaskInTransaction(
     };
     if (typeof tx.evidenceRecord?.findMany === "function" && typeof tx.site?.findFirst === "function") {
       const site = await tx.site.findFirst({
-        where: { projectId: opportunity.projectId },
+        where: { id: scope.siteId, projectId: scope.projectId, retiredAt: null },
         select: { domain: true },
       });
+      if (!site) throw new Error("Active site not found for acceptance");
       baseline = await readBaseline({ evidenceRecord: tx.evidenceRecord } as never, {
-        projectId: opportunity.projectId,
+        projectId: scope.projectId,
+        siteId: scope.siteId,
         dedupKey: opportunity.dedupKey,
-        siteDomain: site?.domain ?? "",
+        siteDomain: site.domain,
         // readBaseline keeps a query from dedupKey first; the plan's recorded
         // target page is used only when the opportunity names no query.
-        pageUrl: planPageUrl(plan),
+        pageUrl: taskTarget(plan).pageUrl,
       });
     }
     if (typeof tx.baseline?.create === "function") {
@@ -845,7 +876,9 @@ export async function acceptOpportunityIntoTask(
   input: Parameters<typeof acceptOpportunityIntoTaskInTransaction>[2],
 ): Promise<string> {
   if (!db.$transaction) throw new Error("accepting a recommendation requires a transaction-capable database client");
-  return db.$transaction((tx) => acceptOpportunityIntoTaskInTransaction(tx, opportunityId, input));
+  return db.$transaction((tx) => acceptOpportunityIntoTaskInTransaction(tx, opportunityId, input), {
+    isolationLevel: "Serializable",
+  });
 }
 
 /**
@@ -859,8 +892,10 @@ export async function syncOpportunityStatus(
   db: TaskDb,
   taskId: string,
   taskStatus: string,
+  scope: TaskScope,
 ): Promise<void> {
-  const task = await db.task.findUnique({ where: { id: taskId }, select: { opportunityId: true } });
+  const owner = activeScope(scope);
+  const task = await db.task.findUnique({ where: { id: taskId, opportunity: owner }, select: { opportunityId: true } });
   if (!task?.opportunityId) return;
   const move: Record<string, { next: "in_progress" | "delivered" | "closed"; from: Array<"accepted" | "in_progress" | "delivered"> }> = {
     in_progress: { next: "in_progress", from: ["accepted"] },
@@ -870,7 +905,7 @@ export async function syncOpportunityStatus(
   const target = move[taskStatus];
   if (!target) return;
   await db.opportunity.updateMany({
-    where: { id: task.opportunityId, status: { in: target.from } },
+    where: { id: task.opportunityId, ...owner, status: { in: target.from } },
     data: { status: target.next },
   });
 }
@@ -879,6 +914,7 @@ export type HumanTaskStep = {
   status: "in_progress" | "awaiting_human" | "delivered" | "verified_outcome";
   confirmedBy: string;
   expectedProjectId: string;
+  expectedSiteId: string;
   opportunityId: string;
   expectedStatus?: string;
 };
@@ -896,9 +932,12 @@ export async function confirmHumanStepInTransaction(
   if (!input.confirmedBy || input.confirmedBy.trim() === "") {
     throw new TaskTransitionError("human confirmation requires a name (distinct from agent-prepared artifacts)", 400);
   }
-  const task = await db.task.findUnique({ where: { id: taskId }, include: { opportunity: true } });
-  if (!task || !input.expectedProjectId || !input.opportunityId
-      || task.opportunity.projectId !== input.expectedProjectId || task.opportunityId !== input.opportunityId) {
+  const scope = activeScope({ projectId: input.expectedProjectId, siteId: input.expectedSiteId });
+  const where = { id: taskId, opportunityId: input.opportunityId, opportunity: scope };
+  const task = await db.task.findUnique({ where, include: { opportunity: true } });
+  if (!task || !input.opportunityId
+      || task.opportunity.projectId !== input.expectedProjectId || task.opportunityId !== input.opportunityId
+      || task.opportunity.siteId !== input.expectedSiteId) {
     throw new TaskTransitionError("Task does not belong to the requested opportunity/project scope", 404);
   }
   if (input.expectedStatus !== undefined && input.expectedStatus !== task.status) {
@@ -916,7 +955,11 @@ export async function confirmHumanStepInTransaction(
     throw new TaskTransitionError("Task opportunity is not active");
   }
   const updated = await db.task.updateMany({
-    where: { id: taskId, status: task.status, updatedAt: task.updatedAt },
+    where: {
+      ...where,
+      status: task.status,
+      updatedAt: task.updatedAt,
+    },
     data: {
       status: input.status,
       humanConfirmedBy: input.confirmedBy.trim(),
@@ -927,7 +970,12 @@ export async function confirmHumanStepInTransaction(
   const next = input.status === "verified_outcome" ? "closed"
     : input.status === "delivered" ? "delivered" : "in_progress";
   const opportunity = await db.opportunity.updateMany({
-    where: { id: task.opportunityId, projectId: input.expectedProjectId, status: task.opportunity.status },
+    where: {
+      id: task.opportunityId,
+      ...scope,
+      updatedAt: task.opportunity.updatedAt,
+      status: task.opportunity.status,
+    },
     data: { status: next },
   });
   if (opportunity.count !== 1) throw new TaskTransitionError("Opportunity changed while confirming; refresh before retrying");
@@ -947,18 +995,19 @@ export async function confirmHumanStep(db: TaskDb, taskId: string, input: HumanT
 export async function recordAgentPreparation(
   db: TaskDb,
   taskId: string,
-  input: { agentId: string; plan: unknown }
+  input: TaskScope & { opportunityId: string; agentId: string; plan: unknown }
 ): Promise<void> {
   if (!input.agentId || input.agentId.trim() === "") {
     throw new Error("agent-prepared artifacts require an agent identity");
   }
-  const task = await db.task.findUnique({ where: { id: taskId }, select: { status: true } });
+  const where = { id: taskId, opportunityId: input.opportunityId, opportunity: activeScope(input) };
+  const task = await db.task.findUnique({ where, select: { status: true, updatedAt: true } });
   if (!task) throw new Error("task not found");
   if (task.status === "delivered" || task.status === "verified_outcome") {
     throw new Error(`cannot attach agent preparation to a ${task.status} task`);
   }
   await db.task.update({
-    where: { id: taskId },
+    where: { ...where, status: task.status, updatedAt: task.updatedAt },
     data: {
       status: "awaiting_human",
       agentPreparedById: input.agentId,
@@ -969,7 +1018,7 @@ export async function recordAgentPreparation(
 
 export async function recordDeliveryOutcome(
   db: Pick<PrismaClient, "outcomeObservation" | "task" | "opportunity"> & { $transaction?: PrismaClient["$transaction"] },
-  input: {
+  input: TaskScope & {
     taskId: string;
     baseline: { metrics: Record<string, { value: number; unit: string }>; observedAt: Date };
     after: { metrics: Record<string, { value: number; unit: string }>; observedAt: Date };
@@ -984,7 +1033,8 @@ export async function recordDeliveryOutcome(
   }
   if (!db.$transaction) throw new Error("recording a delivery outcome requires a transaction-capable database client");
   return db.$transaction(async (tx) => {
-    const task = await tx.task.findUnique({ where: { id: input.taskId }, select: { id: true, status: true, updatedAt: true, opportunityId: true } });
+    const where = { id: input.taskId, opportunity: activeScope(input) };
+    const task = await tx.task.findUnique({ where, select: { id: true, status: true, updatedAt: true, opportunityId: true } });
     if (!task) throw new Error("task not found");
     const measured = input.verdict !== "pending";
     if (measured && task.status !== "delivered" && task.status !== "verified_outcome") {
@@ -1006,11 +1056,11 @@ export async function recordDeliveryOutcome(
     const nextStatus = input.verdict === "verified_win" ? "verified_outcome"
       : task.status === "verified_outcome" ? "verified_outcome" : "delivered";
     const changed = await tx.task.updateMany({
-      where: { id: input.taskId, status: task.status, updatedAt: task.updatedAt },
+      where: { ...where, opportunityId: task.opportunityId, status: task.status, updatedAt: task.updatedAt },
       data: { status: nextStatus },
     });
     if (changed.count !== 1) throw new Error("task changed while recording outcome; refresh and retry");
-    await syncOpportunityStatus(tx as TaskDb, input.taskId, nextStatus);
+    await syncOpportunityStatus(tx, input.taskId, nextStatus, input);
     return observation.id;
   });
 }

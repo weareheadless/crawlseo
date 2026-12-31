@@ -1,5 +1,6 @@
 import type { ContentAction } from "@/lib/ai-seo/action-plan";
 import { ChatError, chatJson, type ChatConfig } from "@/lib/ai/chat";
+import { ChatDispatchError } from "@/lib/ai/dispatch-error";
 import { llmChainConfigs, withOutputCeiling } from "@/lib/ai/provider-chain";
 
 export type GeneratedContentDraft = {
@@ -216,6 +217,7 @@ export async function generateContentDraft(input: {
   domain: string;
   action: ContentAction;
   instructions?: string;
+  beforeAttempt?: () => Promise<void>;
 }): Promise<GeneratedContentDraft> {
   const config = contentWriterConfig();
   if (!config) {
@@ -294,11 +296,13 @@ export async function generateContentDraft(input: {
         attempts: 1,
         timeoutMs: timeout,
         deadlineAt: Math.min(deadline, Date.now() + timeout),
+        beforeAttempt: input.beforeAttempt,
         // The writer's own extractor repairs literal newlines inside a JSON
         // string, which the shared parser deliberately does not guess at.
         parseContent: (content) => content,
       });
     } catch (error) {
+      if (error instanceof ChatDispatchError) throw error;
       if (error instanceof ChatError) {
         if (error.status === 429) {
           throw new ContentWriterError("The content writer is rate-limited (HTTP 429). Try again shortly.");

@@ -65,6 +65,10 @@ export async function bridgeBusinessKnowledgeToEvidence(
   const result: BusinessKnowledgeBridgeResult = { document: true, revision: revision.revision, stored: 0, skipped: [] };
 
   for (const [field, fact] of Object.entries(fields)) {
+    if (field === "mapsPoints") {
+      result.skipped.push({ field, reason: "site-specific measurement authority" });
+      continue;
+    }
     const value = stringValue(fact?.value);
     if (!value) {
       result.skipped.push({ field, reason: "no usable value" });
@@ -93,6 +97,7 @@ export async function bridgeBusinessKnowledgeToEvidence(
     await db.evidenceRecord.updateMany({
       where: {
         projectId: opts.projectId,
+        siteId: opts.siteId ?? null,
         kind: "knowledge_fact",
         supersededById: null,
         id: { not: stored.id },

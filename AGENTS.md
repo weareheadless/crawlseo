@@ -4,6 +4,13 @@
   story-led spine and the build phases. `docs/STATE.md` says what the code does
   today. No other document sets direction; old plans live in git history. When work
   changes direction, change SPEC in the same commit.
+- **Start with [the memory index](memory-bank/index.md)** and read only the
+  entries relevant to the task. Treat memory as a navigation aid. Check the
+  current branch and diff before relying on a handoff. When handing off work,
+  replace `active-context.md`, reconcile `progress.md`, and refresh the index
+  if the milestone or blockers changed. Append durable decisions with reasons
+  to `decisions.md`; supersede old entries by reference. Move completed
+  milestones to `memory-bank/archive/`. Keep secrets and customer data out.
 - **Wix delivery is HEAD-only**: packets in HEAD and no `BODY_END` mount, then the
   page's title and description with `seo-tags`, then `publish-site --apply` after
   every write, then a check of the live page. Read `docs/wix-delivery.md` and the

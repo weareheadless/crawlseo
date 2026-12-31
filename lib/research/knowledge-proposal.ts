@@ -3,7 +3,8 @@ import type { PrismaClient } from "@prisma/client";
 import { chatJson } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { businessKnowledgeFieldDefinitions, writeBusinessKnowledge, type BusinessKnowledgeFields } from "@/lib/projects/business-knowledge";
-import { knowledgeFactMeta, knowledgeFactValue } from "@/lib/projects/business-knowledge-facts";
+import { isTrustedKnowledgeFact, knowledgeFactMeta, knowledgeFactValue } from "@/lib/projects/business-knowledge-facts";
+import { requireResearchDispatch, rethrowDispatchLoss, type ResearchDispatch } from "@/lib/research/dispatch-authority";
 
 /**
  * Research → business knowledge, as a proposal the owner still has to accept.
@@ -31,6 +32,11 @@ const MAX_ITEM_CHARS = 500;
 /** Fields where a search-query form or an analyst note is obviously misplaced. */
 const CUSTOMER_VOICE_FIELDS = new Set(["audienceMotivations", "concerns"]);
 const ANALYST_NOTE_PREFIX = /^(?:finding|evidence|source|observation|insight|analysis)\s*[:\-]/i;
+const SINGLE_VALUE_FIELDS = new Set(["businessName", "location", "voice"]);
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 function normalisedItem(value: string): string {
   return value.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
@@ -55,26 +61,53 @@ export type KnowledgeProposalResult = {
   /** Findings sent to the model, and how many the run had. */
   findingsSent: number;
   findingsTotal: number;
+  /** Bounded inputs and values shortened or omitted from a proposal. */
+  truncations: {
+    findingsOmitted: number;
+    summariesShortened: number;
+    valueItemsOmitted: number;
+    valueCharactersRemoved: number;
+  };
   /** Set when the step could not run at all (not configured, no findings). */
   note: string | null;
 };
 
-type Db = Pick<
-  PrismaClient,
-  "researchFinding" | "researchSource" | "businessKnowledgeDocument" | "businessKnowledgeRevision" | "project"
->;
-
 export async function proposeKnowledgeFromResearch(
-  db: Db,
-  opts: { projectId: string; siteId?: string | null; runId: string }
+  db: PrismaClient,
+  opts: { projectId: string; siteId: string; runId: string; dispatch?: ResearchDispatch }
 ): Promise<KnowledgeProposalResult> {
+  if (opts.dispatch) {
+    if (opts.dispatch.projectId !== opts.projectId || opts.dispatch.siteId !== opts.siteId || opts.dispatch.runId !== opts.runId) {
+      throw new Error("RESEARCH_RUN_DISPATCH_MISMATCH");
+    }
+    await requireResearchDispatch(db, opts.dispatch);
+  }
+  const beforeAttempt = opts.dispatch
+    ? () => requireResearchDispatch(db, opts.dispatch!)
+    : undefined;
   const empty: KnowledgeProposalResult = {
     proposed: [], skippedConfirmed: [], unchanged: [], rejected: [],
-    revision: null, findingsSent: 0, findingsTotal: 0, note: null,
+    revision: null, findingsSent: 0, findingsTotal: 0,
+    truncations: { findingsOmitted: 0, summariesShortened: 0, valueItemsOmitted: 0, valueCharactersRemoved: 0 },
+    note: null,
   };
 
+  const site = await db.site.findFirst({
+    where: { id: opts.siteId, projectId: opts.projectId, retiredAt: null, project: { retiredAt: null } },
+    select: { id: true, domain: true },
+  });
+  if (!site) return { ...empty, note: "the site is not active for this project" };
+
   const findings = await db.researchFinding.findMany({
-    where: { runId: opts.runId },
+    where: {
+      runId: opts.runId,
+      run: {
+        projectId: opts.projectId,
+        siteId: opts.siteId,
+        site: { projectId: opts.projectId, retiredAt: null, project: { retiredAt: null } },
+        project: { retiredAt: null },
+      },
+    },
     select: { id: true, type: true, theme: true, summary: true, demandQueries: true, evidenceSourceIds: true },
     // Newest first: the bound below must not keep the oldest findings and drop
     // the ones this run just produced.
@@ -82,16 +115,46 @@ export async function proposeKnowledgeFromResearch(
   });
   if (findings.length === 0) return { ...empty, note: "the run produced no findings" };
 
+  const head = await db.businessKnowledgeDocument.findUnique({
+    where: { projectId: opts.projectId },
+    select: { id: true, logicalId: true, revision: true, acceptedRevision: true },
+  });
+  let currentFields: Record<string, unknown> = {};
+  let acceptedFields: Record<string, unknown> = {};
+  if (head) {
+    if (!Number.isInteger(head.revision) || head.revision < 1) {
+      return { ...empty, findingsTotal: findings.length, note: "the working knowledge revision is malformed" };
+    }
+    const workingRevision = await db.businessKnowledgeRevision.findUnique({
+      where: { documentId_revision: { documentId: head.id, revision: head.revision } },
+      select: { fields: true },
+    });
+    if (!workingRevision || !isObjectRecord(workingRevision.fields)) {
+      return { ...empty, findingsTotal: findings.length, note: "the working knowledge revision is missing or malformed" };
+    }
+    currentFields = workingRevision.fields;
+    if (head.acceptedRevision != null) {
+      if (!Number.isInteger(head.acceptedRevision) || head.acceptedRevision < 1 || head.acceptedRevision > head.revision) {
+        return { ...empty, findingsTotal: findings.length, note: "the accepted knowledge revision is malformed" };
+      }
+      const pinnedRevision = await db.businessKnowledgeRevision.findUnique({
+        where: { documentId_revision: { documentId: head.id, revision: head.acceptedRevision } },
+        select: { fields: true },
+      });
+      if (!pinnedRevision || !isObjectRecord(pinnedRevision.fields)) {
+        return { ...empty, findingsTotal: findings.length, note: "the accepted knowledge revision is missing or malformed" };
+      }
+      acceptedFields = pinnedRevision.fields;
+    }
+  }
+
   const config = contentWriterConfig();
   if (!config) return { ...empty, findingsTotal: findings.length, note: "the content model is not configured" };
 
-  const head = await db.businessKnowledgeDocument.findUnique({
-    where: { projectId: opts.projectId },
-    select: { logicalId: true, revision: true, revisions: { orderBy: { revision: "desc" }, take: 1, select: { fields: true } } },
-  });
-  const currentFields = (head?.revisions[0]?.fields ?? {}) as Record<string, unknown>;
   const currentValues = Object.fromEntries(
-    Object.entries(currentFields).map(([field, value]) => [field, knowledgeFactValue(value)])
+    PROPOSABLE_FIELDS
+      .filter((field) => Object.hasOwn(currentFields, field))
+      .map((field) => [field, knowledgeFactValue(currentFields[field])])
   );
 
   // Every finding's source URLs are needed to attribute a proposed field to the
@@ -102,11 +165,29 @@ export async function proposeKnowledgeFromResearch(
       : []
   ))];
   const sources = sourceIds.length
-    ? await db.researchSource.findMany({ where: { id: { in: sourceIds } }, select: { id: true, url: true } })
+    ? await db.researchSource.findMany({
+        where: {
+          id: { in: sourceIds },
+          runId: opts.runId,
+          run: {
+            projectId: opts.projectId,
+            siteId: opts.siteId,
+            site: { projectId: opts.projectId, retiredAt: null, project: { retiredAt: null } },
+            project: { retiredAt: null },
+          },
+        },
+        select: { id: true, url: true },
+      })
     : [];
   const urlBySource = new Map(sources.map((source) => [source.id, source.url]));
 
   const sent = findings.slice(0, MAX_FINDINGS);
+  const truncations = {
+    findingsOmitted: findings.length - sent.length,
+    summariesShortened: sent.filter((finding) => finding.summary.length > MAX_SUMMARY_CHARS).length,
+    valueItemsOmitted: 0,
+    valueCharactersRemoved: 0,
+  };
   const payload = sent.map((finding, index) => ({
     index,
     type: finding.type,
@@ -143,9 +224,11 @@ export async function proposeKnowledgeFromResearch(
       system,
       user: JSON.stringify({ current: currentValues, findings: payload }),
       attempts: 3,
+      beforeAttempt,
     });
   } catch (error) {
-    return { ...empty, findingsTotal: findings.length, findingsSent: sent.length,
+    rethrowDispatchLoss(error);
+    return { ...empty, findingsTotal: findings.length, findingsSent: sent.length, truncations,
       note: error instanceof Error ? error.message.slice(0, 240) : "the model call failed" };
   }
 
@@ -156,23 +239,37 @@ export async function proposeKnowledgeFromResearch(
   const unchanged: string[] = [];
   const rejected: Array<{ field: string; reason: string }> = [];
 
-  for (const raw of rows.slice(0, PROPOSABLE_FIELDS.length)) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+  for (const raw of rows) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      rejected.push({ field: "unknown", reason: "proposal entry is not an object" });
+      continue;
+    }
     const row = raw as { field?: unknown; value?: unknown; finding_indexes?: unknown };
     const field = typeof row.field === "string" ? row.field : "";
     if (!(PROPOSABLE_FIELDS as readonly string[]).includes(field)) {
       rejected.push({ field: field || "unknown", reason: "field is not proposable from research" });
       continue;
     }
+    const scalar = SINGLE_VALUE_FIELDS.has(field);
+    if (
+      (scalar && (typeof row.value !== "string" || !row.value.trim())) ||
+      (!scalar && (!Array.isArray(row.value) || row.value.length === 0 ||
+        row.value.some((item) => typeof item !== "string" || !item.trim())))
+    ) {
+      rejected.push({ field, reason: scalar ? "value must be a non-empty string" : "value must be a non-empty list of strings" });
+      continue;
+    }
     const existing = currentFields[field];
-    if (existing && CONFIRMED_STATUSES.has(knowledgeFactMeta(existing).provenanceStatus)) {
+    if (
+      Object.hasOwn(acceptedFields, field) ||
+      (existing &&
+        (isTrustedKnowledgeFact(existing) || CONFIRMED_STATUSES.has(knowledgeFactMeta(existing).provenanceStatus)))
+    ) {
       skippedConfirmed.push(field);
       continue;
     }
 
-    const rawItems = Array.isArray(row.value)
-      ? row.value.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
-      : typeof row.value === "string" && row.value.trim() ? [row.value.trim()] : [];
+    const rawItems = Array.isArray(row.value) ? row.value as string[] : [row.value as string];
     const guardCustomerVoice = CUSTOMER_VOICE_FIELDS.has(field);
     const keptItems = guardCustomerVoice
       ? rawItems.filter((item) => !isSearchQueryOrAnalystNote(item, queryForms))
@@ -181,9 +278,15 @@ export async function proposeKnowledgeFromResearch(
       rejected.push({ field, reason: "value reads as a search query or an analyst note, not the customer's own voice" });
       continue;
     }
+    const boundedItems = keptItems.slice(0, MAX_FIELD_ITEMS);
+    if (Array.isArray(row.value)) truncations.valueItemsOmitted += keptItems.length - boundedItems.length;
+    truncations.valueCharactersRemoved += boundedItems.reduce(
+      (removed, item) => removed + Math.max(0, item.trim().length - MAX_ITEM_CHARS),
+      0
+    );
     const value = Array.isArray(row.value)
-      ? keptItems.map((item) => item.trim().slice(0, MAX_ITEM_CHARS)).slice(0, MAX_FIELD_ITEMS)
-      : keptItems.length > 0 ? keptItems[0]!.slice(0, MAX_ITEM_CHARS) : null;
+      ? boundedItems.map((item) => item.trim().slice(0, MAX_ITEM_CHARS))
+      : boundedItems.length > 0 ? boundedItems[0]!.slice(0, MAX_ITEM_CHARS) : null;
     if (!value || (Array.isArray(value) && value.length === 0)) {
       rejected.push({ field, reason: "no usable value" });
       continue;
@@ -191,11 +294,16 @@ export async function proposeKnowledgeFromResearch(
 
     // The write must be attributable: a proposal that names no finding index has
     // no evidence URI, and the owner cannot check where it came from.
-    const indexes = Array.isArray(row.finding_indexes)
-      ? row.finding_indexes.filter((index): index is number => Number.isInteger(index) && index >= 0 && index < sent.length)
-      : [];
+    const indexes = Array.isArray(row.finding_indexes) ? row.finding_indexes : [];
+    if (
+      indexes.length === 0 ||
+      indexes.some((index) => !Number.isInteger(index) || (index as number) < 0 || (index as number) >= sent.length)
+    ) {
+      rejected.push({ field, reason: "finding indexes must be a non-empty list of valid finding indexes" });
+      continue;
+    }
     const evidenceUri = indexes
-      .flatMap((index) => payload[index].sourceUrls)
+      .flatMap((index) => payload[index as number].sourceUrls)
       .find((url): url is string => typeof url === "string");
     if (!evidenceUri) {
       rejected.push({ field, reason: "no source URL could be attributed" });
@@ -230,7 +338,10 @@ export async function proposeKnowledgeFromResearch(
   }
 
   if (proposed.length === 0) {
-    return { proposed, skippedConfirmed, unchanged, rejected, revision: null, findingsSent: sent.length, findingsTotal: findings.length, note: null };
+    return {
+      proposed, skippedConfirmed, unchanged, rejected, revision: null,
+      findingsSent: sent.length, findingsTotal: findings.length, truncations, note: null,
+    };
   }
 
   const project = await db.project.findUniqueOrThrow({ where: { id: opts.projectId }, select: { workspaceId: true } });
@@ -251,11 +362,17 @@ export async function proposeKnowledgeFromResearch(
         workspaceId: project.workspaceId,
         projectId: opts.projectId,
         scopes: ["document:write"],
-      }
+      },
+      undefined,
+      { client: db, siteId: opts.siteId, domain: site.domain, dispatch: opts.dispatch }
     );
-    return { proposed, skippedConfirmed, unchanged, rejected, revision: written.revision, findingsSent: sent.length, findingsTotal: findings.length, note: null };
+    return {
+      proposed, skippedConfirmed, unchanged, rejected, revision: written.revision,
+      findingsSent: sent.length, findingsTotal: findings.length, truncations, note: null,
+    };
   } catch (error) {
-    return { proposed: [], skippedConfirmed, unchanged, rejected, revision: null, findingsSent: sent.length, findingsTotal: findings.length,
+    rethrowDispatchLoss(error);
+    return { proposed: [], skippedConfirmed, unchanged, rejected, revision: null, findingsSent: sent.length, findingsTotal: findings.length, truncations,
       note: error instanceof Error ? error.message.slice(0, 240) : "the knowledge write failed" };
   }
 }

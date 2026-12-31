@@ -1,13 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import { acceptOpportunityIntoTask, confirmHumanStep } from "@/lib/funnel/join";
 
-function fixture(status = "in_progress", projectId = "project") {
+function fixture(status = "in_progress", projectId = "project", siteId = "site") {
   const task = { id: "task", opportunityId: "op", status, updatedAt: new Date("2026-11-01"),
-    opportunity: { projectId, status: "in_progress" } };
+    opportunity: { projectId, siteId, status: "in_progress", updatedAt: new Date("2026-11-01") } };
   const tx = {
     task: { findUnique: vi.fn(async () => task), update: vi.fn(async ({ data }) => Object.assign(task, data)),
       updateMany: vi.fn(async ({ where, data }) => {
-        if (where.status !== task.status) return { count: 0 };
+        if (where.status !== task.status || where.updatedAt !== task.updatedAt
+          || where.opportunity.projectId !== task.opportunity.projectId
+          || where.opportunity.siteId !== task.opportunity.siteId) return { count: 0 };
         Object.assign(task, data); return { count: 1 };
       }) },
     opportunity: { updateMany: vi.fn(async () => ({ count: 1 })) },
@@ -16,14 +18,14 @@ function fixture(status = "in_progress", projectId = "project") {
   return { db, tx, task };
 }
 
-const input = { status: "delivered" as const, confirmedBy: "owner", expectedProjectId: "project", opportunityId: "op" };
+const input = { status: "delivered" as const, confirmedBy: "owner", expectedProjectId: "project", expectedSiteId: "site", opportunityId: "op" };
 
 describe("shared human task transition boundary", () => {
   it("cannot create another task by accepting active work again", async () => {
-    const tx = { opportunity: { findUnique: vi.fn(async () => ({ id: "op", projectId: "project", status: "in_progress" })) },
+    const tx = { opportunity: { findUnique: vi.fn(async () => ({ id: "op", projectId: "project", siteId: "site", status: "in_progress" })) },
       task: { create: vi.fn() } };
     const db = { $transaction: vi.fn(async (fn) => fn(tx)) };
-    await expect(acceptOpportunityIntoTask(db as never, "op", { title: "Task", assignedTo: "owner", expectedProjectId: "project" })).rejects.toThrow(/cannot be accepted/);
+    await expect(acceptOpportunityIntoTask(db as never, "op", { title: "Task", assignedTo: "owner", expectedProjectId: "project", expectedSiteId: "site" })).rejects.toThrow(/cannot be accepted/);
     expect(tx.task.create).not.toHaveBeenCalled();
   });
   it("rejects another project's task before a write", async () => {

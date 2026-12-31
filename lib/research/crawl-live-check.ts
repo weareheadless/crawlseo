@@ -19,7 +19,7 @@ export type CrawlActionDraft = {
 };
 import type { BusinessKnowledgeDocument, BusinessKnowledgeFields } from "@/lib/projects/business-knowledge";
 
-export type SchemaSemanticsFinding = { code: string; field: string; status: "mismatch" | "unknown"; expected?: string; observed?: string; evidence: string; key: string; location?: string };
+export type SchemaSemanticsFinding = { code: string; field: string; status: "match" | "mismatch" | "unknown"; expected?: string; observed?: string; evidence: string; key: string; location?: string };
 export type SchemaAuditProjection = { visibleText: string; jsonLdBlocks: string[] };
 
 /** Keep only bounded evidence needed by the audit; never retain a crawled document. */
@@ -62,9 +62,26 @@ export function auditSchemaSemantics(input: string | SchemaAuditProjection | nul
       findings.push({ code: "BUSINESS_FACT_NOT_PUBLISHABLE", field, status: "unknown", evidence: `Canonical ${field} is not approved for publication`, key: `BUSINESS_FACT_NOT_PUBLISHABLE:${field}`, location: "canonical business knowledge" }); continue;
     }
     const expected = Array.isArray(fact.value) ? fact.value.join(", ") : typeof fact.value === "string" ? fact.value : JSON.stringify(fact.value);
+    if (!expected.trim()) {
+      findings.push({ code: "CANONICAL_VALUE_UNAVAILABLE", field, status: "unknown", evidence: `Canonical ${field} is empty`, key: `CANONICAL_VALUE_UNAVAILABLE:${field}`, location: "canonical business knowledge" });
+      continue;
+    }
     for (const [representation, observed] of [["visible", visible], ["structuredData", nodes.map(n => valueText(n[schemaKey])).join(" ")]] as const) {
       if (!observed) { findings.push({ code: "REPRESENTATION_UNREADABLE", field, status: "unknown", evidence: `${representation} value for ${label} is unavailable`, key: `REPRESENTATION_UNREADABLE:${field}:${representation}`, location: representation }); continue; }
-      if (!observed.toLocaleLowerCase().includes(expected.toLocaleLowerCase())) findings.push({ code: "BUSINESS_CONTENT_MISMATCH", field, status: "mismatch", expected, observed: observed.slice(0, 240), evidence: `${representation} did not contain the canonical approved ${label} (${expected})`, key: `BUSINESS_CONTENT_MISMATCH:${field}:${representation}`, location: representation });
+      const matched = observed.toLocaleLowerCase().includes(expected.toLocaleLowerCase());
+      findings.push({
+        code: matched ? "BUSINESS_CONTENT_MATCH" : "BUSINESS_CONTENT_MISMATCH",
+        field,
+        status: matched ? "match" : "mismatch",
+        expected,
+        observed: observed.slice(0, 240),
+        evidence: matched
+          ? `${representation} contained the canonical approved ${label} (${expected})`
+          : `${representation} did not contain the canonical approved ${label} (${expected})`,
+        // Keep the comparison identity stable across positive and negative outcomes.
+        key: `BUSINESS_CONTENT_MISMATCH:${field}:${representation}`,
+        location: representation,
+      });
     }
   }
   return findings;

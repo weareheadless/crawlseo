@@ -82,6 +82,20 @@ service-account JSON.
 Do not put service credentials, Google JSON, or generated tokens in this
 file or in the repository.
 
+## Database migration before code
+
+For the seven migrations dated 2026-12-29, deploy in this order: stop and drain
+all old web, worker, MCP and scheduled/CLI writers; apply migrations in timestamp
+order (`0000_site_owned_marketing_projections`, `0100_local_preparation_lease`,
+`0200_page_approval`, `0300_competitive_snapshot`, `0400_audit_page_images`,
+`0500_research_dispatch_attempt`, `0600_research_dispatch_job`); then deploy
+matching application code and restart the writers. In particular, stop every
+writer before `0000` drops the project-wide unique indexes and installs the
+site-scoped indexes, so no old process can write under the changed uniqueness
+contract. Historical rows whose site cannot be established unambiguously remain
+`siteId = NULL`; do not guess or assign them to a tenant. The dispatch-job
+migration preserves the identity of already queued scheduled-retry jobs.
+
 The worker claims PostgreSQL jobs with leases. Run exactly one worker unless
 you intentionally want multiple workers; row locking supports multiple workers
 when capacity requires it.
@@ -135,7 +149,7 @@ expected SHA from that resolved slot name; they refuse to run from `/SEO`. No
 server or worker runtime. Startup checks the slot's `RELEASE_SHA`, required runtime files and
 generated `node_modules/.prisma/client/schema.prisma` against the release's
 migrated `prisma/schema.prisma`; mismatch is a hard startup failure. The smoke
-enqueues a unique project-level `SEO_RESEARCH` job with `siteId=NULL`, lets the
+enqueues a unique project-level `AGENT_TASK` job with `siteId=NULL`, lets the
 worker process the normal no-site validation path and requires persisted
 `FAILED` status with `AGENT_SITE_REQUIRED` (the worker's intentional contract
 for a site-bound task). This proves nullable siteId was read and handled by the

@@ -132,6 +132,7 @@ type PageSeoInput = {
   retryDelayMs?: number;
   /** Skip the pre-write live read; deliveries write before publishing and verify after. */
   skipLiveCheck?: boolean;
+  beforeWrite?: () => Promise<void>;
 };
 
 export type PreparedPageSeo = {
@@ -219,6 +220,7 @@ export async function preparePageSeo(input: PageSeoInput): Promise<PreparedPageS
     source = "model";
   }
 
+  await input.beforeWrite?.();
   await setBridgePageSeo(input.alias, input.route, { title, description }, true);
 
   return {

@@ -1,7 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { evaluateGoogleAiOverviewQuestion } from "@/lib/aeo/google-ai-overview";
-import { withResearchBudget, type CollectedEvidence } from "@/lib/dataforseo/collection";
+import { withResearchBudget, type BundleCollectionContext, type CollectedEvidence } from "@/lib/dataforseo/collection";
 import { storeEvidenceRecord, type MetricValue } from "@/lib/funnel/evidence";
 
 /**
@@ -30,6 +30,7 @@ export type GoogleAiOverviewCollectionInput = {
   device?: "desktop" | "mobile";
   /** Distinguishes an explicit retry; see `CollectionInput.attempt`. */
   attempt?: string;
+  bundle?: BundleCollectionContext;
 };
 
 export type GoogleAiOverviewCollectionOutput = {
@@ -46,6 +47,9 @@ export async function collectGoogleAiOverviews(
   db: CollectionDb,
   input: GoogleAiOverviewCollectionInput
 ): Promise<GoogleAiOverviewCollectionOutput> {
+  if (input.bundle && input.siteId !== input.bundle.siteId) {
+    throw new Error("Bundle site does not match collection site");
+  }
   const evidence: CollectedEvidence[] = [];
   const absent: string[] = [];
   const failed: Array<{ question: string; error: string }> = [];
@@ -56,10 +60,11 @@ export async function collectGoogleAiOverviews(
   const locale = `${input.languageCode}:${input.locationCode}`;
 
   for (const question of input.questions) {
-    const { result, spentMicros: callSpent } = await withResearchBudget(input.projectId, {
+    const { result, spentMicros: callSpent, actualMicros } = await withResearchBudget(input.projectId, {
       operation: "dataforseo:ai_overview",
-      detail: { question, locale, device, attempt: input.attempt ?? null },
+      detail: { ...(input.bundle ? { queries: input.questions } : {}), question, locale, device, attempt: input.attempt ?? null },
       expectedMicros: 3_000,
+      bundle: input.bundle,
       run: () =>
         evaluateGoogleAiOverviewQuestion({
           projectId: input.projectId,
@@ -69,6 +74,7 @@ export async function collectGoogleAiOverviews(
           brand: input.brand ?? null,
         }),
       costOf: (value) => value.costMicros ?? 0,
+      costKnown: (value) => value.costMicros != null,
     });
     spentMicros += callSpent;
 
@@ -94,7 +100,7 @@ export async function collectGoogleAiOverviews(
       locale,
       requestedAt: observedAt,
       deliveredAt: observedAt,
-      costMicros: BigInt(callSpent),
+      costMicros: actualMicros === null ? null : BigInt(actualMicros),
       status: "succeeded",
       payload: result as never,
     });
@@ -150,7 +156,7 @@ async function storeRawProviderResponse(
     locale: string;
     requestedAt: Date;
     deliveredAt: Date;
-    costMicros: bigint;
+    costMicros: bigint | null;
     status: string;
     payload: never;
   }

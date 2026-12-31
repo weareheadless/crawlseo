@@ -54,6 +54,7 @@ export async function commitAndPushFiles(
   repoPath: string,
   files: Array<string | null | undefined>,
   message: string,
+  beforeWrite?: () => Promise<void>,
 ): Promise<CodeSyncResult> {
   const pushable = pushableFiles(repoPath, files);
   if (pushable.length === 0) return { status: "nothing", files: [] };
@@ -95,6 +96,7 @@ export async function commitAndPushFiles(
         reason: "the site repository is behind or diverged from origin/main; reconcile it before delivering",
       };
     }
+    await beforeWrite?.();
     await execFileAsync("git", ["-C", repoPath, "add", "--", ...pushable], { timeout: 60_000 });
     // Commit only these paths: another session may have staged other work, and
     // publishing this page must not sweep it in.
@@ -131,8 +133,9 @@ export async function commitAndPushFiles(
     };
   }
 
+  await beforeWrite?.();
   try {
-    await execFileAsync("git", ["-C", repoPath, "push", "origin", "HEAD:main"], {
+    await execFileAsync("git", ["-C", repoPath, "push", "origin", `${commitSha}:main`], {
       timeout: 120_000,
       maxBuffer: 4 * 1024 * 1024,
     });

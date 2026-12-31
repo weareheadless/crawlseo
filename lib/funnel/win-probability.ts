@@ -240,6 +240,7 @@ export async function resolveWinProbability(
     const evidence = await db.evidenceRecord.findMany({
       where: {
         projectId: input.projectId,
+        ...(input.siteId ? { siteId: input.siteId } : {}),
         supersededById: null,
         // `competitor_rank` is here because it is the only measured answer to "who is in
         // the way" for a query we hold no difficulty for. Measured 2026-11-24 on

@@ -1,6 +1,35 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { providerCountry, type SiteContext } from "@/lib/site/context";
+import { providerCountry, readBusinessKnowledgeSplit, resolveSiteContext, type SiteContext } from "@/lib/site/context";
+
+describe("context ownership", () => {
+  const fields = { services: { value: ["observed"] } };
+  it.each([
+    { revision: 1, acceptedRevision: 1, revisions: [{ fields }] },
+    { revision: 2, acceptedRevision: 1, revisions: [{ revision: 1, fields }] },
+    { revision: 2, acceptedRevision: 1, revisions: [{ revision: 2, fields }] },
+    { revision: 1, acceptedRevision: 2, revisions: [{ revision: 1, fields }, { revision: 2, fields }] },
+    { revision: 1, acceptedRevision: null, revisions: [{ revision: 1, fields: [] }] },
+    { revision: 2, acceptedRevision: 1, revisions: [{ revision: 2, fields }, { revision: 1, fields: null }] },
+  ])("refuses an unavailable knowledge snapshot %#", async (document) => {
+    const db = { businessKnowledgeDocument: { findUnique: vi.fn().mockResolvedValue(document) } };
+    await expect(readBusinessKnowledgeSplit(db as never, "p")).rejects.toThrow(/revision/);
+  });
+
+  it("accepts site-bound legacy profiles and excludes a different project's profile", async () => {
+    const db = {
+      site: { findUnique: vi.fn().mockResolvedValue({ id: "s", projectId: "p", domain: "fixture.example" }) },
+      siteProfile: { findUnique: vi.fn().mockResolvedValue({ projectId: null, language: "en" }) },
+      businessKnowledgeDocument: { findUnique: vi.fn().mockResolvedValue(null) },
+    };
+    expect(await resolveSiteContext(db as never, "s")).toMatchObject({ language: "en", projectId: "p" });
+    expect(db.siteProfile.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ siteId: "s", OR: [{ projectId: null }, { projectId: "p" }] }),
+    }));
+    db.siteProfile.findUnique.mockResolvedValue({ projectId: "other", language: "fr" });
+    await expect(resolveSiteContext(db as never, "s")).rejects.toThrow(/different project/);
+  });
+});
 
 function context(overrides: Partial<SiteContext>): SiteContext {
   return {

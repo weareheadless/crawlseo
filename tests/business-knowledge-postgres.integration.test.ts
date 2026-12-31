@@ -58,4 +58,113 @@ dbDescribe("business knowledge revisions on disposable PostgreSQL", () => {
     expect(await readBusinessKnowledge(project.id, documentId)).toMatchObject({ projectId: project.id, documentId, fields: { businessName: { value: "Corrected Fixture Business" } } });
     expect(await db.businessKnowledgeDocument.count({ where: { projectId: { in: [project.id, otherProject.id] } } })).toBe(2);
   }, 60_000);
+
+  it("binds internal observations to an active source site and rejects unsafe retries", async () => {
+    const suffix = randomUUID().replaceAll("-", "");
+    const externalOrganizationId = `helloada:source-${suffix}`;
+    ownedOrganizations.add(externalOrganizationId);
+    const workspace = await db.workspace.create({ data: { externalOrganizationId, name: `Source fixture ${suffix}` } });
+    const project = await db.project.create({
+      data: { workspaceId: workspace.id, externalProjectId: `helloada:source-${suffix}`, name: "Source project" },
+    });
+    const otherProject = await db.project.create({
+      data: { workspaceId: workspace.id, externalProjectId: `helloada:other-source-${suffix}`, name: "Other source project" },
+    });
+    const sourceSite = await db.site.create({ data: { projectId: project.id, domain: `source-${suffix}.invalid` } });
+    const secondSite = await db.site.create({ data: { projectId: project.id, domain: `second-${suffix}.invalid` } });
+    const actor = principal(workspace.id, project.id);
+    const source = (siteId: string, domain: string) => ({ client: db, siteId, domain });
+    const observation = {
+      workspaceId: workspace.id,
+      projectId: project.id,
+      documentId: "business-profile",
+      expectedRevision: 0,
+      idempotencyKey: `source-observation-${suffix}`,
+      reason: "research observation",
+      changes: { concerns: { value: ["Fixture concern"], provenance: {
+        kind: "research_observation", sourceId: "research-fixture", originSystem: "crawlseo",
+        originRecordId: suffix, originRevision: null, actor: { type: "researcher", id: "fixture" },
+        status: "advised", recordedAt: new Date().toISOString(), observedAt: new Date().toISOString(),
+        evidenceUri: `https://${sourceSite.domain}/evidence`,
+      }, publicationUse: "internal_only" } },
+    };
+
+    const written = await writeBusinessKnowledge(observation, actor, undefined, source(secondSite.id, secondSite.domain));
+    expect(written).toMatchObject({ revision: 1, documentId: "business-profile" });
+    expect(await db.connectorEvent.findMany({ where: { projectId: project.id }, select: { siteId: true, payload: true } })).toEqual([
+      expect.objectContaining({
+        siteId: secondSite.id,
+        payload: expect.objectContaining({ revision: 1, affectedActionIds: [] }),
+      }),
+    ]);
+    await expect(writeBusinessKnowledge(observation, actor, undefined, source(sourceSite.id, sourceSite.domain)))
+      .rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+    await expect(writeBusinessKnowledge(observation, actor, undefined, source(secondSite.id, "wrong.invalid")))
+      .rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    await expect(writeBusinessKnowledge({
+      ...observation, idempotencyKey: `stale-source-${suffix}`, expectedRevision: 0,
+    }, actor, undefined, source(secondSite.id, secondSite.domain))).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+    const acceptance = await acceptBusinessKnowledge({
+      workspaceId: workspace.id, projectId: project.id, documentId: "business-profile",
+      expectedRevision: 1, idempotencyKey: `accept-source-${suffix}`, reason: "owner accepted during inference",
+    }, actor, { actorId: `owner-${suffix}`, externalOrganizationId });
+    expect(acceptance).toMatchObject({ acceptedRevision: 1 });
+    await expect(writeBusinessKnowledge({
+      ...observation,
+      expectedRevision: 1,
+      idempotencyKey: `accepted-source-${suffix}`,
+    }, actor, undefined, source(secondSite.id, secondSite.domain))).rejects.toMatchObject({ code: "REVISION_CONFLICT" });
+
+    const retiredSite = await db.site.create({ data: { projectId: project.id, domain: `retired-${suffix}.invalid` } });
+    const retiredSiteWrite = {
+      ...observation, expectedRevision: 1, idempotencyKey: `retired-site-${suffix}`,
+      changes: { services: { ...observation.changes.concerns, value: ["Fixture service"] } },
+    };
+    await writeBusinessKnowledge(retiredSiteWrite, actor, undefined, source(retiredSite.id, retiredSite.domain));
+    await db.site.update({ where: { id: retiredSite.id }, data: { retiredAt: new Date() } });
+    await expect(writeBusinessKnowledge(retiredSiteWrite, actor, undefined, source(retiredSite.id, retiredSite.domain)))
+      .rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    const reassignedSite = await db.site.create({ data: { projectId: project.id, domain: `reassigned-${suffix}.invalid` } });
+    const reassignedWrite = {
+      ...observation, expectedRevision: 2, idempotencyKey: `reassigned-${suffix}`,
+      changes: { location: { ...observation.changes.concerns, value: "Fixture location" } },
+    };
+    await writeBusinessKnowledge(reassignedWrite, actor, undefined, source(reassignedSite.id, reassignedSite.domain));
+    await db.site.update({ where: { id: reassignedSite.id }, data: { projectId: otherProject.id } });
+    await expect(writeBusinessKnowledge(reassignedWrite, actor, undefined, source(reassignedSite.id, reassignedSite.domain)))
+      .rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    const retiredProject = await db.project.create({
+      data: { workspaceId: workspace.id, externalProjectId: `helloada:retired-${suffix}`, name: "Retired source project" },
+    });
+    const retiredProjectSite = await db.site.create({
+      data: { projectId: retiredProject.id, domain: `retired-project-${suffix}.invalid` },
+    });
+    const retiredProjectActor = principal(workspace.id, retiredProject.id);
+    const retiredProjectWrite = {
+      ...observation, projectId: retiredProject.id, documentId: "retired-project-doc",
+      idempotencyKey: `retired-project-${suffix}`,
+    };
+    await writeBusinessKnowledge(retiredProjectWrite, retiredProjectActor, undefined,
+      source(retiredProjectSite.id, retiredProjectSite.domain));
+    await db.project.update({ where: { id: retiredProject.id }, data: { retiredAt: new Date() } });
+    await expect(writeBusinessKnowledge(retiredProjectWrite, retiredProjectActor, undefined,
+      source(retiredProjectSite.id, retiredProjectSite.domain))).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    expect(await db.businessKnowledgeDocument.count({ where: { projectId: project.id } })).toBe(1);
+    expect(await db.businessKnowledgeRevision.count({ where: { document: { projectId: project.id } } })).toBe(3);
+    expect(await db.connectorEvent.count({ where: { projectId: project.id } })).toBe(3);
+    expect(await db.connectorEvent.findMany({
+      where: { projectId: project.id }, orderBy: { sequence: "asc" }, select: { siteId: true },
+    })).toEqual([
+      { siteId: secondSite.id },
+      { siteId: retiredSite.id },
+      { siteId: reassignedSite.id },
+    ]);
+    expect(await db.businessKnowledgeDocument.count({ where: { projectId: retiredProject.id } })).toBe(1);
+    expect(await db.businessKnowledgeRevision.count({ where: { document: { projectId: retiredProject.id } } })).toBe(1);
+    expect(await db.connectorEvent.count({ where: { projectId: retiredProject.id } })).toBe(1);
+  }, 60_000);
 });

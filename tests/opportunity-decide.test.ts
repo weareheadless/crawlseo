@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { decideOpportunityAsExecutor } from "@/lib/opportunities/decide";
 
@@ -19,13 +19,15 @@ type Row = { id: string; status: string; title: string; updatedAt: Date };
 function fakeDb(row: Row | null) {
   const accepts: unknown[] = [];
   const parks: unknown[] = [];
+  const findFirst = vi.fn(async () => row);
   return {
     accepts,
     parks,
+    findFirst,
     db: {
       opportunity: {
-        findFirst: async () => row,
-        findUnique: async () => ({ status: row?.status ?? "detected" }),
+        findFirst,
+        findUnique: vi.fn(async () => ({ status: row?.status ?? "detected" })),
       },
       site: {
         findUnique: async () => ({ projectId: "project-1" }),
@@ -71,7 +73,10 @@ describe("a decision is carried out, not made", () => {
   });
 
   it("refuses an opportunity outside the project", async () => {
-    const { db } = fakeDb(null);
+    const { db, findFirst } = fakeDb(null);
     await expect(decideOpportunityAsExecutor(db, "project-1", base)).rejects.toThrow(/not found in this project/);
+    expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "op-1", projectId: "project-1", siteId: "site-1" },
+    }));
   });
 });

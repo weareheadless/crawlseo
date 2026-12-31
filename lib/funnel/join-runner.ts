@@ -34,7 +34,7 @@ export type CollectionResult = { evidence: JoinEvidence[]; spentMicros: number }
 /** A collection that can join a missing how leg. Paid, so it reports its cost. */
 export type JoinCollector = (input: {
   projectId: string;
-  siteId: string | null;
+  siteId: string;
   queries: string[];
 }) => Promise<CollectionResult>;
 
@@ -102,13 +102,9 @@ export function matchKnowledgeFact(
 }
 
 /**
- * The phrase a collection should run for. A finding's `theme` or `question` is a
- * search phrase; the opportunity title is a sentence about it.
- */
-/**
- * A collection query has to look like a search phrase. A finding theme is a
- * sentence ("Preuves absentes sur la clientèle B2B…") and the provider bills a
- * call that returns nothing, so it is refused before spending.
+ * A collection query must come from attributable evidence, and must look like
+ * a search phrase. The opportunity title is never a substitute for missing
+ * evidence attribution.
  */
 function usableQuery(value: unknown): boolean {
   if (typeof value !== "string") return false;
@@ -119,7 +115,8 @@ function usableQuery(value: unknown): boolean {
 async function queryForOpportunity(
   db: Pick<PrismaClient, "evidenceEdge" | "evidenceRecord" | "researchFinding">,
   opportunityId: string,
-  title: string
+  projectId: string,
+  siteId: string
 ): Promise<string | null> {
   const edges = await db.evidenceEdge.findMany({
     where: { toType: "opportunity", toId: opportunityId, relation: "supporting" },
@@ -127,7 +124,7 @@ async function queryForOpportunity(
   });
   if (edges.length > 0) {
     const evidence = await db.evidenceRecord.findMany({
-      where: { id: { in: edges.map((edge) => edge.fromId) } },
+      where: { id: { in: edges.map((edge) => edge.fromId) }, projectId, siteId },
       select: { dimensions: true },
     });
     for (const row of evidence) {
@@ -141,11 +138,14 @@ async function queryForOpportunity(
       for (const candidate of [dimensions.query, ...demandForms, dimensions.theme, dimensions.question, dimensions.painPointSummary]) {
         if (usableQuery(candidate)) return (candidate as string).trim();
       }
-      // Findings stored before primary_query existed have no phrase in evidence;
-      // read it from the finding itself before falling back to the title.
+        // Findings stored before primary_query existed have no phrase in evidence;
+        // read it from the finding itself, but only through its scoped run.
       if (typeof dimensions.findingId === "string") {
         const finding = await db.researchFinding.findUnique({
-          where: { id: dimensions.findingId },
+          where: {
+            id: dimensions.findingId,
+            run: { projectId, siteId },
+          },
           select: { primaryQuery: true, demandQueries: true },
         });
         for (const candidate of [finding?.primaryQuery, ...(finding?.demandQueries ?? [])]) {
@@ -154,8 +154,7 @@ async function queryForOpportunity(
       }
     }
   }
-  const fallback = title.replace(/^[^:]*:\s*/, "").replace(/^"|"$/g, "").trim();
-  return usableQuery(fallback) ? fallback : null;
+  return null;
 }
 
 /** Stored score inputs minus the completeness the join recomputes. */
@@ -179,33 +178,43 @@ export async function runJoinFollowUps(
   db: JoinDb & Pick<PrismaClient, "evidenceRecord" | "demandMapCluster" | "evidenceEdge" | "researchFinding">,
   opts: {
     projectId: string;
-    siteId?: string | null;
+    siteId: string;
     maxSpendMicros?: number;
     now?: Date;
     collectors?: JoinCollectors;
   }
 ): Promise<JoinRunResult> {
   const now = opts.now ?? new Date();
+  if (!opts.projectId || !opts.siteId) throw new Error("join follow-ups require project and site scope");
   const ceiling = Math.max(0, opts.maxSpendMicros ?? 0);
   const collectors = opts.collectors ?? {};
 
-  const requests = await computeFollowUps(db, opts.projectId);
+  const requests = await computeFollowUps(db, opts.projectId, opts.siteId);
   const result: JoinRunResult = { requests: requests.length, joined: [], skipped: [], spentMicros: 0 };
   if (requests.length === 0) return result;
 
   const opportunities = (await db.opportunity.findMany({
-    where: { projectId: opts.projectId, id: { in: requests.map((request) => request.opportunityId) } },
+    where: { projectId: opts.projectId, siteId: opts.siteId, id: { in: requests.map((request) => request.opportunityId) } },
     select: { id: true, type: true, title: true, summary: true, scoreInputs: true, evidenceCompleteness: true, clusterId: true },
   })) as Array<OpportunityRow & { clusterId: string | null }>;
   const byId = new Map(opportunities.map((row) => [row.id, row]));
 
   const facts = (await db.evidenceRecord.findMany({
-    where: { projectId: opts.projectId, kind: "knowledge_fact", supersededById: null },
+    where: {
+      projectId: opts.projectId,
+      kind: "knowledge_fact",
+      supersededById: null,
+      OR: [{ siteId: opts.siteId }, { siteId: null }],
+    },
     select: { id: true, kind: true, observedAt: true, dimensions: true, metrics: true },
   })) as JoinEvidence[];
 
   const clusters = await db.demandMapCluster.findMany({
-    where: { projectId: opts.projectId, id: { in: opportunities.map((row) => row.clusterId).filter((id): id is string => Boolean(id)) } },
+    where: {
+      projectId: opts.projectId,
+      siteId: opts.siteId,
+      id: { in: opportunities.map((row) => row.clusterId).filter((id): id is string => Boolean(id)) },
+    },
     select: { id: true, slug: true },
   });
   const clusterSlug = new Map(clusters.map((row) => [row.id, row.slug]));
@@ -221,8 +230,18 @@ export async function runJoinFollowUps(
       result.skipped.push({ opportunityId: opportunity.id, leg, reason: "stored score inputs are missing" });
       return;
     }
-    await applyJoin(db, opportunity.id, evidence, leg, inputs, { joinedBy: "join-runner", now });
-    result.joined.push({ opportunityId: opportunity.id, leg, evidenceId: evidence.id, reason });
+    try {
+      await applyJoin(db, opportunity.id, evidence, leg, inputs, {
+        joinedBy: "join-runner", projectId: opts.projectId, siteId: opts.siteId, now,
+      });
+      result.joined.push({ opportunityId: opportunity.id, leg, evidenceId: evidence.id, reason });
+    } catch (error) {
+      result.skipped.push({
+        opportunityId: opportunity.id,
+        leg,
+        reason: error instanceof Error ? error.message.slice(0, 160) : "join evidence was not persisted or opportunity changed",
+      });
+    }
   };
 
   const spendRemaining = () => ceiling - result.spentMicros;
@@ -246,9 +265,8 @@ export async function runJoinFollowUps(
     }
 
     // Missing how leg: run the declared collection when this type has one.
-    // The query comes from the evidence that produced the opportunity (a finding's
-    // theme or question), not from its display title.
-    const query = await queryForOpportunity(db, opportunity.id, opportunity.title);
+    // The query comes only from site-attributed source evidence, never display text.
+    const query = await queryForOpportunity(db, opportunity.id, opts.projectId, opts.siteId);
     if (!query) {
       result.skipped.push({ opportunityId: opportunity.id, leg: "how", reason: "no usable query: the source phrase is a sentence, not a search phrase" });
       continue;
@@ -270,7 +288,7 @@ export async function runJoinFollowUps(
 
     let collected;
     try {
-      collected = await collector({ projectId: opts.projectId, siteId: opts.siteId ?? null, queries: [query] });
+      collected = await collector({ projectId: opts.projectId, siteId: opts.siteId, queries: [query] });
     } catch (error) {
       // A budget refusal or provider failure is a reason, not "no evidence".
       result.skipped.push({

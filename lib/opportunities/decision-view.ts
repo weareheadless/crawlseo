@@ -108,7 +108,7 @@ export function decisionExecutable(recommendationDecision: unknown, scoreInputs?
   if (blockedByCritique(decision.critique)) return false;
   const readiness = normalized(decision.readiness);
   if (readiness !== null && readiness !== "actionable") return false;
-  if (normalized(decision.kind) === "business") return false;
+  if (normalized(decision.kind) === "business" || normalized(decision.kind) === "investigation") return false;
 
   // Canonical assessment: maintain is maintenance/monitoring, investigate is a
   // bounded question, and a non-null investigation object names that question.
@@ -132,6 +132,21 @@ export function decisionExecutable(recommendationDecision: unknown, scoreInputs?
   if (disposition !== null && disposition !== "implement") return false;
 
   return true;
+}
+
+/** The page to work on and measure. A linking page is not the asset being created. */
+export function taskTarget(plan: unknown): { pageUrl: string | null; newAsset: boolean } {
+  const value = record(plan);
+  const single = record(value.target);
+  const targets = Array.isArray(value.targets) ? value.targets.map(record) : [];
+  const asset = targets.find((row) => row.role === "new_asset");
+  const update = targets.find((row) => row.role === "update");
+  const newAsset = single.newAsset === true || !!asset || value.intervention === "create_asset";
+  const pages = Array.isArray(value.targetPages) ? value.targetPages.map(text).find(Boolean) : null;
+  const pageUrl = newAsset
+    ? text(asset?.pageUrl) ?? text(single.url) ?? pages
+    : text(single.url) ?? text((update ?? targets[0])?.pageUrl) ?? pages;
+  return { pageUrl: pageUrl ?? null, newAsset };
 }
 
 /** The canonical assessment's targets, as a page and whether it is new. */

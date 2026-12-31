@@ -38,7 +38,7 @@ function mockDb(input: { competitorRanks?: Row[]; onpage?: Row[] }) {
   };
 }
 
-const rankRow = (query: string, domain: string, url: string | null, position: number, projectId = "p1"): Row => ({
+const rankRow = (query: string, domain: string, url: string | null, position: number): Row => ({
   id: `${query}-${domain}`,
   observedAt: NOW,
   dimensions: { query, domain, url, rankAbsolute: position },
@@ -54,7 +54,13 @@ describe("CMP-006 only fetch what we saw ranking above us", () => {
         rankRow("other query", "c.com", "https://c.com/z", 1),
       ],
     });
-    const refs = await competitorReferences(db as never, { projectId: "p1", query: "kit lampe" });
+    const refs = await competitorReferences(db as never, { projectId: "p1", siteId: "s1", query: "kit lampe" });
+    expect(db.evidenceRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        projectId: "p1", siteId: "s1", kind: "competitor_rank", supersededById: null,
+        site: { projectId: "p1", retiredAt: null, project: { retiredAt: null } },
+      },
+    }));
     expect(refs.map((row) => row.domain)).toEqual(["a.com", "b.com"]);
   });
 
@@ -65,7 +71,7 @@ describe("CMP-006 only fetch what we saw ranking above us", () => {
         rankRow("q", "first.com", "https://first.com/", 2),
       ],
     });
-    const refs = await competitorReferences(db as never, { projectId: "p1", query: "q" });
+    const refs = await competitorReferences(db as never, { projectId: "p1", siteId: "s1", query: "q" });
     expect(refs.map((row) => row.domain)).toEqual(["first.com", "late.com"]);
   });
 
@@ -73,7 +79,7 @@ describe("CMP-006 only fetch what we saw ranking above us", () => {
     const db = mockDb({
       competitorRanks: [1, 2, 3, 4, 5].map((position) => rankRow("q", `c${position}.com`, `https://c${position}.com/`, position)),
     });
-    const refs = await competitorReferences(db as never, { projectId: "p1", query: "q" });
+    const refs = await competitorReferences(db as never, { projectId: "p1", siteId: "s1", query: "q" });
     expect(refs).toHaveLength(3);
   });
 
@@ -81,7 +87,7 @@ describe("CMP-006 only fetch what we saw ranking above us", () => {
     const db = mockDb({
       competitorRanks: [rankRow("q", "known.com", null, 1), rankRow("q", "readable.com", "https://readable.com/", 2)],
     });
-    const refs = await competitorReferences(db as never, { projectId: "p1", query: "q" });
+    const refs = await competitorReferences(db as never, { projectId: "p1", siteId: "s1", query: "q" });
     expect(refs.map((row) => row.domain)).toEqual(["readable.com"]);
   });
 });
@@ -175,6 +181,9 @@ describe("CMP-006 a competitor page is read once", () => {
     expect(result.fetch.fetched).toBe(0);
     expect(result.competitors[0].wordCount).toBe(1840);
     expect(result.competitors[0].source).toBe("cached");
+    expect(db.evidenceRecord.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ projectId: "p1", siteId: "s1", kind: "onpage_crawl" }),
+    }));
   });
 
   it("ignores a stored profile older than the cache window", async () => {

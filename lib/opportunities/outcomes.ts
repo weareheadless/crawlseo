@@ -138,11 +138,12 @@ export async function readOutcomeRecord(
   projectId: string,
   options: { siteId: string; limit: number; cursor?: string }
 ): Promise<OutcomeRecord> {
+  if (!options.siteId) throw new Error("Site is required for outcome history");
   // Every task is fetched and paged in memory for the same reason the board is: the lane
   // comes from the proposal JSON, which Postgres cannot order by, and the whole record is
   // small by construction (a business completes a handful of changes a month).
   const rows = (await db.task.findMany({
-    where: { opportunity: { projectId } },
+    where: { opportunity: { projectId, siteId: options.siteId } },
     select: {
       id: true,
       title: true,

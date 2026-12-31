@@ -263,6 +263,7 @@ describe("the work brief reads the recommendation, not the prose", () => {
         keyword: { findMany: async () => [] },
       } as never,
       "p1",
+      "site-1",
       "op-1"
     );
     expect(brief.action).toBe("Rewrite the record around the query");
@@ -285,6 +286,7 @@ describe("the work brief reads the recommendation, not the prose", () => {
         keyword: { findMany: async () => [] },
       } as never,
       "p1",
+      "site-1",
       "op-1"
     );
     expect(brief.action).toBeNull();

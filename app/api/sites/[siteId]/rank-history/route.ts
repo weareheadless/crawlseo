@@ -14,7 +14,7 @@ export async function GET(
 
     const { siteId } = await params;
     const site = await db.site.findFirst({
-      where: { id: siteId, userId },
+      where: { id: siteId, userId, retiredAt: null, OR: [{ projectId: null }, { project: { retiredAt: null } }] },
       select: { userId: true, projectId: true },
     });
     if (!site) {
@@ -45,7 +45,7 @@ export async function GET(
     });
     const bucketed = bucketWeekly(daily);
     const sampled = site.projectId
-      ? await sampledRankSeries(db, { projectId: site.projectId, queries: [query], weeks })
+      ? await sampledRankSeries(db, { projectId: site.projectId, siteId, queries: [query], weeks })
       : [];
 
     // DS-05: no unlabelled precedence overlay. Search Console average position

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { runResearchPipeline, type PipelineDeps } from "@/lib/research/pipeline";
-import type { BundleResult } from "@/lib/research/monthly-bundle";
+import { BundleError, type BundleResult } from "@/lib/research/monthly-bundle";
 import type { OpportunitiesStageResult } from "@/lib/research/opportunities-stage";
 import type { TopicMapStageResult } from "@/lib/research/topic-map-stage";
 
@@ -15,6 +15,7 @@ import type { TopicMapStageResult } from "@/lib/research/topic-map-stage";
 type RunRow = {
   id: string;
   siteId: string;
+  projectId: string;
   status: string;
   idempotencyKey: string | null;
   createdAt: Date;
@@ -41,6 +42,7 @@ function bundleRun(status = "COMPLETED"): RunRow {
   return {
     id: "bundle-run-1",
     siteId: "site-1",
+    projectId: "proj-1",
     status,
     idempotencyKey: "monthly:site-1:2026-11:bundle",
     createdAt: new Date("2026-11-05T05:57:00Z"),
@@ -48,14 +50,33 @@ function bundleRun(status = "COMPLETED"): RunRow {
     costMicros: 0,
     sourceCount: 0,
     brief: { month: "2026-11" },
-    report: { bundle: { month: "2026-11" } },
+    report: { sections: [{ name: "keyword_metrics", status: "stored", stored: 1 }] },
   };
 }
 
-function topicRun(status = "COMPLETED"): RunRow {
+const bundleCompletedAt = new Date("2026-11-05T05:57:00.000Z");
+
+function usableMap(overrides: Record<string, unknown> = {}) {
+  return {
+    siteId: "site-1",
+    projectId: "proj-1",
+    domain: "example.test",
+    month: "2026-11",
+    generatedAt: "2026-11-05T12:20:00.000Z",
+    inputs: {
+      bundleRunId: "bundle-run-1",
+      bundleCompletedAt: bundleCompletedAt.toISOString(),
+    },
+    clusters: [{ slug: "topic-one", queries: ["query one"], pages: [] }],
+    ...overrides,
+  } as never;
+}
+
+function topicRun(status = "COMPLETED", map = usableMap()): RunRow {
   return {
     id: "map-run-1",
     siteId: "site-1",
+    projectId: "proj-1",
     status,
     idempotencyKey: "topic-map:site-1:2026-11",
     createdAt: new Date("2026-11-05T12:20:00Z"),
@@ -63,7 +84,7 @@ function topicRun(status = "COMPLETED"): RunRow {
     costMicros: 0,
     sourceCount: 0,
     brief: { month: "2026-11" },
-    report: {},
+    report: { map },
   };
 }
 
@@ -76,7 +97,16 @@ function bundleResult(
     exitCode: 0,
     plan: {} as never,
     runId: "bundle-run-1",
-    receipt: null,
+    receipt: {
+      runId: "bundle-run-1",
+      status: status === "partial" ? "PARTIAL" : status === "failed" ? "FAILED" : "COMPLETED",
+      idempotencyKey: "monthly:site-1:2026-11:bundle",
+      month: "2026-11",
+      costMicros: 12_000,
+      completedAt: bundleCompletedAt.toISOString(),
+      sourceCount: 3,
+      report: { sections: [{ name: "keyword_metrics", status: "stored", stored: 3 }] },
+    },
     sections: [],
     totalCostMicros: 0,
     paidCalls: 0,
@@ -88,7 +118,7 @@ function topicResult(
   status: TopicMapStageResult["status"],
   overrides: Partial<TopicMapStageResult> = {}
 ): TopicMapStageResult {
-  return { status, runId: "map-run-1", map: null, detail: "topic map", ...overrides };
+  return { status, runId: "map-run-1", map: usableMap(), detail: "topic map", ...overrides };
 }
 
 function opportunityResult(
@@ -109,8 +139,9 @@ function deps(overrides: Partial<PipelineDeps> & { calls?: string[] } = {}): Pip
       calls?.push("topic-map");
       return topicResult("completed");
     },
-    opportunities: async () => {
+    opportunities: async (_db, input) => {
       calls?.push("opportunities");
+      (overrides as { opportunityInput?: unknown }).opportunityInput = input;
       return opportunityResult("completed");
     },
     ...overrides,
@@ -154,9 +185,10 @@ describe("the pipeline re-scores the board it just drafted", () => {
             },
           },
         ],
-        update: async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+        updateMany: async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+          expect(args.where).toMatchObject({ projectId: "proj-1", siteId: "site-1", status: "detected" });
           updates.push(args.data);
-          return {};
+          return { count: 1 };
         },
       },
     };
@@ -191,7 +223,7 @@ describe("the pipeline re-scores the board it just drafted", () => {
       approval: "owner-ref",
       deps: deps(),
     });
-    expect(result.stages[2].detail).toMatch(/largest \+\d+ on "New Spanish article/);
+    expect(result.stages[2].detail).toMatch(/largest \+\d+(?:\.\d{1,2})? on "New Spanish article/);
   });
 
   it("does not fail the pipeline when the re-score cannot run", async () => {
@@ -287,6 +319,27 @@ describe("the research pipeline gate", () => {
     // The partial is still reported; the gate was crossed on purpose, not by accident.
     expect(result.stages[0].status).toBe("partial");
     expect(result.blockedBy).toBeNull();
+  });
+
+  it("does not continue past a partial receipt unless allowPartial was explicitly set", async () => {
+    const calls: string[] = [];
+    const result = await runResearchPipeline(fakeDb(), {
+      siteId: "site-1",
+      month: "2026-11",
+      mode: "execute",
+      approval: "owner-ref",
+      deps: deps({
+        calls,
+        bundle: async () => {
+          calls.push("bundle");
+          return bundleResult("partial");
+        },
+      }),
+    });
+
+    expect(calls).toEqual(["bundle"]);
+    expect(result.blockedBy).toBe("bundle");
+    expect(result.stages.map((stage) => stage.status)).toEqual(["partial", "blocked", "blocked"]);
   });
 
   it("stops when the bundle fails", async () => {
@@ -454,14 +507,108 @@ describe("the research pipeline gate", () => {
       approval: "owner-ref",
       deps: deps({
         bundle: async () => {
-          throw new Error("estimated $0.3100 exceeds the bundle cap $0.3000");
+          throw new BundleError("estimated $0.3100 exceeds the bundle cap $0.3000", 3);
         },
       }),
     });
 
-    expect(result.stages[0].status).toBe("failed");
+    expect(result.stages[0].status).toBe("blocked");
+    expect(result.stages[0].terminal).toBe(true);
+    expect(result.stages[0].detail).toContain("bundle refused (3)");
     expect(result.stages[0].detail).toContain("bundle cap");
     expect(result.blockedBy).toBe("bundle");
+  });
+
+  it("retries in reuseOnly mode without invoking the bundle producer", async () => {
+    const calls: string[] = [];
+    const result = await runResearchPipeline(fakeDb([bundleRun()]), {
+      siteId: "site-1",
+      month: "2026-11",
+      mode: "execute",
+      reuseOnly: true,
+      deps: deps({
+        calls,
+        bundle: async () => {
+          calls.push("bundle");
+          return bundleResult("completed");
+        },
+      }),
+    });
+    expect(calls).toEqual(["topic-map", "opportunities"]);
+    expect(result.stages[0].status).toBe("skipped");
+  });
+
+  it("does not purchase evidence on a reuseOnly retry when no receipt exists", async () => {
+    const calls: string[] = [];
+    const result = await runResearchPipeline(fakeDb(), {
+      siteId: "site-1",
+      month: "2026-11",
+      mode: "execute",
+      reuseOnly: true,
+      deps: deps({ calls }),
+    });
+    expect(calls).toEqual([]);
+    expect(result.blockedBy).toBe("bundle");
+    expect(result.stages[0].detail).toContain("retry cannot purchase");
+  });
+
+  it("treats a same-id bundle completion timestamp change as a new revision and passes expectedMap", async () => {
+    const revisedAt = new Date("2026-11-06T08:15:00.000Z");
+    const revisedBundle = { ...bundleRun(), completedAt: revisedAt };
+    const calls: string[] = [];
+    const newMap = usableMap({
+      generatedAt: "2026-11-06T08:20:00.000Z",
+      inputs: { bundleRunId: revisedBundle.id, bundleCompletedAt: revisedAt.toISOString() },
+    });
+    let opportunityInput: unknown;
+    const custom = deps({
+      calls,
+      topicMap: async (_db, input) => {
+        calls.push("topic-map");
+        expect(input.refresh).toBe(true);
+        return topicResult("completed", { map: newMap });
+      },
+      opportunities: async (_db, input) => {
+        calls.push("opportunities");
+        opportunityInput = input;
+        return opportunityResult("completed");
+      },
+    });
+    const result = await runResearchPipeline(fakeDb([revisedBundle, topicRun()]), {
+      siteId: "site-1",
+      month: "2026-11",
+      mode: "execute",
+      approval: "owner-ref",
+      deps: custom,
+    });
+    expect(calls).toEqual(["topic-map", "opportunities"]);
+    expect(result.stages[1].status).toBe("completed");
+    expect(opportunityInput).toMatchObject({ expectedMap: {
+      runId: "map-run-1",
+      generatedAt: "2026-11-06T08:20:00.000Z",
+      bundleRunId: "bundle-run-1",
+      bundleCompletedAt: revisedAt.toISOString(),
+    } });
+  });
+
+  it("builds a fresh map when the persisted map is missing", async () => {
+    const calls: string[] = [];
+    const result = await runResearchPipeline(fakeDb([bundleRun()]), {
+      siteId: "site-1",
+      month: "2026-11",
+      mode: "execute",
+      approval: "owner-ref",
+      deps: deps({
+        calls,
+        topicMap: async (_db, input) => {
+          calls.push("topic-map");
+          expect(input.refresh).toBe(true);
+          return topicResult("completed");
+        },
+      }),
+    });
+    expect(calls).toEqual(["topic-map", "opportunities"]);
+    expect(result.stages[1].status).toBe("completed");
   });
 
   it("rebuilds the map on refresh without re-buying a completed bundle", async () => {
@@ -492,7 +639,7 @@ describe("the research pipeline gate", () => {
     expect(result.stages[1].status).toBe("completed");
   });
 
-  it("re-buys the bundle only when refreshBundle is set", async () => {
+  it("never re-buys a completed bundle even with explicit resume authority", async () => {
     const calls: string[] = [];
     await runResearchPipeline(fakeDb([bundleRun()]), {
       siteId: "site-1",
@@ -502,7 +649,7 @@ describe("the research pipeline gate", () => {
       refreshBundle: true,
       deps: deps({ calls }),
     });
-    expect(calls).toEqual(["bundle", "topic-map", "opportunities"]);
+    expect(calls).toEqual(["topic-map", "opportunities"]);
   });
 
   it("rejects a malformed month before touching anything", async () => {

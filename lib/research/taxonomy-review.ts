@@ -110,7 +110,7 @@ export function taxonomyNeedsReview(taxonomy: TopicTaxonomy | null, review: Taxo
 }
 
 export function isAutoApproved(review: TaxonomyReview | null): boolean {
-  return Boolean(review?.approvedBy.startsWith("auto:"));
+  return Boolean(review?.approvedBy.startsWith("auto:") || review?.approvedBy.startsWith("scheduled:site-cycle:"));
 }
 
 

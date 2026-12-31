@@ -29,6 +29,7 @@ function fakeDb(row: Row | null) {
     created,
     updates,
     db: {
+      $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
       opportunity: {
         findFirst: async () => row,
         update: async ({ data }: { data: Record<string, unknown> }) => {
@@ -214,6 +215,7 @@ describe("a monthly initiative is reported as one decision and one execution per
       taskUpdates,
       baselines,
       db: {
+        $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
         opportunity: {
           findFirst: async () => null,
           update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
@@ -370,6 +372,7 @@ describe("a retried platform report does not create a second execution", () => {
       executions,
       updates,
       db: {
+        $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
         opportunity: {
           findFirst: async () => row,
           update: async ({ data }: { data: Record<string, unknown> }) => {
@@ -440,6 +443,7 @@ describe("a retried platform report does not create a second execution", () => {
     };
     let initiativeUpdates = 0;
     const db = {
+      $transaction(fn: (tx: unknown) => unknown) { return fn(this); },
       opportunity: { findFirst: async () => null, update: async () => ({}) },
       monthlyInitiative: {
         findFirst: async () => init,
@@ -464,7 +468,8 @@ describe("a retried platform report does not create a second execution", () => {
     const second = await reportOpportunityWork(db, "project-1", input);
     expect(executions).toHaveLength(2);
     expect(second.executionIds).toEqual(first.executionIds);
-    expect(initiativeUpdates).toBe(1);
+    // The owner already accepted; neither delivery nor replay replaces that decision.
+    expect(initiativeUpdates).toBe(0);
   });
 });
 

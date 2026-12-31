@@ -53,6 +53,28 @@ function mockDb(input: {
 }
 
 describe("CMP-012 one exported curve from provider difficulty", () => {
+  it("reads winnability evidence only from the explicitly scoped site", async () => {
+    const evidenceFindMany = vi.fn(async () => [
+      difficulty(42),
+      { ...difficulty(8), dimensions: { query: "other query" } },
+    ]);
+    const db = {
+      evidenceRecord: { findMany: evidenceFindMany },
+      crawl: { findFirst: vi.fn(async () => null) },
+      auditPage: { findMany: vi.fn(async () => []) },
+    };
+    await resolveWinProbability(db as never, {
+      projectId: "p1",
+      siteId: "site-one",
+      query: "condos for sale",
+      rankDistance: null,
+      playTypeFactor: 0.5,
+    });
+    expect(evidenceFindMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ projectId: "p1", siteId: "site-one" }),
+    }));
+  });
+
   it("maps difficulty to a decreasing competition input", () => {
     // The acceptance asks for the curve at 0, 30, 50, 70, 100.
     expect(difficultyToSerpCompetition(0)).toBeNull();

@@ -149,6 +149,8 @@ export type UnfiledCompetitorQuery = {
 
 export type ClusterEvidenceSelection = {
   idsByCluster: Map<string, string[]>;
+  /** Explicit review decisions and unfiled observations do not imply lost evidence. */
+  notes: string[];
   /** What the bounds dropped, named per cluster so the run report can state it. */
   truncations: string[];
   /** Sampled queries no cluster could claim. Carried, not dropped. */
@@ -267,6 +269,7 @@ export function selectClusterEvidence(
 
   const result = new Map<string, string[]>();
   const truncations: string[] = [];
+  const notes: string[] = [];
   /**
    * Queries a cluster actually covered. A sampled SERP row that no cluster claims is not
    * a bound being hit — it is an observation falling on the floor, and the two must not
@@ -374,13 +377,13 @@ export function selectClusterEvidence(
       if (rank) ids.push(rank.id);
     }
 
-    const unique = [...new Set(ids)].slice(0, COMPETITOR_CONTEXT_BOUNDS.evidencePerCluster);
-    if ([...new Set(ids)].length > COMPETITOR_CONTEXT_BOUNDS.evidencePerCluster) {
+    const unique = [...new Set(ids.length ? ids : memberships.get(cluster.slug) ?? [])];
+    if (unique.length > COMPETITOR_CONTEXT_BOUNDS.evidencePerCluster) {
       truncations.push(
-        `${cluster.slug}: ${[...new Set(ids)].length - COMPETITOR_CONTEXT_BOUNDS.evidencePerCluster} evidence rows were not sent (bound: ${COMPETITOR_CONTEXT_BOUNDS.evidencePerCluster})`
+        `${cluster.slug}: ${unique.length - COMPETITOR_CONTEXT_BOUNDS.evidencePerCluster} evidence rows were not sent (bound: ${COMPETITOR_CONTEXT_BOUNDS.evidencePerCluster})`
       );
     }
-    result.set(cluster.slug, unique.length > 0 ? unique : (memberships.get(cluster.slug) ?? []).slice(0, 6));
+    result.set(cluster.slug, unique.slice(0, COMPETITOR_CONTEXT_BOUNDS.evidencePerCluster));
   }
   /**
    * Report the competitor observations no cluster could take.
@@ -397,14 +400,14 @@ export function selectClusterEvidence(
   if (overruled.length > 0) {
     // Stated, not silently dropped: the SERP did find demand the review then declined.
     const named = overruled.slice(0, 5).map((query) => `"${competitors.get(query)?.[0]?.query ?? query}"`).join(", ");
-    truncations.push(
+    notes.push(
       `${overruled.length} sampled quer${overruled.length === 1 ? "y" : "ies"} had competitor data but the topic review already excluded ${overruled.length === 1 ? "it" : "them"}, so ${overruled.length === 1 ? "it was" : "they were"} not proposed: ${named}${overruled.length > 5 ? ", …" : ""}`
     );
   }
   if (unfiledQueries.length > 0) {
     const named = unfiledQueries.slice(0, 5).map((query) => `"${query}"`).join(", ");
-    truncations.push(
-      `${unfiledQueries.length} quer${unfiledQueries.length === 1 ? "y" : "ies"} had a sampled SERP but no topic to file it under: ${named}${unfiledQueries.length > 5 ? ", …" : ""}. They are sent to the drafting call as unfiled observations, listed under no topic.`
+    notes.push(
+      `${unfiledQueries.length} quer${unfiledQueries.length === 1 ? "y" : "ies"} had a sampled SERP but no topic to file it under: ${named}${unfiledQueries.length > 5 ? ", …" : ""}.`
     );
   }
   const unfiled: UnfiledCompetitorQuery[] = unfiledQueries.map((query) => ({
@@ -413,7 +416,7 @@ export function selectClusterEvidence(
     competitors: domainsFor(query).map((row) => ({ domain: row.domain, position: row.position, evidenceId: row.id })),
     ourPosition: ourPosition.get(query) ?? null,
   }));
-  return { idsByCluster: result, truncations, unfiled };
+  return { idsByCluster: result, truncations, notes, unfiled };
 }
 
 /**

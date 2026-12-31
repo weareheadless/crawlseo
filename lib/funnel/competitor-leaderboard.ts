@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 
 /**
  * CMP-003: who is actually winning our queries.
@@ -59,6 +60,7 @@ export async function clusterCompetitors(
   db: CompetitorDb,
   input: {
     projectId: string;
+    siteId: string;
     clusterSlug: string;
     /** Domains a person declared for the site; emphasis only. */
     declared?: string[];
@@ -66,15 +68,15 @@ export async function clusterCompetitors(
 ): Promise<CompetitorLeaderboard> {
   const [rows, memberships, ranks] = await Promise.all([
     db.evidenceRecord.findMany({
-      where: { projectId: input.projectId, kind: "competitor_rank", supersededById: null },
+      where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "competitor_rank" },
       select: { dimensions: true, metrics: true, observedAt: true },
     }),
     db.evidenceRecord.findMany({
-      where: { projectId: input.projectId, kind: "keyword_universe_membership", supersededById: null },
+      where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "keyword_universe_membership" },
       select: { dimensions: true },
     }),
     db.evidenceRecord.findMany({
-      where: { projectId: input.projectId, kind: "keyword_rank", supersededById: null },
+      where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "keyword_rank" },
       select: { dimensions: true, metrics: true },
     }),
   ]);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Check, Loader2, Play, RefreshCw, Rocket } from "lucide-react";
@@ -14,6 +14,10 @@ export function WixTaskActions({
   route,
   publishedUrl,
   hasPage = false,
+  taskUpdatedAt,
+  draftUpdatedAt,
+  pageDigest,
+  hasReviewablePage = false,
 }: {
   taskId: string;
   status: string;
@@ -21,11 +25,16 @@ export function WixTaskActions({
   route: string | null;
   publishedUrl: string | null;
   hasPage?: boolean;
+  taskUpdatedAt: string;
+  draftUpdatedAt: string | null;
+  pageDigest: string | null;
+  hasReviewablePage?: boolean;
 }) {
   const router = useRouter();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [routeValue, setRouteValue] = useState(route ?? "");
+  useEffect(() => setRouteValue(route ?? ""), [route]);
 
   async function request(path: string, method: "PATCH" | "POST", body: Record<string, unknown>, label: string) {
     setBusy(label);
@@ -44,6 +53,7 @@ export function WixTaskActions({
       router.refresh();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : `${label} failed`);
+      if (label === "deliver") router.refresh();
     } finally {
       setBusy(null);
     }
@@ -111,7 +121,7 @@ export function WixTaskActions({
   }
 
   if (status === "FAILED") {
-    if (!hasPage) {
+    if (!hasPage && !(isArticle && draftUpdatedAt)) {
       return (
         <div className="space-y-2">
           <Button
@@ -162,7 +172,9 @@ export function WixTaskActions({
           Return to review
         </Button>
         <p className="text-[11px] text-muted-foreground">
-          The reviewed page is kept. Returning to review lets you deliver it again without re-running the agent.
+          {isArticle
+            ? "The article draft is kept. Return to review to approve it again without regenerating the article."
+            : "The reviewed page is kept. Returning to review lets you deliver it again without re-running the agent."}
         </p>
         {error && <p className="text-[11px] text-danger">{error}</p>}
       </div>
@@ -203,10 +215,16 @@ export function WixTaskActions({
             onClick={() => request(
               `/crawlseo/api/agent-tasks/${taskId}/${isCodeRelease ? "approve-release" : "deliver"}`,
               "POST",
-              {},
+              isArticle
+                ? { reviewVersion: { taskUpdatedAt, draftUpdatedAt } }
+                : isPage
+                  ? { reviewVersion: { taskUpdatedAt, pageDigest } }
+                  : {},
               isCodeRelease ? "release" : "deliver",
             )}
-            disabled={busy !== null || (!isArticle && !route)}
+            disabled={busy !== null || (isArticle && !draftUpdatedAt) ||
+              (isPage && (!hasReviewablePage || !pageDigest || !route || routeValue.trim() !== route)) ||
+              (!isArticle && !isPage && !route)}
           >
             {spinner(isCodeRelease ? "release" : "deliver") ?? <Rocket className="size-3" />}
             {isArticle ? "Approve & publish" : isCodeRelease ? "Approve & release" : "Approve & deliver"}
@@ -232,7 +250,13 @@ export function WixTaskActions({
             Delivers every locale, then pushes the page source and navigation edit to GitHub.
           </p>
         ) : null}
-        {!isArticle && !route && (
+        {isPage && !hasReviewablePage && (
+          <p className="text-[11px] text-warning">Every reviewed page variant needs a route and HTML before approval.</p>
+        )}
+        {isPage && route && routeValue.trim() !== route && (
+          <p className="text-[11px] text-warning">Save the typed route before approving this page.</p>
+        )}
+        {!isArticle && !isPage && !route && (
           <p className="text-[11px] text-warning">Save the page route before delivering.</p>
         )}
         {error && <p className="text-[11px] text-danger">{error}</p>}

@@ -162,17 +162,17 @@ describe("CMP-007 the summary names domains", () => {
 });
 
 describe("CMP-007 the pass reuses a period's measurement", () => {
-  type Row = { id: string; observedAt: Date; dimensions: Record<string, unknown>; rawResponseId?: string | null };
+  type Row = { id: string; siteId?: string; observedAt: Date; dimensions: Record<string, unknown>; rawResponseId?: string | null };
 
   function mockDb(rows: Row[]) {
     const written: Array<Record<string, unknown>> = [];
     return {
       written,
       db: {
-        evidenceRecord: {
-          findMany: vi.fn(async (args: { where?: { observedAt?: { gte: Date } } }) => {
+        evidenceRecord: { findUnique: vi.fn(async () => null),
+          findMany: vi.fn(async (args: { where?: { siteId?: string; observedAt?: { gte: Date } } }) => {
             const cutoff = args.where?.observedAt?.gte;
-            return cutoff ? rows.filter((row) => row.observedAt >= cutoff) : rows;
+            return rows.filter((row) => (row.siteId ?? "s1") === args.where?.siteId && (!cutoff || row.observedAt >= cutoff));
           }),
           upsert: vi.fn(async (args: { create: Record<string, unknown> }) => {
             written.push(args.create);
@@ -186,6 +186,7 @@ describe("CMP-007 the pass reuses a period's measurement", () => {
 
   const setRow = (id: string, scope: string, domain: string, domains: string[], observedAt = NOW): Row => ({
     id,
+    siteId: "s1",
     observedAt,
     rawResponseId: `raw-${id}`,
     dimensions: { scope, domain, domains, domainRanks: domains.map(() => 10) },
@@ -363,12 +364,38 @@ describe("CMP-007 the pass reuses a period's measurement", () => {
     ]);
     const set = await storedReferringSet(db as never, {
       projectId: "p1",
+      siteId: "s1",
       domain: "www.rival.com",
       scope: "competitor_referring_domains",
       since: PERIOD_START,
     });
     expect(set?.domains).toEqual(["new.com"]);
     expect(set?.evidenceId).toBe("new");
+  });
+
+  it("does not reuse a sibling site's stored own or competitor sets", async () => {
+    const { db } = mockDb([
+      { ...setRow("own-sibling", "own_referring_domains", "oursite.com", ["leaked-shared.com"]), siteId: "s2" },
+      { ...setRow("comp-sibling", "competitor_referring_domains", "rival.com", ["leaked-target.com"]), siteId: "s2" },
+    ]);
+    const collect = vi.fn();
+    const result = await runLinkGapPass(db as never, {
+      projectId: "p1",
+      siteId: "s1",
+      domain: "oursite.com",
+      competitors: ["rival.com"],
+      periodStart: PERIOD_START,
+      apply: false,
+      now: NOW,
+      collect: collect as never,
+    });
+    expect(collect).not.toHaveBeenCalled();
+    expect(result.ownStatus).toBe("not_attempted");
+    expect(result.reused).toEqual([]);
+    expect(result.gap.targets).toEqual([]);
+    const calls = db.evidenceRecord.findMany.mock.calls;
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of calls) expect(call[0].where).toMatchObject({ projectId: "p1", siteId: "s1" });
   });
 });
 
@@ -414,7 +441,7 @@ describe("CMP-007 the gap is written where O9 reads it", () => {
   it("writes referringDomainGap and targetDomainCount on the own-domain row", async () => {
     const written: Array<Record<string, unknown>> = [];
     const db = {
-      evidenceRecord: {
+      evidenceRecord: { findUnique: vi.fn(async () => null),
         findMany: vi.fn(async () => [
           {
             observedAt: NOW,
@@ -466,7 +493,7 @@ describe("CMP-007 the gap is written where O9 reads it", () => {
   it("writes referringDomainGap and targetDomainCount on the own-domain row", async () => {
     const written: Array<Record<string, unknown>> = [];
     const db = {
-      evidenceRecord: {
+      evidenceRecord: { findUnique: vi.fn(async () => null),
         findMany: vi.fn(async () => [
           {
             observedAt: NOW,
@@ -519,38 +546,50 @@ describe("CMP-007 the panel's numbers agree with the arithmetic", () => {
     // Measured 2026-11-24: the page reported "92 excluded" while the pass had
     // excluded 54, because it counted one occurrence per competitor set. Two numbers
     // describing one subtraction must not disagree on screen.
-    const set = (scope: string, domain: string, domains: string[]) => ({
+    type EvidenceFixture = {
+      siteId: string;
+      id: string;
+      observedAt: Date;
+      dimensions: Record<string, unknown>;
+      metrics: Record<string, { value: number; unit?: string; source?: string }>;
+    };
+    const set = (scope: string, domain: string, domains: string[], siteId = "s1"): EvidenceFixture => ({
+      siteId,
       id: `${scope}-${domain}`,
       observedAt: NOW,
       dimensions: { scope, domain, domains, domainRanks: domains.map(() => 10) },
       metrics: {},
     });
+    const fixtures: EvidenceFixture[] = [
+      set("own_referring_domains", "oursite.com", ["shared.com", "ours-only.com"]),
+      set("competitor_referring_domains", "a.com", ["shared.com", "a-only.com"]),
+      set("competitor_referring_domains", "b.com", ["shared.com", "b-only.com"]),
+      set("competitor_referring_domains", "c.com", ["shared.com", "c-only.com"]),
+      set("competitor_referring_domains", "sibling.com", ["shared.com", "leaked.com"], "s2"),
+      {
+        siteId: "s1",
+        id: "own-gap",
+        observedAt: NOW,
+        dimensions: {
+          scope: "own_domain",
+          domain: "oursite.com",
+          domains: ["a-only.com", "b-only.com", "c-only.com"],
+          domainRanks: [30, 20, 10],
+          competitorEvidenceIds: ["x", "y", "z"],
+        },
+        metrics: {
+          "provider:referringDomainGap": { value: 3, unit: "count", source: "provider" },
+          "provider:referringDomains": { value: 2, unit: "count", source: "provider" },
+        },
+      },
+    ];
     const db = {
-      evidenceRecord: {
-        findMany: vi.fn(async () => [
-          set("own_referring_domains", "oursite.com", ["shared.com", "ours-only.com"]),
-          set("competitor_referring_domains", "a.com", ["shared.com", "a-only.com"]),
-          set("competitor_referring_domains", "b.com", ["shared.com", "b-only.com"]),
-          set("competitor_referring_domains", "c.com", ["shared.com", "c-only.com"]),
-          {
-            id: "own-gap",
-            observedAt: NOW,
-            dimensions: {
-              scope: "own_domain",
-              domain: "oursite.com",
-              domains: ["a-only.com", "b-only.com", "c-only.com"],
-              domainRanks: [30, 20, 10],
-              competitorEvidenceIds: ["x", "y", "z"],
-            },
-            metrics: {
-              "provider:referringDomainGap": { value: 3, unit: "count", source: "provider" },
-              "provider:referringDomains": { value: 2, unit: "count", source: "provider" },
-            },
-          },
-        ]),
+      evidenceRecord: { findUnique: vi.fn(async () => null),
+        findMany: vi.fn(async (args: { where: { siteId: string } }) =>
+          fixtures.filter((row) => row.siteId === args.where.siteId)),
       },
     };
-    const panel = await linkTargetsForOpportunity(db as never, { projectId: "p1" });
+    const panel = await linkTargetsForOpportunity(db as never, { projectId: "p1", siteId: "s1" });
     expect(panel).not.toBeNull();
     expect(panel!.sharedCount).toBe(1);
     expect(panel!.targets).toHaveLength(3);

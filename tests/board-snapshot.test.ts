@@ -54,6 +54,7 @@ describe("board snapshot rollback guards", () => {
     await takeBoardSnapshot(db, path);
 
     const tx = {
+      site: { findUnique: vi.fn(async () => ({ id: "s1" })) },
       opportunity: {
         findUnique: vi.fn(async () => ({
           decidedAt: null,
@@ -85,6 +86,7 @@ describe("board snapshot rollback guards", () => {
     await takeBoardSnapshot(db, path);
 
     const tx = {
+      site: { findUnique: vi.fn(async () => ({ id: "s1" })) },
       opportunity: {
         findUnique: vi.fn(async () => ({
           decidedAt: null,
@@ -150,6 +152,7 @@ describe("board snapshot rollback guards", () => {
     await takeBoardSnapshot(db, path);
 
     const tx = {
+      site: { findUnique: vi.fn(async () => ({ id: "s1" })) },
       opportunity: {
         findUnique: vi.fn(async () => ({
           decidedAt: null,

@@ -693,8 +693,11 @@ export async function loadPlanCards(
   now = new Date()
 ): Promise<PlanCardView[]> {
   if (!db.opportunity?.findMany) return [];
+  if (projectId !== ctx.projectId) {
+    throw new Error("Plan context does not belong to the requested project");
+  }
   const rows = (await db.opportunity.findMany({
-    where: { projectId, status: { in: [...PLAN_CARD_OPEN_STATUSES] } },
+    where: { projectId, siteId: ctx.siteId, status: { in: [...PLAN_CARD_OPEN_STATUSES] } },
     select: {
       id: true,
       title: true,
@@ -713,7 +716,7 @@ export async function loadPlanCards(
   const evidenceIds = [...new Set(rows.flatMap((row) => evidenceRefs(row)))];
   const evidenceRows = evidenceIds.length && db.evidenceRecord?.findMany
     ? (await db.evidenceRecord.findMany({
-        where: { id: { in: evidenceIds } },
+        where: { id: { in: evidenceIds }, projectId: ctx.projectId, siteId: ctx.siteId },
         select: { id: true, kind: true, dimensions: true },
       })) as PlanCardEvidenceRow[]
     : [];

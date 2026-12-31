@@ -1,14 +1,16 @@
-import { JobKind, JobStatus, type PrismaClient } from "@prisma/client";
+import { IntegrationProvider, JobKind, JobStatus, type PrismaClient } from "@prisma/client";
 
 import { CRAWL_PAGE_CEILING } from "@/lib/crawler/page-ceiling";
 import { pruneCrawlHistory } from "@/lib/crawler/retention";
 import { enqueueJob } from "@/lib/jobs/queue";
-import { normalizeResearchCadence, type ResearchCadence } from "@/lib/research/policy";
-import { researchCadenceWindow } from "@/lib/research/schedule";
+import { manualMarketWindow } from "@/lib/jobs/bundle-eligibility";
+import { normalizeResearchCadence } from "@/lib/research/policy";
+import { bundleKey, matchesBundleDomain, researchCadenceWindow } from "@/lib/research/schedule";
 import { createResearchRun } from "@/lib/research/service";
-import { bundleKey } from "@/lib/research/schedule";
-import { topicMapKey } from "@/lib/research/topic-map";
+import { topicMapKey, type TopicMap } from "@/lib/research/topic-map";
+import { consumesBundle } from "@/lib/research/map-staleness";
 import { runTopicMap } from "@/lib/research/topic-map-run";
+import { loadTopicTaxonomy } from "@/lib/research/topic-taxonomy";
 import { runWeeklyRefresh } from "@/lib/research/weekly-refresh";
 import { OUTCOME_MIN_DAYS, previewDeliveredOutcomes, sweepDeliveredOutcomes } from "@/lib/funnel/outcome-measurement";
 import { MONTHLY_REVIEW_FIRST_MONTH, monthlyReviewJobKey, monthlyReviewWindow } from "@/lib/reports/monthly-review-schedule";
@@ -29,13 +31,13 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
  *
  *   daily    knowledge (extract once from the site's own pages when missing), crawl,
  *            crawl history (keep the rows the retention rule keeps)
- *   weekly   search-console → weekly sweep → outcomes → research (policy cadence)
- *   monthly  bundle, only after the month's research run has finished
+ *   weekly   search-console, GA4 → weekly sweep → outcomes → research (policy cadence)
+ *   monthly  topic map and bundle, after MARKET research for the active policy window
  *   monthly  monthly site review, on or after the 2nd, covering the previous month
  *
  * The bundle stays paid and capped; the cycle decides when it is allowed to run,
- * never how much it spends. The topic map remains a reviewed step: it proposes a
- * taxonomy a human accepts, and research candidates wait for that decision.
+ * never how much it spends. The initial taxonomy gates acquisition. The queued
+ * pipeline then judges the acquired demand and refreshes the site's opportunities.
  */
 
 /**
@@ -46,8 +48,8 @@ import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
 const CRAWL_WORKER_RUN_MS = 12 * 60 * 60 * 1000;
 
 export type SiteCycleCadence = "daily" | "weekly" | "monthly";
-export type SiteCycleStageName = "knowledge" | "crawl" | "crawl-history" | "search-console" | "weekly-sweep" | "outcomes" | "research" | "topic-map" | "bundle" | "monthly-review";
-export type SiteCycleStatus = "queued" | "completed" | "skipped" | "blocked" | "failed";
+export type SiteCycleStageName = "knowledge" | "crawl" | "crawl-history" | "search-console" | "ga4" | "weekly-sweep" | "outcomes" | "research" | "topic-map" | "bundle" | "monthly-review";
+export type SiteCycleStatus = "queued" | "completed" | "partial" | "skipped" | "blocked" | "failed";
 
 export type SiteCycleStage = {
   stage: SiteCycleStageName;
@@ -76,31 +78,17 @@ function monthKey(now: Date): string {
   return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
-function utcMonthBounds(now: Date): { start: Date; end: Date } {
-  return {
-    start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)),
-    end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)),
-  };
-}
-
-/** Research cadence comes from the owner's policy; "manual" means no schedule. */
-function researchPeriod(cadence: ResearchCadence, now: Date, timeZone: string): string | null {
-  if (cadence === "manual") return null;
-  return researchCadenceWindow(cadence, now, timeZone).key;
-}
-
 export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}): Promise<SiteCycleSite[]> {
   const now = opts.now ?? new Date();
   // Writes that act on how old a stored row is use a clock no later than the real
   // one: a run with a future clock may preview them, never perform them early.
   const actNow = new Date(Math.min(now.getTime(), Date.now()));
   const month = monthKey(now);
-  const bounds = utcMonthBounds(now);
 
   const sites = await db.site.findMany({
     where: {
-      projectId: { not: null },
       retiredAt: null,
+      project: { is: { retiredAt: null } },
       ...(opts.siteIds?.length ? { id: { in: opts.siteIds } } : {}),
     },
     select: {
@@ -108,25 +96,32 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       domain: true,
       projectId: true,
       userId: true,
-      siteProfile: { select: { topics: true, audience: true } },
-      researchPolicy: { select: { enabled: true, cadence: true } },
+      researchPolicy: { select: { enabled: true, cadence: true, revision: true } },
       project: { select: { researchBudgetTimeZone: true } },
     },
     orderBy: { createdAt: "asc" },
   });
 
   const results: SiteCycleSite[] = [];
-  // The outcome sweep is project-scoped (tasks and evidence belong to a project),
-  // so a project with more than one site is swept once per cycle.
-  const sweptOutcomeProjects = new Map<string, string>();
 
   for (const site of sites) {
-    const timeZone = site.project?.researchBudgetTimeZone ?? "UTC";
-    const week = researchCadenceWindow("weekly", now, timeZone).key;
     const stages: SiteCycleStage[] = [];
     const push = (stage: SiteCycleStageName, cadence: SiteCycleCadence, status: SiteCycleStatus, detail: string) => {
       stages.push({ stage, cadence, status, detail });
     };
+    if (!site.projectId) {
+      push("research", "weekly", "blocked", "blocked: site has no active project");
+      results.push({ siteId: site.id, domain: site.domain, week: "", month, stages });
+      continue;
+    }
+    const timeZone = site.project?.researchBudgetTimeZone ?? "UTC";
+    const week = researchCadenceWindow("weekly", now, timeZone).key;
+    const activeSite = {
+      id: site.id, retiredAt: null, projectId: site.projectId, domain: site.domain,
+      project: { is: { retiredAt: null } },
+    };
+    const cadence = normalizeResearchCadence(site.researchPolicy?.cadence);
+    const researchCadence = cadence === "manual" ? "weekly" : cadence;
 
     // 0. Knowledge. A new site has no profile, no knowledge and no topics; every
     //    later stage either needs them or would produce a plan that fits any site
@@ -144,12 +139,26 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
           requestedBy: "site-cycle",
           now,
         });
+        const invalidSite = analysis.steps.find((entry) =>
+          (entry.step === "site-records" && entry.status !== "ok") ||
+          (entry.step === "site-context" && entry.status === "failed"));
+        if (analysis.retired || analysis.siteId !== site.id || analysis.projectId !== site.projectId ||
+          analysis.domain !== site.domain || invalidSite || !await db.site.findUnique({ where: activeSite, select: { id: true } })) {
+          throw new Error(invalidSite?.detail ?? "Active site ownership or domain changed during bootstrap");
+        }
         const knowledge = analysis.steps.find((step) => step.step === "business-knowledge");
-        knowledgeReady = knowledge?.status !== "failed" && knowledge?.status !== "missing";
+        knowledgeReady = knowledge?.status === "ok" || knowledge?.status === "fixed";
         push("knowledge", "daily", knowledgeReady ? "completed" : "failed", knowledge?.detail ?? "knowledge step not reported");
       } catch (error) {
-        knowledgeReady = false;
         push("knowledge", "daily", "failed", error instanceof Error ? error.message.slice(0, 160) : "tenant bootstrap failed");
+        // An unresolved identity must not start a crawl, prune history or run
+        // the previous owner's jobs. An ordinary knowledge gap still allows a crawl.
+        push("research", researchCadence, "blocked", "blocked: site bootstrap failed");
+        push("topic-map", "monthly", "blocked", "blocked: site bootstrap failed");
+        push("bundle", "monthly", "blocked", "blocked: site bootstrap failed");
+        push("monthly-review", "monthly", "blocked", "blocked: site bootstrap failed");
+        results.push({ siteId: site.id, domain: site.domain, week, month, stages });
+        continue;
       }
     }
 
@@ -270,6 +279,56 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       }
     }
 
+    // GA4 is optional. Queue the existing weekly worker only when this active
+    // project/site has an eligible grant on an active Google connection.
+    const ga4Key = `cycle:${week}:ga4`;
+    try {
+      const ga4Grant = await db.integrationGrant.findFirst({
+        where: {
+          projectId: site.projectId,
+          provider: IntegrationProvider.GOOGLE_ANALYTICS,
+          siteId: site.id,
+          status: { in: ["ACTIVE", "UNVERIFIED", "ERROR"] },
+          project: {
+            status: "ACTIVE",
+            workspace: { status: "ACTIVE" },
+          },
+          connection: { status: "ACTIVE" },
+        },
+        select: { id: true },
+      });
+      if (!ga4Grant) {
+        push("ga4", "weekly", "skipped", "no active GA4 grant for this project/site");
+      } else {
+        const ga4Job = await db.job.findUnique({
+          where: {
+            siteId_kind_idempotencyKey: {
+              siteId: site.id,
+              kind: JobKind.GA4_SYNC,
+              idempotencyKey: ga4Key,
+            },
+          },
+          select: { id: true, status: true },
+        });
+        if (ga4Job) {
+          push("ga4", "weekly", "skipped", `already ${ga4Job.status.toLowerCase()} this week`);
+        } else if (opts.dryRun) {
+          push("ga4", "weekly", "queued", "would queue");
+        } else {
+          await enqueueJob({
+            projectId: site.projectId,
+            siteId: site.id,
+            kind: JobKind.GA4_SYNC,
+            payload: {},
+            idempotencyKey: ga4Key,
+          });
+          push("ga4", "weekly", "queued", "weekly GA4 refresh");
+        }
+      }
+    } catch (error) {
+      push("ga4", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
+    }
+
     // 3. Weekly sweep: refresh first-party evidence, bounded news, timely items.
     //    Free (no provider calls) and idempotent by week.
     if (!knowledgeReady) {
@@ -279,8 +338,11 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
     } else {
       try {
         const sweep = await runWeeklyRefresh(db, { siteId: site.id, mode: "execute", now });
-        push("weekly-sweep", "weekly", sweep.status === "existing" ? "skipped" : "completed",
-          `${sweep.week}: ${sweep.news.stored} source(s), ${sweep.timely.stored} timely proposal(s)`);
+        const status = sweep.status === "partial" ? "partial" : sweep.status === "existing" ? "skipped" : "completed";
+        const coverage = `${sweep.gaps?.length ?? 0} input gap(s), ${sweep.news.omitted ?? 0} omitted source(s)`;
+        push("weekly-sweep", "weekly", status,
+          `${sweep.week}: ${sweep.news.stored} source(s), ${sweep.timely.stored} timely proposal(s), ${coverage}` +
+          (status === "partial" ? `; incomplete draft, run ${sweep.runId}` : ""));
       } catch (error) {
         push("weekly-sweep", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
       }
@@ -295,7 +357,7 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       push("outcomes", "weekly", "skipped", "no project attached to this site");
     } else if (opts.dryRun) {
       try {
-        const preview = await previewDeliveredOutcomes(db, { projectId: site.projectId, now });
+        const preview = await previewDeliveredOutcomes(db, { projectId: site.projectId, siteId: site.id, now });
         const due = preview.due.map((task) => `${task.taskId} (${task.daysSinceDelivery}d)`);
         push(
           "outcomes",
@@ -308,12 +370,9 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
       } catch (error) {
         push("outcomes", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
       }
-    } else if (sweptOutcomeProjects.has(site.projectId)) {
-      push("outcomes", "weekly", "skipped", `project ${site.projectId} already swept by ${sweptOutcomeProjects.get(site.projectId)} in this cycle`);
     } else {
       try {
-        const sweep = await sweepDeliveredOutcomes(db, { projectId: site.projectId, now });
-        sweptOutcomeProjects.set(site.projectId, site.domain);
+        const sweep = await sweepDeliveredOutcomes(db, { projectId: site.projectId, siteId: site.id, now });
         const hasWork = sweep.tasks.length > 0 || sweep.alreadyMeasured > 0;
         push(
           "outcomes",
@@ -321,7 +380,7 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
           hasWork ? "completed" : "skipped",
           `${sweep.tasks.length} delivered checked: ${sweep.measured} measured, ${sweep.waiting} waiting, ` +
             `${sweep.unbaselined} unbaselined, ${sweep.unmeasurable} unmeasurable, ${sweep.inconclusive} inconclusive, ` +
-            `${sweep.alreadyMeasured} already measured, ${sweep.followUps} follow-up(s)`,
+            `${sweep.unjudged} unjudged, ${sweep.alreadyMeasured} already measured, ${sweep.followUps} follow-up(s)`,
         );
       } catch (error) {
         push("outcomes", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
@@ -330,14 +389,25 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
 
     // 5. Research, at the cadence the owner declared. A manual cadence is a
     //    decision, not a failure, and it is reported as one.
-    const cadence = normalizeResearchCadence(site.researchPolicy?.cadence);
-    const period = researchPeriod(cadence, now, timeZone);
+    const researchNoPolicy = !site.researchPolicy;
+    const policyRevision = site.researchPolicy?.revision ?? 0;
+    const researchDisabled = site.researchPolicy?.enabled === false;
     // The period key is shared with the operator script, so a manual backfill and
-    // the scheduler cannot create two runs for the same window.
-    const researchKey = period;
-    const existingRun = researchKey
-      ? await db.researchRun.findFirst({ where: { siteId: site.id, scheduleKey: researchKey }, select: { id: true, status: true, startedAt: true } })
+    // the scheduler cannot create two runs for the same window. Do not date-filter
+    // the lookup: a local cadence window can straddle UTC month boundaries.
+    const researchKey = researchNoPolicy || cadence === "manual" ? null : researchCadenceWindow(cadence, now, timeZone).key;
+    const keyedRun = !researchNoPolicy && !researchDisabled && researchKey
+      ? await db.researchRun.findFirst({
+          where: { siteId: site.id, projectId: site.projectId, scheduleKey: researchKey },
+          select: { id: true, kind: true, trigger: true, status: true, startedAt: true, completedAt: true, errorCode: true, policyRevision: true, dispatchJobKey: true, dispatchAttempt: true, updatedAt: true },
+        })
       : null;
+    const existingRun = keyedRun?.kind === "MARKET" && keyedRun.trigger === "SCHEDULED" &&
+      keyedRun.policyRevision === policyRevision ? keyedRun : null;
+    const scheduledSite = {
+      ...activeSite,
+      researchPolicy: { is: { enabled: true, revision: policyRevision, cadence } },
+    };
     // A run whose worker died (a deploy reload, an OOM kill) keeps its RUNNING
     // state because nothing writes the terminal one. The schedule key is unique,
     // so that window would never run again and the dry run would keep reporting
@@ -345,81 +415,161 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
     // live job of its own is lost; a run started by hand from the CLI has no job
     // either, so the grace period is what keeps this from touching a live one.
     const RUNNING_RUN_GRACE_MS = 2 * 60 * 60 * 1000;
+    let lostResetChanged = false;
     if (
-      !opts.dryRun &&
+      knowledgeReady && !opts.dryRun &&
       existingRun?.status === "RUNNING" &&
       existingRun.startedAt &&
-      now.getTime() - existingRun.startedAt.getTime() > RUNNING_RUN_GRACE_MS
+      actNow.getTime() - existingRun.startedAt.getTime() > RUNNING_RUN_GRACE_MS
     ) {
       const liveJob = await db.job.findFirst({
         where: {
           siteId: site.id,
+          projectId: site.projectId,
           kind: JobKind.RESEARCH_RUN,
           status: { in: ["PENDING", "RUNNING"] },
-          payload: { path: ["researchRunId"], equals: existingRun.id },
+          idempotencyKey: existingRun.dispatchJobKey ?? `research-run:${existingRun.id}`,
+          payload: { equals: { researchRunId: existingRun.id } },
         },
         select: { id: true },
       });
       if (!liveJob) {
-        await db.researchRun.update({
-          where: { id: existingRun.id },
-          data: { status: "FAILED", errorCode: "WORKER_LOST", completedAt: new Date() },
+        const completedAt = new Date();
+        const reset = await db.researchRun.updateMany({
+          where: {
+            id: existingRun.id, siteId: site.id, projectId: site.projectId,
+            kind: "MARKET", trigger: "SCHEDULED", status: "RUNNING",
+            scheduleKey: researchKey, policyRevision, startedAt: existingRun.startedAt,
+            dispatchAttempt: existingRun.dispatchAttempt, dispatchJobKey: existingRun.dispatchJobKey,
+            updatedAt: existingRun.updatedAt,
+            site: { is: scheduledSite },
+          },
+          data: { status: "FAILED", errorCode: "WORKER_LOST", completedAt, updatedAt: completedAt },
         });
-        existingRun.status = "FAILED";
+        if (reset.count > 0) Object.assign(existingRun, { status: "FAILED", errorCode: "WORKER_LOST", completedAt, updatedAt: completedAt });
+        else lostResetChanged = true;
       }
     }
+    const marketRun = existingRun ?? (!researchNoPolicy && !researchDisabled && cadence === "manual"
+      ? await db.researchRun.findFirst({
+          where: {
+            siteId: site.id, projectId: site.projectId, kind: "MARKET", policyRevision, ...manualMarketWindow(now),
+          },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          select: { id: true, status: true, errorCode: true },
+        })
+      : null);
+    const partialResearch = marketRun?.status === "PARTIAL"
+      ? `; MARKET research run ${marketRun.id} is partial${marketRun.errorCode ? ` (${marketRun.errorCode})` : ""}`
+      : "";
     if (!knowledgeReady) {
-      push("research", cadence === "monthly" ? "monthly" : "weekly", "blocked", "blocked: knowledge is not usable");
-    } else if (site.researchPolicy?.enabled === false) {
-      push("research", "weekly", "skipped", "research disabled by the owner");
+      push("research", researchCadence, "blocked", "blocked: knowledge is not usable");
+    } else if (researchDisabled) {
+      push("research", researchCadence, "skipped", "research disabled by the owner");
+    } else if (researchNoPolicy) {
+      push("research", researchCadence, "skipped", "no research policy: scheduled research is not permitted");
     } else if (!researchKey) {
-      push("research", "weekly", "skipped", "manual cadence: no scheduled run");
+      push("research", researchCadence, "skipped", `manual cadence: no scheduled run${partialResearch}`);
+    } else if (keyedRun && !existingRun) {
+      // createResearchRun dedupes by site and key; re-enqueuing this row cannot
+      // turn it into MARKET research.
+      push("research", researchCadence, "failed", `run ${keyedRun.id} holds ${researchKey} but is not scheduled MARKET research for policy revision ${policyRevision}`);
+    } else if (existingRun && lostResetChanged) {
+      push("research", researchCadence, "blocked", `blocked: run ${existingRun.id} changed during lost-worker reset`);
     } else if (existingRun && existingRun.status !== "FAILED") {
-      push("research", "weekly", "skipped", `run ${existingRun.id} already ${existingRun.status.toLowerCase()} in ${period}`);
+      const detail = existingRun.status === "PARTIAL" && existingRun.errorCode ? ` (${existingRun.errorCode})` : "";
+      push("research", researchCadence, "skipped", `run ${existingRun.id} already ${existingRun.status.toLowerCase()} in ${researchKey}${detail}`);
     } else if (existingRun) {
       // A failed scheduled run used to end research for the whole window: its
       // schedule key is unique, so nothing could ever retry it. One bounded retry
       // keeps the cycle alive without looping on a provider that keeps refusing.
-      if (opts.dryRun) {
-        push("research", "weekly", "queued", `would retry failed run ${existingRun.id}`);
+      const retryKey = `research-run:${existingRun.id}:retry`;
+      const matchesRetry = (job: {
+        siteId: string | null; projectId: string | null; kind: JobKind;
+        idempotencyKey: string; maxAttempts: number; payload: unknown;
+      }) => job.siteId === site.id && job.projectId === site.projectId &&
+        job.kind === JobKind.RESEARCH_RUN && job.idempotencyKey === retryKey &&
+        job.maxAttempts === 1 && typeof job.payload === "object" && job.payload !== null &&
+        !Array.isArray(job.payload) && Object.keys(job.payload).length === 1 &&
+        "researchRunId" in job.payload && job.payload.researchRunId === existingRun.id;
+      const retryJob = await db.job.findUnique({
+        where: { siteId_kind_idempotencyKey: { siteId: site.id, kind: JobKind.RESEARCH_RUN, idempotencyKey: retryKey } },
+        select: { status: true, lastErrorCode: true, id: true, siteId: true, projectId: true, kind: true, idempotencyKey: true, payload: true, maxAttempts: true },
+      });
+      if (retryJob) {
+        const exactRetryJob = matchesRetry(retryJob);
+        const retryLive = retryJob.status === "PENDING" || retryJob.status === "RUNNING";
+        const reason = retryJob.lastErrorCode ? ` (${retryJob.lastErrorCode})` : "";
+        push("research", researchCadence, retryLive && exactRetryJob ? "skipped" : "failed",
+          exactRetryJob
+            ? `retry for run ${existingRun.id} already ${retryJob.status.toLowerCase()}${reason}`
+            : `retry job for run ${existingRun.id} does not match the scheduled retry contract`);
+      } else if (opts.dryRun) {
+        push("research", researchCadence, "queued", `would retry failed run ${existingRun.id}`);
       } else {
         try {
-          await db.researchRun.update({
-            where: { id: existingRun.id },
-            data: { status: "QUEUED", errorCode: null, completedAt: null, startedAt: null },
+          // A crash or queue conflict must leave the failed run eligible for a
+          // later tick. Commit the reset and its only retry job together.
+          const queued = await db.$transaction(async (tx) => {
+            const claim = await tx.researchRun.updateMany({
+              where: {
+                id: existingRun.id, siteId: site.id, projectId: site.projectId,
+                kind: "MARKET", trigger: "SCHEDULED", scheduleKey: researchKey, policyRevision, status: "FAILED",
+                dispatchAttempt: existingRun.dispatchAttempt, dispatchJobKey: existingRun.dispatchJobKey,
+                updatedAt: existingRun.updatedAt,
+                site: { is: scheduledSite },
+              },
+              data: { status: "QUEUED", errorCode: null, completedAt: null, startedAt: null, dispatchJobKey: retryKey },
+            });
+            if (claim.count === 0) return false;
+            const job = await enqueueJob({
+              projectId: site.projectId,
+              siteId: site.id,
+              kind: JobKind.RESEARCH_RUN,
+              payload: { researchRunId: existingRun.id },
+              idempotencyKey: retryKey,
+              maxAttempts: 1,
+            }, tx);
+            // enqueueJob can return an existing job even after the lookup.
+            if (!matchesRetry(job)) throw new Error(`retry job for run ${existingRun.id} does not match the scheduled retry contract`);
+            if (job.status !== "PENDING" && job.status !== "RUNNING") {
+              throw new Error(`retry for run ${existingRun.id} already ${job.status.toLowerCase()}`);
+            }
+            return true;
           });
-          await enqueueJob({
-            projectId: site.projectId,
-            siteId: site.id,
-            kind: JobKind.RESEARCH_RUN,
-            payload: { researchRunId: existingRun.id },
-            idempotencyKey: `research-run:${existingRun.id}:retry`,
-            maxAttempts: 1,
-          });
-          push("research", "weekly", "queued", `retrying failed run ${existingRun.id}`);
+          if (queued) {
+            existingRun.status = "QUEUED";
+            push("research", researchCadence, "queued", `retrying failed run ${existingRun.id}`);
+          } else {
+            push("research", researchCadence, "skipped", `run ${existingRun.id} changed before retry`);
+          }
         } catch (error) {
-          push("research", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
+          push("research", researchCadence, "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
         }
       }
     } else if (opts.dryRun) {
-      push("research", "weekly", "queued", `would queue for ${period}`);
+      push("research", researchCadence, "queued", `would queue for ${researchKey}`);
     } else {
       // Re-read the profile: the bootstrap above may have derived topics in this
       // same pass, and the site row was loaded before it ran.
       const freshProfile = await db.siteProfile.findUnique({
-        where: { siteId: site.id },
+        where: { siteId: site.id, OR: [{ projectId: site.projectId }, { projectId: null }], site: { is: scheduledSite } },
         select: { topics: true, audience: true },
       });
       const topics = Array.isArray(freshProfile?.topics)
         ? (freshProfile.topics as unknown[]).filter((topic): topic is string => typeof topic === "string" && topic.trim().length > 0)
         : [];
       if (topics.length === 0) {
-        push("research", "weekly", "skipped", "no research topics: the run has nothing to ask about");
+        push("research", researchCadence, "skipped", "no research topics: the run has nothing to ask about");
       } else {
         try {
-          const context = await resolveSiteContext(db as never, site.id);
+          const context = await resolveSiteContext(db, site.id);
+          if (context.siteId !== site.id || context.projectId !== site.projectId || context.domain !== site.domain ||
+            !await db.site.findUnique({ where: scheduledSite, select: { id: true } })) {
+            throw new Error("Active site ownership or policy changed; refresh and retry");
+          }
           const run = await createResearchRun(site.id, {
-            title: `Scheduled market research — ${period}`,
+            title: `Scheduled market research — ${researchKey}`,
             kind: "MARKET",
             trigger: "SCHEDULED",
             topics,
@@ -429,43 +579,54 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
             questions: [],
             recencyDays: 90,
             providers: ["reddit", "news", "competitor"],
-          }, site.userId ?? "site-cycle", researchKey);
-          await enqueueJob({
-            projectId: site.projectId,
-            siteId: site.id,
-            kind: JobKind.RESEARCH_RUN,
-            payload: { researchRunId: run.id },
-            idempotencyKey: `research-run:${run.id}`,
-            maxAttempts: 2,
-          });
-          push("research", "weekly", "queued", `run ${run.id} for ${period}`);
+          }, site.userId ?? "site-cycle", researchKey, { projectId: site.projectId, domain: site.domain });
+          const status = run.status === "QUEUED" ? "queued" : run.status === "COMPLETED" ? "completed"
+            : run.status === "FAILED" ? "failed" : "skipped";
+          push("research", researchCadence, status, `run ${run.id} returned ${run.status} for ${researchKey}`);
         } catch (error) {
-          push("research", "weekly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
+          push("research", researchCadence, "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
         }
       }
     }
 
     // 6. Topic map and taxonomy, monthly, before the bundle: the taxonomy decides
     //    which queries the bundle may buy, so refreshing it after the spend would
-    //    apply this month's decision next month. It waits for this month's research
+    //    apply this month's decision next month. It waits for qualifying research
     //    because research forms are a legitimate seed for it: a site with no
     //    measured query still knows what buyers ask. The map is approved
     //    automatically (the model proposes the job map, the taxonomy is its
     //    projection) and the review marker asks a person to read it.
-    const researchDisabled = site.researchPolicy?.enabled === false;
-    const monthResearch = await db.researchRun.findFirst({
-      where: { siteId: site.id, createdAt: { gte: bounds.start, lt: bounds.end } },
-      orderBy: { createdAt: "desc" },
-      select: { id: true, status: true },
-    });
-    const researchFinished = researchDisabled || Boolean(
-      monthResearch && (monthResearch.status === "COMPLETED" || monthResearch.status === "PARTIAL")
-    );
+    const researchBlock = researchDisabled || marketRun?.status === "COMPLETED" || marketRun?.status === "PARTIAL"
+      ? null
+      : marketRun
+        ? `blocked: MARKET research run ${marketRun.id} is ${marketRun.status.toLowerCase()}`
+        : researchKey
+          ? `blocked: no scheduled MARKET research for ${researchKey}`
+          : `blocked: no manual MARKET research for ${month}`;
     const topicMapIdempotency = topicMapKey(site.id, month);
-    const existingTopicMap = await db.researchRun.findFirst({
-      where: { siteId: site.id, idempotencyKey: topicMapIdempotency },
-      select: { id: true, status: true },
+    const bundleJobKey = `cycle:${month}:bundle`;
+    const readBundleJob = (idempotencyKey: string) => db.job.findUnique({
+      where: { siteId_kind_idempotencyKey: { siteId: site.id, kind: JobKind.BUNDLE, idempotencyKey } },
+      select: { status: true, lastErrorCode: true, updatedAt: true },
     });
+    const [existingTopicMap, existingBundle, bundleJob] = await Promise.all([
+      db.researchRun.findFirst({
+        where: { siteId: site.id, projectId: site.projectId, idempotencyKey: topicMapIdempotency },
+        select: { id: true, status: true, report: true },
+      }),
+      db.researchRun.findFirst({
+        where: { siteId: site.id, idempotencyKey: bundleKey(site.id, month) },
+        select: { id: true, projectId: true, status: true, completedAt: true, errorCode: true, report: true, brief: true },
+      }),
+      readBundleJob(bundleJobKey),
+    ]);
+    const currentMap = existingBundle?.status === "COMPLETED" && existingBundle.completedAt &&
+      matchesBundleDomain(existingBundle, site.domain) &&
+      existingTopicMap?.status === "COMPLETED" && site.projectId === existingBundle.projectId && site.projectId &&
+      consumesBundle((existingTopicMap.report as { map?: TopicMap } | null)?.map, {
+        siteId: site.id, projectId: site.projectId, domain: site.domain, month,
+        bundleRunId: existingBundle.id, bundleCompletedAt: existingBundle.completedAt.toISOString(),
+      });
     const completedCrawl = await db.crawl.findFirst({
       where: { siteId: site.id, status: "COMPLETED" },
       orderBy: { finishedAt: "desc" },
@@ -482,23 +643,42 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
         ])
       : [0, 0];
 
-    if (existingTopicMap?.status === "COMPLETED") {
-      push("topic-map", "monthly", "skipped", `topic map ${existingTopicMap.id} already completed for ${month}`);
+    let taxonomyBlock: string | null = null;
+    if (existingBundle) {
+      // Once a receipt exists only the pipeline can rebuild the map. In
+      // particular a partial run must never bypass its explicit approval gate.
+      push("topic-map", "monthly", currentMap ? "skipped" : "blocked", currentMap
+        ? `topic map ${existingTopicMap!.id} consumes the current bundle`
+        : `waiting for the pipeline to map bundle ${existingBundle.id} (${existingBundle.status.toLowerCase()})`);
+    } else if (existingTopicMap?.status === "COMPLETED") {
+      try {
+        if (await loadTopicTaxonomy(db, site.id)) {
+          push("topic-map", "monthly", "skipped", `topic map ${existingTopicMap.id} already completed for ${month}${partialResearch}`);
+        } else {
+          taxonomyBlock = `topic map ${existingTopicMap.id} has no usable taxonomy`;
+          push("topic-map", "monthly", "failed", taxonomyBlock);
+        }
+      } catch (error) {
+        taxonomyBlock = `could not verify the taxonomy for topic map ${existingTopicMap.id}`;
+        push("topic-map", "monthly", "failed", `${taxonomyBlock}: ${error instanceof Error ? error.message.slice(0, 160) : "failed"}`);
+      }
     } else if (!knowledgeReady) {
       push("topic-map", "monthly", "blocked", "blocked: knowledge is not usable");
     } else if (!completedCrawl) {
-      push("topic-map", "monthly", "blocked", "blocked: no completed crawl to map pages from");
-    } else if (!researchFinished) {
-      push("topic-map", "monthly", "blocked",
-        monthResearch ? `blocked: research run ${monthResearch.id} is ${monthResearch.status.toLowerCase()}` : "blocked: no research run this month");
+      taxonomyBlock = "no completed crawl to map pages from";
+      push("topic-map", "monthly", "blocked", `blocked: ${taxonomyBlock}`);
+    } else if (researchBlock) {
+      push("topic-map", "monthly", "blocked", researchBlock);
     } else if (measuredDemand === 0 && researchFindings === 0) {
-      push("topic-map", "monthly", "skipped", "no measured demand or research finding to model yet");
+      taxonomyBlock = "no measured demand or research finding to model yet";
+      push("topic-map", "monthly", "skipped", taxonomyBlock);
     } else if (opts.dryRun) {
-      push("topic-map", "monthly", "queued", `would rebuild the taxonomy for ${month}`);
+      push("topic-map", "monthly", "queued", `would rebuild the taxonomy for ${month}${partialResearch}`);
     } else {
       try {
         const map = await runTopicMap(db, {
           siteId: site.id,
+          expectedSite: { projectId: site.projectId, domain: site.domain },
           month,
           mode: "execute",
           approval: `auto:site-cycle:${month}`,
@@ -506,71 +686,109 @@ export async function runSiteCycle(db: PrismaClient, opts: SiteCycleOptions = {}
           refreshJobMap: true,
           now,
         });
-        if (map.jobMapRefresh?.status === "refused") {
+        const usableTaxonomy = map.status === "existing"
+          ? await loadTopicTaxonomy(db, site.id)
+          : map.status === "completed" && map.taxonomy?.topics.length;
+        if (!usableTaxonomy) {
+          taxonomyBlock = "topic map produced no usable taxonomy";
+          push("topic-map", "monthly", "failed", taxonomyBlock);
+        } else if (map.jobMapRefresh?.status === "refused") {
           push(
             "topic-map",
             "monthly",
             "failed",
-            `job map refresh refused (${map.jobMapRefresh.issues.length} issues); topic map built from the stored job map`
+            `job map refresh refused (${map.jobMapRefresh.issues.length} issues); topic map built from the stored job map${partialResearch}`
           );
         } else {
           push("topic-map", "monthly", map.status === "existing" ? "skipped" : "completed",
             map.map
-              ? `${map.map.clusters.length} cluster(s), ${map.taxonomy?.topics.length ?? 0} topic(s), auto-approved for review`
-              : `existing run ${map.runId}`);
+              ? `${map.map.clusters.length} cluster(s), ${map.taxonomy?.topics.length ?? 0} topic(s), auto-approved for review${partialResearch}`
+              : `existing run ${map.runId}${partialResearch}`);
         }
       } catch (error) {
+        taxonomyBlock = "topic map failed to produce a usable taxonomy";
         push("topic-map", "monthly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
       }
     }
 
-    // 7. Monthly bundle. It measures demand, so it runs after the month's research
+    // 7. Monthly bundle. It measures demand, so it runs after qualifying research
     //    has named that demand and after the taxonomy that gates it was refreshed.
     //    Research disabled is a declared state, and then the bundle runs from
     //    first-party demand alone.
-    const bundleIdempotency = bundleKey(site.id, month);
-    const bundleJobKey = `cycle:${month}:bundle`;
-    const [existingBundle, bundleJob] = await Promise.all([
-      db.researchRun.findFirst({
-        where: { siteId: site.id, idempotencyKey: bundleIdempotency },
-        select: { id: true, status: true },
-      }),
-      // The job row, not only the run: a bundle that failed before it could claim
-      // a run left no ResearchRun behind, and re-enqueueing the same key returned
-      // that failed row while the stage reported "queued". The month then looked
-      // scheduled and spent nothing, every tick, with no reason shown.
-      db.job.findUnique({
-        where: { siteId_kind_idempotencyKey: { siteId: site.id, kind: JobKind.BUNDLE, idempotencyKey: bundleJobKey } },
-        select: { status: true, lastErrorCode: true },
-      }),
-    ]);
-
     if (existingBundle) {
-      push("bundle", "monthly", "skipped", `bundle ${existingBundle.id} already ${existingBundle.status.toLowerCase()} for ${month}`);
+      const { id, status, completedAt, errorCode } = existingBundle;
+      const reason = errorCode ?? bundleJob?.lastErrorCode;
+      if (!site.projectId || existingBundle.projectId !== site.projectId) {
+        push("bundle", "monthly", "failed", `bundle ${id} belongs to another project`);
+      } else if (!matchesBundleDomain(existingBundle, site.domain)) {
+        push("bundle", "monthly", "failed", `bundle ${id} belongs to another domain`);
+      } else if (status === "RUNNING" || status === "QUEUED") {
+        push("bundle", "monthly", "blocked", `bundle ${id} is ${status.toLowerCase()}; no new purchase`);
+      } else if (status !== "COMPLETED") {
+        push("bundle", "monthly", status === "FAILED" ? "failed" : "blocked",
+          `bundle ${id} is ${status.toLowerCase()}${reason ? ` (${reason})` : ""}; explicit resume required`);
+      } else if (!completedAt) {
+        push("bundle", "monthly", "failed", `bundle ${id} has no completion timestamp`);
+      } else if (bundleJob?.status === "PENDING" || bundleJob?.status === "RUNNING") {
+        push("bundle", "monthly", "skipped", `bundle pipeline already ${bundleJob.status.toLowerCase()}`);
+      } else if (currentMap && bundleJob?.status === "COMPLETED" && bundleJob.updatedAt >= completedAt) {
+        push("bundle", "monthly", "skipped", `pipeline completed for bundle ${id}`);
+      } else {
+        // A resume changes completedAt in place. Give each revision one bounded
+        // repair, including a detector failure after the map was saved.
+        const repairKey = `${bundleJobKey}:repair:${id}:${completedAt.toISOString()}`;
+        try {
+          const repair = await readBundleJob(repairKey);
+          if (repair?.status === "FAILED" || (repair?.status === "COMPLETED" && !currentMap)) {
+            push("bundle", "monthly", "failed", `repair for ${id} failed: ${repair.lastErrorCode ?? "no current map; inspect pipeline"}`);
+          } else if (repair) {
+            push("bundle", "monthly", "skipped", `repair for ${id} already ${repair.status.toLowerCase()}`);
+          } else if (!knowledgeReady) {
+            push("bundle", "monthly", "blocked", "blocked: knowledge is not usable");
+          } else {
+            if (!opts.dryRun) {
+              await enqueueJob({
+                projectId: site.projectId, siteId: site.id, kind: JobKind.BUNDLE,
+                payload: { month, domain: site.domain, approval: `scheduled:site-cycle:${month}`, reuseOnly: true },
+                idempotencyKey: repairKey, maxAttempts: 2,
+              });
+            }
+            push("bundle", "monthly", "queued", `${opts.dryRun ? "would queue " : ""}reuse-only repair for ${id}`);
+          }
+        } catch (error) {
+          push("bundle", "monthly", "failed", error instanceof Error ? error.message.slice(0, 160) : "repair failed");
+        }
+      }
     } else if (bundleJob?.status === "FAILED") {
       // A refusal (no market, no credentials, over cap) is a decision for the
       // owner, not something to retry: report it with its reason.
       push("bundle", "monthly", "failed", `bundle refused for ${month}: ${bundleJob.lastErrorCode ?? "unknown reason"}`);
+    } else if (bundleJob?.status === "COMPLETED") {
+      push("bundle", "monthly", "failed", `bundle job completed for ${month} without a receipt`);
     } else if (bundleJob) {
       push("bundle", "monthly", "skipped", `bundle job already ${bundleJob.status.toLowerCase()} for ${month}`);
     } else if (!knowledgeReady) {
       push("bundle", "monthly", "blocked", "blocked: knowledge is not usable");
-    } else if (!researchFinished) {
-      push("bundle", "monthly", "blocked",
-        monthResearch ? `blocked: research run ${monthResearch.id} is ${monthResearch.status.toLowerCase()}` : "blocked: no research run this month");
+    } else if (researchBlock) {
+      push("bundle", "monthly", "blocked", researchBlock);
+    } else if (taxonomyBlock) {
+      push("bundle", "monthly", "blocked", `blocked: ${taxonomyBlock}`);
     } else if (opts.dryRun) {
-      push("bundle", "monthly", "queued", `would queue for ${month}`);
+      push("bundle", "monthly", "queued", `would queue for ${month} once a usable taxonomy is ready${partialResearch}`);
     } else {
       try {
         await enqueueJob({
           projectId: site.projectId,
           siteId: site.id,
           kind: JobKind.BUNDLE,
-          payload: { month, approval: `scheduled:site-cycle:${month}` },
+          payload: {
+            month, approval: `scheduled:site-cycle:${month}`,
+            domain: site.domain, policyRevision, marketRunId: marketRun?.id ?? null,
+          },
           idempotencyKey: bundleJobKey,
           maxAttempts: 2,
         });
-        push("bundle", "monthly", "queued", `month ${month}`);
+        push("bundle", "monthly", "queued", `month ${month}${partialResearch}`);
       } catch (error) {
         push("bundle", "monthly", "failed", error instanceof Error ? error.message.slice(0, 160) : "failed");
       }

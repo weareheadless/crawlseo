@@ -12,16 +12,22 @@ import type {
   UpdateResearchActionInput,
 } from "@/lib/research/types";
 import { emitConnectorEvent } from "@/lib/connectors/events";
-import { isExternallyManaged, isSupersededByExternalAuthority } from "@/lib/research/execution-authority";
-import { normalizeResearchSourceUrl, researchSourceId } from "@/lib/research/evidence";
+import { isExternallyManaged, isSupersededByExternalAuthority, resolveSiteAuthority } from "@/lib/research/execution-authority";
+import { normalizeResearchSourceUrl, researchSourceId, synthesisSourceSelect } from "@/lib/research/evidence";
 import { observationWithinRecencyWindow } from "@/lib/research/quality";
+import { researchCadenceWindow, researchTaskBudgetWhere } from "@/lib/research/schedule";
+import { requireActiveBundle, type BundleAuthority } from "@/lib/research/bundle-authority";
+import { lockResearchDispatch, type ResearchDispatch } from "@/lib/research/dispatch-authority";
+import { lockActiveSite } from "@/lib/projects/site-ownership";
+import { normalizeQuery } from "@/lib/funnel/cluster-resolver";
 
 export class ResearchServiceError extends Error {
   constructor(
     message: string,
     readonly status = 400,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = "ResearchServiceError";
   }
 }
@@ -87,39 +93,31 @@ export function canTransitionActionStatus(from: string, to: string): boolean {
   return (ACTION_TRANSITIONS[from] ?? []).includes(to);
 }
 
-export function researchMonthBounds(now: Date, timeZone: string) {
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "numeric" }).formatToParts(now);
-  const year = Number(parts.find((part) => part.type === "year")?.value);
-  const month = Number(parts.find((part) => part.type === "month")?.value);
-  const localMidnightUtc = (targetYear: number, targetMonth: number) => {
-    const target = Date.UTC(targetYear, targetMonth - 1, 1);
-    let guess = target;
-    const format = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "numeric", day: "numeric",
-      hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" });
-    for (let iteration = 0; iteration < 3; iteration += 1) {
-      const formatted = Object.fromEntries(format.formatToParts(new Date(guess)).map((part) => [part.type, part.value]));
-      const represented = Date.UTC(Number(formatted.year), Number(formatted.month) - 1, Number(formatted.day),
-        Number(formatted.hour), Number(formatted.minute), Number(formatted.second));
-      guess += target - represented;
-    }
-    return new Date(guess);
-  };
-  const nextYear = month === 12 ? year + 1 : year;
-  const nextMonth = month === 12 ? 1 : month + 1;
-  return { start: localMidnightUtc(year, month), end: localMidnightUtc(nextYear, nextMonth) };
-}
+export { researchMonthBounds } from "@/lib/research/schedule";
 
 export async function createResearchRun(
   siteId: string,
   input: CreateResearchRunInput,
   userId: string,
   scheduleKey?: string,
+  expectedSite?: { projectId: string; domain: string },
 ) {
   const site = await db.site.findUnique({
-    where: { id: siteId },
-    select: { id: true, projectId: true },
+    where: { id: siteId, retiredAt: null, project: { retiredAt: null } },
+    select: { id: true, projectId: true, domain: true },
   });
-  if (!site) throw new ResearchServiceError("Site not found", 404);
+  if (!site || !site.projectId || (expectedSite &&
+    (site.projectId !== expectedSite.projectId || site.domain !== expectedSite.domain))) {
+    throw new ResearchServiceError("Active site ownership changed; refresh and retry", 409);
+  }
+  const projectId = site.projectId;
+  const isScheduled = input.trigger === "SCHEDULED";
+  if (isScheduled && !scheduleKey) {
+    throw new ResearchServiceError("Scheduled research requires a schedule key", 400);
+  }
+  if (!isScheduled && scheduleKey != null) {
+    throw new ResearchServiceError("Only scheduled research may claim a schedule key", 400);
+  }
 
   const brief = {
     topics: input.topics,
@@ -134,16 +132,36 @@ export async function createResearchRun(
   let run: Awaited<ReturnType<typeof db.researchRun.create>>;
   try {
     run = await db.$transaction(async (tx) => {
-      if (site.projectId) await tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${site.projectId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${site.projectId} FOR UPDATE`;
       await tx.$queryRaw`SELECT "id" FROM "Site" WHERE "id" = ${siteId} FOR UPDATE`;
       await tx.$queryRaw`SELECT "id" FROM "ResearchPolicy" WHERE "siteId" = ${siteId} FOR UPDATE`;
+      const lockedSite = await tx.site.findUnique({
+        where: { id: siteId, retiredAt: null, project: { retiredAt: null } },
+        select: { id: true, projectId: true, domain: true },
+      });
+      if (!lockedSite || lockedSite.projectId !== site.projectId || lockedSite.domain !== site.domain ||
+        (expectedSite && (lockedSite.projectId !== expectedSite.projectId || lockedSite.domain !== expectedSite.domain))) {
+        throw new ResearchServiceError("Active site ownership changed; refresh and retry", 409);
+      }
       const [policy, project] = await Promise.all([
         tx.researchPolicy.findUnique({ where: { siteId }, select: {
-          monthlyBudget: true, revision: true, enabled: true, providers: true, recencyDays: true,
+          monthlyBudget: true, revision: true, enabled: true, providers: true, recencyDays: true, cadence: true,
         } }),
-        site.projectId ? tx.project.findUnique({ where: { id: site.projectId }, select: { researchBudgetTimeZone: true } }) : Promise.resolve(null),
+        tx.project.findUnique({ where: { id: projectId, retiredAt: null }, select: { researchBudgetTimeZone: true } }),
       ]);
+      if (!project) throw new ResearchServiceError("Active project not found", 409);
       if (policy?.enabled === false) throw new ResearchServiceError("Research is disabled by the current site policy", 409);
+      const now = new Date();
+      const timeZone = project.researchBudgetTimeZone ?? "UTC";
+      if (isScheduled) {
+        const cadence = policy?.cadence;
+        if (!policy?.enabled || (cadence !== "daily" && cadence !== "weekly" && cadence !== "monthly")) {
+          throw new ResearchServiceError("Scheduled research requires an enabled policy with a supported cadence", 409);
+        }
+        if (input.kind !== "MARKET" || scheduleKey !== researchCadenceWindow(cadence, now, timeZone).key) {
+          throw new ResearchServiceError("Scheduled market research must match the current project-local cadence window", 400);
+        }
+      }
       // `providers` is the default set for a run that does not name one, not a
       // whitelist. Using it as a gate meant a tenant whose policy predates the
       // competitor provider could never receive competitor evidence: the analysis
@@ -151,21 +169,24 @@ export async function createResearchRun(
       // it. Every tenant gets the full analysis; only `enabled` switches it off.
       const effectiveRecencyDays = Math.min(input.recencyDays, Math.max(1, policy?.recencyDays ?? input.recencyDays));
       const budget = Math.max(0, policy?.monthlyBudget ?? 9);
-      const now = new Date();
-      const timeZone = project?.researchBudgetTimeZone ?? "UTC";
-      const { start: monthStart, end: monthEnd } = researchMonthBounds(now, timeZone);
       if (scheduleKey) {
         const existing = await tx.researchRun.findUnique({ where: { siteId_scheduleKey: { siteId, scheduleKey } } });
-        if (existing) return existing;
+        if (existing) {
+          if (existing.siteId !== siteId || existing.projectId !== site.projectId ||
+            existing.kind !== input.kind || existing.trigger !== input.trigger ||
+            existing.policyRevision !== (policy?.revision ?? 0)) {
+            throw new ResearchServiceError("Scheduled research key belongs to a different run revision or scope", 409);
+          }
+          return existing;
+        }
       }
-      const used = await tx.researchRun.count({ where: { siteId, createdAt: { gte: monthStart, lt: monthEnd } } });
-      // The count is a runaway guard for manual runs, not a cap on the analysis.
-      // A scheduled run is one per month by construction (its schedule key), so a
-      // month of manual test runs must not be able to lock the tenant out of it.
-      const isScheduled = Boolean(scheduleKey) && input.trigger === "SCHEDULED";
-      if (!isScheduled && used >= budget) throw new ResearchServiceError("Monthly research task budget is exhausted", 429);
+      const used = await tx.researchRun.count({
+        where: researchTaskBudgetWhere(siteId, projectId, now, timeZone),
+      });
+      if (used >= budget) throw new ResearchServiceError("Monthly research task budget is exhausted", 429);
       return tx.researchRun.create({
         data: {
+          createdAt: now,
           siteId,
           projectId: site.projectId,
           ...(scheduleKey ? { scheduleKey } : {}),
@@ -188,19 +209,31 @@ export async function createResearchRun(
   }
 
   try {
-    await enqueueJob({
-      projectId: site.projectId,
-      siteId,
-      kind: JobKind.RESEARCH_RUN,
-      payload: { researchRunId: run.id },
-      idempotencyKey: `research-run:${run.id}`,
-      maxAttempts: 3,
-    });
+    if (run.status === "QUEUED") {
+      await enqueueJob({
+        projectId: site.projectId,
+        siteId,
+        kind: JobKind.RESEARCH_RUN,
+        payload: { researchRunId: run.id },
+        idempotencyKey: `research-run:${run.id}`,
+        maxAttempts: 3,
+      });
+    }
   } catch {
-    await db.researchRun.update({
-      where: { id: run.id },
-      data: { status: "FAILED", errorCode: "RESEARCH_JOB_ENQUEUE_FAILED", completedAt: new Date() },
-    });
+    await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Project" WHERE "id" = ${site.projectId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT "id" FROM "Site" WHERE "id" = ${siteId} FOR UPDATE`;
+      const currentSite = await tx.site.findUnique({
+        where: { id: siteId, projectId: site.projectId, retiredAt: null, project: { retiredAt: null } },
+        select: { id: true, domain: true },
+      });
+      if (!currentSite || currentSite.domain !== site.domain ||
+        (expectedSite && currentSite.domain !== expectedSite.domain)) return;
+      await tx.researchRun.updateMany({
+        where: { id: run.id, projectId: site.projectId, siteId, status: "QUEUED" },
+        data: { status: "FAILED", errorCode: "RESEARCH_JOB_ENQUEUE_FAILED", completedAt: new Date() },
+      });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     throw new ResearchServiceError("Failed to queue research run", 500);
   }
 
@@ -310,24 +343,33 @@ export async function ingestResearchFinding(
 export async function saveResearchSources(
   runId: string,
   sources: ResearchSourceInput[],
+  authority?: BundleAuthority | ResearchDispatch,
+  collectionReport?: Prisma.InputJsonObject,
 ) {
-  const run = await db.researchRun.findUnique({
-    where: { id: runId },
-    select: { id: true, projectId: true },
-  });
-  if (!run) throw new ResearchServiceError("Research run not found", 404);
-
   return db.$transaction(async (tx) => {
-    const saved: Array<{
-      id: string;
-      provider: string;
-      url: string;
-      title: string | null;
-      community: string | null;
-      publishedAt: Date | null;
-      excerpt: string | null;
-      contentHash: string | null;
-    }> = [];
+    const bundle = authority && "attemptToken" in authority ? authority : undefined;
+    if (bundle) {
+      if (bundle.runId !== runId || !await lockActiveSite(tx, bundle.siteId, bundle)) {
+        throw new ResearchServiceError("Bundle source owner changed", 409);
+      }
+      // Hold the attempt through both the shared identity and run-local writes.
+      await tx.$queryRaw`SELECT id FROM "ResearchRun" WHERE id = ${runId} FOR UPDATE`;
+      await requireActiveBundle(tx, bundle);
+    } else if (authority) {
+      await lockResearchDispatch(tx, runId, authority);
+    }
+    const run = await tx.researchRun.findUnique({
+      where: { id: runId },
+      select: { id: true, projectId: true, promptVersion: true, dispatchAttempt: true },
+    });
+    if (!run) throw new ResearchServiceError("Research run not found", 404);
+    if (!bundle && run.promptVersion === "monthly-bundle-v1") {
+      throw new ResearchServiceError("Bundle source writes require an active attempt", 409);
+    }
+    if (!authority && run.dispatchAttempt != null) {
+      throw new ResearchServiceError("Research source writes require the current dispatch", 409);
+    }
+    const saved: Prisma.ResearchSourceGetPayload<{ select: typeof synthesisSourceSelect }>[] = [];
     let created = 0;
 
     for (const source of sources) {
@@ -353,15 +395,10 @@ export async function saveResearchSources(
       // still gets a row for THIS run. Returning the earlier run's row left a new
       // run with sourceCount 0 while its report cited "source 4" — the findings
       // were real and unauditable. Dedupe lives in the identity, not in the run.
-      const existing = source.contentHash
-        ? await tx.researchSource.findFirst({
-            where: { runId, contentHash: source.contentHash },
-            select: { id: true, provider: true, url: true, title: true, community: true, publishedAt: true, excerpt: true, contentHash: true },
-          })
-        : await tx.researchSource.findFirst({
-            where: { runId, url: source.url },
-            select: { id: true, provider: true, url: true, title: true, community: true, publishedAt: true, excerpt: true, contentHash: true },
-          });
+      const existing = await tx.researchSource.findFirst({
+        where: source.contentHash ? { runId, contentHash: source.contentHash } : { runId, url: source.url },
+        select: synthesisSourceSelect,
+      });
       if (existing) {
         saved.push(existing);
         continue;
@@ -382,46 +419,79 @@ export async function saveResearchSources(
           metadata: source.metadata ? json(source.metadata) : undefined,
           identityId: identity?.id,
         },
-        select: { id: true, provider: true, url: true, title: true, community: true, publishedAt: true, excerpt: true, contentHash: true },
+        select: synthesisSourceSelect,
       });
       saved.push(row);
       created += 1;
       if (identity) await tx.researchSourceIdentity.update({ where: { id: identity.id }, data: { currentHash: source.contentHash ?? null } });
     }
 
-    if (created > 0) {
+    // A replacement worker needs the original coverage and failures as well as
+    // the source rows. Only an ordinary dispatch owns this interim report.
+    const checkpoint = authority && !bundle && collectionReport;
+    if (created > 0 || checkpoint) {
       await tx.researchRun.update({
         where: { id: runId },
-        data: { sourceCount: { increment: created } },
+        data: {
+          sourceCount: { increment: created },
+          ...(checkpoint && { report: checkpoint }),
+        },
       });
     }
     return saved;
   });
 }
 
-export async function reusableResearchSources(input: { projectId: string; provider: string; queries: string[]; recencyDays: number; excludedDomains: string[] }) {
-  const identities = await db.researchSourceIdentity.findMany({
-    where: { projectId: input.projectId, provider: input.provider, currentHash: { not: null } },
-    include: { observations: { where: { contentHash: { not: null } }, orderBy: { retrievedAt: "desc" }, take: 1 } },
+export async function reusableResearchSources(input: {
+  projectId: string; siteId: string; provider: string; queries: string[]; recencyDays: number; excludedDomains: string[];
+}) {
+  const now = Date.now();
+  const recencyDays = Math.max(1, Math.min(Math.floor(input.recencyDays), 730));
+  const sources = await db.researchSource.findMany({
+    // An identity merges sightings project-wide. Neither its current hash nor
+    // its union of query keys says what this particular site observed.
+    where: {
+      run: { projectId: input.projectId, siteId: input.siteId },
+      provider: input.provider, contentHash: { not: null },
+      retrievedAt: { gte: new Date(now - recencyDays * 86_400_000) },
+    },
+    orderBy: [{ retrievedAt: "desc" }, { id: "asc" }],
+    select: { provider: true, url: true, title: true, publishedAt: true, excerpt: true, contentHash: true, language: true, metadata: true, retrievedAt: true },
   });
-  return identities.flatMap((identity) => identity.observations.flatMap((source) => {
-    const keys = Array.isArray(identity.queryKeys) ? identity.queryKeys.filter((item): item is string => typeof item === "string") : [];
-    const metadata = source.metadata && typeof source.metadata === "object" && !Array.isArray(source.metadata) ? source.metadata as Record<string, unknown> : {};
-    const legacyQuery = typeof metadata.query === "string" ? metadata.query.trim().toLowerCase() : "";
-    const matchedQueries = input.queries.map((query) => query.trim().toLowerCase()).filter((query) => query === legacyQuery || keys.includes(query));
-    return matchedQueries.map((query) => ({ identity, source, matchedQuery: query }));
-  })).filter(({ identity, source }) => {
-    const host = (() => { try { return new URL(source.url).hostname.toLowerCase(); } catch { return ""; } })();
+  const requested = new Set(input.queries.map(normalizeQuery));
+  const seen = new Set<string>();
+  return sources.flatMap((source) => {
+    const contentHash = source.contentHash;
+    const normalizedUrl = normalizeResearchSourceUrl(source.url);
+    if (!normalizedUrl || !contentHash || !observationWithinRecencyWindow(source.retrievedAt, recencyDays, now)) return [];
+    const host = new URL(normalizedUrl).hostname;
     const excluded = input.excludedDomains.some((domain) => host === domain.toLowerCase() || host.endsWith(`.${domain.toLowerCase()}`));
-    return !excluded && identity.currentHash === source.contentHash && observationWithinRecencyWindow(source.retrievedAt, input.recencyDays);
-  }).map(({ source, matchedQuery }) => ({ provider: source.provider, url: source.url, title: source.title ?? "", publishedAt: source.publishedAt?.toISOString(), excerpt: source.excerpt ?? "", contentHash: source.contentHash!, language: source.language ?? undefined,
-    metadata: { ...(source.metadata && typeof source.metadata === "object" && !Array.isArray(source.metadata) ? source.metadata as Record<string, unknown> : {}), query: matchedQuery, retrieved_at: source.retrievedAt.toISOString(), reused: true } as Record<string, unknown> }));
+    if (excluded) return [];
+    const metadata = source.metadata && typeof source.metadata === "object" && !Array.isArray(source.metadata) ? source.metadata as Record<string, unknown> : {};
+    const keys = [metadata.query, ...(Array.isArray(metadata.query_keys) ? metadata.query_keys : [])]
+      .filter((key): key is string => typeof key === "string").map(normalizeQuery);
+    return [...new Set(keys)].flatMap((query) => {
+      if (!requested.has(query)) return [];
+      const key = JSON.stringify([normalizedUrl, query]);
+      if (seen.has(key)) return [];
+      seen.add(key); // Latest eligible observation per URL and query within this site.
+      return [{
+        provider: source.provider, url: source.url, title: source.title ?? "", publishedAt: source.publishedAt?.toISOString(),
+        excerpt: source.excerpt ?? "", contentHash, language: source.language ?? undefined,
+        metadata: { ...metadata, query, retrieved_at: source.retrievedAt.toISOString(), reused: true },
+      }];
+    });
+  });
 }
 
-/** Database-backed per-project/provider/query lease; contenders wait for the first run to persist observations. */
-export async function claimResearchDispatch(projectId: string, provider: string, query: string): Promise<string | null> {
+function researchDispatchKey(siteId: string, query: string) {
+  return createHash("sha256").update(JSON.stringify([siteId, normalizeQuery(query)])).digest("hex");
+}
+
+/** Same-site contenders wait for the first run to persist reusable observations. */
+export async function claimResearchDispatch(projectId: string, siteId: string, provider: string, query: string): Promise<string | null> {
   const owner = randomUUID();
-  const requestKey = createHash("sha256").update(query.normalize("NFKC").trim().toLowerCase()).digest("hex");
+  const requestKey = researchDispatchKey(siteId, query);
   const now = new Date();
   const leaseExpiresAt = new Date(now.getTime() + 60_000);
   const inserted = await db.researchDispatchClaim.createMany({
@@ -435,8 +505,8 @@ export async function claimResearchDispatch(projectId: string, provider: string,
   return reclaimed.count === 1 ? owner : null;
 }
 
-export async function releaseResearchDispatch(projectId: string, provider: string, query: string, owner: string): Promise<void> {
-  const requestKey = createHash("sha256").update(query.normalize("NFKC").trim().toLowerCase()).digest("hex");
+export async function releaseResearchDispatch(projectId: string, siteId: string, provider: string, query: string, owner: string): Promise<void> {
+  const requestKey = researchDispatchKey(siteId, query);
   await db.researchDispatchClaim.updateMany({ where: { projectId, provider, requestKey, owner }, data: { leaseExpiresAt: new Date(0) } });
 }
 
@@ -461,34 +531,33 @@ export async function createResearchFinding(
     verification?: { status: string; reason: string } | null;
   },
   sourceIds: string[],
+  dispatch?: ResearchDispatch,
+  transaction?: Prisma.TransactionClient,
 ) {
   if (sourceIds.length === 0) {
     throw new ResearchServiceError("A research finding requires at least one source", 400);
   }
 
-  const existing = await db.researchFinding.findFirst({
-    where: { runId, type: input.type, theme: input.theme },
-  });
-  if (existing) {
-    // A retried run re-synthesizes its findings against the same run row. When
-    // the earlier row predates demand forms, a plan question, or the model
-    // supplied none that time, the retry would silently keep the gap; keep the
-    // row and fill what is missing.
-    const fill: Prisma.ResearchFindingUpdateInput = {};
-    if (existing.demandQueries.length === 0 && input.demandQueries && input.demandQueries.length > 0) {
-      fill.demandQueries = input.demandQueries;
+  const write = async (tx: Prisma.TransactionClient) => {
+    if (dispatch) await lockResearchDispatch(tx, runId, dispatch);
+    const existing = await tx.researchFinding.findFirst({
+      where: { runId, type: input.type, theme: input.theme },
+    });
+    if (existing) {
+      // A retry can fill absent forms or plan fields without replacing an existing decision.
+      const fill: Prisma.ResearchFindingUpdateInput = {};
+      if (existing.demandQueries.length === 0 && input.demandQueries?.length) {
+        fill.demandQueries = input.demandQueries;
+      }
+      if (!existing.questionId && input.questionId) fill.questionId = input.questionId;
+      if (!existing.lens && input.lens) fill.lens = input.lens;
+      if (!existing.implication && input.implication) fill.implication = input.implication;
+      if (!existing.brief && input.brief) fill.brief = input.brief;
+      if (Object.keys(fill).length > 0) {
+        return tx.researchFinding.update({ where: { id: existing.id }, data: fill });
+      }
+      return existing;
     }
-    if (!existing.questionId && input.questionId) fill.questionId = input.questionId;
-    if (!existing.lens && input.lens) fill.lens = input.lens;
-    if (!existing.implication && input.implication) fill.implication = input.implication;
-    if (!existing.brief && input.brief) fill.brief = input.brief;
-    if (Object.keys(fill).length > 0) {
-      return db.researchFinding.update({ where: { id: existing.id }, data: fill });
-    }
-    return existing;
-  }
-
-  return db.$transaction(async (tx) => {
     const finding = await tx.researchFinding.create({
       data: {
         runId,
@@ -514,7 +583,8 @@ export async function createResearchFinding(
       data: { findingCount: { increment: 1 } },
     });
     return finding;
-  });
+  };
+  return transaction ? write(transaction) : db.$transaction(write);
 }
 
 function mergeActionEvidence(
@@ -565,7 +635,11 @@ export async function createResearchAction(
   siteId: string,
   input: CreateResearchActionInput,
   userId: string,
+  dispatch?: ResearchDispatch,
 ) {
+  if (dispatch && (dispatch.siteId !== siteId || dispatch.runId !== input.runId)) {
+    throw new ResearchServiceError("Research dispatch does not own this action", 409);
+  }
   const site = await db.site.findUnique({
     where: { id: siteId },
     select: { id: true, projectId: true },
@@ -648,6 +722,7 @@ export async function createResearchAction(
   });
   if (openConflict) {
     const merged = await db.$transaction(async (tx) => {
+      if (dispatch) await lockResearchDispatch(tx, dispatch.runId, dispatch);
       const current = await tx.researchAction.findUnique({ where: { id: openConflict.id } });
       if (!current) throw new ResearchServiceError("The matching Action disappeared during deduplication", 409);
       if (current.revision !== openConflict.revision) {
@@ -683,6 +758,7 @@ export async function createResearchAction(
           revision: { increment: 1 },
           preparationStatus: "NONE",
           preparationRequestId: null,
+          localPreparationUntil: null,
           status: "PROPOSED",
           title: input.title,
           primaryQuery: input.primaryQuery,
@@ -723,6 +799,7 @@ export async function createResearchAction(
   } : undefined;
 
   const action = await db.$transaction(async (tx) => {
+    if (dispatch) await lockResearchDispatch(tx, dispatch.runId, dispatch);
     const created = await tx.researchAction.create({ data: {
       siteId,
       projectId: site.projectId,
@@ -796,23 +873,84 @@ export async function updateResearchAction(
     );
   }
 
-  const now = new Date();
   const updated = await db.$transaction(async (tx) => {
-    const next = await tx.researchAction.update({ where: { id: actionId }, data: {
-      ...(input.status ? { status: input.status } : {}),
+    const next = await tx.researchAction.update({ where: {
+      id: actionId, siteId: action.siteId, projectId: action.projectId, revision: action.revision, status: action.status,
+      site: { retiredAt: null, connectorBinding: { isNot: { status: "ACTIVE", executor: { not: "crawlseo-agent" } } } },
+    }, data: {
+      ...(input.status ? transitionFields(input.status, userId) : {}),
       ...(input.automationMode ? { automationMode: input.automationMode } : {}),
       ...(input.owner !== undefined ? { owner: input.owner } : {}),
       ...(input.priority !== undefined ? { priority: input.priority } : {}),
-      ...(input.status === "APPROVED"
-        ? { approvedBy: userId, approvedAt: now }
-        : {}),
-      ...(input.status === "DELIVERED" ? { deliveredAt: now } : {}),
-      ...(input.status === "VERIFIED" ? { verifiedAt: now } : {}),
     } });
     if (action.projectId) await recordResearchActionEvent(tx, next, action.projectId, "action.updated");
     return next;
   });
   return updated;
+}
+
+function transitionFields(status: ResearchActionStatus, userId: string) {
+  const now = new Date();
+  return {
+    status,
+    ...(status === "APPROVED" ? { approvedBy: userId, approvedAt: now } : {}),
+    ...(status === "DELIVERED" ? { deliveredAt: now } : {}),
+    ...(status === "VERIFIED" ? { verifiedAt: now } : {}),
+  };
+}
+
+/** The publication receipt is durable even if a newer action now owns the page. */
+export async function recordVerifiedPublication(
+  action: { id: string; siteId: string; projectId?: string | null; revision: number; targetUrl: string | null; status: ResearchActionStatus },
+  liveUrl: string,
+  userId: string,
+) {
+  const paths: Partial<Record<ResearchActionStatus, ResearchActionStatus[]>> = {
+    PROPOSED: ["APPROVED", "DELIVERY_APPROVED", "DELIVERING", "DELIVERED", "VERIFIED"],
+    APPROVED: ["DELIVERY_APPROVED", "DELIVERING", "DELIVERED", "VERIFIED"],
+    DRAFTING: ["DRAFT_READY", "DELIVERY_APPROVED", "DELIVERING", "DELIVERED", "VERIFIED"],
+    DRAFT_READY: ["DELIVERY_APPROVED", "DELIVERING", "DELIVERED", "VERIFIED"],
+    DELIVERY_APPROVED: ["DELIVERING", "DELIVERED", "VERIFIED"],
+    DELIVERING: ["DELIVERED", "VERIFIED"],
+    DELIVERED: ["VERIFIED"],
+    VERIFIED: [],
+  };
+  const path = paths[action.status];
+  if (!path) return false;
+  const where = {
+    id: action.id, siteId: action.siteId, projectId: action.projectId, revision: action.revision, targetUrl: action.targetUrl, status: action.status,
+    site: {
+      retiredAt: null,
+      OR: [{ connectorBinding: null }, { connectorBinding: { status: "ACTIVE", executor: "crawlseo-agent" } }],
+    },
+  } satisfies Prisma.ResearchActionWhereUniqueInput;
+  return db.$transaction(async (tx) => {
+    const current = await tx.researchAction.findUnique({
+      where,
+      select: {
+        projectId: true,
+        site: { select: { id: true, projectId: true, domain: true, connectorBinding: { select: { status: true, executor: true } } } },
+      },
+    });
+    if (!current || current.projectId !== current.site.projectId || (await resolveSiteAuthority(current.site, tx)).managed) return false;
+    if (!path.length) {
+      if (liveUrl !== action.targetUrl) await tx.researchAction.update({ where, data: { targetUrl: liveUrl } });
+      return true;
+    }
+    let previous = action.status;
+    let targetUrl = action.targetUrl;
+    for (const status of path) {
+      if (!canTransitionActionStatus(previous, status)) throw new ResearchServiceError("Invalid publication transition", 409);
+      const next = await tx.researchAction.update({
+        where: { ...where, status: previous, targetUrl },
+        data: { ...transitionFields(status, userId), targetUrl: liveUrl },
+      });
+      if (current.projectId) await recordResearchActionEvent(tx, next, current.projectId, "action.updated");
+      previous = status;
+      targetUrl = liveUrl;
+    }
+    return true;
+  }, { isolationLevel: "Serializable" });
 }
 
 async function recordResearchActionEvent(

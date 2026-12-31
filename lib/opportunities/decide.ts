@@ -77,7 +77,7 @@ export async function decideOpportunityAsExecutor(
   }
 
   const opportunity = await db.opportunity.findFirst({
-    where: { id: input.opportunityId, projectId },
+    where: { id: input.opportunityId, projectId, siteId: input.siteId },
     select: { id: true, status: true, title: true, updatedAt: true },
   });
   if (!opportunity) throw new ExecutionError("Opportunity not found in this project", 404);
@@ -113,13 +113,14 @@ export async function decideOpportunityAsExecutor(
     }
     await decideOpportunity(db, opportunity.id, status, decidedBy, input.reason, {
       projectId,
+      siteId: input.siteId,
       expectedUpdatedAt: opportunity.updatedAt,
     });
   }
 
   // Read back, so the answer states what is stored rather than what was intended.
-  const after = await db.opportunity.findUnique({
-    where: { id: opportunity.id },
+  const after = await db.opportunity.findFirst({
+    where: { id: opportunity.id, projectId, siteId: input.siteId },
     select: { status: true },
   });
 

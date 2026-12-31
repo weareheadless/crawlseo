@@ -2,7 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 
 import { collectReferringDomains } from "@/lib/dataforseo/collection";
 import { REFERRING_DOMAINS_LIMIT } from "@/lib/dataforseo/client";
-import { storeEvidenceRecord } from "@/lib/funnel/evidence";
+import { activeSiteEvidence, storeEvidenceRecord } from "@/lib/funnel/evidence";
 import {
   backlinkGap,
   linkTargetSummary,
@@ -45,7 +45,7 @@ export const DEFAULT_COMPETITOR_CALL_CAP = 4;
 
 export type LinkGapPassInput = {
   projectId: string;
-  siteId: string | null;
+  siteId: string;
   /** The site's own domain, whose referring set is the subtrahend. */
   domain: string;
   /** Competitor domains to measure. Ordered by the caller. */
@@ -104,14 +104,13 @@ type SetDb = Pick<PrismaClient, "evidenceRecord">;
  */
 export async function storedReferringSet(
   db: SetDb,
-  input: { projectId: string; domain: string; scope: "own_referring_domains" | "competitor_referring_domains"; since: Date }
+  input: { projectId: string; siteId: string; domain: string; scope: "own_referring_domains" | "competitor_referring_domains"; since: Date }
 ): Promise<StoredSet | null> {
   const target = normalizeDomain(input.domain);
   const rows = await db.evidenceRecord.findMany({
     where: {
-      projectId: input.projectId,
+      ...activeSiteEvidence(input.projectId, input.siteId),
       kind: "backlink_profile",
-      supersededById: null,
       observedAt: { gte: input.since },
     },
     select: { id: true, observedAt: true, dimensions: true, rawResponseId: true },
@@ -188,6 +187,7 @@ export async function runLinkGapPass(
   // shared domain would be presented as an opportunity.
   let ours = await storedReferringSet(db, {
     projectId: input.projectId,
+    siteId: input.siteId,
     domain: input.domain,
     scope: "own_referring_domains",
     since: input.periodStart,
@@ -246,6 +246,7 @@ export async function runLinkGapPass(
     if (!target) continue;
     const stored = await storedReferringSet(db, {
       projectId: input.projectId,
+      siteId: input.siteId,
       domain: target,
       scope: "competitor_referring_domains",
       since: input.periodStart,
@@ -358,7 +359,7 @@ export async function storeOwnDomainGap(
   db: SetDb,
   input: {
     projectId: string;
-    siteId: string | null;
+    siteId: string;
     domain: string;
     gap: BacklinkGap;
     cluster?: string | null;
@@ -374,7 +375,7 @@ export async function storeOwnDomainGap(
 ): Promise<string> {
   const domain = normalizeDomain(input.domain);
   const rows = await db.evidenceRecord.findMany({
-    where: { projectId: input.projectId, kind: "backlink_profile", supersededById: null },
+    where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "backlink_profile" },
     select: { observedAt: true, dimensions: true, metrics: true },
     orderBy: { observedAt: "desc" },
   });
@@ -437,7 +438,7 @@ export async function storeOwnDomainGap(
  */
 export async function linkTargetsForOpportunity(
   db: SetDb,
-  input: { projectId: string; howEvidenceIds?: string[] }
+  input: { projectId: string; siteId: string; howEvidenceIds?: string[] }
 ): Promise<{
   targets: LinkTarget[];
   sharedCount: number;
@@ -446,7 +447,7 @@ export async function linkTargetsForOpportunity(
   ourDomainCount: number | null;
 } | null> {
   const rows = await db.evidenceRecord.findMany({
-    where: { projectId: input.projectId, kind: "backlink_profile", supersededById: null },
+    where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "backlink_profile" },
     select: { id: true, dimensions: true, metrics: true, observedAt: true },
     orderBy: { observedAt: "desc" },
   });

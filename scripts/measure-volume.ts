@@ -21,6 +21,7 @@ if (!process.env.DATABASE_URL) loadEnvConfig(process.cwd());
 import { measureGridVolume } from "@/lib/funnel/volume-measurement";
 import { providerCountry, resolveSiteContext } from "@/lib/site/context";
 import { resolveDataForSeoLocale } from "@/lib/dataforseo/client";
+import { localDataForSeoLocale } from "@/scripts/local-dataforseo-locale";
 
 type Args = { siteId: string; month: string; apply: boolean; capMicros?: number };
 
@@ -52,14 +53,18 @@ async function main(): Promise<void> {
   try {
     const site = await db.site.findUnique({
       where: { id: args.siteId },
-      select: { id: true, domain: true, projectId: true },
+      select: { id: true, domain: true, projectId: true, retiredAt: true, project: { select: { retiredAt: true, status: true } } },
     });
-    if (!site || !site.projectId) throw new Error(`no site with a project for ${args.siteId}`);
+    if (!site || !site.projectId || site.retiredAt || site.project?.retiredAt || site.project?.status !== "ACTIVE") {
+      throw new Error(`no active site with an active project for ${args.siteId}`);
+    }
 
     const context = await resolveSiteContext(db as never, site.id);
     const country = providerCountry(context);
     if (!country) throw new Error(`${site.domain} has no audience market or country: refusing to buy a volume for a market nobody named`);
-    const resolved = await resolveDataForSeoLocale(site.projectId, context.language ?? "en", country);
+    const resolved = args.apply
+      ? await resolveDataForSeoLocale(site.projectId, context.language ?? "en", country)
+      : localDataForSeoLocale(context.language ?? "en", country);
 
     const { plan, result } = await measureGridVolume(db, {
       projectId: site.projectId,

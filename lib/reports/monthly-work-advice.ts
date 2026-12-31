@@ -41,6 +41,9 @@ export type WorkAdviceView = {
 };
 
 export type WorkAdvicePersistDb = {
+  monthlySiteReview?: {
+    findFirst: (args: unknown) => Promise<unknown>;
+  };
   monthlyWorkAdvice?: {
     upsert: (args: unknown) => Promise<unknown>;
     deleteMany: (args: unknown) => Promise<unknown>;
@@ -54,10 +57,13 @@ export type WorkAdviceReadDb = {
 };
 
 export type WorkAdviceDecisionDb = {
+  site?: {
+    findUnique: (args: unknown) => Promise<unknown>;
+  };
   monthlyWorkAdvice?: {
     findFirst?: (args: unknown) => Promise<unknown>;
     findUnique?: (args: unknown) => Promise<unknown>;
-    updateMany: (args: unknown) => Promise<unknown>;
+    updateMany: (args: unknown) => Promise<{ count: number }>;
     update?: (args: unknown) => Promise<unknown>;
   };
   opportunity?: { updateMany: (args: unknown) => Promise<unknown> };
@@ -161,6 +167,14 @@ export async function persistMonthlyWorkAdvice(
   },
 ): Promise<{ stored: number; removed: number }> {
   if (typeof db.monthlyWorkAdvice?.upsert !== "function") return { stored: 0, removed: 0 };
+  if (typeof db.monthlySiteReview?.findFirst !== "function") {
+    throw new Error("monthly review scope reader is unavailable");
+  }
+  const review = (await db.monthlySiteReview.findFirst({
+    where: { id: input.reviewId, projectId: input.projectId, siteId: input.siteId },
+    select: { id: true },
+  })) as { id?: string } | null;
+  if (review?.id !== input.reviewId) throw new Error("monthly review does not belong to this project and site");
   const keptIds: string[] = [];
   for (const entry of input.advice) {
     const stored = (await db.monthlyWorkAdvice.upsert({
@@ -198,6 +212,8 @@ export async function persistMonthlyWorkAdvice(
   const removed = (await db.monthlyWorkAdvice.deleteMany({
     where: {
       reviewId: input.reviewId,
+      projectId: input.projectId,
+      siteId: input.siteId,
       status: "pending",
       ...(keptIds.length > 0 ? { id: { notIn: keptIds } } : {}),
     },
@@ -210,24 +226,42 @@ async function decideWithClient(
   input: { siteId: string; adviceId: string; decision: "accepted" | "dismissed"; decidedBy: string },
 ): Promise<WorkAdviceView> {
   const advice = db.monthlyWorkAdvice;
-  if (typeof advice?.findUnique !== "function" || typeof advice?.update !== "function") {
+  if (typeof db.site?.findUnique !== "function" ||
+      typeof advice?.findFirst !== "function" ||
+      typeof advice?.updateMany !== "function") {
     throw new Error("monthly work advice storage is unavailable");
   }
-  const row = (await advice.findUnique({ where: { id: input.adviceId } })) as (AdviceRow & { projectId?: string; siteId?: string }) | null;
-  if (!row || row.siteId !== input.siteId) throw new Error("work advice does not belong to this site");
+  const site = (await db.site.findUnique({
+    where: { id: input.siteId },
+    select: { id: true, projectId: true },
+  })) as { id: string; projectId: string | null } | null;
+  if (!site?.projectId) throw new Error("work advice site has no project");
+  const row = (await advice.findFirst({
+    where: { id: input.adviceId, projectId: site.projectId, siteId: site.id },
+  })) as (AdviceRow & { projectId?: string; siteId?: string }) | null;
+  if (!row || row.siteId !== site.id || row.projectId !== site.projectId) {
+    throw new Error("work advice does not belong to this site and project");
+  }
   if ((row.status ?? "pending") !== "pending") throw new Error(`work advice is already ${row.status}`);
   const now = new Date();
-  await advice.update({
-    where: { id: row.id },
+  const written = await advice.updateMany({
+    where: {
+      id: row.id,
+      projectId: site.projectId,
+      siteId: site.id,
+      status: "pending",
+    },
     data: { status: input.decision, decidedBy: input.decidedBy, decidedAt: now },
   });
+  if (written.count !== 1) throw new Error("work advice changed before the decision could be saved");
   if (input.decision === "accepted" && (row.action === "stop" || row.action === "close")) {
     const reason = `Analyst advice accepted: ${row.reason}`;
     if (row.targetType === "card" && db.opportunity) {
       await db.opportunity.updateMany({
         where: {
           id: row.targetId,
-          projectId: row.projectId,
+          projectId: site.projectId,
+          siteId: site.id,
           status: { in: ["accepted", "in_progress"] },
         },
         data: {
@@ -242,7 +276,7 @@ async function decideWithClient(
         where: {
           id: row.targetId,
           decision: "accepted",
-          review: { siteId: input.siteId },
+          review: { projectId: site.projectId, siteId: site.id },
         },
         data: {
           decision: "parked",

@@ -13,6 +13,7 @@ export type PlanDecision = "accepted" | "dismissed";
 
 export type DecidePlanItemInput = {
   siteId: string;
+  projectId?: string;
   itemId: string;
   decision: PlanDecision;
   /** The signed-in person making the decision. */
@@ -34,8 +35,8 @@ export async function decidePlanItem(
   const decidedBy = input.decidedBy?.trim();
   if (!decidedBy) throw new Error("decidedBy is required for a plan item decision");
   const item = await db.planItem.findFirst({
-    where: { id: input.itemId, siteId: input.siteId },
-    select: { id: true, key: true, status: true },
+    where: { id: input.itemId, siteId: input.siteId, projectId: input.projectId },
+    select: { id: true, key: true, status: true, projectId: true, updatedAt: true },
   });
   if (!item) throw new Error("Plan item not found");
   const allowed = ALLOWED[item.status] ?? [];
@@ -44,9 +45,16 @@ export async function decidePlanItem(
   }
   const now = input.now ?? new Date();
   const updated = await db.planItem.update({
-    where: { id: item.id },
+    where: {
+      id: item.id, siteId: input.siteId, projectId: item.projectId,
+      status: item.status, updatedAt: item.updatedAt,
+      site: { projectId: item.projectId, retiredAt: null }, project: { retiredAt: null },
+    },
     data: { status: input.decision, decidedBy, decidedAt: now },
     select: { id: true, key: true, status: true, decidedBy: true, decidedAt: true },
+  }).catch(error => {
+    if (error?.code === "P2025") throw new Error("cannot save a changed or inactive plan item");
+    throw error;
   });
   return {
     id: updated.id,

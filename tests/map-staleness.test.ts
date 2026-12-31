@@ -1,81 +1,205 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { mapStaleness } from "@/lib/research/map-staleness";
+import {
+  consumesBundle,
+  mapStaleness,
+  matchesMapScope,
+  readLatestTopicMapStaleness,
+  readTopicMapStaleness,
+  usableTopicMap,
+} from "@/lib/research/map-staleness";
+import type { TopicMap } from "@/lib/research/topic-map";
 
-/**
- * A topic map is a projection of the evidence that existed when it ran. These
- * tests are the three things a reader needs to be able to tell apart:
- *
- *   the map read the latest bundle   -> current
- *   a newer bundle exists than it read -> stale
- *   there is no bundle at all        -> no-bundle, which is not "no demand"
- */
+const completion = "2026-11-05T05:57:00.000Z";
+const revision = {
+  siteId: "site-1",
+  projectId: "project-1",
+  domain: "example.test",
+  month: "2026-11",
+  bundleRunId: "bundle-1",
+  bundleCompletedAt: completion,
+};
+
+function topicMap(overrides: Partial<TopicMap> = {}): TopicMap {
+  return {
+    siteId: revision.siteId,
+    projectId: revision.projectId,
+    domain: "example.test",
+    month: revision.month,
+    generatedAt: "2026-11-05T06:00:00.000Z",
+    inputs: { bundleRunId: revision.bundleRunId, bundleCompletedAt: completion },
+    clusters: [{ slug: "topic-one", queries: ["query one"], pages: [] }],
+    marketScope: { kind: "national", country: "US" },
+    ...overrides,
+  } as TopicMap;
+}
 
 describe("map staleness", () => {
-  it("is current when the map consumed the latest completed bundle", () => {
-    expect(mapStaleness({ mapBundleRunId: "bundle-a", latestBundleRunId: "bundle-a" })).toBe("current");
+  it("is current when the consumed bundle id and completion revision match", () => {
+    expect(mapStaleness({
+      mapBundleRunId: "bundle-1",
+      mapBundleCompletedAt: completion,
+      latestBundleRunId: "bundle-1",
+      latestBundleCompletedAt: new Date(completion),
+      latestBundleStatus: "COMPLETED",
+    })).toBe("current");
   });
 
-  it("is stale when a later bundle exists than the one the map read", () => {
-    expect(mapStaleness({ mapBundleRunId: "bundle-a", latestBundleRunId: "bundle-b" })).toBe("stale");
+  it("is stale when the same bundle id has a newer completion revision", () => {
+    expect(mapStaleness({
+      mapBundleRunId: "bundle-1",
+      mapBundleCompletedAt: completion,
+      latestBundleRunId: "bundle-1",
+      latestBundleCompletedAt: new Date("2026-11-06T08:15:00.000Z"),
+      latestBundleStatus: "COMPLETED",
+    })).toBe("stale");
   });
 
-  it("is no-bundle when no completed bundle exists, which is not the same as no demand", () => {
-    expect(mapStaleness({ mapBundleRunId: null, latestBundleRunId: null })).toBe("no-bundle");
+  it("is stale when a different completed bundle exists than the one the map consumed", () => {
+    expect(mapStaleness({
+      mapBundleRunId: "bundle-1",
+      mapBundleCompletedAt: completion,
+      latestBundleRunId: "bundle-2",
+      latestBundleCompletedAt: new Date("2026-11-06T08:15:00.000Z"),
+      latestBundleStatus: "COMPLETED",
+    })).toBe("stale");
   });
 
-  it("treats a partial bundle as evidence that exists", () => {
-    // A partial bundle can hold the keyword metrics, SERP snapshots and competitor ranks
-    // that were paid for, with one section short. Measured 2026-11-25 on alaguillotine: a
-    // partial bundle held 187 keyword metrics, 10 SERP snapshots and 134 competitor ranks
-    // for $0.27 while two AI Overview queries failed at the provider. The map had recorded
-    // that exact run id, and the check still said "no completed bundle exists" — because it
-    // filtered to COMPLETED before comparing. That is the check describing the wrong thing.
-    expect(mapStaleness({ mapBundleRunId: "bundle-a", latestBundleRunId: "bundle-a", latestBundleStatus: "PARTIAL" })).toBe("current");
-    expect(mapStaleness({ mapBundleRunId: "bundle-old", latestBundleRunId: "bundle-a", latestBundleStatus: "PARTIAL" })).toBe("stale");
+  it("reports no-bundle when no evidence-producing bundle exists", () => {
+    expect(mapStaleness({
+      mapBundleRunId: null,
+      mapBundleCompletedAt: null,
+      latestBundleRunId: null,
+      latestBundleCompletedAt: null,
+      latestBundleStatus: null,
+    })).toBe("no-bundle");
   });
 
-  it("still reports no-bundle when nothing was ever stored", () => {
-    // The distinction the state exists for must survive: absent is absent.
-    expect(mapStaleness({ mapBundleRunId: null, latestBundleRunId: null, latestBundleStatus: null })).toBe("no-bundle");
+  it("treats an unproven or malformed consumed revision as stale", () => {
+    expect(mapStaleness({
+      mapBundleRunId: "bundle-1",
+      mapBundleCompletedAt: "not-a-date",
+      latestBundleRunId: "bundle-1",
+      latestBundleCompletedAt: new Date(completion),
+      latestBundleStatus: "COMPLETED",
+    })).toBe("stale");
   });
 
-  it("uses time to clear a legacy map that finished after the bundle", () => {
-    // Maps written before this contract carry no `inputs.bundleRunId`. Time is
-    // the other fact we have: a map that finished after the newest bundle cannot
-    // have missed it, and calling it stale would put a rebuild banner on a site
-    // whose map is already correct. Measured on atelier-harmonie, whose map was
-    // built after its bundle and is reported current.
-    expect(
-      mapStaleness({
-        mapBundleRunId: null,
-        latestBundleRunId: "bundle-b",
-        mapCreatedAt: new Date("2026-11-05T12:20:00Z"),
-        latestBundleCompletedAt: new Date("2026-11-05T05:57:00Z"),
+  it("requires a non-empty usable map with matching site, project, month, and scope shape", () => {
+    expect(usableTopicMap(topicMap(), revision)).toBe(true);
+    expect(usableTopicMap(topicMap({ domain: "other.test" }), revision)).toBe(false);
+    expect(usableTopicMap(topicMap({ projectId: "other-project" }), revision)).toBe(false);
+    expect(usableTopicMap(topicMap({ siteId: "other-site" }), revision)).toBe(false);
+    expect(usableTopicMap(topicMap({ month: "2026-10" }), revision)).toBe(false);
+    expect(usableTopicMap(topicMap({ clusters: [] }), revision)).toBe(false);
+    expect(usableTopicMap(topicMap({ marketScope: null as never }), revision)).toBe(true);
+  });
+
+  it("consumes only the exact scoped bundle revision", () => {
+    expect(consumesBundle(topicMap(), revision)).toBe(true);
+    expect(consumesBundle(topicMap({ inputs: { bundleRunId: "bundle-1", bundleCompletedAt: "2026-11-06T08:15:00.000Z" } }), revision)).toBe(false);
+    expect(consumesBundle(topicMap({ projectId: "other-project" }), revision)).toBe(false);
+    expect(consumesBundle(topicMap({ domain: "other.test" }), revision)).toBe(false);
+  });
+
+  it("matches the active site's project and domain, not only its identifiers", () => {
+    expect(matchesMapScope(topicMap(), revision)).toBe(true);
+    expect(matchesMapScope(topicMap({ domain: "other.test" }), revision)).toBe(false);
+    expect(matchesMapScope(topicMap({ projectId: "other-project" }), revision)).toBe(false);
+  });
+
+  it("scopes monthly map and bundle reads to the board site's project", async () => {
+    const findFirst = vi.fn()
+      .mockResolvedValueOnce({
+        id: "map-run",
+        report: { map: topicMap() },
+        createdAt: new Date("2026-11-05T06:00:00.000Z"),
+        status: "COMPLETED",
       })
-    ).toBe("current");
+      .mockResolvedValueOnce({
+        id: "bundle-1",
+        completedAt: new Date(completion),
+        status: "COMPLETED",
+        report: null,
+      });
+    const result = await readTopicMapStaleness(
+      { researchRun: { findFirst } } as never,
+      { siteId: revision.siteId, projectId: revision.projectId, domain: revision.domain, month: revision.month },
+    );
+    expect(result?.state).toBe("current");
+    expect(findFirst).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      where: expect.objectContaining({
+        siteId: revision.siteId,
+        projectId: revision.projectId,
+        idempotencyKey: `topic-map:${revision.siteId}:${revision.month}`,
+      }),
+    }));
+    expect(findFirst).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      where: expect.objectContaining({
+        siteId: revision.siteId,
+        projectId: revision.projectId,
+      }),
+    }));
   });
 
-  it("reports a legacy map that finished before the bundle as stale", () => {
-    // astridrincon: map 14:52, bundle 17:03 the same day.
-    expect(
-      mapStaleness({
-        mapBundleRunId: null,
-        latestBundleRunId: "bundle-b",
-        mapCreatedAt: new Date("2026-11-21T14:52:00Z"),
-        latestBundleCompletedAt: new Date("2026-11-21T17:03:00Z"),
+  it("rejects a monthly run whose map belongs to another domain", async () => {
+    const findFirst = vi.fn().mockResolvedValue({
+      id: "map-run",
+      report: { map: topicMap({ domain: "other.test" }) },
+      createdAt: new Date("2026-11-05T06:00:00.000Z"),
+      status: "COMPLETED",
+    });
+    const result = await readTopicMapStaleness(
+      { researchRun: { findFirst } } as never,
+      { siteId: revision.siteId, projectId: revision.projectId, domain: revision.domain, month: revision.month },
+    );
+    expect(result).toBeNull();
+    expect(findFirst).toHaveBeenCalledTimes(1);
+  });
+
+  it("pins the latest board lookup to its project and rejects a mismatched domain without fallback", async () => {
+    const findFirst = vi.fn().mockResolvedValueOnce({
+      idempotencyKey: `topic-map:${revision.siteId}:2026-12`,
+      brief: { month: "2026-12" },
+      report: { map: topicMap({ month: "2026-12", domain: "other.test" }) },
+    });
+    const result = await readLatestTopicMapStaleness(
+      { researchRun: { findFirst } } as never,
+      { siteId: revision.siteId, projectId: revision.projectId, domain: revision.domain },
+    );
+    expect(result).toBeNull();
+    expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        siteId: revision.siteId,
+        projectId: revision.projectId,
+        idempotencyKey: { startsWith: `topic-map:${revision.siteId}:` },
+      }),
+    }));
+    expect(findFirst).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["report.bundle.domain", { report: { bundle: { domain: "other.test" } }, brief: { domain: "example.test" } }],
+    ["brief.domain", { report: { bundle: { domain: "example.test" } }, brief: { domain: "other.test" } }],
+  ])("board rejects conflicting %s even when the other receipt domain matches", async (_label, receipt) => {
+    const findFirst = vi.fn()
+      .mockResolvedValueOnce({
+        id: "map-run",
+        report: { map: topicMap() },
+        createdAt: new Date("2026-11-05T06:00:00.000Z"),
+        status: "COMPLETED",
       })
-    ).toBe("stale");
-  });
-
-  it("does not let a legacy map with no recorded input and no times claim freshness", () => {
-    // Neither the id nor the time proves freshness. Unknown is stale, never
-    // current: the cost is a rebuild prompt, the alternative is an empty board
-    // presented as a finding.
-    expect(mapStaleness({ mapBundleRunId: null, latestBundleRunId: "bundle-b" })).toBe("stale");
-  });
-
-  it("treats a map built before any bundle as no-bundle until one completes", () => {
-    expect(mapStaleness({ mapBundleRunId: null, latestBundleRunId: null })).toBe("no-bundle");
+      .mockResolvedValueOnce({
+        id: "bundle-1",
+        completedAt: new Date(completion),
+        status: "COMPLETED",
+        ...receipt,
+      });
+    const result = await readTopicMapStaleness(
+      { researchRun: { findFirst } } as never,
+      { siteId: revision.siteId, projectId: revision.projectId, domain: revision.domain, month: revision.month },
+    );
+    expect(result).toBeNull();
+    expect(findFirst).toHaveBeenCalledTimes(2);
   });
 });

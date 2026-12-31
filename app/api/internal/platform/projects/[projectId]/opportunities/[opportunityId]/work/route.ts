@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
-import { resolveProjectId, resolveSiteId as resolveSite } from "@/lib/platform/platform-ref";
+import { resolveProjectId } from "@/lib/platform/platform-ref";
+import { opportunitySite } from "@/lib/platform/opportunity-site";
 import { authorizedPlatformRequest, noStore, unauthorized } from "@/lib/platform/internal-auth";
 import {
   ExecutionError,
@@ -72,17 +73,8 @@ export async function POST(
     const project = await db.project.findUnique({ where: { id: projectId }, select: { id: true } });
     if (!project) return noStore({ error: "Project not found" }, 404);
 
-    const requestedRef = optionalString(input.siteId, "siteId");
-    const requestedSiteId = requestedRef ? ((await resolveSite(requestedRef)) ?? requestedRef) : null;
-    const site = requestedSiteId
-      ? await db.site.findFirst({ where: { id: requestedSiteId, projectId }, select: { id: true } })
-      : await db.site.findFirst({ where: { projectId }, orderBy: { createdAt: "asc" }, select: { id: true } });
-    if (!site) {
-      return noStore(
-        { error: requestedSiteId ? "Site not found in this project" : "Project has no site" },
-        requestedSiteId ? 404 : 409,
-      );
-    }
+    const site = await opportunitySite(projectId, optionalString(input.siteId, "siteId"));
+    if (site instanceof Response) return site;
 
     const workKind = requiredString(input.workKind, "workKind") as ExecutionWorkKind;
     if (!["code_change", "content", "configuration", "external"].includes(workKind)) {

@@ -13,7 +13,8 @@ function fakeDb(status: string) {
   return {
     db: {
       planItem: {
-        findFirst: vi.fn(async () => ({ id: "item-1", key: "not_ranking:job:buy-alpha", status })),
+        findFirst: vi.fn(async () => ({ id: "item-1", key: "not_ranking:job:buy-alpha", status,
+          projectId: "p", updatedAt: new Date(0) })),
         update,
       },
     } as never,
@@ -39,7 +40,8 @@ describe("plan item decisions", () => {
       decidedAt: now,
     });
     expect(fake.update).toHaveBeenCalledWith({
-      where: { id: "item-1" },
+      where: { id: "item-1", siteId: "site-1", projectId: "p", status: "proposed", updatedAt: new Date(0),
+        site: { projectId: "p", retiredAt: null }, project: { retiredAt: null } },
       data: { status: "accepted", decidedBy: "Alice", decidedAt: now },
       select: { id: true, key: true, status: true, decidedBy: true, decidedAt: true },
     });

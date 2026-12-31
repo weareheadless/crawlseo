@@ -53,8 +53,8 @@ export default async function WorkPage({ params }: Props) {
   }
 
   const [tasks, acceptedAll, deliveryTasks] = await Promise.all([
-    listTasks(db, site.projectId),
-    listOpportunities(db, { projectId: site.projectId, statuses: ["accepted", "in_progress"] }),
+    listTasks(db, site.projectId, siteId),
+    listOpportunities(db, { projectId: site.projectId, siteId, statuses: ["accepted", "in_progress"] }),
     db.agentTask.findMany({
       where: { siteId, status: { notIn: ["CLOSED", "COMPLETED", "CANCELLED"] } },
       orderBy: { createdAt: "desc" },

@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
 import { decrypt, decryptCredential } from "@/lib/encryption";
+import { buildCompetitiveRequest, type CompetitiveRequest } from "@/lib/dataforseo/competitive-requests";
 import {
   resolveDataForSeoLocaleWithFallback,
   type DataForSeoLocaleCatalogEntry,
@@ -160,7 +161,16 @@ export type OrganicSerpResult = {
   }>;
   peopleAlsoAsk: Array<{ question: string; url: string }>;
   relatedSearches: string[];
-  localPack: Array<{ title: string; url: string; rating: number | null }>;
+  localPack: Array<{
+    title: string;
+    url: string;
+    rating: number | null;
+    rank?: number | null;
+    rankAbsolute?: number | null;
+    reviewCount?: number | null;
+    placeId?: string | null;
+  }>;
+  aiOverviews?: Array<{ text: string | null; citations: string[] }>;
 };
 
 export type DataForSeoCandidateMetricsResult = {
@@ -203,9 +213,11 @@ export async function testConnection(login: string, password: string): Promise<b
 // ---------------------------------------------------------------------------
 
 function costMicros(value: unknown): number | null {
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return null;
   const amount = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(amount) || amount < 0) return null;
-  return Math.round(amount * 1_000_000);
+  const micros = Math.round(amount * 1_000_000);
+  return Number.isSafeInteger(micros) ? micros : null;
 }
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -260,10 +272,12 @@ async function dataforseoPostWithMeta(
   login: string,
   password: string,
   endpoint: string,
-  body: unknown[]
-): Promise<{ data: unknown; providerTaskId: string | null; costMicros: number | null }> {
+  body: unknown[],
+  options: { preserveTaskResponse?: boolean; singleAttempt?: boolean } = {},
+): Promise<{ data: unknown; providerTaskId: string | null; costMicros: number | null; refused?: boolean }> {
   let res: Response | null = null;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  const attempts = options.singleAttempt ? 1 : 4;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     res = await fetch(`https://api.dataforseo.com/v3${endpoint}`, {
       method: "POST",
       headers: {
@@ -274,7 +288,7 @@ async function dataforseoPostWithMeta(
     });
     // DataForSEO rate-limits per minute; a burst across queries is normal.
     if (res.status === 429 || res.status >= 500) {
-      if (attempt < 3) {
+      if (attempt < attempts - 1) {
         await new Promise((resolve) => setTimeout(resolve, 1_000 * 2 ** attempt));
         continue;
       }
@@ -284,16 +298,77 @@ async function dataforseoPostWithMeta(
 
   if (!res || !res.ok) {
     console.error(`DataForSEO ${endpoint} error: ${res?.status ?? "no response"} ${res?.statusText ?? ""}`);
+    if (options.preserveTaskResponse) {
+      const raw = res ? await res.text() : null;
+      let parsed: unknown = raw;
+      try { if (raw !== null) parsed = JSON.parse(raw); } catch { /* preserve the raw refusal body */ }
+      const root = asObject(parsed);
+      const task = root && Array.isArray(root.tasks) ? asObject(root.tasks[0]) : null;
+      return {
+        data: parsed,
+        providerTaskId: typeof task?.id === "string" ? task.id : null,
+        costMicros: costMicros(task?.cost ?? root?.cost),
+        refused: true,
+      };
+    }
     return { data: null, providerTaskId: null, costMicros: null };
   }
 
-  const json = await res.json() as Record<string, unknown>;
-  if (json.status_code !== 20000) {
-    console.error(`DataForSEO ${endpoint} API error:`, json.status_message);
+  let parsed: unknown;
+  if (options.preserveTaskResponse) {
+    const raw = await res.text();
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      // A successful HTTP response with malformed JSON may still represent a
+      // billable task. Keep its bytes instead of collapsing it into refusal.
+      return { data: raw, providerTaskId: null, costMicros: null, refused: false };
+    }
+  } else {
+    parsed = await res.json();
+  }
+  const json = asObject(parsed);
+  if (!json) {
+    if (options.preserveTaskResponse) {
+      return { data: parsed, providerTaskId: null, costMicros: null, refused: false };
+    }
+    return { data: null, providerTaskId: null, costMicros: null };
+  }
+  if (!json || typeof json !== "object" || json.status_code !== 20000) {
+    if (options.preserveTaskResponse) {
+      const task = Array.isArray(json.tasks) ? asObject(json.tasks[0]) : null;
+      const rootStatus = Number(json.status_code);
+      const hasExplicitStatus = (typeof json.status_code === "number" || typeof json.status_code === "string")
+        && Number.isFinite(rootStatus);
+      const taskStatus = task?.status_code;
+      const taskStatusNumber = Number(taskStatus);
+      const taskHasExplicitStatus = (typeof taskStatus === "number" || typeof taskStatus === "string")
+        && Number.isFinite(taskStatusNumber);
+      const providerRefused = (hasExplicitStatus && rootStatus !== 20000)
+        || (taskHasExplicitStatus && taskStatusNumber !== 20000);
+      return {
+        data: parsed,
+        providerTaskId: typeof task?.id === "string" ? task.id : null,
+        costMicros: costMicros(task?.cost ?? json.cost),
+        refused: providerRefused,
+      };
+    }
+    console.error(`DataForSEO ${endpoint} API error:`, json?.status_message);
     return { data: null, providerTaskId: null, costMicros: null };
   }
 
   const task = Array.isArray(json.tasks) ? asObject(json.tasks[0]) : null;
+  if (options.preserveTaskResponse) {
+    const taskStatus = Number(task?.status_code);
+    const hasTaskStatus = (typeof task?.status_code === "number" || typeof task?.status_code === "string")
+      && Number.isFinite(taskStatus);
+    return {
+      data: parsed,
+      providerTaskId: typeof task?.id === "string" ? task.id : null,
+      costMicros: costMicros(task?.cost ?? json.cost),
+      refused: Boolean(hasTaskStatus && taskStatus !== 20000),
+    };
+  }
   if (!task) throw new Error("DATAFORSEO_TASK_MISSING");
   const taskStatusCode = Number(task.status_code);
   if (!Number.isFinite(taskStatusCode) || taskStatusCode !== 20000) {
@@ -307,11 +382,63 @@ async function dataforseoPostWithMeta(
   };
 }
 
+export type DataForSeoCompetitiveResponse =
+  | {
+      kind: "response";
+      rawResponse: unknown;
+      taskResult: unknown | null;
+      providerTaskId: string | null;
+      costMicros: number | null;
+    }
+  | {
+      kind: "refused";
+      rawResponse: unknown;
+      taskResult: unknown | null;
+      providerTaskId: string | null;
+      costMicros: number | null;
+    };
+
+/**
+ * Send exactly the validated task for a competitive request and preserve the
+ * provider's raw response for downstream settlement and interpretation.
+ *
+ * The caller must hold a reservation for this already-approved request before
+ * invoking this function. This function performs no reservation, retry policy,
+ * request selection, or geographic authorization.
+ */
+export async function executeDataForSeoCompetitiveRequest(
+  projectId: string,
+  request: CompetitiveRequest,
+): Promise<DataForSeoCompetitiveResponse> {
+  const built = buildCompetitiveRequest(request);
+  const credentials = await credentialsForProject(projectId);
+  const response = await dataforseoPostWithMeta(
+    credentials.login,
+    credentials.password,
+    built.path.replace(/^\/v3/, ""),
+    [built.task],
+    { preserveTaskResponse: true, singleAttempt: true },
+  );
+  const root = asObject(response.data);
+  const task = root && Array.isArray(root.tasks) ? asObject(root.tasks[0]) : null;
+  const common = {
+    rawResponse: response.data,
+    taskResult: task && Object.prototype.hasOwnProperty.call(task, "result") ? task.result : null,
+    providerTaskId: response.providerTaskId,
+    costMicros: response.costMicros,
+  };
+  return response.refused
+    ? { kind: "refused", ...common }
+    : { kind: "response", ...common };
+}
+
 async function dataforseoGetJson(
   login: string,
   password: string,
-  endpoint: string
+  endpoint: string,
+  beforeDispatch?: () => void | Promise<void>,
 ): Promise<unknown> {
+  await beforeDispatch?.();
   const response = await fetch(`https://api.dataforseo.com/v3${endpoint}`, {
     method: "GET",
     headers: { Authorization: authHeader(login, password) },
@@ -402,37 +529,93 @@ function normalizeOrganicSerp(data: unknown): OrganicSerpResult | null {
   const nestedItems = (type: string) => items
     .filter((item) => item?.type === type)
     .flatMap((item) => Array.isArray(item?.items) ? item.items.map(asObject).filter(Boolean) : []);
+  const localEntries = items.flatMap((item) => item?.type !== "local_pack"
+    ? []
+    : [
+        ...(item.title || item.url || item.place_id ? [item] : []),
+        ...(Array.isArray(item.items) ? item.items.map(asObject).filter(Boolean) : []),
+      ]);
+  const localPack = new Map<string, NonNullable<OrganicSerpResult["localPack"][number]>>();
+  for (const item of localEntries) {
+    if (!item) continue;
+    const ratingObject = asObject(item.rating);
+    const title = String(item.title ?? "");
+    const url = String(item.url ?? item.link ?? "");
+    const placeId = typeof item.place_id === "string" ? item.place_id : null;
+    const entry: NonNullable<OrganicSerpResult["localPack"][number]> = {
+      title,
+      url,
+      rating: asNumber(ratingObject?.value ?? ratingObject?.rating ?? item.rating),
+      ...(asNumber(item.rank_group) !== null ? { rank: asNumber(item.rank_group) } : {}),
+      ...(asNumber(item.rank_absolute) !== null ? { rankAbsolute: asNumber(item.rank_absolute) } : {}),
+      ...(asNumber(ratingObject?.votes_count ?? ratingObject?.review_count ?? item.reviews_count ?? item.review_count) !== null
+        ? { reviewCount: asNumber(ratingObject?.votes_count ?? ratingObject?.review_count ?? item.reviews_count ?? item.review_count) }
+        : {}),
+      ...(placeId ? { placeId } : {}),
+    };
+    const key = JSON.stringify([placeId, url, title]);
+    if (!localPack.has(key)) localPack.set(key, entry);
+  }
+  const overviewItems = items.filter((item) => item?.type === "ai_overview");
+  const aiOverviews = overviewItems.map((item) => {
+    const text = [item?.text, item?.markdown, item?.description, item?.title]
+      .find((value): value is string => typeof value === "string" && Boolean(value.trim())) ?? null;
+    const citations: string[] = [];
+    const addUrl = (value: unknown) => {
+      if (typeof value !== "string" || !value.trim()) return;
+      try {
+        const raw = value.trim();
+        const parsed = new URL(raw);
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") citations.push(raw);
+      } catch { /* Ignore non-URL provider references. */ }
+    };
+    const walkReferences = (value: unknown) => {
+      if (Array.isArray(value)) {
+        for (const child of value) walkReferences(child);
+      } else {
+        const record = asObject(value);
+        if (!record) return;
+        for (const key of ["url", "link", "source_url"]) addUrl(record[key]);
+        for (const key of ["items", "references", "sources", "citations"]) walkReferences(record[key]);
+      }
+    };
+    walkReferences(item);
+    if (text) {
+      const pattern = /\]\((https?:\/\/[^)\s]+)\)|(?<![("])\bhttps?:\/\/[^\s<>"')]+/g;
+      for (const match of text.matchAll(pattern)) addUrl((match[1] ?? match[0]).replace(/[.,;:!?]+$/, ""));
+    }
+    return { text, citations: [...new Set(citations)] };
+  });
 
   return {
-    query: String(result.keyword ?? "").slice(0, 120),
+    query: String(result.keyword ?? ""),
     checkedAt: typeof result.datetime === "string" ? result.datetime.slice(0, 80) : null,
     itemTypes: Array.isArray(result.item_types)
-      ? result.item_types.slice(0, 30).map((value) => String(value).slice(0, 50))
+      ? result.item_types.map((value) => String(value))
       : [],
     organic: items
       .filter((item) => item?.type === "organic")
       .map((item) => ({
         rank: asNumber(item?.rank_group),
         rankAbsolute: asNumber(item?.rank_absolute),
-        domain: String(item?.domain ?? "").slice(0, 253),
-        title: String(item?.title ?? "").slice(0, 500),
-        url: String(item?.url ?? "").slice(0, 2_000),
-        description: String(item?.description ?? "").slice(0, 1_000),
-        breadcrumb: typeof item?.breadcrumb === "string" ? item.breadcrumb.slice(0, 2_000) : null,
-        websiteName: typeof item?.website_name === "string" ? item.website_name.slice(0, 253) : null,
+        domain: String(item?.domain ?? ""),
+        title: String(item?.title ?? ""),
+        url: String(item?.url ?? ""),
+        description: String(item?.description ?? ""),
+        breadcrumb: typeof item?.breadcrumb === "string" ? item.breadcrumb : null,
+        websiteName: typeof item?.website_name === "string" ? item.website_name : null,
       })),
-    peopleAlsoAsk: nestedItems("people_also_ask").slice(0, 8).map((item) => ({
-      question: String(item?.title ?? "").slice(0, 500),
-      url: String(item?.url ?? "").slice(0, 2_000),
-    })),
-    relatedSearches: nestedItems("related_searches")
-      .slice(0, 10)
-      .map((item) => String(item?.title ?? "").slice(0, 300)),
-    localPack: nestedItems("local_pack").slice(0, 5).map((item) => ({
-      title: String(item?.title ?? "").slice(0, 500),
-      url: String(item?.url ?? "").slice(0, 2_000),
-      rating: asNumber(item?.rating),
-    })),
+    peopleAlsoAsk: items.filter((item) => item?.type === "people_also_ask" && !Array.isArray(item.items) && (item.title || item.question))
+      .map((item) => ({ question: String(item?.title ?? item?.question ?? ""), url: String(item?.url ?? item?.link ?? "") }))
+      .concat(nestedItems("people_also_ask").map((item) => ({
+        question: String(item?.title ?? item?.question ?? ""),
+        url: String(item?.url ?? item?.link ?? ""),
+      }))),
+    relatedSearches: items.filter((item) => item?.type === "related_searches" && !Array.isArray(item.items) && (item.title || item.keyword))
+      .map((item) => String(item?.title ?? item?.keyword ?? ""))
+      .concat(nestedItems("related_searches").map((item) => String(item?.title ?? item?.keyword ?? ""))),
+    localPack: [...localPack.values()],
+    ...(aiOverviews.length ? { aiOverviews } : {}),
   };
 }
 
@@ -528,7 +711,8 @@ async function markDataForSeoGrantValidated(grantId: string): Promise<void> {
 async function loadDataForSeoLocaleCatalog(
   grantId: string,
   login: string,
-  password: string
+  password: string,
+  beforeDispatch?: () => void | Promise<void>,
 ): Promise<DataForSeoLocaleCatalogEntry[]> {
   const cached = localeCatalogCache.get(grantId);
   if (cached && cached.expiresAt > Date.now()) return cached.entries;
@@ -537,7 +721,12 @@ async function loadDataForSeoLocaleCatalog(
   if (existing) return existing;
 
   const request = (async () => {
-    const data = await dataforseoGetJson(login, password, DATAFORSEO_LOCALE_CATALOG_ENDPOINT);
+    const data = await dataforseoGetJson(
+      login,
+      password,
+      DATAFORSEO_LOCALE_CATALOG_ENDPOINT,
+      beforeDispatch,
+    );
     const entries = parseDataForSeoLocaleCatalog(data);
     localeCatalogCache.set(grantId, {
       entries,
@@ -554,20 +743,29 @@ async function loadDataForSeoLocaleCatalog(
   }
 }
 
-export async function getDataForSeoLocaleCatalog(projectId: string): Promise<DataForSeoLocaleCatalogEntry[]> {
+export async function getDataForSeoLocaleCatalog(
+  projectId: string,
+  beforeDispatch?: () => void | Promise<void>,
+): Promise<DataForSeoLocaleCatalogEntry[]> {
   const credentials = await credentialsForProject(projectId);
-  return loadDataForSeoLocaleCatalog(credentials.grantId, credentials.login, credentials.password);
+  return loadDataForSeoLocaleCatalog(
+    credentials.grantId,
+    credentials.login,
+    credentials.password,
+    beforeDispatch,
+  );
 }
 
 export async function resolveDataForSeoLocale(
   projectId: string,
   language: unknown,
-  country: unknown
+  country: unknown,
+  beforeDispatch?: () => void | Promise<void>,
 ): Promise<ResolvedDataForSeoLocale> {
   // Exact pair first; when DataForSEO does not offer it, one axis is sacrificed
   // and recorded instead of failing the caller.
   return resolveDataForSeoLocaleWithFallback(
-    await getDataForSeoLocaleCatalog(projectId),
+    await getDataForSeoLocaleCatalog(projectId, beforeDispatch),
     language,
     country
   );

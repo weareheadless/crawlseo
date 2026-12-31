@@ -52,14 +52,15 @@ export function isGatewayCreditExhausted(status: number | undefined, body: strin
  */
 export function isGatewayExhausted(status: number, body: string): boolean {
   const text = (body || "").toLowerCase();
-  // Some accounts/models are text-only. Only treat a 400 as account-specific
-  // when the response explicitly says it cannot handle the image/multimodal payload.
+  // Model entitlement is account-specific and does not establish spent credit.
+  const unsupportedModel = status === 400 &&
+    (/"code"\s*:\s*"unsupported_model"/.test(text) || /\bmodel \S+ isn't included in opencode go\b/.test(text));
   const unsupportedImage =
     status === 400 &&
     /\b(image|vision|multimodal|content[- ]type)\b/.test(text) &&
     /\b(unsupported|not supported|not enabled|does not support|cannot|can't|invalid|only accepts|must be)\b/.test(text);
   return (
-    unsupportedImage ||
+    unsupportedImage || unsupportedModel ||
     EXHAUSTED_HINTS.some((hint) => text.includes(hint)) ||
     EXHAUSTED_STATUS.has(status) ||
     status >= 500

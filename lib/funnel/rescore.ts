@@ -50,6 +50,8 @@ export type RescoreDb = Pick<PrismaClient, "opportunity" | "demandMapCluster" | 
 export type RescoreScope = {
   /** One project. The pipeline passes the site's project; the sweep walks every one. */
   projectId: string;
+  /** Explicit site ownership. Without it, the sweep visits active project sites. */
+  siteId?: string;
   /** Include rows a person accepted or is working. Off by default, and deliberate. */
   includeHumanOwned?: boolean;
   /**
@@ -119,10 +121,10 @@ function sameStoredInputs(stored: unknown, next: unknown): boolean {
  * Null when no evidence states one, which stays null: a missing window is a missing
  * measurement, and assuming 30 days is the defect #254 records.
  */
-async function readMeasuredWindowDays(db: RescoreDb, projectId: string): Promise<number | null> {
+async function readMeasuredWindowDays(db: RescoreDb, projectId: string, siteId: string): Promise<number | null> {
   if (typeof db.evidenceRecord?.findMany !== "function") return null;
   const evidence = await db.evidenceRecord.findMany({
-    where: { projectId, kind: "keyword_rank" as never, supersededById: null },
+    where: { projectId, siteId, kind: "keyword_rank" as never, supersededById: null },
     select: { dimensions: true },
   });
   let longest: number | null = null;
@@ -133,6 +135,15 @@ async function readMeasuredWindowDays(db: RescoreDb, projectId: string): Promise
     longest = longest == null ? dimensions.windowDays : Math.max(longest, dimensions.windowDays);
   }
   return longest;
+}
+
+function addResults(a: RescoreResult, b: RescoreResult): RescoreResult {
+  a.changed += b.changed;
+  a.unchanged += b.unchanged;
+  a.humanOwned += b.humanOwned;
+  a.unscorable += b.unscorable;
+  a.movements.push(...b.movements);
+  return a;
 }
 
 /**
@@ -217,16 +228,38 @@ export async function rescoreProjectOpportunities(
     movements: [],
   };
 
+  if (!scope.siteId) {
+    const sites = await db.site.findMany({
+      where: { projectId: scope.projectId, retiredAt: null },
+      select: { id: true },
+    });
+    for (const site of sites) {
+      addResults(result, await rescoreProjectOpportunities(db, { ...scope, siteId: site.id }));
+    }
+    result.movements.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+    return result;
+  }
+  const siteId = scope.siteId;
+  const site = await db.site.findUnique({
+    where: { id: siteId },
+    select: { id: true, projectId: true, retiredAt: true },
+  });
+  if (!site || site.projectId !== scope.projectId || site.retiredAt) {
+    throw new Error(`site ${siteId} is not an active site in project ${scope.projectId}`);
+  }
+
   const rows = await db.opportunity.findMany({
-    where: { projectId: scope.projectId },
+    where: { projectId: scope.projectId, siteId },
     select: {
       id: true,
       title: true,
       status: true,
       scoreValue: true,
+      assessmentVersion: true,
       scoreInputs: true,
       evidenceClass: true,
       clusterId: true,
+      updatedAt: true,
     },
   });
 
@@ -256,12 +289,12 @@ export async function rescoreProjectOpportunities(
    * Read from `keyword_rank` evidence with the previous window excluded: the comparison
    * window is not the measurement being scored.
    */
-  const windowDays = await readMeasuredWindowDays(db, scope.projectId);
+  const windowDays = await readMeasuredWindowDays(db, scope.projectId, siteId);
 
   const clusterIds = [...new Set(rows.map((row) => row.clusterId).filter((id): id is string => id != null))];
   const clusters = clusterIds.length
     ? await db.demandMapCluster.findMany({
-        where: { id: { in: clusterIds } },
+        where: { projectId: scope.projectId, siteId, id: { in: clusterIds } },
         select: { id: true, slug: true, intent: true, businessRelevance: true },
       })
     : [];
@@ -290,10 +323,9 @@ export async function rescoreProjectOpportunities(
       return [cluster.id, typeof relevance.offerKey === "string" ? relevance.offerKey : null];
     })
   );
-  const siteForOffers = await db.site.findFirst({ where: { projectId: scope.projectId }, select: { id: true } });
   const declaredOffers = readOfferValues(
-    siteForOffers
-      ? (await db.siteProfile.findUnique({ where: { siteId: siteForOffers.id }, select: { constraints: true } }))?.constraints ?? null
+    siteId
+      ? (await db.siteProfile.findUnique({ where: { siteId }, select: { constraints: true } }))?.constraints ?? null
       : null
   );
 
@@ -336,7 +368,8 @@ export async function rescoreProjectOpportunities(
      * score used was never written back.
      */
     const inputsChanged = !sameStoredInputs(row.scoreInputs, scored.inputs);
-    if (next === row.scoreValue && scored.evidenceClass === row.evidenceClass && !inputsChanged) {
+    if (row.assessmentVersion === ASSESSMENT_VERSION && next === row.scoreValue &&
+        scored.evidenceClass === row.evidenceClass && !inputsChanged) {
       result.unchanged += 1;
       continue;
     }
@@ -347,12 +380,18 @@ export async function rescoreProjectOpportunities(
       title: row.title,
       from: row.scoreValue,
       to: next,
-      delta: next - (row.scoreValue ?? 0),
+      delta: Math.round((next - (row.scoreValue ?? 0)) * 100) / 100,
     });
 
     if (scope.dryRun) continue;
-    await db.opportunity.update({
-      where: { id: row.id },
+    await db.opportunity.updateMany({
+      where: {
+        id: row.id,
+        projectId: scope.projectId,
+        siteId,
+        status: row.status,
+        updatedAt: row.updatedAt,
+      },
       data: {
         scoreValue: next,
         evidenceClass: scored.evidenceClass,
@@ -402,24 +441,27 @@ export async function rescoreAllProjects(
 ): Promise<Map<string, RescoreResult>> {
   const sites = await db.site.findMany({
     where: { retiredAt: null, projectId: { not: null } },
-    select: { domain: true, projectId: true },
+    select: { id: true, projectId: true },
   });
-  const byProject = new Map<string, string>();
-  for (const site of sites) {
-    if (site.projectId) byProject.set(site.projectId, site.domain);
-  }
 
   const out = new Map<string, RescoreResult>();
-  for (const [projectId] of byProject) {
-    out.set(
-      projectId,
-      await rescoreProjectOpportunities(db, {
-        projectId,
-        includeHumanOwned: opts.includeHumanOwned,
-        dryRun: opts.dryRun,
-      })
-    );
+  for (const site of sites) {
+    if (!site.projectId) continue;
+    const previous = out.get(site.projectId) ?? {
+      changed: 0,
+      unchanged: 0,
+      humanOwned: 0,
+      unscorable: 0,
+      movements: [],
+    };
+    out.set(site.projectId, addResults(previous, await rescoreProjectOpportunities(db, {
+      projectId: site.projectId,
+      siteId: site.id,
+      includeHumanOwned: opts.includeHumanOwned,
+      dryRun: opts.dryRun,
+    })));
   }
+  for (const result of out.values()) result.movements.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
   return out;
 }
 

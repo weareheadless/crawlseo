@@ -1,4 +1,4 @@
-import { JobKind, type PrismaClient } from "@prisma/client";
+import { JobKind, type Prisma, type PrismaClient, type ResearchRunStatus } from "@prisma/client";
 
 /**
  * Recover research runs whose worker or dispatch is gone.
@@ -11,9 +11,8 @@ import { JobKind, type PrismaClient } from "@prisma/client";
  * run is dead, and it decides from the job ledger, not from a timer:
  *
  *   job PENDING / RUNNING   a worker may still finish it        -> untouched
- *   job COMPLETED + rows    the work finished, the status write was lost
- *                                                               -> COMPLETED
- *   job COMPLETED, no rows  the run produced no result at all    -> RUN_STATE_LOST
+ *   job COMPLETED           the run's terminal research state was lost
+ *                                                               -> RUN_STATE_LOST
  *   job FAILED              the last attempt is over             -> JOB_FAILED
  *   no job, RUNNING         nobody will ever pick it up          -> WORKER_LOST
  *   no job, QUEUED          the dispatch never reached a queue   -> DISPATCH_LOST
@@ -39,6 +38,136 @@ export type ResearchRecoveryOptions = {
   queuedGraceMs?: number;
 };
 
+type BundleIdentity = {
+  month: string;
+  domain: string;
+  attemptToken: string;
+  idempotencyKey: string;
+};
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function scheduledBundleIdentity(run: {
+  siteId: string | null;
+  kind: string;
+  idempotencyKey: string | null;
+  brief: unknown;
+  report: unknown;
+}): BundleIdentity | null {
+  const brief = record(run.brief);
+  if (!run.siteId || run.kind !== "SEO" || !brief) return null;
+  const month = brief.month;
+  const domain = brief.domain;
+  const attemptToken = brief.attemptToken;
+  if (typeof month !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month) ||
+      typeof domain !== "string" || !domain.trim() ||
+      typeof attemptToken !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(attemptToken) ||
+      brief.approvalReference !== `scheduled:site-cycle:${month}`) return null;
+  const idempotencyKey = `monthly:${run.siteId}:${month}:bundle`;
+  if (run.idempotencyKey !== idempotencyKey || brief.idempotencyKey !== idempotencyKey) return null;
+  const report = record(run.report);
+  // An explicit resume stores its previous report before taking the new attempt
+  // token. Even if its approval text happens to match, it is not a scheduler run.
+  if (report) return null;
+  return { month, domain, attemptToken, idempotencyKey };
+}
+
+async function reapScheduledBundle(
+  db: PrismaClient,
+  run: {
+    id: string; siteId: string | null; projectId: string | null; kind: string;
+    status: ResearchRunStatus; updatedAt: Date; promptVersion: string;
+    idempotencyKey: string | null; brief: unknown; report: unknown;
+    startedAt: Date | null;
+  },
+  now: Date,
+  graceMs: number,
+  result: ResearchRecoveryResult,
+): Promise<void> {
+  const identity = scheduledBundleIdentity(run);
+  if (!identity || !run.siteId || !run.projectId || !run.startedAt ||
+      now.getTime() - run.startedAt.getTime() <= graceMs) return;
+
+  const job = await db.job.findUnique({
+    where: {
+      siteId_kind_idempotencyKey: {
+        siteId: run.siteId,
+        kind: JobKind.BUNDLE,
+        idempotencyKey: `cycle:${identity.month}:bundle`,
+      },
+    },
+    select: { id: true, projectId: true, status: true, attempts: true, updatedAt: true, payload: true },
+  });
+  const canonicalJobWhere = {
+    siteId: run.siteId,
+    projectId: run.projectId,
+    kind: JobKind.BUNDLE,
+    idempotencyKey: `cycle:${identity.month}:bundle`,
+  };
+  if (job) {
+    const payload = record(job.payload);
+    if (job.projectId !== run.projectId ||
+        !payload || payload.month !== identity.month ||
+        payload.domain !== identity.domain ||
+        payload.approval !== `scheduled:site-cycle:${identity.month}` ||
+        payload.reuseOnly === true ||
+        !Number.isSafeInteger(job.attempts) || job.attempts < 1) return;
+    if (job.status !== "FAILED" && job.status !== "COMPLETED") return;
+  }
+
+  const errorCode = !job ? "WORKER_LOST" : job.status === "FAILED" ? "JOB_FAILED" : "RUN_STATE_LOST";
+  const siteJobGuard = job
+    ? {
+        some: {
+          ...canonicalJobWhere,
+          id: job.id,
+          status: job.status,
+          attempts: job.attempts,
+          updatedAt: job.updatedAt,
+          payload: { equals: record(job.payload) as Prisma.InputJsonObject },
+        },
+      }
+    : { none: canonicalJobWhere };
+  const updated = await db.researchRun.updateMany({
+    where: {
+      id: run.id,
+      siteId: run.siteId,
+      projectId: run.projectId,
+      kind: "SEO",
+      status: "RUNNING",
+      promptVersion: "monthly-bundle-v1",
+      idempotencyKey: identity.idempotencyKey,
+      updatedAt: run.updatedAt,
+      AND: [
+        { brief: { path: ["approvalReference"], equals: `scheduled:site-cycle:${identity.month}` } },
+        { brief: { path: ["month"], equals: identity.month } },
+        { brief: { path: ["domain"], equals: identity.domain } },
+        { brief: { path: ["idempotencyKey"], equals: identity.idempotencyKey } },
+        { brief: { path: ["attemptToken"], equals: identity.attemptToken } },
+      ],
+      site: {
+        is: {
+          id: run.siteId,
+          projectId: run.projectId,
+          domain: identity.domain,
+          retiredAt: null,
+          project: { is: { retiredAt: null } },
+          jobs: siteJobGuard,
+        },
+      },
+    },
+    data: { status: "FAILED", stage: "failed", errorCode, completedAt: now },
+  });
+  if (updated.count !== 1) return;
+  result.failed += 1;
+  result.details.push(`${run.id} ${errorCode} (running ${ageLabel(run.startedAt, now)})`);
+}
+
 const DEFAULT_RUNNING_GRACE_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_QUEUED_GRACE_MS = 30 * 60 * 1000;
 /**
@@ -59,18 +188,19 @@ function ageLabel(anchor: Date, now: Date): string {
 
 async function failRun(
   db: PrismaClient,
-  runId: string,
+  run: { id: string; status: ResearchRunStatus; updatedAt: Date; promptVersion: string },
   errorCode: string,
   now: Date,
   label: string,
   result: ResearchRecoveryResult
 ): Promise<void> {
-  await db.researchRun.update({
-    where: { id: runId },
+  const updated = await db.researchRun.updateMany({
+    where: { id: run.id, status: run.status, updatedAt: run.updatedAt, promptVersion: run.promptVersion },
     data: { status: "FAILED", stage: "failed", errorCode, completedAt: now },
   });
+  if (updated.count !== 1) return;
   result.failed += 1;
-  result.details.push(`${runId} ${errorCode} (${label})`);
+  result.details.push(`${run.id} ${errorCode} (${label})`);
 }
 
 export async function reapStaleResearchRuns(
@@ -82,10 +212,19 @@ export async function reapStaleResearchRuns(
   const queuedGraceMs = options.queuedGraceMs ?? DEFAULT_QUEUED_GRACE_MS;
 
   const runs = await db.researchRun.findMany({
-    where: { status: { in: ["RUNNING", "QUEUED"] } },
+    where: {
+      status: { in: ["RUNNING", "QUEUED"] },
+      OR: [
+        { promptVersion: "research-v1" },
+        { status: "RUNNING", promptVersion: "monthly-bundle-v1", kind: "SEO" },
+      ],
+    },
     orderBy: { createdAt: "asc" },
     take: MAX_RUNS_PER_PASS,
-    select: { id: true, status: true, createdAt: true, startedAt: true },
+    select: {
+      id: true, siteId: true, projectId: true, kind: true, status: true, createdAt: true,
+      startedAt: true, updatedAt: true, promptVersion: true, idempotencyKey: true, brief: true, report: true,
+    },
   });
 
   const result: ResearchRecoveryResult = {
@@ -95,9 +234,16 @@ export async function reapStaleResearchRuns(
     claimsReleased: 0,
     details: [],
   };
+  if (runs.length === MAX_RUNS_PER_PASS) {
+    result.details.push(`recovery backlog capped at ${MAX_RUNS_PER_PASS}; additional eligible runs may remain`);
+  }
 
   for (const run of runs) {
     try {
+      if (run.promptVersion === "monthly-bundle-v1") {
+        await reapScheduledBundle(db, run, now, runningGraceMs, result);
+        continue;
+      }
       const running = run.status === "RUNNING";
       // RUNNING is measured from when work began, QUEUED from when it was
       // created: a run that never started has no other clock.
@@ -141,30 +287,9 @@ export async function reapStaleResearchRuns(
       });
 
       if (job?.status === "COMPLETED") {
-        const findings = await db.researchFinding.count({ where: { runId: run.id } });
-        if (findings > 0) {
-          // The work is on disk: report it as what it is. Recomputing the counts
-          // from the rows is what makes the repaired run honest; the run row's
-          // own counters never got their final write.
-          const sources = await db.researchSource.count({ where: { runId: run.id } });
-          await db.researchRun.update({
-            where: { id: run.id },
-            data: {
-              status: "COMPLETED",
-              stage: "completed",
-              errorCode: null,
-              completedAt: job.updatedAt,
-              findingCount: findings,
-              sourceCount: sources,
-            },
-          });
-          result.reconciled += 1;
-          result.details.push(`${run.id} COMPLETED (${findings} finding(s), ${sources} source(s), ${label})`);
-          continue;
-        }
-        // Completed with nothing to show: the run never produced a result, and
-        // presenting it as success would claim research that does not exist.
-        await failRun(db, run.id, "RUN_STATE_LOST", now, label, result);
+        // Findings are evidence, not proof that the research run reached its
+        // terminal state. In particular, COMPLETED can authorize downstream work.
+        await failRun(db, run, "RUN_STATE_LOST", now, label, result);
         continue;
       }
 
@@ -175,7 +300,7 @@ export async function reapStaleResearchRuns(
 
       await failRun(
         db,
-        run.id,
+        run,
         job ? "JOB_FAILED" : running ? "WORKER_LOST" : "DISPATCH_LOST",
         now,
         label,

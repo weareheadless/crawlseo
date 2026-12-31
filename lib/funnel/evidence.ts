@@ -39,6 +39,16 @@ export type MetricValue = {
 export type EvidenceDimensionValue = string | number | boolean | null | string[] | number[];
 export type EvidenceDimensions = Record<string, EvidenceDimensionValue>;
 
+/** Guard against a missing filter (Prisma omits undefined), retired owners and reassigned sites. */
+export function activeSiteEvidence(projectId: string, siteId: string) {
+  if (!projectId?.trim() || !siteId?.trim()) throw new Error("Evidence requires projectId and siteId");
+  return {
+    projectId, siteId,
+    site: { projectId, retiredAt: null, project: { retiredAt: null } },
+    supersededById: null,
+  } satisfies Prisma.EvidenceRecordWhereInput;
+}
+
 export type EvidenceRecordPayload = {
   projectId: string;
   siteId?: string | null;
@@ -59,6 +69,7 @@ export const PROVIDER_COLLECTED_KINDS: ReadonlySet<string> = new Set([
   "serp_snapshot",
   "serp_features",
   "competitor_rank",
+  "competitive_snapshot",
   "backlink_profile",
   "share_of_voice",
   "keyword_universe_membership",
@@ -66,6 +77,22 @@ export const PROVIDER_COLLECTED_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 export function computeObservationHash(payload: EvidenceRecordPayload): string {
+  const canonical = JSON.stringify({
+    projectId: payload.projectId,
+    siteId: payload.siteId ?? null,
+    kind: payload.kind,
+    observedAt: payload.observedAt.toISOString(),
+    dimensions: sorted(payload.dimensions),
+    metrics: sortedMetrics(payload.metrics),
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+/**
+ * Hash written before site scope was part of identity. Kept only for a
+ * site-qualified lookup whose stored owner is verified by the database row.
+ */
+function legacyObservationHash(payload: EvidenceRecordPayload): string {
   const canonical = JSON.stringify({
     projectId: payload.projectId,
     kind: payload.kind,
@@ -487,7 +514,9 @@ export async function currentEvidence(db: EvidenceDb, options: CurrentEvidenceOp
   return out;
 }
 
-export type EvidenceDb = Pick<PrismaClient, "evidenceRecord" | "rawProviderResponse">;export type StoredEvidenceRecord = {
+export type EvidenceDb = Pick<PrismaClient, "evidenceRecord" | "rawProviderResponse">;
+
+export type StoredEvidenceRecord = {
   id: string;
   kind: EvidenceRecordKind;
   projectId: string;
@@ -512,7 +541,7 @@ export async function storeEvidenceRecord(
   }
   if (PROVIDER_COLLECTED_KINDS.has(input.kind)) {
     const providerMetrics = Object.entries(input.metrics).filter(([, metric]) => metric.source === "provider");
-    if (providerMetrics.length > 0) {
+    if (providerMetrics.length > 0 || input.kind === "competitive_snapshot") {
       if (!input.rawResponseId) {
         throw new Error(
           `provider-sourced metrics require a raw response reference (provenance); kind "${input.kind}"`
@@ -525,7 +554,10 @@ export async function storeEvidenceRecord(
       if (!raw) {
         throw new Error("raw provider response not found");
       }
-      if (raw.costMicros == null) {
+      if (input.kind === "competitive_snapshot" && raw.status !== "succeeded") {
+        throw new Error("competitive snapshots require a successful provider response");
+      }
+      if (raw.costMicros == null && input.kind !== "competitive_snapshot") {
         throw new Error("provider-sourced evidence requires the raw response to record its cost (provenance)");
       }
     }
@@ -536,6 +568,36 @@ export async function storeEvidenceRecord(
   validateAgainstRegistry(input);
 
   const observationHash = computeObservationHash(input);
+  // Reuse pre-site-identity rows only after proving the stored site owner.
+  // This keeps retries idempotent for legacy rows without letting an unknown
+  // or different site inherit their identity.
+  const legacy = await db.evidenceRecord.findUnique({
+    where: {
+      projectId_kind_observationHash: {
+        projectId: input.projectId,
+        kind: input.kind,
+        observationHash: legacyObservationHash(input),
+      },
+    },
+    select: {
+      id: true,
+      kind: true,
+      projectId: true,
+      siteId: true,
+      observedAt: true,
+      observationHash: true,
+      supersededById: true,
+    },
+  });
+  if (
+    legacy &&
+    legacy.projectId === input.projectId &&
+    legacy.kind === input.kind &&
+    (legacy.siteId ?? null) === (input.siteId ?? null)
+  ) {
+    return legacy;
+  }
+
   const record = await db.evidenceRecord.upsert({
     where: {
       projectId_kind_observationHash: {
@@ -577,6 +639,17 @@ export async function supersedeEvidenceRecord(
   supersededId: string,
   replacement: EvidenceRecordPayload
 ): Promise<StoredEvidenceRecord> {
+  const previous = await db.evidenceRecord.findUnique({
+    where: { id: supersededId },
+    select: { projectId: true, siteId: true },
+  });
+  if (
+    !previous ||
+    previous.projectId !== replacement.projectId ||
+    (previous.siteId ?? null) !== (replacement.siteId ?? null)
+  ) {
+    throw new Error("evidence supersession requires matching project and site ownership");
+  }
   const replacementRecord = await storeEvidenceRecord(db, replacement);
   await db.evidenceRecord.update({
     where: { id: supersededId },

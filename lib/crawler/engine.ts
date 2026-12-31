@@ -9,7 +9,7 @@ import https from "node:https";
 import { isIP } from "node:net";
 import { Readable } from "node:stream";
 import { db } from "@/lib/db";
-import type { IssueSeverity, IssueType } from "@prisma/client";
+import type { IssueSeverity, IssueType, Prisma } from "@prisma/client";
 import robotsParser from "robots-parser";
 import { REMEDIATION } from "./remediation";
 import { buildIssuePriorities, computeHealthScore } from "./health";
@@ -1882,9 +1882,61 @@ async function executeCrawl(
         )
       : 0;
 
-  /* ---- Persist AuditPage records ---- */
+  /* ---- Persist AuditLink records ---- */
+  await persistCrawlLinks(db, crawlId, allLinks);
+
+  /* ---- Compare published pages with the accepted canonical knowledge document ---- */
+  const projectId = (await db.site.findUnique({ where: { id: siteId }, select: { projectId: true } }))?.projectId;
+  let knowledge: { fields: BusinessKnowledgeFields; revision: number | null } | null = null;
+  let knowledgeReason: string | null = null;
+  let knowledgeDocumentId: string | null = null;
+  if (projectId) {
+    const split = await readBusinessKnowledgeSplit(db, projectId);
+    knowledgeDocumentId = split?.documentId ?? null;
+    if (split && Object.keys(split.trustedFields).length > 0) {
+      knowledge = {
+        fields: split.trustedFields as BusinessKnowledgeFields,
+        revision: split.acceptedRevision ?? split.revision,
+      };
+    } else knowledgeReason = split
+      ? "No trusted business knowledge facts exist"
+      : "Canonical business knowledge document is missing";
+  } else knowledgeReason = "Site is not linked to a project with canonical business knowledge";
+  const positiveAssessmentsByUrl = new Map<string, Prisma.InputJsonValue[]>();
+  for (const page of auditPages) {
+    const findings = knowledge
+      ? auditSchemaSemantics(page.projection, knowledge)
+      : [{ code: "BUSINESS_KNOWLEDGE_UNAVAILABLE", field: "businessKnowledge", status: "unknown" as const, evidence: knowledgeReason ?? "Canonical business knowledge unavailable", key: "BUSINESS_KNOWLEDGE_UNAVAILABLE:businessKnowledge", location: "canonical business knowledge API" }];
+    for (const finding of findings) {
+      const details = {
+        kind: "business_schema_semantics",
+        code: finding.code,
+        stableKey: `${page.url}:${finding.key}`,
+        field: finding.field,
+        status: finding.status,
+        expected: finding.expected ?? null,
+        observed: finding.observed ?? null,
+        observedLocation: finding.location ?? null,
+        evidence: finding.evidence,
+        knowledgeDocumentId,
+        knowledgeRevision: knowledge?.revision ?? null,
+      } satisfies Prisma.InputJsonObject;
+      if (finding.status === "match") {
+        positiveAssessmentsByUrl.set(page.url, [
+          ...(positiveAssessmentsByUrl.get(page.url) ?? []),
+          details,
+        ]);
+        continue;
+      }
+      issues.push({ url: page.url, type: "MISSING_SCHEMA", severity: finding.status === "mismatch" ? "WARNING" : "INFO",
+        message: finding.status === "mismatch" ? `Business content mismatch: ${finding.field}` : `Business consistency audit unknown: ${finding.field}`,
+        details });
+    }
+  }
+  /* ---- Persist AuditPage records with assessments in the original batches ---- */
   if (pages.length > 0) {
-    // Batch in chunks to avoid overly large createMany calls
+    // Batch in chunks to avoid overly large createMany calls. Assessment
+    // lineage is attached here, avoiding one follow-up write per matching URL.
     const PAGE_BATCH = 100;
     for (let i = 0; i < pages.length; i += PAGE_BATCH) {
       const chunk = pages.slice(i, i + PAGE_BATCH);
@@ -1914,41 +1966,9 @@ async function executeCrawl(
           responseTimeMs: p.loadMs,
           byteSize: p.bytes,
           indexable: p.indexable,
+          schemaAssessments: positiveAssessmentsByUrl.get(p.url),
         })),
       });
-    }
-  }
-
-  /* ---- Persist AuditLink records ---- */
-  await persistCrawlLinks(db, crawlId, allLinks);
-
-  /* ---- Compare published pages with the accepted canonical knowledge document ---- */
-  const projectId = (await db.site.findUnique({ where: { id: siteId }, select: { projectId: true } }))?.projectId;
-  let knowledge: { fields: BusinessKnowledgeFields; revision: number | null } | null = null;
-  let knowledgeReason: string | null = null;
-  let knowledgeDocumentId: string | null = null;
-  if (projectId) {
-    const split = await readBusinessKnowledgeSplit(db, projectId);
-    knowledgeDocumentId = split?.documentId ?? null;
-    if (split && Object.keys(split.trustedFields).length > 0) {
-      knowledge = {
-        fields: split.trustedFields as BusinessKnowledgeFields,
-        revision: split.acceptedRevision ?? split.revision,
-      };
-    } else knowledgeReason = split
-      ? "No trusted business knowledge facts exist"
-      : "Canonical business knowledge document is missing";
-  } else knowledgeReason = "Site is not linked to a project with canonical business knowledge";
-  for (const page of auditPages) {
-    const findings = knowledge
-      ? auditSchemaSemantics(page.projection, knowledge)
-      : [{ code: "BUSINESS_KNOWLEDGE_UNAVAILABLE", field: "businessKnowledge", status: "unknown" as const, evidence: knowledgeReason ?? "Canonical business knowledge unavailable", key: "BUSINESS_KNOWLEDGE_UNAVAILABLE:businessKnowledge", location: "canonical business knowledge API" }];
-    for (const finding of findings) {
-      issues.push({ url: page.url, type: "MISSING_SCHEMA", severity: finding.status === "mismatch" ? "WARNING" : "INFO",
-        message: finding.status === "mismatch" ? `Business content mismatch: ${finding.field}` : `Business consistency audit unknown: ${finding.field}`,
-        details: { kind: "business_schema_semantics", code: finding.code, stableKey: `${page.url}:${finding.key}`, field: finding.field, status: finding.status,
-          expected: finding.expected ?? null, observed: finding.observed ?? null, observedLocation: finding.location ?? null,
-          evidence: finding.evidence, knowledgeDocumentId, knowledgeRevision: knowledge?.revision ?? null } });
     }
   }
 

@@ -1,7 +1,8 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { storeEvidenceRecord } from "@/lib/funnel/evidence";
-import { assessFinding, type AssessmentRunDb } from "@/lib/recommendation/run";
+import { assessFinding, assessmentDispatch, type AssessmentRunDb } from "@/lib/recommendation/run";
+import type { ResearchDispatch } from "@/lib/research/dispatch-authority";
 import type { assessRecommendation } from "@/lib/recommendation/assess";
 import type { AnalysisLedger } from "@/lib/recommendation/ledger";
 
@@ -18,7 +19,7 @@ import type { AnalysisLedger } from "@/lib/recommendation/ledger";
  * that pipeline is still the producer.
  */
 
-export type FindingBridgeDb = Pick<PrismaClient, "researchFinding" | "researchSource" | "evidenceRecord"> &
+export type FindingBridgeDb = Pick<PrismaClient, "researchRun" | "researchFinding" | "researchSource" | "evidenceRecord"> &
   Parameters<typeof storeEvidenceRecord>[0] &
   AssessmentRunDb;
 
@@ -162,6 +163,10 @@ export async function bridgeFindingsToEvidence(
     projectId: string;
     siteId?: string | null;
     runId: string;
+    dispatch?: ResearchDispatch;
+    /** Effective scope resolved by runner.ts, never reconstructed from provider codes. */
+    market?: string;
+    language?: string;
     /** The model-backed assessor; tests may inject a deterministic one. */
     assess?: typeof assessRecommendation;
     /** Bounded attempts, including failures. Reuse does not consume an attempt. */
@@ -172,10 +177,34 @@ export async function bridgeFindingsToEvidence(
     ledger?: AnalysisLedger;
   }
 ): Promise<FindingBridgeResult> {
+  const { beforeDispatch, write } = assessmentDispatch(db, opts);
+  await beforeDispatch?.();
+  const researchRun = await db.researchRun.findUnique({
+    where: {
+      id: opts.runId,
+      project: { retiredAt: null },
+      ...(opts.siteId != null ? { site: { projectId: opts.projectId, retiredAt: null } } : {}),
+    },
+    select: {
+      id: true,
+      projectId: true,
+      siteId: true,
+      providerLanguageCode: true,
+      providerLocationCode: true,
+    },
+  });
+  if (!researchRun || researchRun.projectId !== opts.projectId || researchRun.siteId !== (opts.siteId ?? null)) {
+    throw new Error("research run does not belong to the active project and site");
+  }
+  const findingScope = {
+    market: opts.market?.trim() || null,
+    language: opts.language?.trim() || null,
+    locationCode: researchRun.providerLocationCode,
+  };
   const findings = (await db.researchFinding.findMany({
     where: {
       runId: opts.runId,
-      ...(opts.findingIds && opts.findingIds.length > 0 ? { id: { in: opts.findingIds } } : {}),
+      ...(opts.findingIds ? { id: { in: opts.findingIds } } : {}),
     },
     select: {
       id: true,
@@ -205,7 +234,10 @@ export async function bridgeFindingsToEvidence(
       : []
   ))];
   const citedSources = citedSourceIds.length
-    ? await db.researchSource.findMany({ where: { id: { in: citedSourceIds } }, select: { id: true, url: true } })
+    ? await db.researchSource.findMany({
+        where: { id: { in: citedSourceIds }, runId: opts.runId },
+        select: { id: true, url: true },
+      })
     : [];
   const urlBySource = new Map(citedSources.map((source) => [source.id, source.url]));
   const firstSourceUrl = (finding: StoredFinding): string | null => {
@@ -228,48 +260,43 @@ export async function bridgeFindingsToEvidence(
   for (const finding of findings) {
     const dimensions = findingDimensions(finding);
     dimensions.sourceUrl = firstSourceUrl(finding);
+    const sourceIds = Array.isArray(finding.evidenceSourceIds)
+      ? finding.evidenceSourceIds.filter((id): id is string => typeof id === "string" && urlBySource.has(id))
+      : [];
+    dimensions.sourceIds = sourceIds;
+    dimensions.market = findingScope.market;
+    dimensions.language = findingScope.language;
+    dimensions.locationCode = findingScope.locationCode;
+    dimensions.providerLanguageCode = researchRun.providerLanguageCode;
+    dimensions.providerLocationCode = findingScope.locationCode;
+    dimensions.locale = researchRun.providerLanguageCode?.trim()
+      && findingScope.locationCode !== null
+      ? `${researchRun.providerLanguageCode.trim()}:${findingScope.locationCode}`
+      : null;
     if (dimensions.painPoint === "true" || dimensions.positioningGap === "true") actionable += 1;
     const eligible = dimensions.painPoint === "true" || dimensions.positioningGap === "true";
 
-    if (!eligible || !opts.siteId) {
-      // Context-only findings are evidence, not work. They carry no decision.
-      await storeEvidenceRecord(db, {
+    if (!eligible || !opts.siteId || attempted >= maxAssessments) {
+      const overBudget = eligible && !!opts.siteId;
+      await write((tx) => storeEvidenceRecord(tx, {
         projectId: opts.projectId,
         siteId: opts.siteId ?? null,
         kind: "research_finding",
         observedAt: finding.createdAt,
         producer: "research-runner",
-        dimensions,
+        dimensions: overBudget ? { ...dimensions, recommendationOutcome: "not_assessed_budget" } : dimensions,
         metrics: {
           "first_party:confidence": { value: finding.confidence, unit: "score", source: "first_party" },
         },
-      });
-      stored += 1;
-      continue;
-    }
-
-    if (attempted >= maxAssessments) {
-      await storeEvidenceRecord(db, {
-        projectId: opts.projectId,
-        siteId: opts.siteId,
-        kind: "research_finding",
-        observedAt: finding.createdAt,
-        producer: "research-runner",
-        dimensions: { ...dimensions, recommendationOutcome: "not_assessed_budget" },
-        metrics: {
-          "first_party:confidence": { value: finding.confidence, unit: "score", source: "first_party" },
-        },
-      });
-      assessmentFailures.push({ theme: finding.theme, reason: "assessment budget exhausted" });
+      }));
+      if (overBudget) assessmentFailures.push({ theme: finding.theme, reason: "assessment budget exhausted" });
       stored += 1;
       continue;
     }
 
     attempted += 1;
-    const sourceIds = Array.isArray(finding.evidenceSourceIds)
-      ? finding.evidenceSourceIds.filter((value): value is string => typeof value === "string")
-      : [];
     const result = await assessFinding(db, {
+      dispatch: opts.dispatch,
       projectId: opts.projectId,
       siteId: opts.siteId,
       assessor: opts.assess,
@@ -288,6 +315,7 @@ export async function bridgeFindingsToEvidence(
       },
     });
 
+    if (result.status === "reused") attempted -= 1;
     stored += 1;
     if (result.status === "assessed" || result.status === "reused") assessed += 1;
     if (result.status === "failed") {

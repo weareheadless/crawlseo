@@ -2,7 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 
 import { comparePageProfiles, profileFromSnapshot, type PageGapResult, type PageProfile } from "@/lib/funnel/page-gap";
 import { fetchPublicDocument, parseHtml } from "@/lib/crawler/engine";
-import { storeEvidenceRecord } from "@/lib/funnel/evidence";
+import { activeSiteEvidence, storeEvidenceRecord } from "@/lib/funnel/evidence";
 
 /**
  * CMP-006: fetch the pages that are beating ours, and read their profile.
@@ -56,10 +56,10 @@ type Reference = { url: string; domain: string; position: number | null };
  */
 export async function competitorReferences(
   db: CompetitorFetchDb,
-  input: { projectId: string; query: string; limit?: number }
+  input: { projectId: string; siteId: string; query: string; limit?: number }
 ): Promise<Reference[]> {
   const rows = await db.evidenceRecord.findMany({
-    where: { projectId: input.projectId, kind: "competitor_rank", supersededById: null },
+    where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "competitor_rank" },
     select: { dimensions: true, metrics: true },
   });
   const references: Reference[] = [];
@@ -85,14 +85,13 @@ export async function competitorReferences(
 /** A stored competitor profile for this URL, when it is still fresh. */
 async function cachedProfile(
   db: CompetitorFetchDb,
-  input: { projectId: string; url: string; now: Date }
+  input: { projectId: string; siteId: string; url: string; now: Date }
 ): Promise<{ profile: PageProfile; evidenceId: string } | null> {
   const cutoff = new Date(input.now.getTime() - COMPETITOR_CACHE_DAYS * 86_400_000);
   const rows = await db.evidenceRecord.findMany({
     where: {
-      projectId: input.projectId,
+      ...activeSiteEvidence(input.projectId, input.siteId),
       kind: "onpage_crawl",
-      supersededById: null,
       observedAt: { gte: cutoff },
     },
     select: { id: true, observedAt: true, dimensions: true, metrics: true },
@@ -209,7 +208,7 @@ export async function competitorPageGap(
   db: CompetitorFetchDb,
   input: {
     projectId: string;
-    siteId: string | null;
+    siteId: string;
     query: string;
     ours: PageProfile | null;
     /** Overflow for the whole run, not per query. */
@@ -221,13 +220,13 @@ export async function competitorPageGap(
   }
 ): Promise<CompetitorGapResult> {
   const now = input.now ?? new Date();
-  const references = await competitorReferences(db, { projectId: input.projectId, query: input.query });
+  const references = await competitorReferences(db, { projectId: input.projectId, siteId: input.siteId, query: input.query });
   const competitors: FetchedProfile[] = [];
   const fetchCounts = { fetched: 0, cached: 0, unreadable: 0, skipped: 0 };
   let remaining = input.remaining ?? Number.POSITIVE_INFINITY;
 
   for (const reference of references) {
-    const cached = await cachedProfile(db, { projectId: input.projectId, url: reference.url, now });
+    const cached = await cachedProfile(db, { projectId: input.projectId, siteId: input.siteId, url: reference.url, now });
     if (cached) {
       // The stored profile keeps the domain and position from this query's own
       // ranking evidence: the cache holds the page, not who is beating whom.
@@ -277,10 +276,10 @@ export async function competitorPageGap(
 /** Read our own crawled page for a query, or null when it was never crawled. */
 export async function ourPageProfile(
   db: CompetitorFetchDb & { auditPage?: Pick<PrismaClient, "auditPage">["auditPage"] },
-  input: { projectId: string; query: string }
+  input: { projectId: string; siteId: string; query: string }
 ): Promise<{ url: string; profile: PageProfile } | null> {
   const ranks = await db.evidenceRecord.findMany({
-    where: { projectId: input.projectId, kind: "keyword_rank", supersededById: null },
+    where: { ...activeSiteEvidence(input.projectId, input.siteId), kind: "keyword_rank" },
     select: { dimensions: true, metrics: true },
   });
   let best: { url: string; position: number } | null = null;
@@ -312,7 +311,13 @@ export async function ourPageProfile(
   if (!db.auditPage) return { url: best.url, profile: empty };
 
   const page = await db.auditPage.findFirst({
-    where: { url: best.url, crawl: { site: { projectId: input.projectId } } },
+    where: {
+      url: best.url,
+      crawl: {
+        siteId: input.siteId,
+        site: { projectId: input.projectId, retiredAt: null, project: { retiredAt: null } },
+      },
+    },
     select: { title: true, h1s: true, h1Count: true, wordCount: true, internalLinks: true, hasSchema: true },
     orderBy: { crawl: { startedAt: "desc" } },
   });
@@ -344,12 +349,12 @@ export async function ourPageProfile(
  */
 export async function storedPageGap(
   db: CompetitorFetchDb & { auditPage?: Pick<PrismaClient, "auditPage">["auditPage"] },
-  input: { projectId: string; query: string }
+  input: { projectId: string; siteId: string; query: string }
 ): Promise<PageGapResult> {
-  const ours = await ourPageProfile(db, { projectId: input.projectId, query: input.query });
+  const ours = await ourPageProfile(db, { projectId: input.projectId, siteId: input.siteId, query: input.query });
   const result = await competitorPageGap(db, {
     projectId: input.projectId,
-    siteId: null,
+    siteId: input.siteId,
     query: input.query,
     ours: ours?.profile ?? null,
     apply: false,
@@ -367,7 +372,7 @@ export async function storedPageGap(
  */
 export async function storeCompetitorProfile(
   db: CompetitorFetchDb & { evidenceRecord: Pick<PrismaClient, "evidenceRecord">["evidenceRecord"] },
-  input: { projectId: string; siteId: string | null; query: string; profile: PageProfile }
+  input: { projectId: string; siteId: string; query: string; profile: PageProfile }
 ): Promise<string> {
   const profile = input.profile;
   const dimensions: Record<string, unknown> = {

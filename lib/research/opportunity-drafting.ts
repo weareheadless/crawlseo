@@ -4,7 +4,6 @@ import { chatJson } from "@/lib/ai/chat";
 import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import type { MarketScopeConfig } from "@/lib/site/market-scope";
 import type { UnfiledCompetitorQuery } from "@/lib/research/opportunity-evidence";
-import { selectTranche } from "@/lib/research/monthly-tranche";
 import type { TopicCluster, TopicMap } from "@/lib/research/topic-map";
 import type {
   Proposal,
@@ -247,31 +246,6 @@ const LANES: ProposalLane[] = ["timely", "content_business", "aeo_geo", "technic
 const KINDS: ProposalKind[] = ["article", "update", "cluster_hub", "business", "aeo", "technical"];
 const EFFORTS: ProposalEffort[] = ["small", "medium", "large", "unknown"];
 
-/**
- * CMP-003: the evidence rows a cluster payload sends, with competitor rows kept.
- *
- * `competitor_rank` rows arrive as several rows per query (one per domain), so a plain
- * head-slice can spend the whole budget on them and drop our own rank row — or drop them
- * and leave the model with no competitor at all. Both sides are guaranteed a place: the
- * first two competitor rows and the first two of every other kind are always kept, then
- * the rest fill the remaining budget in order.
- */
-function evidenceForPayload(evidence: DraftEvidence[], limit: number): DraftEvidence[] {
-  const kept: DraftEvidence[] = [];
-  const seen = new Set<string>();
-  const keep = (row: DraftEvidence) => {
-    if (seen.has(row.id) || kept.length >= limit) return;
-    seen.add(row.id);
-    kept.push(row);
-  };
-  const competitors = evidence.filter((row) => row.kind === "competitor_rank");
-  const others = evidence.filter((row) => row.kind !== "competitor_rank");
-  for (const row of competitors.slice(0, 2)) keep(row);
-  for (const row of others.slice(0, 2)) keep(row);
-  for (const row of [...others.slice(2), ...competitors.slice(2)]) keep(row);
-  return kept;
-}
-
 function clusterPayload(cluster: TopicCluster, evidence: DraftEvidence[]) {
   return {
     slug: cluster.slug,
@@ -286,8 +260,8 @@ function clusterPayload(cluster: TopicCluster, evidence: DraftEvidence[]) {
     demand: cluster.metrics,
     contextOnly: cluster.contextOnly,
     reviewFlags: cluster.reviewFlags,
-    gaps: cluster.gaps.slice(0, 5),
-    outOfMarket: cluster.excludedQueries.slice(0, 5),
+    gaps: cluster.gaps,
+    outOfMarket: cluster.excludedQueries,
     /**
      * CMP-003: who actually holds each query in this cluster, from sampled SERPs.
      *
@@ -301,7 +275,7 @@ function clusterPayload(cluster: TopicCluster, evidence: DraftEvidence[]) {
      * not rank" is a different claim from "we rank below these".
      */
     competitors: competitorSummary(cluster, evidence),
-    queries: cluster.queries.slice(0, 10).map((query) => ({
+    queries: cluster.queries.map((query) => ({
       query: query.query,
       impressions: query.impressions,
       position: query.position == null ? null : Number(query.position.toFixed(1)),
@@ -338,7 +312,7 @@ function clusterPayload(cluster: TopicCluster, evidence: DraftEvidence[]) {
       })),
     })),
     candidatePagesDropped: cluster.candidatePagesDropped,
-    evidence: evidence.slice(0, 12),
+    evidence,
   };
 }
 
@@ -623,6 +597,8 @@ function parseProposals(
   proposals: Proposal[];
   rejected: Array<{ title: string; reason: string }>;
   truncations: string[];
+  payloadError: string | null;
+  proposalSources: Array<{ proposal: Proposal; sourceUrl: string | null }>;
   decisions: PageDecision[];
   decisionErrors: string[];
   undecided: string[];
@@ -639,6 +615,9 @@ function parseProposals(
   // Accept a list or a single object: a model that returns one proposal often
   // uses the singular key, and losing the proposal over a key name is not a
   // judgement the owner should pay for.
+  const hasProposalPayload = Array.isArray(record.proposals) ||
+    Array.isArray(record.proposal) ||
+    (record.proposal !== null && typeof record.proposal === "object");
   const rawRows = Array.isArray(record.proposals)
     ? record.proposals
     : Array.isArray(record.proposal)
@@ -647,20 +626,28 @@ function parseProposals(
         ? [record.proposal]
         : [];
   const rows = rawRows.slice(0, MAX_PROPOSALS_PER_BATCH);
+  const payloadError = hasProposalPayload ? null : "model response is missing a valid proposals payload";
   const truncations: string[] = [];
   if (rawRows.length > MAX_PROPOSALS_PER_BATCH) {
     truncations.push(`${rawRows.length - MAX_PROPOSALS_PER_BATCH} proposals from one batch were not stored`);
   }
   const slugs = new Set(batchClusters.map((cluster) => cluster.slug));
   const proposals: Proposal[] = [];
+  const proposalSources: Array<{ proposal: Proposal; sourceUrl: string | null }> = [];
   const rejected: Array<{ title: string; reason: string }> = [];
   const reject = (title: string | null, reason: string) => {
     rejected.push({ title: title?.slice(0, 120) ?? "untitled", reason });
   };
+  const currentNewsUrls = new Set(input.news.filter((item) => {
+    if (!item.publishedAt) return false;
+    const publishedAt = Date.parse(item.publishedAt);
+    const age = input.now.getTime() - publishedAt;
+    return Number.isFinite(publishedAt) && age >= 0 && age <= TIMELY_WINDOW_DAYS * 86_400_000;
+  }).map((item) => item.url));
   for (const raw of rows) {
     const row = asRecord(raw);
-    let lane = text(row.lane) as ProposalLane | null;
-    let kind = text(row.kind) as ProposalKind | null;
+    const lane = text(row.lane) as ProposalLane | null;
+    const kind = text(row.kind) as ProposalKind | null;
     const effort = normalizeEffort(text(row.effort)) ?? "unknown";
     const confidence = normalizeConfidence(text(row.confidence));
     const title = text(row.title);
@@ -671,16 +658,25 @@ function parseProposals(
     const target = asRecord(row.target);
     // Evidence ids identify stored evidence records. A URL is a source, not an
     // evidence id; it is kept in `sources` and never used as a reference.
-    const evidenceIds = Array.isArray(row.evidenceIds)
-      ? row.evidenceIds.filter((id): id is string => typeof id === "string" && !id.includes("://"))
+    const rawEvidenceIds = row.evidenceIds;
+    const evidenceIds = Array.isArray(rawEvidenceIds)
+      ? rawEvidenceIds.filter((id): id is string => typeof id === "string")
       : [];
     if (!lane || !LANES.includes(lane)) { reject(title, "invalid lane"); continue; }
     if (!kind || !KINDS.includes(kind)) { reject(title, "invalid kind"); continue; }
     if (!EFFORTS.includes(effort)) { reject(title, "invalid effort"); continue; }
     if (!title || !summary || !action || !expectedOutcome) { reject(title, "missing required field"); continue; }
+    if (!Array.isArray(rawEvidenceIds) || evidenceIds.length !== rawEvidenceIds.length ||
+        evidenceIds.some((id) => id.includes("://") || !allowedEvidence.has(id))) {
+      reject(title, "one or more evidence ids are invalid or were not supplied in this batch");
+      continue;
+    }
     const technical = lane === "technical";
+    const fromUnfiledQuery =
+      topicSlug == null &&
+      evidenceIds.some((id) => unfiledEvidenceIds.has(id) && allowedEvidence.has(id));
     if (technical && topicSlug && !slugs.has(topicSlug)) { reject(title, "unknown topic"); continue; }
-    if (!technical && (!topicSlug || !slugs.has(topicSlug))) { reject(title, "unknown topic"); continue; }
+    if (!technical && !fromUnfiledQuery && (!topicSlug || !slugs.has(topicSlug))) { reject(title, "unknown topic"); continue; }
     const decision = topicSlug ? decisionBySlug.get(topicSlug) ?? null : null;
     /**
      * The value the model put on a converted visitor to this target.
@@ -717,13 +713,6 @@ function parseProposals(
      * null slug is correct here — and only here: it must still cite an unfiled query's
      * competitor row, or it is a proposal with nothing behind it.
      */
-    const fromUnfiledQuery =
-      topicSlug == null &&
-      evidenceIds.some((id) => unfiledEvidenceIds.has(id));
-    if (!technical && !fromUnfiledQuery && (!topicSlug || !slugs.has(topicSlug))) {
-      reject(title, "unknown topic");
-      continue;
-    }
     const requestedUrl = text(target.url);
     const normalizedPath = requestedUrl
       ? (() => {
@@ -746,18 +735,9 @@ function parseProposals(
       reject(title, evidenceIds.length === 0 ? "no evidence ids" : "evidence ids not in the supplied catalogue");
       continue;
     }
-    // A proposal that rests only on measured AI Overview observations is an
-    // AEO proposal, whatever lane the model labelled it with. The lane then
-    // reflects the evidence rather than a naming choice.
-    if (known.every((id) => allowedEvidence.get(id)?.kind === "ai_visibility_observation")) {
-      lane = "aeo_geo";
-      kind = "aeo";
-    }
-    // The timely lane is for a dated news story. A cluster proposal that only
-    // feels seasonal ("the holidays are coming") is content work; without a
-    // source URL it has no story to expire.
-    if (lane === "timely" && !text(row.sourceUrl)) {
-      lane = "content_business";
+    if (lane === "timely" && !currentNewsUrls.has(text(row.sourceUrl) ?? "")) {
+      reject(title, "timely lane requires a supplied current news source");
+      continue;
     }
     const url = text(target.url);
     const newAsset = bool(target.newAsset) ?? false;
@@ -783,7 +763,7 @@ function parseProposals(
       whyNow: text(row.whyNow)?.slice(0, 400) ?? null,
       // Only the evidence the model actually cited. A blanket business fact on
       // every proposal made the "why" leg identical everywhere.
-      evidenceRefs: [...new Set(known)].slice(0, 10),
+      evidenceRefs: [...new Set(known)],
       target: { url, newAsset, section: text(target.section)?.slice(0, 120) ?? null },
       action: action.slice(0, 900),
       expectedOutcome: expectedOutcome.slice(0, 400),
@@ -799,11 +779,14 @@ function parseProposals(
     };
     proposal.dedupKey = proposalIdentity(proposal);
     proposals.push(proposal);
+    proposalSources.push({ proposal, sourceUrl: text(row.sourceUrl) });
   }
   return {
     proposals,
     rejected,
     truncations,
+    payloadError,
+    proposalSources,
     decisions: decisionParse.decisions,
     decisionErrors: decisionParse.errors,
     undecided,
@@ -826,39 +809,9 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
       !cluster.reviewFlags.includes("no-need-word") &&
       (cluster.queries.length > 0 || cluster.coverage !== "none")
   );
-  // The monthly tranche. A month of work is a handful of pieces, not every cluster: a
-  // site with 24 clusters was six model calls of drafting whose output mostly parked at
-  // the open cap anyway. The selection is by measured evidence, and the deferred clusters
-  // are counted in `truncations` so nothing disappears quietly.
-  const tranche = selectTranche(eligible);
-  const clusters = tranche.selected;
-  const allowedEvidence = new Map<string, DraftEvidence>();
-  for (const cluster of clusters) {
-    for (const row of input.evidenceByCluster.get(cluster.slug) ?? []) allowedEvidence.set(row.id, row);
-  }
-  /**
-   * An unfiled competitor row must be citable, or the proposal citing it fails validation
-   * and the whole observation is lost again — the exact failure this exists to fix.
-   */
-  for (const row of input.unfiledCompetitors ?? []) {
-    for (const competitor of row.competitors) {
-      if (allowedEvidence.has(competitor.evidenceId)) continue;
-      allowedEvidence.set(competitor.evidenceId, {
-        id: competitor.evidenceId,
-        kind: "competitor_rank",
-        query: row.query,
-        position: null,
-        impressions: null,
-        volume: null,
-        url: null,
-        domain: competitor.domain,
-        rank: competitor.position,
-      });
-    }
-  }
-  for (const row of input.technicalEvidence ?? []) allowedEvidence.set(row.id, row);
-  for (const row of input.knowledgeFacts ?? []) allowedEvidence.set(row.id, row);
-
+  // Eligibility is fixed by the topic-map review contract. Transport batching
+  // preserves that order and never preselects a smaller monthly tranche.
+  const clusters = eligible;
   /**
    * The competitor rows that belong to no topic. A proposal may legitimately have no
    * topicSlug only when it cites one of these, so the validator needs the set.
@@ -876,6 +829,18 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
   const undecided: string[] = [];
   for (let index = 0; index < clusters.length; index += CLUSTER_BATCH) {
     const batch = clusters.slice(index, index + CLUSTER_BATCH);
+    const batchEvidence = new Map<string, DraftEvidence>();
+    for (const cluster of batch) {
+      for (const row of input.evidenceByCluster.get(cluster.slug) ?? []) batchEvidence.set(row.id, row);
+    }
+    for (const question of input.aeoQuestions) {
+      batchEvidence.set(question.id, {
+        id: question.id, kind: "ai_visibility_observation", query: question.question,
+        position: null, impressions: null, volume: null, url: null,
+      });
+    }
+    for (const row of input.technicalEvidence ?? []) batchEvidence.set(row.id, row);
+    for (const row of input.knowledgeFacts ?? []) batchEvidence.set(row.id, row);
     const payload = {
       ...businessPayload(input),
       aeoQuestions: input.aeoQuestions,
@@ -904,10 +869,14 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
         timeoutMs: 240_000,
         jsonMode: false,
       });
-      return { parsed, batch: parseProposals(parsed, input, allowedEvidence, batch, unfiledEvidenceIds) };
+      return { parsed, batch: parseProposals(parsed, input, batchEvidence, batch, unfiledEvidenceIds) };
     };
     try {
       let result = await runBatch();
+      if (result.batch.payloadError) {
+        errors.push(`clusters ${batch.map((cluster) => cluster.slug).join(", ")}: ${result.batch.payloadError}`);
+        continue;
+      }
       if (result.batch.undecided.length > 0 || result.batch.decisionErrors.length > 0) {
         const corrected = await runBatch({
           reason: "The page decision was incomplete or contradicted itself.",
@@ -915,7 +884,14 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
           instruction:
             "Return a valid page decision for every cluster with more than one candidate page: one owner that is a candidate URL, and one disposition per candidate. A page with the same intent as the owner needs a real intervention.",
         });
-        if (corrected.batch.undecided.length < result.batch.undecided.length) result = corrected;
+        if (corrected.batch.payloadError) {
+          errors.push(`clusters ${batch.map((cluster) => cluster.slug).join(", ")}: corrected response ${corrected.batch.payloadError}`);
+          continue;
+        }
+        result = corrected;
+        if (result.batch.undecided.length > 0 || result.batch.decisionErrors.length > 0) {
+          errors.push(`clusters ${batch.map((cluster) => cluster.slug).join(", ")}: corrected page decision remains invalid`);
+        }
       }
       proposals.push(...result.batch.proposals);
       rejected.push(...result.batch.rejected);
@@ -957,7 +933,7 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
       unfiledCompetitors: unfiled.map((row) => ({
         query: row.query,
         ourPosition: row.ourPosition == null ? null : Number(row.ourPosition.toFixed(1)),
-        competitors: row.competitors.slice(0, 4).map((competitor) => ({
+        competitors: row.competitors.map((competitor) => ({
           domain: competitor.domain,
           position: competitor.position,
           evidenceId: competitor.evidenceId,
@@ -974,7 +950,23 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
         timeoutMs: 180_000,
         jsonMode: false,
       });
-      const parsedBatch = parseProposals(parsed, input, allowedEvidence, [], unfiledEvidenceIds);
+      const unfiledEvidence = new Map<string, DraftEvidence>();
+      for (const row of unfiled) {
+        for (const competitor of row.competitors) unfiledEvidence.set(competitor.evidenceId, {
+          id: competitor.evidenceId, kind: "competitor_rank", query: row.query,
+          position: null, impressions: null, volume: null, url: null,
+          domain: competitor.domain, rank: competitor.position,
+        });
+      }
+      for (const row of input.knowledgeFacts ?? []) unfiledEvidence.set(row.id, row);
+      const parsedBatch = parseProposals(parsed, input, unfiledEvidence, [], unfiledEvidenceIds);
+      if (parsedBatch.payloadError) {
+        errors.push(`unfiled queries: ${parsedBatch.payloadError}`);
+        return {
+          proposals, errors, rejected, truncations, summary: summaries.join(" ") || null,
+          model: config.model, pageDecisions, undecided,
+        };
+      }
       proposals.push(...parsedBatch.proposals);
       rejected.push(...parsedBatch.rejected);
       truncations.push(...parsedBatch.truncations);
@@ -995,7 +987,7 @@ export async function draftClusterProposals(input: DraftInput): Promise<DraftRes
     rejected,
     // The tranche's deferral is a truncation like any other: it must be readable, not
     // inferred from a shorter board.
-    truncations: tranche.truncation ? [tranche.truncation, ...truncations] : truncations,
+      truncations,
     summary: summaries.length > 0 ? summaries.join(" ") : null,
     model: config.model,
     pageDecisions,
@@ -1011,9 +1003,12 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
       truncations: [], summary: null, model: null, pageDecisions: [], undecided: [],
     };
   }
-  const current = input.news.filter(
-    (item) => item.publishedAt && input.now.getTime() - Date.parse(item.publishedAt) <= TIMELY_WINDOW_DAYS * 86_400_000
-  );
+  const current = input.news.filter((item) => {
+    if (!item.publishedAt) return false;
+    const publishedAt = Date.parse(item.publishedAt);
+    const age = input.now.getTime() - publishedAt;
+    return Number.isFinite(publishedAt) && age >= 0 && age <= TIMELY_WINDOW_DAYS * 86_400_000;
+  });
   if (current.length === 0) {
     return {
       proposals: [],
@@ -1027,19 +1022,13 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
     };
   }
 
-  const localClusters = input.map.clusters
-    .filter((cluster) => cluster.marketScope.scope === "local")
-    .sort((a, b) => b.metrics.impressions - a.metrics.impressions);
-  // A business with no local offer can still react to news. Fall back to its
-  // strongest clusters rather than refusing to draft.
-  const evidenceClusters = localClusters.length > 0
-    ? localClusters
-    : [...input.map.clusters].sort((a, b) => b.metrics.impressions - a.metrics.impressions);
+  const timelyClusterSelection = input.map.clusters;
+  const contextTruncations: string[] = [];
   // Every cluster's evidence is citable: the model attaches a timely note to
   // whichever topic the story touches, and a story about Tulum is not served by
   // a catalogue that only accepted the two strongest local clusters.
   const evidence = new Map<string, DraftEvidence>();
-  for (const cluster of input.map.clusters) {
+  for (const cluster of timelyClusterSelection) {
     for (const row of input.evidenceByCluster.get(cluster.slug) ?? []) evidence.set(row.id, row);
   }
   // The business's own facts are citable too: a timely note usually links the
@@ -1076,12 +1065,12 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
       })),
     })),
     knowledgeEvidence: input.knowledgeEvidenceIds,
-    localClusters: evidenceClusters.slice(0, 3).map((cluster) => ({
+    localClusters: timelyClusterSelection.map((cluster) => ({
       slug: cluster.slug,
       name: cluster.name,
       marketScope: cluster.marketScope,
       demand: cluster.metrics,
-      evidence: evidenceForPayload(input.evidenceByCluster.get(cluster.slug) ?? [], 12),
+      evidence: input.evidenceByCluster.get(cluster.slug) ?? [],
     })),
   };
   const system = [
@@ -1106,29 +1095,63 @@ export async function draftTimelyProposals(input: DraftInput): Promise<DraftResu
       timeoutMs: 180_000,
       jsonMode: false,
     });
-    // The evidence is restricted to the local clusters, but a timely proposal
-    // may attach to any real cluster in the map.
-    const parsedBatch = parseProposals(parsed, input, evidence, input.map.clusters, new Set(), { requireDecisions: false });
-    const byUrl = new Map(current.map((item) => [item.url, item]));
-    const timely = parsedBatch.proposals
-      .filter((proposal) => proposal.lane === "timely")
-      .map((proposal) => {
-        const record = asRecord(parsed);
-        const rows = Array.isArray(record.proposals) ? record.proposals.map(asRecord) : [];
-        const match = rows.find((row) => text(row.title) === proposal.title);
-        const sourceUrl = match ? text(match.sourceUrl) : null;
-        const source = sourceUrl ? byUrl.get(sourceUrl) : undefined;
-        return {
-          ...proposal,
-          sources: source ? [{ title: source.title, url: source.url, publishedAt: source.publishedAt }] : [],
-          expiresAt: proposal.expiresAt ?? new Date(input.now.getTime() + 21 * 86_400_000).toISOString(),
-        };
-      });
+    const record = asRecord(parsed);
+    const currentByUrl = new Map(current.map((item) => [item.url, item]));
+    const proposalKey = Array.isArray(record.proposals) ? "proposals" : "proposal";
+    const originalRows = Array.isArray(record.proposals)
+      ? record.proposals
+      : Array.isArray(record.proposal)
+        ? record.proposal
+        : record.proposal && typeof record.proposal === "object"
+          ? [record.proposal]
+          : null;
+    const validRows: unknown[] = [];
+    const timelyRejected: Array<{ title: string; reason: string }> = [];
+    for (const raw of originalRows ?? []) {
+      const row = asRecord(raw);
+      const title = text(row.title) ?? "untitled";
+      const sourceUrl = text(row.sourceUrl);
+      const expiryText = text(row.expiresAt);
+      const expiry = expiryText ? Date.parse(expiryText) : Number.NaN;
+      let reason: string | null = null;
+      if (text(row.lane) !== "timely") reason = "timely proposal has an invalid lane";
+      else if (!sourceUrl || !currentByUrl.has(sourceUrl)) reason = "timely proposal sourceUrl does not identify supplied current news";
+      else if (!expiryText || !Number.isFinite(expiry) || expiry <= input.now.getTime() ||
+          expiry > input.now.getTime() + 30 * 86_400_000) {
+        reason = "timely proposal requires a valid expiry within 30 days";
+      }
+      if (reason) timelyRejected.push({ title: title.slice(0, 120), reason });
+      else validRows.push(raw);
+    }
+    const timelyInput = originalRows === null
+      ? parsed
+      : { ...record, [proposalKey]: validRows };
+    // Only evidence actually included in the timely payload is eligible to cite.
+    const suppliedSlugs = new Set(timelyClusterSelection.map((cluster) => cluster.slug));
+    const parsedBatch = parseProposals(
+      timelyInput, input, evidence,
+      input.map.clusters.filter((cluster) => suppliedSlugs.has(cluster.slug)),
+      new Set(), { requireDecisions: false }
+    );
+    if (parsedBatch.payloadError) {
+      return {
+        proposals: [], errors: [parsedBatch.payloadError], rejected: [],
+        truncations: [...contextTruncations, ...parsedBatch.truncations], summary: null, model: config.model,
+        pageDecisions: [], undecided: [],
+      };
+    }
+    const timely = parsedBatch.proposalSources.map(({ proposal, sourceUrl }) => {
+      const source = sourceUrl ? currentByUrl.get(sourceUrl) : undefined;
+      return {
+        ...proposal,
+        sources: source ? [{ title: source.title, url: source.url, publishedAt: source.publishedAt }] : [],
+      };
+    });
     return {
       proposals: timely,
       errors: [],
-      rejected: parsedBatch.rejected,
-      truncations: parsedBatch.truncations,
+      rejected: [...timelyRejected, ...parsedBatch.rejected],
+      truncations: [...contextTruncations, ...parsedBatch.truncations],
       summary: text(asRecord(parsed).summary)?.slice(0, 400) ?? null,
       model: config.model,
       pageDecisions: parsedBatch.decisions,
@@ -1173,7 +1196,7 @@ export async function draftTechnicalProposals(input: DraftInput): Promise<DraftR
   const allowedEvidence = new Map(findings.map((row) => [row.id, row]));
   const payload = {
     ...businessPayload(input),
-    findings: findings.slice(0, 8).map((row) => ({
+    findings: findings.map((row) => ({
       evidenceId: row.id,
       issue: row.issue ?? row.kind,
       url: row.url,
@@ -1200,21 +1223,19 @@ export async function draftTechnicalProposals(input: DraftInput): Promise<DraftR
       jsonMode: false,
     });
     const parsedBatch = parseProposals(parsed, input, allowedEvidence, input.map.clusters, new Set(), { requireDecisions: false });
-    // This call only reviews crawl findings, so its output is technical work by
-    // construction. A model that labels it "update" is still proposing a fix.
-    const proposals = parsedBatch.proposals.map((proposal) => {
-      const url = proposal.target.url ?? allowedEvidence.get(proposal.evidenceRefs[0])?.url ?? null;
-      const technical = {
-        ...proposal,
-        lane: "technical" as const,
-        kind: "technical" as const,
-        target: { url, newAsset: false, section: proposal.target.section ?? "crawl fix" },
-      };
-      return { ...technical, dedupKey: proposalIdentity(technical) };
+    const errors = parsedBatch.payloadError
+      ? [parsedBatch.payloadError]
+      : [];
+    const proposals = parsedBatch.proposals.filter((proposal) => {
+      if (!proposal.target.url) {
+        parsedBatch.rejected.push({ title: proposal.title, reason: "technical proposal has no target URL" });
+        return false;
+      }
+      return true;
     });
     return {
       proposals,
-      errors: [],
+      errors,
       rejected: parsedBatch.rejected,
       truncations: parsedBatch.truncations,
       summary: text(asRecord(parsed).summary)?.slice(0, 400) ?? null,

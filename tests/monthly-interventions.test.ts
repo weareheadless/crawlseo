@@ -1223,8 +1223,6 @@ describe("first-pass mocked monthly analyst run", () => {
         projectId: "project-1",
         siteId: "site-1",
         cutoff,
-        languageCode: "en",
-        locationCode: 2840,
       },
     });
 
@@ -1275,8 +1273,6 @@ describe("first-pass mocked monthly analyst run", () => {
         projectId: "project-1",
         siteId: "site-1",
         cutoff,
-        languageCode: "en",
-        locationCode: 2840,
       },
     });
   }

@@ -74,4 +74,25 @@ describe("durable job queue", () => {
       })
     );
   });
+
+  it("marks an explicitly terminal failure failed immediately even when attempts remain", async () => {
+    await failJob(
+      { id: "job-terminal", attempts: 1, maxAttempts: 5 },
+      "worker-1",
+      "PIPELINE_BLOCKED: bundle approval required",
+      { terminal: true },
+    );
+
+    expect(mockDb.job.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "job-terminal", status: "RUNNING", leaseOwner: "worker-1" },
+        data: expect.objectContaining({
+          status: "FAILED",
+          lastErrorCode: "PIPELINE_BLOCKED: bundle approval required",
+          leaseOwner: null,
+          leaseExpiresAt: null,
+        }),
+      }),
+    );
+  });
 });

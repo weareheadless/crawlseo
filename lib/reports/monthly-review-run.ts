@@ -10,8 +10,6 @@ import type { PrismaClient } from "@prisma/client";
 import { db as defaultDb } from "@/lib/db";
 import { analystLlmChainConfigs } from "@/lib/ai/provider-chain";
 import type { ChatAttemptRecord, ChatConfig } from "@/lib/ai/chat";
-import { DATAFORSEO_LOCATION_CODES } from "@/lib/dataforseo/locale";
-import { resolveDataForSeoLocale } from "@/lib/dataforseo/client";
 import { ANALYST_PROMPT_CHAR_LIMIT, runMonthlyReview } from "@/lib/reports/monthly-review-analyst";
 import type {
   MonthlyReview,
@@ -383,6 +381,7 @@ export async function loadMonthlyReviewInputs(input: {
   const cardRows = (await client.opportunity.findMany({
     where: {
       projectId: site.projectId,
+      siteId: site.id,
       status: { in: ["detected", "accepted", "in_progress"] },
       firstDetectedAt: { lte: input.cutoff },
     },
@@ -475,18 +474,6 @@ export async function loadMonthlyReviewInputs(input: {
   };
 }
 
-async function locationCodeFor(projectId: string, brief: SiteBrief): Promise<number | null> {
-  const country = (brief.audienceCountry ?? brief.country ?? "").toUpperCase();
-  if (!country) return null;
-  const known = DATAFORSEO_LOCATION_CODES[country];
-  if (known) return known;
-  try {
-    return (await resolveDataForSeoLocale(projectId, brief.language, country)).locationCode;
-  } catch {
-    return null;
-  }
-}
-
 function failedRunResult(
   error: unknown,
   inputs: MonthlyReviewInputs,
@@ -565,7 +552,6 @@ export async function runMonthlySiteReview(input: RunMonthlySiteReviewInput): Pr
   input.onInputs?.(inputs);
   input.onChain?.(chain);
 
-  const locationCode = await locationCodeFor(inputs.site.projectId, inputs.brief);
   const deadlineAt = input.deadlineAt ?? started + (input.deadlineMinutes ?? 45) * 60_000;
 
   let run: MonthlyReviewRunResult;
@@ -584,8 +570,6 @@ export async function runMonthlySiteReview(input: RunMonthlySiteReviewInput): Pr
         projectId: inputs.site.projectId,
         siteId: inputs.site.id,
         cutoff: input.cutoff,
-        languageCode: inputs.brief.language,
-        locationCode,
       },
       deadlineAt,
       onTurn: input.onTurn,

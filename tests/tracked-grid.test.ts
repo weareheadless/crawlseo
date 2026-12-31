@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { BUNDLE_SERP_CAP, selectWatchList } from "@/lib/funnel/serp-watch-list";
+import { BUNDLE_SERP_CAP, readWatchList, selectWatchList } from "@/lib/funnel/serp-watch-list";
 import { DEFAULT_GRID_SIZE, hubFromIdentity, orderGridMembers } from "@/lib/funnel/tracked-grid";
 
 /**
@@ -164,5 +164,47 @@ describe("CMP-004 monthly watch list", () => {
     const watch = selectWatchList({ ...base, opportunityQueries: ["  "], gridQueries: ["real"] });
     expect(watch.invalid).toBe(1);
     expect(watch.selected).toEqual(["real"]);
+  });
+
+  it("reads only this site's grid, opportunities and same-market SERP cache", async () => {
+    const calls: Array<{ where: Record<string, unknown> }> = [];
+    const db = {
+      evidenceRecord: {
+        findMany: async (args: { where: Record<string, unknown> }) => {
+          calls.push(args);
+          if (args.where.kind === "keyword_universe_membership") {
+            return [
+              { dimensions: { query: "site query", grid: "tracked" } },
+              { dimensions: { query: "other market", grid: "tracked" } },
+            ];
+          }
+          return [
+            { dimensions: { query: "site query", locale: "fr:2250" } },
+            { dimensions: { query: "other market", locale: "en:2840" } },
+          ];
+        },
+      },
+      opportunity: {
+        findMany: async (args: { where: Record<string, unknown> }) => {
+          calls.push(args);
+          return [{ dedupKey: "serp:live query:site", scoreValue: 1, title: "live" }];
+        },
+      },
+    };
+    const watch = await readWatchList(db as never, {
+      projectId: "p1",
+      siteId: "s1",
+      monthStart: new Date("2026-11-01T00:00:00Z"),
+      locale: "fr:2250",
+      perCallMicros: 4000,
+    });
+    expect(calls.every(({ where }) => where.projectId === "p1" && where.siteId === "s1")).toBe(true);
+    const sampleQuery = calls.find(({ where }) => where.kind === "serp_snapshot");
+    expect(sampleQuery?.where.observedAt).toEqual({
+      gte: new Date("2026-11-01T00:00:00Z"),
+      lt: new Date("2026-12-01T00:00:00Z"),
+    });
+    expect(watch.selected).toEqual(["live query", "other market"]);
+    expect(watch.reused).toBe(1);
   });
 });

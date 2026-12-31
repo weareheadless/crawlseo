@@ -1,4 +1,5 @@
 import { cleanQuery } from "@/lib/funnel/query-hygiene";
+import { canonicalKeyword } from "@/lib/research/keyword-identity";
 import type { PrismaClient } from "@prisma/client";
 
 /**
@@ -23,34 +24,31 @@ export type ClusterResolution = { clusterId: string; slug: string };
  * silently merge two different topics.
  */
 export function normalizeQuery(query: string): string {
-  return query
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .trim();
+  return canonicalKeyword(query);
 }
 
 type MembershipDb = Pick<PrismaClient, "evidenceRecord" | "demandMapCluster">;
 
 /**
- * The current query → cluster map for a project.
+ * The current query → cluster map for one site.
  *
  * Built once per detector run: one query, one map, every candidate resolved from
  * it. Reading it per candidate would be a query per opportunity.
  */
 export async function clusterByQuery(
   db: MembershipDb,
-  projectId: string
+  projectId: string,
+  siteId: string
 ): Promise<Map<string, ClusterResolution>> {
+  if (!siteId) throw new Error("Cluster resolution requires a site");
   const memberships = await db.evidenceRecord.findMany({
-    where: { projectId, kind: "keyword_universe_membership", supersededById: null },
+    where: { projectId, siteId, kind: "keyword_universe_membership", supersededById: null },
     select: { dimensions: true },
   });
 
   const slugToId = new Map<string, string>();
   const clusters = await db.demandMapCluster.findMany({
-    where: { projectId, supersededAt: null },
+    where: { projectId, siteId, supersededAt: null },
     select: { id: true, slug: true },
   });
   for (const cluster of clusters) slugToId.set(cluster.slug, cluster.id);

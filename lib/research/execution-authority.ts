@@ -80,17 +80,17 @@ type SiblingAuthority = {
  * external executor is owned there. An unbound duplicate is owned by the bound
  * sibling for the same domain, so the two rows cannot fork owner decisions.
  */
-export async function resolveSiteAuthority(site: SiteAuthorityInput): Promise<ExecutionAuthority> {
+export async function resolveSiteAuthority(site: SiteAuthorityInput, client: Pick<typeof db, "site"> = db): Promise<ExecutionAuthority> {
   if (isExternallyManaged(site.connectorBinding)) {
     return executionAuthority(site.connectorBinding, site.connectorContext?.capabilities);
   }
 
   const domain = normalizeSiteDomain(site.domain);
   if (domain && site.projectId) {
-    const siblings: SiblingAuthority[] = await db.site.findMany({
+    const siblings: SiblingAuthority[] = await client.site.findMany({
       // Domain equality is only meaningful inside a tenant. A domain may be
       // managed independently by two CrawlSEO projects.
-      where: { id: { not: site.id }, projectId: site.projectId },
+      where: { id: { not: site.id }, projectId: site.projectId, retiredAt: null },
       select: {
         projectId: true,
         domain: true,
@@ -165,7 +165,7 @@ export async function isSupersededByExternalAuthority(siteId: string): Promise<b
   if (!domain) return false;
 
   const siblings = await db.site.findMany({
-    where: { id: { not: site.id }, projectId: site.projectId },
+    where: { id: { not: site.id }, projectId: site.projectId, retiredAt: null },
     select: {
       projectId: true,
       domain: true,
@@ -214,6 +214,7 @@ export function supersededSiteIds(sites: readonly SiteBindingRow[]): Set<string>
 
 export async function getSupersededSiteIds(): Promise<Set<string>> {
   const sites = await db.site.findMany({
+    where: { retiredAt: null },
     select: {
       id: true,
       projectId: true,

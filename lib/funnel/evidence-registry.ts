@@ -46,6 +46,15 @@ export type EvidenceKindSpec = {
  * `tests/evidence-contract.test.ts` fails when the two disagree.
  */
 export const EVIDENCE_REGISTRY: Record<EvidenceRecordKind, EvidenceKindSpec> = {
+  competitive_snapshot: {
+    producers: ["lib/research/competitive-collection"],
+    dimensions: {
+      required: ["scope", "requestKind", "requestJson", "sourceEvidenceIds", "locale"],
+      optional: ["pointId", "knowledgeRevision", "acceptanceId", "bundleRunId", "reservationId"],
+    },
+    metrics: [],
+    window: "single_point",
+  },
   keyword_rank: {
     producers: ["lib/funnel/backfill", "lib/google/gsc-client"],
     dimensions: {
@@ -83,7 +92,7 @@ export const EVIDENCE_REGISTRY: Record<EvidenceRecordKind, EvidenceKindSpec> = {
   serp_features: {
     producers: [],
     reason:
-      "Declared for the SERP features the organic collector parses and then discards (local pack, PAA, related searches). Wiring them is the local-SEO plan, not this one.",
+      "Local pack, PAA and related searches are retained on the raw serp_snapshot response. No separate feature rows are written.",
     dimensions: { required: ["query"], optional: ["type", "locale", "device"] },
     metrics: [],
     window: "sampled_point",
@@ -181,7 +190,7 @@ export const EVIDENCE_REGISTRY: Record<EvidenceRecordKind, EvidenceKindSpec> = {
       // question and field the verdict is about.
       optional: [
         "impact", "severity", "issueType", "schemaType", "statusCode", "schemaMissing", "crawlId",
-        "factMismatch", "question", "field",
+        "factMismatch", "factMatch", "question", "field", "semanticStatus", "sourceIssueId", "stableKey", "expected", "observed",
         // Page identity, written by the onpage adapter.
         "title", "canonical", "wordCount", "h1Count", "internalLinks", "providerCheck",
         // CMP-006: a competitor page read for the gap brief. `scope: "competitor"`
@@ -285,7 +294,8 @@ export const EVIDENCE_REGISTRY: Record<EvidenceRecordKind, EvidenceKindSpec> = {
         "recommendationPromptVersion", "sourceUrl", "demandQueries",
         // Research plan provenance: which lens and decision question produced
         // the finding, and the one-sentence implication the board shows.
-        "lens", "questionId", "implication",
+        "lens", "questionId", "implication", "sourceIds", "market", "language", "locationCode", "locale",
+        "providerLanguageCode", "providerLocationCode",
       ],
     },
     metrics: ["first_party:confidence"],

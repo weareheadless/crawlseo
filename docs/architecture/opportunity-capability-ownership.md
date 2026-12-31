@@ -1,22 +1,27 @@
 # Opportunity capability ownership
 
 Who produces each kind of opportunity, who may change its state, and what happens when a
-capability cannot run. This is the contract; `lib/funnel/capabilities.ts` is its only
-implementation, and `tests/opportunity-capability-ownership.test.ts` plus
-`tests/capability-ownership-bound.test.ts` are what stop it drifting.
+capability cannot run. `lib/funnel/capabilities.ts` declares producer eligibility;
+`lib/funnel/backfill.ts`, `lib/funnel/detectors.ts` and the opportunity lifecycle helpers
+enforce it. The ownership and boundary tests guard the contract.
 
 The board itself (order, scoring, lifecycle) is in [`STATE.md`](../STATE.md#board). This document
 covers the layer underneath it: which producer is accountable for which row.
 
 ## The problem this exists to prevent
 
-The board has one table and two producers:
+The capability partition covers two primary producers:
 
 - the **topic map** (`phase3:topic-map`) — model proposals derived from the demand map, and
 - the **detectors** (`runDetectors`) — arithmetic over stored evidence.
 
-They are complementary, not alternatives. The topic map emits 5 of the 14 declared opportunity
-types; the detectors emit all 14 and own the 9 the map cannot express.
+Other independent writers (weekly, monthly-review and outcome-review) have their own
+write/lifecycle paths and are explicitly excluded from detector lifecycle sweeps; this
+contract describes the topic-map/detector partition. Within that partition, the producers
+are complementary, not alternatives. The topic map can emit 5 of the 14 declared
+opportunity types. For a particular site, each type with an active detected topic-map draft is
+transferred to the map; detectors own the other types, including map-eligible types without an
+active draft. The nine detector-only types can never transfer to the map.
 
 Until 2026-11-25 ownership was never declared. It was inferred from a comment in
 `refreshFunnelForSite` — *"one board per project; a modelled project's board is the topic map's,
@@ -63,20 +68,24 @@ current is the same defect as hidden work.
 Scoping by capability means the current owner maintains its predecessors' rows, and no producer
 can touch work it does not own.
 
-A producer may create rows of, and change the state of rows of, **exactly the types it owns**.
-That bound applies to every sweep: hysteresis (both the park leg and the restore leg), the open
-cap, and the stale-row retirement. Nothing else — not a "cleanup", not a resource limit, not a
-migration.
+A producer in this partition may create rows of, and change the state of rows of, **only the
+types it currently owns**. That bound applies to detector sweeps: hysteresis (both the park leg
+and the restore leg), the open cap, stale-row retirement and canonical decision suppression.
+Independent writers retain their separate lifecycle paths. Nothing in this partition is a
+general "cleanup", resource limit or migration of those writers' rows.
 
 ## Ownership table
 
-`CAPABILITY_PRODUCER` in `lib/funnel/capabilities.ts` is the single declaration. The topic map
-owns:
+`CAPABILITY_PRODUCER` in `lib/funnel/capabilities.ts` is the single eligibility declaration.
+The topic map is eligible for:
 
 `O3_content_gap`, `O4_aeo_citation_gap`, `O7_technical_defect`, `O11_freshness_decay`,
 `O14_offer_positioning_gap`
 
-The detectors own the other nine, listed above.
+The detectors are eligible for the other nine, listed above. `activeTopicMapTypes` transfers
+only eligible types for the exact project/site, from rows written by `phase3:topic-map` that
+are still `detected`. Merely having clusters, or an inactive/parked proposal, does not transfer
+ownership.
 
 The partition is checked, not maintained by hand:
 `opportunityTypesTheTopicMapCanProduce()` derives the topic map's set from its own
@@ -86,14 +95,20 @@ decides explicitly whether the detector for that capability should stand down.
 
 ## Production
 
-`runDetectors` takes `topicMapOwnsBoard`. When true it produces only the nine detector-owned
-types and stays out of the map's five — that is the "one board per project" rule, correctly
-scoped, and it is what stops two producers reasoning differently about the same finding from
-showing it twice. When false the project has not been modelled, so every detector runs and an
-unmodelled tenant bootstraps rather than getting an empty board.
+`runDetectors` receives the site's active topic-map types. It produces only detector-eligible
+types not currently transferred to the map. With no active drafts, it checks all 14
+types for an available producer and the required evidence.
+Candidate production, stale retirement, hysteresis, the detector open cap, and canonical
+decision suppression are bounded to detector-owned types and the exact site. A dry run skips
+all writes and lifecycle sweeps.
 
-`refreshFunnelForSite` no longer returns early. It retires the map-owned legacy rows, then runs
-the detectors for their own capabilities, and merges the results.
+`refreshFunnelForSite` refreshes evidence, parks legacy detector rows only for currently
+transferred types (the topic-map writer is excluded), then runs detectors for the remaining
+types. Detector-owned types without required evidence are returned as disabled with missing
+evidence named; active topic-map types are not reported as detector-disabled. When the
+missing kind has no declared producer, the refresh also reports `declared_no_producer`.
+For example, O12 is disabled without `vitals` and the registry records that producer gap. Eligibility says
+which producer may own a type; it does not establish that its evidence producers exist or ran.
 
 ## Absence is a number
 
@@ -114,17 +129,25 @@ run with the missing input named, or declared retired with a stated replacement.
 
 ## Consequences worth knowing
 
+O3's bounded strength-times-ceiling score is rounded to an integer and clamped to its ceiling.
+O6 requires both
+`onpage_crawl` and `knowledge_fact` to be eligible, but a detected mismatch is produced from
+positive `onpage_crawl.factMismatch=true` evidence; matching knowledge evidence is attached when
+available, not used to manufacture a mismatch.
+
 **The open cap is now per producer.** `applyOpenCap` bounds the rows its own producer wrote, so
 turning one producer on cannot evict the other's rows to make room. A limit on how much work the
 owner is shown is a display concern; enforcing it by deleting another producer's work is how
 capabilities vanish. Total open rows on a project can therefore exceed `openCap`, bounded by the
 number of producers rather than by one global figure.
 
-**The stale sweep crosses writers within a capability.** A run that emits `O2_striking_distance`
-maintains every `detected` O2 row on the project, including ones written by
-`batch-reanalysis` in 2026-11. A run that emits nothing for a type leaves that type alone —
-`produced` only holds types the run actually emitted, so "this detector found nothing" and "this
-detector could not run" stay different claims.
+**The stale sweep crosses detector writers within a capability.** A run that emits
+`O2_striking_distance` maintains detector-produced detected O2 rows for the site, including ones
+written by `batch-reanalysis` in 2026-11. Independent producers are excluded. A run that emits
+nothing for a type leaves that type alone — `produced` only holds types the run actually
+emitted, so "this detector found nothing" and "this detector could not run" stay different
+claims. Canonical rejected/no-action decisions suppress matching detected rows only within the
+detector's owned types; they do not suppress another producer's rows.
 
 **Human decisions are never swept.** Every bound above applies to `status: "detected"`. An
 accepted, in-progress or human-parked row is untouched by hysteresis, the cap, retirement and the

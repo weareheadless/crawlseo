@@ -1,12 +1,13 @@
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 
 import { buildJoinCollectors } from "@/lib/dataforseo/join-collectors";
 import { refreshFunnelForSite } from "@/lib/funnel/backfill";
 import { runAcquisitionPlan, type HypothesisCandidate } from "@/lib/funnel/acquisition";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 import { currentPerformanceWindow } from "@/lib/funnel/gsc-performance";
 import { readQueryPagePerformance } from "@/lib/funnel/gsc-performance";
 import { runJoinFollowUps } from "@/lib/funnel/join-runner";
-import { enqueueJob } from "@/lib/jobs/queue";
+import { lockKnowledgeSource } from "@/lib/projects/business-knowledge";
 import { extractBusinessKnowledgeFromSite } from "@/lib/projects/business-knowledge-extract";
 import { hasUsableKnowledgeFields } from "@/lib/projects/business-knowledge-facts";
 import { normalizeResearchCadence } from "@/lib/research/policy";
@@ -42,100 +43,77 @@ export type TenantAnalysis = {
   projectId: string | null;
   /** True when nothing is missing or blocked: the tenant has a complete analysis. */
   ready: boolean;
+  retired?: boolean;
   steps: TenantStep[];
   /** Present when a bootstrap pass extracted the site's own facts. */
   extraction?: Awaited<ReturnType<typeof extractBusinessKnowledgeFromSite>> | null;
 };
 
-/**
- * Topics for a tenant that has none, taken from what the site says it does.
- *
- * The other tenants had topics because a human wrote them; a new tenant should not
- * need that to be analysed. Services are the site's own words, so they are a
- * defensible starting query set, and the owner can replace them.
- */
-/**
- * A place name worth putting in a search phrase.
- *
- * `location` can be a street address ("Calle Juan de la Barrera"), and appending
- * it produced research topics like "property listings Calle Juan de la Barrera" —
- * a phrase nobody searches, in a market the business does not serve. Only a
- * locality, region or country is usable; a street is not.
- */
-const STREET_PATTERN = /\b(calle|street|st\.|avenue|ave\.|av\.|road|rd\.|boulevard|blvd|rue|via|plaza|paseo|carretera|highway|suite|floor|unit)\b|\d/i;
-
-export function placeToken(value: string | null | undefined): string | null {
-  if (!value) return null;
-  // "Playa del Carmen, Quintana Roo, Mexico" -> "Playa del Carmen".
-  const first = value.split(",")[0]?.trim() ?? "";
-  if (!first || first.length > 40) return null;
-  if (STREET_PATTERN.test(first)) return null;
-  return first;
+// These are the limits of the research brief. Keep phrases intact; the analyst
+// decides what they mean, including which markets and search forms apply.
+const MAX_SEEDS = 12;
+const MAX_SEED_LENGTH = 120;
+export function researchSeeds(phrases: string[]) {
+  const distinct = new Map<string, string>();
+  for (const phrase of phrases) {
+    const value = phrase.trim().replace(/\s+/g, " ");
+    if (value && !distinct.has(value.toLowerCase())) distinct.set(value.toLowerCase(), value);
+  }
+  const topics = [...distinct.values()].filter((value) => value.length <= MAX_SEED_LENGTH).slice(0, MAX_SEEDS);
+  return { topics, omitted: distinct.size - topics.length };
 }
 
-/**
- * Research topics from the site's own evidence.
- *
- * Services first (the offers a customer searches for), then the queries Search
- * Console already shows people using, and only then differentiators. A tenant with
- * no business knowledge is not blocked: its observed queries are the best
- * available statement of what it is for.
- */
-async function deriveTopics(
-  db: PrismaClient,
-  projectId: string | null,
-  siteId: string,
-  context: { language: string; location: string | null; market: string | null },
-  opts: { persist?: boolean } = {}
-): Promise<string[]> {
-  if (!projectId) return [];
+async function deriveTopics(db: PrismaClient, projectId: string, siteId: string) {
   const knowledge = await readBusinessKnowledgeSplit(db, projectId);
   const fields = (knowledge?.trustedFields ?? {}) as Record<string, { value?: unknown }>;
   const list = (key: string): string[] => {
     const value = fields[key]?.value;
     return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0) : [];
   };
-  const services = list("services").slice(0, 5);
-  const differentiators = list("differentiators").slice(0, 3);
+  const services = list("services");
+  if (services.length) return { ...researchSeeds(services), source: "declared services" };
+  // Rank observed queries by total impressions across the site's stored rows.
+  const observed = await db.keyword.groupBy({
+    by: ["query"],
+    where: { siteId, site: { projectId, retiredAt: null, project: { retiredAt: null } }, query: { not: "" } },
+    _sum: { impressions: true },
+    orderBy: [{ _sum: { impressions: "desc" } }, { query: "asc" }],
+  });
+  if (observed.length) return { ...researchSeeds(observed.map(({ query }) => query)), source: "observed queries" };
+  return { ...researchSeeds(list("differentiators")), source: "declared differentiators" };
+}
 
-  const place = placeToken(context.location) ?? placeToken(context.market);
-  const withPlace = (phrase: string): string => {
-    const clean = phrase.trim().replace(/\s+/g, " ").slice(0, 120);
-    if (!place) return clean;
-    return clean.toLowerCase().includes(place.toLowerCase()) ? clean : `${clean} ${place}`;
-  };
+type ProfileSnapshot = { id: string; updatedAt: Date; projectId: string | null; language: string; topics: Prisma.JsonValue };
 
-  let candidates = services.map(withPlace);
-  if (candidates.length === 0) {
-    // No declared services: use what people already search for, which is the
-    // only evidence of the site's subject that does not depend on configuration.
-    const observed = await db.keyword.findMany({
-      where: { siteId, query: { not: "" } },
-      orderBy: { impressions: "desc" },
-      take: 40,
-      select: { query: true, impressions: true },
-    });
-    const seen = new Set<string>();
-    for (const row of observed) {
-      const phrase = row.query.trim();
-      if (phrase.length < 4 || seen.has(phrase.toLowerCase())) continue;
-      seen.add(phrase.toLowerCase());
-      candidates.push(phrase);
-      if (candidates.length >= 5) break;
+// An owner may have created, edited or removed the profile while pages were
+// being read. Fill only the gaps seen at the start of this bootstrap.
+async function fillProfile(
+  db: PrismaClient,
+  site: { id: string; domain: string; projectId: string | null; siteProfile: ProfileSnapshot | null },
+  language: string,
+  topics: string[],
+) {
+  const { id: siteId, domain, projectId, siteProfile: snapshot } = site;
+  if (!projectId) return false;
+  return db.$transaction(async (tx) => {
+    await lockKnowledgeSource(tx, projectId, siteId, domain);
+    if (!snapshot) {
+      const created = await tx.siteProfile.createMany({
+        data: [{ siteId, projectId, language, topics }],
+        skipDuplicates: true,
+      });
+      return created.count === 1;
     }
-  }
-  if (candidates.length === 0) candidates = differentiators.map(withPlace);
-
-  const topics = candidates.slice(0, 5);
-  if (topics.length === 0) return [];
-  if (opts.persist !== false) {
-    await db.siteProfile.upsert({
-      where: { siteId },
-      create: { siteId, projectId, language: context.language, topics },
-      update: { topics },
+    if (snapshot.projectId !== null && snapshot.projectId !== projectId) return false;
+    const updated = await tx.siteProfile.updateMany({
+      where: {
+        id: snapshot.id, siteId, projectId: snapshot.projectId, updatedAt: snapshot.updatedAt, language: snapshot.language,
+        topics: { equals: snapshot.topics ?? Prisma.AnyNull },
+      },
+      data: { ...(!snapshot.language.trim() ? { language } : {}), ...(topics.length ? { topics } : {}) },
     });
-  }
-  return topics;
+    return updated.count === 1;
+  });
 }
 
 export type TenantAnalysisOptions = {
@@ -156,13 +134,36 @@ export type TenantAnalysisOptions = {
   now?: Date;
 };
 
-const CADENCE_DAYS: Record<string, number> = { daily: 1, weekly: 7, monthly: 31, manual: 0 };
-
 function step(entry: TenantStep): TenantStep {
   return entry;
 }
 
-export async function inspectTenant(db: PrismaClient, siteId: string): Promise<TenantAnalysis> {
+function analysisReady(steps: TenantStep[]) {
+  return steps.every(({ status }) => status === "ok" || status === "fixed");
+}
+
+function matchesSite(site: { id: string; projectId: string | null; domain: string }, context: {
+  siteId: string; projectId: string | null; domain: string;
+}) {
+  return context.siteId === site.id && context.projectId === site.projectId && context.domain === site.domain;
+}
+
+function researchStep(run: {
+  id: string; status: string; sourceCount: number; findingCount: number; errorCode: string | null;
+} | null, afterQueue = false): TenantStep {
+  if (!run) return { step: "research", status: "missing", detail: "no matching market research run in this window" };
+  const detail = `run ${run.id}: ${run.status}, ${run.sourceCount} source(s), ${run.findingCount} finding(s)`;
+  if (run.status === "QUEUED" || run.status === "RUNNING") return { step: "research", status: "pending", detail };
+  if (run.status === "COMPLETED" && (run.sourceCount > 0 || run.findingCount > 0)) {
+    return { step: "research", status: "ok", detail };
+  }
+  return {
+    step: "research", status: afterQueue && run.status === "FAILED" ? "failed" : "missing",
+    detail: `${detail}; ${run.errorCode ?? "incomplete research"}`,
+  };
+}
+
+export async function inspectTenant(db: PrismaClient, siteId: string, now = new Date()): Promise<TenantAnalysis> {
   const site = await db.site.findUnique({
     where: { id: siteId },
     select: {
@@ -171,25 +172,35 @@ export async function inspectTenant(db: PrismaClient, siteId: string): Promise<T
       projectId: true,
       userId: true,
       retiredAt: true,
-      siteProfile: { select: { topics: true, audience: true, language: true, constraints: true } },
-      researchPolicy: { select: { enabled: true, cadence: true, providers: true, recencyDays: true } },
+      project: { select: { retiredAt: true, researchBudgetTimeZone: true } },
+      siteProfile: { select: { topics: true, projectId: true } },
+      researchPolicy: { select: { enabled: true, cadence: true, revision: true } },
     },
   });
   if (!site) throw new Error(`Site ${siteId} not found`);
 
   const steps: TenantStep[] = [];
 
-  if (site.retiredAt) {
+  const retiredAt = site.retiredAt ?? site.project?.retiredAt;
+  if (retiredAt) {
     return {
       siteId: site.id,
       domain: site.domain,
       projectId: site.projectId,
       ready: true,
+      retired: true,
       steps: [step({
         step: "site-records",
         status: "ok",
-        detail: `retired ${site.retiredAt.toISOString().slice(0, 10)}; kept for audit, not analysed`,
+        detail: `retired ${retiredAt.toISOString().slice(0, 10)}; kept for audit, not analysed`,
       })],
+    };
+  }
+
+  if (!site.projectId || !site.project || (site.siteProfile?.projectId != null && site.siteProfile.projectId !== site.projectId)) {
+    return {
+      siteId: site.id, domain: site.domain, projectId: site.projectId, ready: false,
+      steps: [{ step: "site-records", status: "blocked", detail: "missing active project or mismatched site profile" }],
     };
   }
 
@@ -198,7 +209,7 @@ export async function inspectTenant(db: PrismaClient, siteId: string): Promise<T
   const duplicates = await db.site.count({
     // A retired tombstone is not a competing record: it is kept for audit and
     // excluded from analysis, so it does not split this tenant's history.
-    where: { domain: site.domain, id: { not: site.id }, retiredAt: null },
+    where: { domain: site.domain, id: { not: site.id }, retiredAt: null, OR: [{ projectId: null }, { project: { retiredAt: null } }] },
   });
   steps.push(duplicates > 0
     ? step({ step: "site-records", status: "blocked", detail: `${duplicates} other site record(s) share ${site.domain}; history is split` })
@@ -209,7 +220,9 @@ export async function inspectTenant(db: PrismaClient, siteId: string): Promise<T
     if (error instanceof MissingSiteContextError) return null;
     throw error;
   });
-  if (!context) {
+  if (context && !matchesSite(site, context)) {
+    steps.push(step({ step: "site-context", status: "failed", detail: "site ownership or domain changed during inspection" }));
+  } else if (!context) {
     steps.push(step({ step: "site-context", status: "blocked", detail: "no language: set it on the site profile" }));
   } else if (!context.audienceCountry) {
     // A local business sells where it sits, so the business market is a defensible
@@ -253,10 +266,11 @@ export async function inspectTenant(db: PrismaClient, siteId: string): Promise<T
 
   // 4. Business knowledge: the why-leg's business facts.
   const knowledge = site.projectId ? await readBusinessKnowledgeSplit(db, site.projectId) : null;
-  const knowledgeUsable = knowledge ? hasUsableKnowledgeFields(knowledge.trustedFields) : false;
+  const trusted = hasUsableKnowledgeFields(knowledge?.trustedFields);
+  const observed = hasUsableKnowledgeFields(knowledge?.unconfirmedFields);
   steps.push(
-    knowledge && knowledgeUsable
-      ? step({ step: "business-knowledge", status: "ok", detail: `revision ${knowledge.acceptedRevision ?? knowledge.revision ?? 0}${knowledge.acceptedRevision ? " (accepted)" : " (owner facts)"}` })
+    knowledge && (trusted || observed)
+      ? step({ step: "business-knowledge", status: "ok", detail: `revision ${knowledge.revision} (${trusted ? "trusted facts available" : "unconfirmed observations only"})` })
       : step({
           step: "business-knowledge",
           status: "missing",
@@ -288,39 +302,21 @@ export async function inspectTenant(db: PrismaClient, siteId: string): Promise<T
 
   // 6. A research run inside the cadence window.
   const cadence = normalizeResearchCadence(site.researchPolicy?.cadence);
-  const lastRun = await db.researchRun.findFirst({
-    where: { siteId: site.id },
+  const window = !site.researchPolicy || cadence === "manual" ? null : researchCadenceWindow(cadence, now, site.project.researchBudgetTimeZone ?? "UTC");
+  const disabled = site.researchPolicy?.enabled === false;
+  const lastRun = disabled ? null : await db.researchRun.findFirst({
+    where: { projectId: site.projectId, siteId: site.id, kind: "MARKET",
+      policyRevision: site.researchPolicy?.revision ?? 0,
+      ...(window ? { trigger: "SCHEDULED", scheduleKey: window.key } : { trigger: { in: ["MANUAL", "API"] } }) },
     orderBy: { createdAt: "desc" },
-    select: { id: true, status: true, createdAt: true, findingCount: true, sourceCount: true, errorCode: true },
+    select: { id: true, status: true, findingCount: true, sourceCount: true, errorCode: true },
   });
-  const fresh = (() => {
-    // A failed run is not research. Treating it as fresh let a tenant report READY
-    // with zero findings, which is the opposite of what the report is for.
-    if (!lastRun || lastRun.status === "FAILED") return false;
-    if (cadence === "manual" || (CADENCE_DAYS[cadence] ?? 0) === 0) return true;
-    const { start } = researchCadenceWindow(cadence, new Date(), "UTC");
-    return lastRun.createdAt.getTime() >= start.getTime();
-  })();
-  // A run that collected nothing and produced nothing is not research. Reporting
-  // it as OK let a tenant show READY with an empty board and a PARTIAL run whose
-  // paid collection had been refused.
-  const runIsEmpty = lastRun ? lastRun.sourceCount === 0 && lastRun.findingCount === 0 : false;
-  steps.push(!lastRun
-    ? step({ step: "research", status: "missing", detail: "no research run has ever completed" })
-    : lastRun.status === "FAILED"
-      ? step({ step: "research", status: "missing", detail: `last run failed: ${lastRun.errorCode ?? "unknown"}` })
-    : runIsEmpty
-      ? step({ step: "research", status: "missing", detail: `last run ${lastRun.status} with no sources and no findings: ${lastRun.errorCode ?? "no reason recorded"}` })
-      : lastRun.status === "PARTIAL"
-        ? step({ step: "research", status: "missing", detail: `last run PARTIAL (${lastRun.sourceCount} source(s), ${lastRun.findingCount} finding(s)): ${lastRun.errorCode ?? "incomplete"}` })
-    : fresh
-      ? step({ step: "research", status: "ok", detail: `${lastRun.status}, ${lastRun.findingCount} finding(s), ${lastRun.createdAt.toISOString().slice(0, 10)}` })
-      : step({ step: "research", status: "missing", detail: `last run ${lastRun.createdAt.toISOString().slice(0, 10)} is outside the ${cadence} window` }));
+  steps.push(disabled ? step({ step: "research", status: "ok", detail: "research disabled by the owner" }) : researchStep(lastRun));
 
   // 7. Opportunities that have a why but no how are waiting for the join.
   const unjoined = site.projectId
     ? await db.opportunity.count({
-        where: { projectId: site.projectId, status: "detected", evidenceCompleteness: { in: ["why", "none"] } },
+        where: { projectId: site.projectId, siteId: site.id, status: "detected", evidenceCompleteness: { in: ["why", "none"] } },
       })
     : 0;
   steps.push(unjoined === 0
@@ -329,17 +325,16 @@ export async function inspectTenant(db: PrismaClient, siteId: string): Promise<T
 
   // 8. The board itself.
   const detected = site.projectId
-    ? await db.opportunity.count({ where: { projectId: site.projectId, status: "detected" } })
+    ? await db.opportunity.count({ where: { projectId: site.projectId, siteId: site.id, status: "detected" } })
     : 0;
-  steps.push(detected > 0
-    ? step({ step: "funnel", status: "ok", detail: `${detected} detected opportunity(ies)` })
-    : step({ step: "funnel", status: "missing", detail: "no detected opportunities: run the crawl" }));
+  // A completed investigation can leave no open work. Coverage is checked above.
+  steps.push(step({ step: "funnel", status: "ok", detail: `${detected} detected opportunity(ies)` }));
 
   return {
     siteId: site.id,
     domain: site.domain,
     projectId: site.projectId,
-    ready: steps.every((entry) => entry.status === "ok" || entry.status === "fixed"),
+    ready: analysisReady(steps),
     steps,
   };
 }
@@ -356,13 +351,19 @@ export async function ensureTenantAnalysis(
   siteId: string,
   opts: TenantAnalysisOptions = {}
 ): Promise<TenantAnalysis> {
-  const before = await inspectTenant(db, siteId);
-  if (!opts.apply && !opts.dryRun) return before;
+  const before = await inspectTenant(db, siteId, opts.now);
+  if (before.retired || (!opts.apply && !opts.dryRun) || before.steps.some((entry) =>
+    (entry.step === "site-records" && entry.status === "blocked") || entry.status === "failed")) return before;
   const persist = Boolean(opts.apply) && !opts.dryRun;
 
   const site = await db.site.findUniqueOrThrow({
-    where: { id: siteId },
-    select: { id: true, domain: true, projectId: true, userId: true, siteProfile: { select: { topics: true, audience: true } } },
+    where: { id: siteId, domain: before.domain, projectId: before.projectId, retiredAt: null, ...(before.projectId ? { project: { retiredAt: null } } : {}) },
+    select: {
+      id: true, domain: true, projectId: true, userId: true,
+      project: { select: { researchBudgetTimeZone: true } },
+      researchPolicy: { select: { enabled: true, cadence: true } },
+      siteProfile: { select: { id: true, updatedAt: true, projectId: true, topics: true, language: true } },
+    },
   });
   const steps = [...before.steps];
   const replace = (entry: TenantStep) => {
@@ -373,7 +374,25 @@ export async function ensureTenantAnalysis(
     else steps.push(entry);
   };
 
-  let context = await resolveSiteContext(db, site.id).catch(() => null);
+  if (!site.projectId || (site.siteProfile?.projectId != null && site.siteProfile.projectId !== site.projectId)) {
+    replace(step({ step: "site-context", status: "failed", detail: "site profile ownership changed during bootstrap" }));
+    return { ...before, ready: false, steps };
+  }
+  const readContext = async () => {
+    try {
+      const context = await resolveSiteContext(db, site.id);
+      if (!matchesSite(site, context)) {
+        replace(step({ step: "site-context", status: "failed", detail: "site ownership or domain changed during bootstrap" }));
+        return null;
+      }
+      return context;
+    } catch (error) {
+      if (error instanceof MissingSiteContextError) return null;
+      throw error;
+    }
+  };
+  let context = await readContext();
+  if (steps.some((entry) => entry.status === "failed")) return { ...before, ready: false, steps };
   const knowledgeMissing = steps.find((entry) => entry.step === "business-knowledge")?.status === "missing";
   const languageMissing = !context;
 
@@ -387,63 +406,70 @@ export async function ensureTenantAnalysis(
         projectId: site.projectId,
         siteId: site.id,
         dryRun: opts.dryRun,
+        languageOnly: !knowledgeMissing,
       });
-      replace(step({
-        step: "business-knowledge",
-        status: opts.dryRun ? "ok" : "fixed",
-        detail: `${opts.dryRun ? "dry run extracted" : "extracted"} ${extraction.extracted.length} field(s) from ${extraction.pagesRead} page(s)${extraction.unattributed.length ? `, ${extraction.unattributed.length} without a page source` : ""}, revision ${extraction.revision}`,
-      }));
+      if (knowledgeMissing) {
+        const count = extraction.extracted.length - extraction.preserved.length;
+        const coverage = `${extraction.pagesRead} page(s) read, ${extraction.crawlPagesNotSent} crawl page(s) omitted, ${extraction.fetchCandidatesNotSent} fetches skipped, ${extraction.pagesUnreadable} unreadable, ${extraction.charactersNotSent} characters omitted`;
+        replace(step({
+          step: "business-knowledge",
+          status: !count || extraction.state === "unchanged" ? "missing" : opts.dryRun ? "ok" : "fixed",
+          detail: `${extraction.state}: ${count} new observation(s), ${extraction.preserved.length} preserved, ${extraction.unattributed.length} without a page source; ${coverage}; revision ${extraction.revision}`,
+        }));
+      }
     } catch (error) {
       replace(step({
-        step: "business-knowledge",
+        step: knowledgeMissing ? "business-knowledge" : "site-context",
         status: "failed",
         detail: `extraction failed: ${error instanceof Error ? error.message.slice(0, 120) : "unknown"}`,
       }));
     }
   }
 
-  // The pages' own language, persisted so it is stable and visible to the owner.
-  if (languageMissing && extraction?.contentLanguage && persist) {
-    await db.siteProfile.upsert({
-      where: { siteId: site.id },
-      create: { siteId: site.id, projectId: site.projectId, language: extraction.contentLanguage, topics: [] },
-      update: { language: extraction.contentLanguage },
-    });
-    context = await resolveSiteContext(db, site.id).catch(() => null);
-    replace(step({
-      step: "site-context",
-      status: "fixed",
-      detail: `language ${extraction.contentLanguage} detected from the site's own pages`,
-    }));
-  }
-  if (!context) return { ...before, steps };
-
-  // Topics: derived from the extracted services rather than typed in by hand, so an
-  // unconfigured tenant gets analysed on the same schedule as a configured one.
-  const existingTopics = Array.isArray(site.siteProfile?.topics)
-    ? site.siteProfile.topics.filter((topic): topic is string => typeof topic === "string" && topic.trim().length > 0)
-    : [];
-  if (existingTopics.length === 0) {
-    const derived = await deriveTopics(db, site.projectId, site.id, context, { persist });
-    if (derived.length > 0) {
-      replace(step({ step: "topics", status: opts.dryRun ? "ok" : "fixed", detail: `${derived.length} topic(s) derived from the site's own services` }));
+  const language = context?.language ?? extraction?.contentLanguage;
+  if (!language) return { ...before, ready: false, steps, extraction };
+  const hasTopics = Array.isArray(site.siteProfile?.topics)
+    && site.siteProfile.topics.some((topic) => typeof topic === "string" && topic.trim());
+  const seeds = !hasTopics && site.projectId ? await deriveTopics(db, site.projectId, site.id) : null;
+  if (persist && (languageMissing || seeds?.topics.length)) {
+    const filled = await fillProfile(db, site, language, seeds?.topics ?? []);
+    if (!filled) {
+      replace(step({ step: languageMissing ? "site-context" : "topics", status: "pending", detail: "site profile changed during bootstrap; owner edits preserved" }));
+      return { ...before, ready: false, steps, extraction };
     }
+    context = await readContext();
+    if (languageMissing && context) {
+      const market = context.audienceCountry ?? context.country;
+      replace(step({
+        step: "site-context",
+        status: market ? "fixed" : "blocked",
+        detail: `language ${context.language} detected from the site's own pages; ${market ?? "country still missing"}`,
+      }));
+    }
+  }
+  if (seeds) {
+    replace(step({ step: "topics", status: !seeds.topics.length ? "blocked" : opts.dryRun ? "ok" : "fixed",
+      detail: `${seeds.topics.length} topic(s) from ${seeds.source}; ${seeds.omitted} omitted by brief limits` }));
   }
 
   // Evaluation asks only for the same bootstrap the monthly path performs; it
   // must not queue jobs, spend money or write an analysis board.
-  if (opts.dryRun) {
-    return { ...before, steps, extraction };
-  }
+  if (!context || opts.dryRun) return { ...before, ready: Boolean(context) && before.ready && analysisReady(steps), steps, extraction };
 
   // Research: queue a run when the last one is outside the cadence window.
-  if (!opts.skipResearch && steps.find((entry) => entry.step === "research")?.status === "missing" && site.projectId) {
+  const cadence = normalizeResearchCadence(site.researchPolicy?.cadence);
+  if (!opts.skipResearch && site.researchPolicy?.enabled && cadence !== "manual" && site.projectId
+    && steps.some((entry) => entry.step === "research" && entry.status === "missing")
+    && steps.every((entry) => !["topics", "business-knowledge"].includes(entry.step) || ["ok", "fixed"].includes(entry.status))) {
     // Read the profile again: the bootstrap above may have created it in this same
     // call, and the snapshot taken at the top predates the derived topics. A run
     // created from that snapshot has no topics and fails immediately.
     const freshProfile = await db.siteProfile.findUnique({
-      where: { siteId: site.id },
-      select: { topics: true, audience: true },
+      where: {
+        siteId: site.id, OR: [{ projectId: null }, { projectId: site.projectId }],
+        site: { projectId: site.projectId, retiredAt: null, domain: site.domain, project: { retiredAt: null } },
+      },
+      select: { projectId: true, topics: true, audience: true },
     });
     const topics = Array.isArray(freshProfile?.topics)
       ? freshProfile.topics.filter((topic): topic is string => typeof topic === "string" && topic.trim().length > 0)
@@ -456,9 +482,10 @@ export async function ensureTenantAnalysis(
     // One run per cadence window, keyed like the scheduler's, so repeated pipeline
     // passes cannot queue a run each time. That also makes it a scheduled run for
     // the count guard: it is bounded by construction, not by a run counter.
-    const cadence = normalizeResearchCadence((await db.researchPolicy.findUnique({ where: { siteId: site.id }, select: { cadence: true } }))?.cadence);
-    const windowKey = cadence === "manual" ? `manual:${site.id}` : researchCadenceWindow(cadence, opts.now ?? new Date(), "UTC").key;
+    const windowKey = researchCadenceWindow(cadence, opts.now ?? new Date(), site.project?.researchBudgetTimeZone ?? "UTC").key;
     try {
+      if (freshProfile?.projectId != null && freshProfile.projectId !== site.projectId) throw new Error("site profile ownership changed");
+      if (!topics.length) throw new Error("no current research topics");
       const run = await createResearchRun(site.id, {
         title: `${site.domain} — ${context.audienceCountry ?? context.country ?? "market"} analysis`,
         kind: "MARKET",
@@ -470,25 +497,8 @@ export async function ensureTenantAnalysis(
         questions: [],
         recencyDays: 180,
         providers: ["reddit", "news", "competitor"],
-      }, requestedBy, windowKey);
-      await enqueueJob({
-        projectId: site.projectId,
-        siteId: site.id,
-        kind: "RESEARCH_RUN",
-        payload: { researchRunId: run.id },
-        idempotencyKey: `research-run:${run.id}`,
-        maxAttempts: 2,
-      });
-      // An existing run for this window (including a failed one) is not re-queued:
-      // the window is the retry unit, so a failure waits for the next one instead
-      // of looping against the budget.
-      replace(step({
-        step: "research",
-        status: run.status === "FAILED" ? "failed" : "pending",
-        detail: run.status === "FAILED"
-          ? `run ${run.id} failed this window: ${run.errorCode ?? "unknown"}`
-          : `queued run ${run.id}`,
-      }));
+      }, requestedBy, windowKey, { projectId: site.projectId, domain: site.domain });
+      replace(researchStep(run, true));
     } catch (error) {
       replace(step({
         step: "research",
@@ -497,6 +507,8 @@ export async function ensureTenantAnalysis(
       }));
     }
   }
+
+  if (opts.bootstrapOnly) return { ...before, ready: analysisReady(steps), steps, extraction };
 
   // Performance first: the funnel's windowed projection has to exist before paid
   // collection can be aimed at what the site is actually observed ranking for.
@@ -516,7 +528,7 @@ export async function ensureTenantAnalysis(
       // Search seeds come from the finding's own primary query, never from a
       // display title: a title is a label, and a sentence is not a search phrase.
       const findings = await db.evidenceRecord.findMany({
-        where: { projectId: site.projectId, kind: "research_finding", supersededById: null },
+        where: { ...activeSiteEvidence(site.projectId, site.id), kind: "research_finding" },
         select: { dimensions: true },
       });
       const bySeed = new Map<string, number>();
@@ -524,12 +536,11 @@ export async function ensureTenantAnalysis(
         const query = (row.dimensions as { query?: unknown } | null)?.query;
         if (typeof query !== "string") continue;
         const clean = query.trim();
-        if (clean.length < 3 || clean.length > 80) continue;
+        if (!clean) continue;
         bySeed.set(clean, (bySeed.get(clean) ?? 0) + 1);
       }
       const hypotheses: HypothesisCandidate[] = [...bySeed.entries()]
         .sort((a, b) => b[1] - a[1])
-        .slice(0, 25)
         .map(([query, observations]) => ({ query, observations, opportunityId: "" }));
       const setup = await buildJoinCollectors(db, {
         projectId: site.projectId,
@@ -549,7 +560,12 @@ export async function ensureTenantAnalysis(
             performance,
             hypotheses,
             // The batch collector, not the single-seed derivation used by joins.
-            collect: setup.collectors.keywordBatch!,
+            collect: (request) => setup.collectors.keywordBatch!({
+              ...request,
+              // The site's id is the only allowed tenant boundary here; the
+              // collector contract permits null for project-wide acquisition.
+              siteId: site.id,
+            }),
             maxSpendMicros: opts.maxAcquisitionSpendMicros ?? 300_000,
             locale: `${setup.languageCode}:${setup.locationCode}`,
             now: opts.now,
@@ -623,11 +639,11 @@ export async function ensureTenantAnalysis(
   }
 
   const detected = site.projectId
-    ? await db.opportunity.count({ where: { projectId: site.projectId, status: "detected" } })
+    ? await db.opportunity.count({ where: { projectId: site.projectId, siteId: site.id, status: "detected" } })
     : 0;
   replace(step({
     step: "funnel",
-    status: detected > 0 ? "ok" : "missing",
+    status: "ok",
     detail: `${detected} detected opportunity(ies)`,
   }));
 
@@ -635,6 +651,6 @@ export async function ensureTenantAnalysis(
     ...before,
     steps,
     extraction,
-    ready: steps.every((entry) => entry.status === "ok" || entry.status === "fixed"),
+    ready: analysisReady(steps),
   };
 }

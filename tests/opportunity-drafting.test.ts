@@ -9,11 +9,11 @@ vi.mock("@/lib/ai/chat", () => ({ chatJson: mocks.chatJson }));
 
 import {
   draftClusterProposals,
+  draftTechnicalProposals,
   draftTimelyProposals,
   proposalIdentity,
   type DraftInput,
 } from "@/lib/research/opportunity-drafting";
-import { MONTHLY_TRANCHE_CLUSTERS } from "@/lib/research/monthly-tranche";
 import type { TopicCluster, TopicMap } from "@/lib/research/topic-map";
 
 const now = new Date("2026-11-05T12:00:00Z");
@@ -135,15 +135,14 @@ function draft(overrides: Record<string, unknown> = {}) {
 }
 
 describe("cluster drafting", () => {
-  it("keeps only evidence ids the catalogue supplied", async () => {
+  it("rejects a proposal that mixes supplied and unknown evidence ids", async () => {
     mocks.chatJson.mockReset();
     mocks.chatJson.mockResolvedValue(
       draft({ evidenceIds: ["ev-1", "invented-id"] })
     );
     const result = await draftClusterProposals(input());
-    expect(result.proposals).toHaveLength(1);
-    expect(result.proposals[0].evidenceRefs).toContain("ev-1");
-    expect(result.proposals[0].evidenceRefs).not.toContain("invented-id");
+    expect(result.proposals).toHaveLength(0);
+    expect(result.rejected[0].reason).toMatch(/invalid|not supplied/i);
   });
 
   it("drops a proposal that cites no supplied evidence", async () => {
@@ -151,6 +150,58 @@ describe("cluster drafting", () => {
     mocks.chatJson.mockResolvedValue(draft({ evidenceIds: ["invented-id"] }));
     const result = await draftClusterProposals(input());
     expect(result.proposals).toHaveLength(0);
+  });
+
+  it.each([
+    ["URL", ["ev-1", "https://source.example/page"]],
+    ["non-string id", ["ev-1", 42]],
+    ["unknown id", ["ev-1", "not-supplied"]],
+  ])("rejects a mixed valid and invalid citation (%s)", async (_label, evidenceIds) => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue(draft({ evidenceIds }));
+    const result = await draftClusterProposals(input());
+    expect(result.proposals).toHaveLength(0);
+    expect(result.rejected[0].reason).toMatch(/invalid|not supplied/i);
+  });
+
+  it("treats only an explicit empty proposals array as a valid empty decision", async () => {
+    for (const response of [{}, { proposals: null }, { proposals: "none" }]) {
+      mocks.chatJson.mockReset();
+      mocks.chatJson.mockResolvedValue(response);
+      const result = await draftClusterProposals(input());
+      expect(result.proposals).toHaveLength(0);
+      expect(result.errors.join(" ")).toMatch(/missing a valid proposals payload/);
+    }
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({ proposals: [] });
+    const empty = await draftClusterProposals(input());
+    expect(empty.errors).toHaveLength(0);
+    expect(empty.proposals).toHaveLength(0);
+  });
+
+  it("does not allow a later batch to cite evidence sent only to an earlier batch", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockImplementation(async ({ user }: { user: string }) => {
+      const payload = JSON.parse(user) as { clusters: Array<{ slug: string }> };
+      return draft({ topicSlug: payload.clusters[0].slug });
+    });
+    const base = input();
+    const clusters = Array.from({ length: 5 }, (_, index) => ({
+      ...base.map.clusters[0],
+      slug: `topic-${index}`,
+      name: `Topic ${index}`,
+    }));
+    const evidenceByCluster = new Map(clusters.map((row, index) => [
+      row.slug,
+      index === 0 ? [{ id: "ev-1", kind: "keyword_rank", query: "q", position: 1, impressions: 1, volume: null, url: null }] : [],
+    ]));
+    const result = await draftClusterProposals({
+      ...base,
+      map: { ...base.map, clusters } as never,
+      evidenceByCluster,
+    });
+    expect(result.proposals).toHaveLength(1);
+    expect(result.rejected.some((row) => /not supplied in this batch/.test(row.reason))).toBe(true);
   });
 
   it("leaves confidence unrated when the model does not give one", async () => {
@@ -165,67 +216,71 @@ describe("cluster drafting", () => {
     mocks.chatJson.mockReset();
     mocks.chatJson.mockResolvedValue(draft({ lane: "timely", expiresAt: "2027-02-05" }));
     const result = await draftClusterProposals(input());
-    expect(result.proposals[0].lane).toBe("content_business");
-    expect(result.proposals[0].expiresAt).toBeNull();
+    expect(result.proposals).toHaveLength(0);
+    expect(result.rejected.some((row) => /supplied current news source/.test(row.reason))).toBe(true);
   });
 
-  it("drafts the month's tranche, and reports how many it deferred", async () => {
-    // This test used to assert the opposite: that 30 clusters meant 8 batched calls
-    // because "batching is transport, not selection". That principle was right about an
-    // *undeclared* cap and it produced the defect #232 describes — susimacdonald's 24
-    // clusters were six model calls of drafting every month, most of which parked at the
-    // open cap. Paying to draft work that is then hidden is not generous, it is wasteful,
-    // and it buries the good rows in a long board.
-    //
-    // The tranche replaces it with a declared product decision: a month of work is a
-    // handful of pieces. What made the old cap wrong was that it was silent, so the
-    // deferral is now reported in `truncations`.
+  it("accepts a monthly timely claim only when its source is current and supplied", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue(draft({
+      lane: "timely", sourceUrl: "https://news.example/current",
+      expiresAt: new Date(now.getTime() + 5 * 86_400_000).toISOString(),
+    }));
+    const current = input({
+      news: [{ id: "news", title: "Current", url: "https://news.example/current", publishedAt: now.toISOString(), excerpt: null }],
+    });
+    expect((await draftClusterProposals(current)).proposals[0].lane).toBe("timely");
+    mocks.chatJson.mockResolvedValue(draft({ lane: "timely", sourceUrl: "https://news.example/old" }));
+    const rejected = await draftClusterProposals(current);
+    expect(rejected.proposals).toHaveLength(0);
+    expect(rejected.rejected.some((row) => /supplied current news source/.test(row.reason))).toBe(true);
+  });
+
+  it("allows null topic only with supplied unfiled competitor evidence", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue(draft({ topicSlug: null, evidenceIds: ["competitor-1"] }));
+    const result = await draftClusterProposals(input({
+      unfiledCompetitors: [{
+        query: "unmapped query", ourPosition: null,
+        competitors: [{ domain: "competitor.example", position: 2, evidenceId: "competitor-1" }],
+      }],
+    }));
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0].topicSlug).toBeNull();
+  });
+
+  it("makes AEO question evidence sent in the payload citable in its batch", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue(draft({ evidenceIds: ["aeo-1"] }));
+    const result = await draftClusterProposals(input({
+      aeoQuestions: [{ id: "aeo-1", question: "What is an artisan lamp?", cited: 0, competitors: 2 }],
+    }));
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0].evidenceRefs).toContain("aeo-1");
+  });
+
+  it("sends every eligible cluster once in input order across transport batches", async () => {
     mocks.chatJson.mockReset();
     mocks.chatJson.mockResolvedValue({ proposals: [] });
     const base = input();
-    const clusters = Array.from({ length: 30 }, (_, index) => ({
+    const clusters = Array.from({ length: 11 }, (_, index) => ({
       ...base.map.clusters[0],
       slug: `topic-${index}`,
       name: `Topic ${index}`,
+      metrics: { ...base.map.clusters[0].metrics, measuredQueries: index === 10 ? 99 : 0 },
     }));
     const result = await draftClusterProposals({
       ...base,
       map: { ...base.map, clusters } as never,
       evidenceByCluster: new Map(clusters.map((cluster) => [cluster.slug, []])),
     });
-    // MONTHLY_TRANCHE_CLUSTERS = 8, batched by 4 -> 2 calls, not 8.
-    expect(mocks.chatJson).toHaveBeenCalledTimes(MONTHLY_TRANCHE_CLUSTERS / 4);
-    expect(result.truncations[0]).toContain("22 of 30 clusters were deferred");
-    expect(result.truncations[0]).toContain("re-ranked against fresh data next month");
-  });
-
-  it("drafts the best-supported clusters, not the first eight in the taxonomy", async () => {
-    // Selection is by evidence, so a cluster this site already ranks for beats one it has
-    // never been shown for, wherever it sits in the map.
-    mocks.chatJson.mockReset();
-    mocks.chatJson.mockResolvedValue({ proposals: [] });
-    const base = input();
-    const clusters = Array.from({ length: 12 }, (_, index) => ({
-      ...base.map.clusters[0],
-      slug: `topic-${index}`,
-      name: `Topic ${index}`,
-      metrics: {
-        ...base.map.clusters[0].metrics,
-        // Only the last one has measured reach: it should be drafted first.
-        measuredQueries: index === 11 ? 5 : 0,
-      },
-    }));
-    const payloads: string[] = [];
-    mocks.chatJson.mockImplementation(async (args: { user: string }) => {
-      payloads.push(args.user);
-      return { proposals: [] };
-    });
-    await draftClusterProposals({
-      ...base,
-      map: { ...base.map, clusters } as never,
-      evidenceByCluster: new Map(clusters.map((cluster) => [cluster.slug, []])),
-    });
-    expect(payloads[0]).toContain("topic-11");
+    const sent = mocks.chatJson.mock.calls.flatMap(([args]) =>
+      (JSON.parse((args as { user: string }).user) as { clusters: Array<{ slug: string }> })
+        .clusters.map((cluster) => cluster.slug)
+    );
+    expect(sent).toEqual(clusters.map((cluster) => cluster.slug));
+    expect(new Set(sent).size).toBe(clusters.length);
+    expect(result.truncations).toEqual([]);
   });
 
   it("reports proposals a batch bound dropped instead of hiding them", async () => {
@@ -322,6 +377,19 @@ describe("timely drafting", () => {
     expect(result.errors[0]).toMatch(/21 days/);
   });
 
+  it("rejects future, expired, and invalid news dates as timely context", async () => {
+    mocks.chatJson.mockReset();
+    const result = await draftTimelyProposals(input({
+      news: [
+        { id: "future", title: "Future", url: "https://news.example/future", publishedAt: new Date(now.getTime() + 1).toISOString(), excerpt: null },
+        { id: "old", title: "Old", url: "https://news.example/old", publishedAt: new Date(now.getTime() - 22 * 86_400_000).toISOString(), excerpt: null },
+        { id: "bad", title: "Invalid", url: "https://news.example/bad", publishedAt: "not-a-date", excerpt: null },
+      ],
+    }));
+    expect(mocks.chatJson).not.toHaveBeenCalled();
+    expect(result.errors[0]).toMatch(/21 days/);
+  });
+
   it("attaches the news source and an expiry to a timely proposal", async () => {
     mocks.chatJson.mockReset();
     mocks.chatJson.mockResolvedValue({
@@ -341,7 +409,7 @@ describe("timely drafting", () => {
           confidence: "low",
           confidenceReason: "Single local story.",
           evidenceIds: ["ev-1"],
-          expiresAt: null,
+          expiresAt: new Date(now.getTime() + 10 * 86_400_000).toISOString(),
           sourceUrl: "https://news.example/fresh",
         },
       ],
@@ -361,7 +429,55 @@ describe("timely drafting", () => {
     );
     expect(result.proposals).toHaveLength(1);
     expect(result.proposals[0].sources[0].url).toBe("https://news.example/fresh");
-    expect(Date.parse(result.proposals[0].expiresAt ?? "")).toBeGreaterThan(now.getTime());
+    expect(result.proposals[0].expiresAt).toBe(new Date(now.getTime() + 10 * 86_400_000).toISOString());
+  });
+
+  it("rejects non-timely rows and binds duplicate-title proposals by their own source URL", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({
+      summary: "Current stories.",
+      proposals: [
+        {
+          ...draft().proposals[0], lane: "timely", title: "Same title", evidenceIds: ["ev-1"],
+          sourceUrl: "https://news.example/b", expiresAt: new Date(now.getTime() + 10 * 86_400_000).toISOString(),
+        },
+        { ...draft().proposals[0], title: "Wrong lane", evidenceIds: ["ev-1"], sourceUrl: "https://news.example/a" },
+        {
+          ...draft().proposals[0], lane: "timely", title: "Unknown topic", evidenceIds: ["ev-1"],
+          topicSlug: "missing-cluster", sourceUrl: "https://news.example/a",
+          expiresAt: new Date(now.getTime() + 10 * 86_400_000).toISOString(),
+        },
+      ],
+    });
+    const result = await draftTimelyProposals(input({
+      news: [
+        { id: "a", title: "Same source title", url: "https://news.example/a", publishedAt: now.toISOString(), excerpt: null },
+        { id: "b", title: "Same source title", url: "https://news.example/b", publishedAt: now.toISOString(), excerpt: null },
+      ],
+    }));
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0].sources[0].url).toBe("https://news.example/b");
+    expect(result.rejected.some((row) => /unknown topic/.test(row.reason))).toBe(true);
+    expect(result.rejected.some((row) => /invalid lane/.test(row.reason))).toBe(true);
+  });
+
+  it("sends all eligible timely context clusters", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({ summary: "No opportunity.", proposals: [] });
+    const base = input();
+    const clusters = Array.from({ length: 5 }, (_, index) => ({
+      ...base.map.clusters[0], slug: `timely-${index}`,
+      marketScope: { scope: index % 2 ? "national" : "local", markets: ["France"], source: "offer" },
+    }));
+    await draftTimelyProposals({
+      ...base,
+      map: { ...base.map, clusters } as never,
+      evidenceByCluster: new Map(clusters.map((row) => [row.slug, []])),
+      news: [{ id: "n", title: "Fresh", url: "https://news.example/fresh", publishedAt: now.toISOString(), excerpt: null }],
+    });
+    const payload = JSON.parse((mocks.chatJson.mock.calls[0][0] as { user: string }).user);
+    expect(payload.localClusters).toHaveLength(5);
+    expect(payload.localClusters.map((cluster: { slug: string }) => cluster.slug)).toEqual(clusters.map((cluster) => cluster.slug));
   });
 
   it("keeps market findings separate from literal quotes and excludes findings on undated sources", async () => {
@@ -433,6 +549,51 @@ describe("taxonomy review guard", () => {
   });
 });
 
+describe("technical drafting", () => {
+  it("sends all technical findings and preserves the model lane and kind", async () => {
+    mocks.chatJson.mockReset();
+    const findings = Array.from({ length: 10 }, (_, index) => ({
+      id: `tech-${index}`, kind: "crawl_issue", issue: "broken metadata", pages: 1,
+      query: null, position: null, impressions: null, volume: null, url: `/page-${index}`,
+    }));
+    mocks.chatJson.mockResolvedValue({
+      summary: "One item.",
+      proposals: [{
+        ...draft().proposals[0], lane: "content_business", kind: "update",
+        target: { url: "/provided-target", newAsset: false }, evidenceIds: ["tech-0"],
+      }],
+    });
+    const result = await draftTechnicalProposals(input({ technicalEvidence: findings }));
+    const payload = JSON.parse((mocks.chatJson.mock.calls[0][0] as { user: string }).user);
+    expect(payload.findings).toHaveLength(10);
+    expect(result.proposals).toHaveLength(1);
+    expect(result.proposals[0]).toMatchObject({ lane: "content_business", kind: "update", target: { url: "/provided-target" } });
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({
+      summary: "No target.",
+      proposals: [{
+        ...draft().proposals[0], lane: "technical", kind: "technical",
+        target: { url: null, newAsset: false }, evidenceIds: ["tech-0"],
+      }],
+    });
+    const noTarget = await draftTechnicalProposals(input({ technicalEvidence: findings }));
+    expect(noTarget.proposals).toHaveLength(0);
+    expect(noTarget.rejected.some((row) => /no target URL/.test(row.reason))).toBe(true);
+  });
+
+  it("reports a malformed technical proposals payload as an error", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson.mockResolvedValue({ summary: "No valid payload." });
+    const result = await draftTechnicalProposals(input({
+      technicalEvidence: [{
+        id: "tech-1", kind: "crawl_issue", query: null, position: null,
+        impressions: null, volume: null, url: "/page",
+      }],
+    }));
+    expect(result.errors.join(" ")).toMatch(/missing a valid proposals payload/);
+  });
+});
+
 function twoCandidatePages() {
   return [
     {
@@ -500,6 +661,16 @@ function multiCandidateInput(overrides: Partial<DraftInput> = {}) {
 }
 
 describe("page decision before drafting", () => {
+  it("does not accept a malformed corrected page-decision response as a successful batch", async () => {
+    mocks.chatJson.mockReset();
+    mocks.chatJson
+      .mockResolvedValueOnce(draft())
+      .mockResolvedValueOnce({ summary: "Correction omitted the decision.", proposals: [], pageDecisions: "invalid" });
+    const result = await draftClusterProposals(multiCandidateInput());
+    expect(result.proposals).toHaveLength(0);
+    expect(result.errors.join(" ")).toMatch(/corrected page decision remains invalid/);
+  });
+
   it("rejects proposals for a multi-page cluster that has no decision", async () => {
     mocks.chatJson.mockReset();
     mocks.chatJson.mockResolvedValue(draft());

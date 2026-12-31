@@ -76,6 +76,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
       by: ["type"],
       where: {
         projectId: site.projectId,
+        siteId,
         status: tab.statuses?.length ? { in: tab.statuses } : undefined,
         evidenceCompleteness: query.leg && query.leg !== "all" ? { in: [query.leg as never] } : undefined,
       },
@@ -83,7 +84,11 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
     }),
     db.evidenceRecord.groupBy({
       by: ["kind"],
-      where: { projectId: site.projectId, supersededById: null },
+      where: {
+        projectId: site.projectId,
+        OR: [{ siteId }, { siteId: null, kind: "knowledge_fact" }],
+        supersededById: null,
+      },
       _count: { _all: true },
     }),
     // O13/O14 need a finding that states a gap, not just any finding. Research
@@ -92,7 +97,9 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
     db.evidenceRecord.count({
       where: {
         projectId: site.projectId,
+        siteId,
         kind: "research_finding",
+        supersededById: null,
         OR: [
           { dimensions: { path: ["painPoint"], equals: "true" } },
           { dimensions: { path: ["positioningGap"], equals: "true" } },
@@ -102,13 +109,13 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
     // Counts must describe the view the chips switch between, not every row the
     // project has ever produced. Closed and superseded rows are audit history.
     db.opportunity.findMany({
-      where: { projectId: site.projectId, status: { in: tab.statuses } },
+      where: { projectId: site.projectId, siteId, status: { in: tab.statuses } },
       select: { detectedBy: true, recommendationDecision: true },
     }),
     // The funnel strip describes the proposal board, not every row the project
     // has ever produced.
     db.opportunity.findMany({
-      where: { projectId: site.projectId, detectedBy: { in: ["phase3:topic-map", "phase5:weekly"] } },
+      where: { projectId: site.projectId, siteId, detectedBy: { in: ["phase3:topic-map", "phase5:weekly"] } },
       select: { status: true, evidenceCompleteness: true },
     }),
   ]);
@@ -123,7 +130,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
   // as enabled-but-empty says "nothing declined" when the truth is "we cannot tell".
   if (present.has("keyword_rank")) {
     const rankRows = await db.evidenceRecord.findMany({
-      where: { projectId: site.projectId, kind: "keyword_rank", supersededById: null },
+      where: { projectId: site.projectId, siteId, kind: "keyword_rank", supersededById: null },
       select: { id: true, kind: true, observedAt: true, dimensions: true },
     });
     const comparison = rankWindowComparison(rankRows as never);
@@ -164,6 +171,7 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
   const [rows, counts, mapStaleness, reviewBoard, plan] = await Promise.all([
     listOpportunities(db, {
       projectId: site.projectId,
+      siteId,
       statuses: tab.statuses,
       completeness: query.leg && query.leg !== "all" ? [query.leg] : undefined,
       types: query.type && query.type !== "all" ? [query.type as never] : undefined,
@@ -179,12 +187,12 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
       // review's initiative order first, then unattached cards.
       cardOrder: reviewOrder,
     }),
-    getFunnelCounts(db, site.projectId),
+    getFunnelCounts(db, site.projectId, siteId),
     // Why the board can look empty: a map built before its evidence, or one
     // built with no paid evidence at all, produces clusters with no queries. That
     // is a different statement from "this site has no demand", and the board has
     // to say which one it is.
-    readLatestTopicMapStaleness(db, siteId),
+    readLatestTopicMapStaleness(db, { siteId, projectId: site.projectId, domain: site.domain }),
     // The monthly review the board is a projection of. A project with no review
     // yet reads as an empty board, not as an error.
     loadMonthlyReviewBoardForSite({ siteId, projectId: site.projectId }),
@@ -203,7 +211,8 @@ export default async function OpportunitiesPage({ params, searchParams }: Props)
   // board reads its own cards whole, and the filters stay on the flat list.
   const attachedRows = showReviewBoard && initiativeIds.size > 0
     ? await listOpportunities(db, {
-        projectId: site.projectId,
+      projectId: site.projectId,
+      siteId,
         statuses: tab.statuses,
         initiativeIds: [...initiativeIds],
         cardOrder: reviewOrder,

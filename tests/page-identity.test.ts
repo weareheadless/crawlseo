@@ -182,8 +182,6 @@ describe("monthly analyst read_page comparison", () => {
       projectId: "project-1",
       siteId: "site-1",
       cutoff: new Date("2026-12-17T00:00:00.000Z"),
-      languageCode: "fr",
-      locationCode: null,
     };
   }
 

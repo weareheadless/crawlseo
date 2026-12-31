@@ -1,6 +1,37 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { capabilitiesOwnedBy } from "@/lib/funnel/capabilities";
+import { capabilitiesOwnedBy, capabilityEvidenceGaps, detectorCapabilityStatus } from "@/lib/funnel/capabilities";
+
+describe("declared evidence collection gaps", () => {
+  it("reports O12 vitals as declared without a producer, without activating it", () => {
+    const gap = capabilityEvidenceGaps().find((entry) => entry.type === "O12_page_experience");
+    expect(gap).toEqual({
+      type: "O12_page_experience",
+      kind: "vitals",
+      status: "declared_no_producer",
+      reason: expect.stringMatching(/nothing writes the kind/i),
+    });
+    expect(detectorCapabilityStatus([], [{ type: "O12_page_experience" }])).toMatchObject({
+      disabled: expect.arrayContaining(["O12_page_experience"]),
+      enabled: expect.not.arrayContaining(["O12_page_experience"]),
+      declaredNoProducer: expect.arrayContaining([expect.objectContaining({
+        type: "O12_page_experience",
+        kind: "vitals",
+        status: "declared_no_producer",
+      })]),
+    });
+  });
+
+  it("reports enabled detector capabilities separately from disabled ones", () => {
+    const status = detectorCapabilityStatus(["O3_content_gap"], [
+      { type: "O12_page_experience" },
+      { type: "O9_backlink_gap" },
+    ]);
+    expect(status.eligible).not.toContain("O3_content_gap");
+    expect(status.disabled).toEqual(expect.arrayContaining(["O12_page_experience", "O9_backlink_gap"]));
+    expect(status.enabled).toHaveLength(status.eligible.length - 2);
+  });
+});
 
 /**
  * A producer may only change the state of rows for capabilities it owns.
@@ -58,6 +89,7 @@ describe("hysteresis is bounded by capability ownership", () => {
     const { db, found } = mockDb([]);
     await applyHysteresis(db as never, {
       projectId: "p1",
+      siteId: "site-one",
       threshold: 3,
       detectedBy: "funnel-refresh",
       ownedTypes: DETECTOR_TYPES,
@@ -66,6 +98,11 @@ describe("hysteresis is bounded by capability ownership", () => {
     expect(found).toHaveLength(2);
     for (const call of found) {
       const where = call.where as Record<string, unknown>;
+      expect(where.projectId).toBe("p1");
+      expect(where.siteId).toBe("site-one");
+      expect(where.detectedBy).toEqual({
+        notIn: ["phase3:topic-map", "phase5:weekly", "monthly-review", "outcome-review"],
+      });
       expect((where.type as { in: string[] }).in).toEqual(DETECTOR_TYPES);
     }
   });
@@ -75,12 +112,19 @@ describe("hysteresis is bounded by capability ownership", () => {
     const { db, found } = mockDb([]);
     await applyHysteresis(db as never, {
       projectId: "p1",
+      siteId: "site-one",
       threshold: 3,
       detectedBy: "funnel-refresh",
       ownedTypes: DETECTOR_TYPES,
     });
     for (const call of found) {
-      const types = ((call.where as Record<string, unknown>).type as { in: string[] }).in;
+      const where = call.where as Record<string, unknown>;
+      expect(where.projectId).toBe("p1");
+      expect(where.siteId).toBe("site-one");
+      expect(where.detectedBy).toEqual({
+        notIn: ["phase3:topic-map", "phase5:weekly", "monthly-review", "outcome-review"],
+      });
+      const types = (where.type as { in: string[] }).in;
       for (const owned of TOPIC_MAP_TYPES) expect(types).not.toContain(owned);
     }
   });
@@ -92,6 +136,7 @@ describe("hysteresis is bounded by capability ownership", () => {
     ]);
     await applyHysteresis(db as never, {
       projectId: "p1",
+      siteId: "site-one",
       threshold: 3,
       detectedBy: "funnel-refresh",
       ownedTypes: DETECTOR_TYPES,
@@ -108,11 +153,17 @@ describe("the open cap is bounded by capability ownership", () => {
     const { db, found } = mockDb([]);
     await applyOpenCap(db as never, {
       projectId: "p1",
+      siteId: "site-one",
       cap: 100,
       detectedBy: "funnel-refresh",
       ownedTypes: DETECTOR_TYPES,
     });
     const where = found[0].where as Record<string, unknown>;
+    expect(where.projectId).toBe("p1");
+    expect(where.siteId).toBe("site-one");
+    expect(where.detectedBy).toEqual({
+      notIn: ["phase3:topic-map", "phase5:weekly", "monthly-review", "outcome-review"],
+    });
     expect((where.type as { in: string[] }).in).toEqual(DETECTOR_TYPES);
   });
 });
@@ -147,7 +198,7 @@ describe("a modelled project still runs the detectors", () => {
       },
       evidenceEdge: { upsert: vi.fn(async () => ({ id: "edge" })), count: vi.fn(async () => 1) },
     };
-    const result = await runDetectors(db as never, "p1", { dryRun: true, topicMapOwnsBoard: true });
+    const result = await runDetectors(db as never, "p1", { siteId: "site-one", dryRun: true, topicMapTypes: TOPIC_MAP_TYPES });
     // Nothing to detect from empty evidence — the point is what it *reports* it could not run.
     const reportedDisabled = result.disabled.map((entry) => entry.type);
     for (const type of TOPIC_MAP_TYPES) expect(reportedDisabled).not.toContain(type);
@@ -173,7 +224,7 @@ describe("a modelled project still runs the detectors", () => {
       },
       evidenceEdge: { upsert: vi.fn(async () => ({ id: "edge" })), count: vi.fn(async () => 1) },
     };
-    const result = await runDetectors(db as never, "p1", { dryRun: true, topicMapOwnsBoard: true });
+    const result = await runDetectors(db as never, "p1", { siteId: "site-one", dryRun: true, topicMapTypes: TOPIC_MAP_TYPES });
     const backlink = result.disabled.find((entry) => entry.type === "O9_backlink_gap");
     expect(backlink).toBeTruthy();
     expect(backlink!.missing).toEqual(["backlink_profile"]);
@@ -197,7 +248,7 @@ describe("a modelled project still runs the detectors", () => {
       },
       evidenceEdge: { upsert: vi.fn(async () => ({ id: "edge" })), count: vi.fn(async () => 1) },
     };
-    const result = await runDetectors(db as never, "p1", { dryRun: true, topicMapOwnsBoard: false });
+    const result = await runDetectors(db as never, "p1", { siteId: "site-one", dryRun: true });
     const reported = result.disabled.map((entry) => entry.type);
     // With no evidence at all, all 14 are reported as unable to run — including the topic map's,
     // because nothing has modelled them either. An unmodelled tenant gets an honest report, not
@@ -267,7 +318,7 @@ describe("a dry run writes nothing", () => {
         count: vi.fn(async () => 1),
       },
     };
-    const result = await runDetectors(db as never, "p1", { dryRun: true, topicMapOwnsBoard: true });
+    const result = await runDetectors(db as never, "p1", { siteId: "site-one", dryRun: true, topicMapTypes: TOPIC_MAP_TYPES });
     expect(calls).toEqual([]);
     // And it still reports what it would have produced, which is the point of a dry run.
     expect(Array.isArray(result.candidates)).toBe(true);
@@ -367,7 +418,7 @@ describe("no producer path can reach a capability it does not own", () => {
       },
       evidenceEdge: { upsert: vi.fn(async () => ({ id: "edge" })), count: vi.fn(async () => 1) },
     };
-    const result = await runDetectors(db as never, "p1", { topicMapOwnsBoard: true, detectedBy: "funnel-refresh" });
+    const result = await runDetectors(db as never, "p1", { siteId: "site-one", topicMapTypes: TOPIC_MAP_TYPES, detectedBy: "funnel-refresh" });
     // The bound, and proof the detector really did try: `clusterPlayDetector` produced the
     // candidate (it is in the run's output path) but it never became a row or a stale-sweep claim.
     expect(result.created).toBe(0);
@@ -392,7 +443,7 @@ describe("no producer path can reach a capability it does not own", () => {
       },
       evidenceEdge: { upsert: vi.fn(async () => ({ id: "edge" })), count: vi.fn(async () => 1) },
     };
-    const result = await runDetectors(db as never, "p1", { dryRun: true, topicMapOwnsBoard: true });
+    const result = await runDetectors(db as never, "p1", { siteId: "site-one", dryRun: true, topicMapTypes: TOPIC_MAP_TYPES });
     for (const candidate of result.candidates ?? []) {
       expect(TOPIC_MAP_TYPES).not.toContain(candidate.type);
     }

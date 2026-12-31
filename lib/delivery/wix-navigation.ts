@@ -1,7 +1,7 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { db } from "@/lib/db";
 import { getSiteDeliveryConfig } from "@/lib/site-delivery/config";
 import { rebuildComponentPacket } from "@/lib/delivery/wix-early-packet";
 
@@ -25,7 +25,7 @@ export type NavigationApplyResult = {
   status: "applied" | "skipped";
   target: string | null;
   component: string | null;
-  packets: Array<{ id: string; name: string; characters: number; readback: string }>;
+  packets: Array<{ id: string; name: string; characters: number; readback: string; htmlSha256: string }>;
   reason?: string;
 };
 
@@ -34,18 +34,18 @@ export function parseNavigationPlan(value: unknown): NavigationPlan | null {
   const row = value as Record<string, unknown>;
   const target = typeof row.target === "string" ? row.target.trim() : "";
   const component = typeof row.component === "string" ? row.component.trim() : "";
-  const edits = Array.isArray(row.edits)
-    ? row.edits
-        .map((edit) => {
-          if (!edit || typeof edit !== "object" || Array.isArray(edit)) return null;
-          const item = edit as Record<string, unknown>;
-          const find = typeof item.find === "string" ? item.find : "";
-          const replace = typeof item.replace === "string" ? item.replace : "";
-          return find && find !== replace ? { find, replace } : null;
-        })
-        .filter((edit): edit is { find: string; replace: string } => Boolean(edit))
-    : [];
-  if (!target || !component || edits.length === 0) return null;
+  if (!target || !component || !Array.isArray(row.edits) || row.edits.length === 0) return null;
+  const edits: NavigationPlan["edits"] = [];
+  for (const edit of row.edits) {
+    if (!edit || typeof edit !== "object" || Array.isArray(edit)) return null;
+    const item = edit as Record<string, unknown>;
+    if (
+      typeof item.find !== "string" || !item.find ||
+      typeof item.replace !== "string" || !item.replace ||
+      item.find === item.replace
+    ) return null;
+    edits.push({ find: item.find, replace: item.replace });
+  }
   return {
     target,
     component,
@@ -58,86 +58,137 @@ export function parseNavigationPlan(value: unknown): NavigationPlan | null {
 export function applyNavigationPlan(source: string, plan: NavigationPlan): string {
   let next = source;
   for (const [index, edit] of plan.edits.entries()) {
-    // A retry after a successful apply must not append a second copy: an edit
-    // whose find string is a prefix of its replacement still matches the
-    // already-edited text.
-    if (next.includes(edit.replace)) continue;
-    const occurrences = next.split(edit.find).length - 1;
-    if (occurrences !== 1) {
-      throw new Error(`Navigation edit ${index + 1} matches ${occurrences} places; it must match exactly one`);
+    const positions: number[] = [];
+    let from = 0;
+    while (true) {
+      const position = next.indexOf(edit.find, from);
+      if (position < 0) break;
+      positions.push(position);
+      from = position + 1;
     }
-    next = next.replace(edit.find, edit.replace);
+    if (positions.length !== 1) {
+      throw new Error(`Navigation edit ${index + 1} matches ${positions.length} places; it must match exactly one`);
+    }
+    const offset = edit.replace.indexOf(edit.find);
+    if (offset >= 0 && positions[0] >= offset && next.startsWith(edit.replace, positions[0] - offset)) {
+      throw new Error(`Navigation edit ${index + 1} already contains the replacement; review the source again`);
+    }
+    next = next.replace(edit.find, () => edit.replace);
   }
   // A component source is a script; a syntax error would take the header down.
   new Function(next);
   return next;
 }
 
-async function componentNameForFile(alias: string, fileName: string): Promise<string | null> {
-  const manifestPath = path.join(BRIDGE_ROOT, "sites", alias, "site.manifest.json");
+async function componentForTarget(alias: string, target: string): Promise<string | null> {
+  const siteRoot = path.resolve(BRIDGE_ROOT, "sites", alias);
+  const relativeSite = path.relative(path.resolve(BRIDGE_ROOT, "sites"), siteRoot);
+  if (!relativeSite || relativeSite.startsWith("..") || path.isAbsolute(relativeSite)) return null;
+  const manifestPath = path.join(siteRoot, "site.manifest.json");
   const raw = await readFile(manifestPath, "utf8").catch(() => "");
   if (!raw) return null;
   try {
     const manifest = JSON.parse(raw) as { site?: { components?: Array<{ name?: string; source?: string }> } };
-    const component = (manifest.site?.components ?? []).find((entry) => entry.source?.endsWith(`/${fileName}`));
-    return component?.name ?? null;
+    const fileName = path.posix.basename(target);
+    const matches = (manifest.site?.components ?? []).filter((entry) =>
+      typeof entry.name === "string" && typeof entry.source === "string" &&
+      path.posix.basename(entry.source) === fileName,
+    );
+    return matches.length === 1 ? matches[0]?.name ?? null : null;
   } catch {
     return null;
   }
 }
 
-/**
- * Apply the navigation edit the agent prepared: write the edited source into
- * the site repository and rebuild that component's early packet.
- */
-export async function applyNavigationEdit(taskId: string): Promise<NavigationApplyResult> {
-  const task = await db.agentTask.findUnique({
-    where: { id: taskId },
-    select: { id: true, siteId: true, artifacts: { where: { kind: "navigation_edits" }, orderBy: { createdAt: "desc" }, take: 1, select: { content: true } } },
-  });
-  if (!task) return { status: "skipped", target: null, component: null, packets: [], reason: "task not found" };
-  const raw = task.artifacts[0]?.content ?? "";
-  if (!raw.trim()) return { status: "skipped", target: null, component: null, packets: [], reason: "the agent chose no repository edit" };
-  let plan: NavigationPlan | null = null;
-  try {
-    plan = parseNavigationPlan(JSON.parse(raw));
-  } catch {
-    return { status: "skipped", target: null, component: null, packets: [], reason: "the navigation plan is not valid JSON" };
-  }
-  if (!plan) return { status: "skipped", target: null, component: null, packets: [], reason: "the navigation plan is incomplete" };
+const digest = (source: string) => createHash("sha256").update(source).digest("hex");
 
-  const config = await getSiteDeliveryConfig(task.siteId);
+async function navigationSource(siteId: string, raw: string) {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new Error("The navigation plan is not valid JSON");
+  }
+  const plan = parseNavigationPlan(value);
+  if (!plan) throw new Error("The navigation plan is incomplete");
+
+  const config = await getSiteDeliveryConfig(siteId);
   const repoPath = config?.repoPath?.trim();
-  if (!config || !repoPath) return { status: "skipped", target: plan.target, component: null, packets: [], reason: "the site has no connected repository" };
+  if (!config?.enabled || !repoPath) throw new Error("The site has no enabled connected repository");
+
+  if (
+    path.isAbsolute(plan.target) || plan.target.includes("\\") || plan.target.includes("\0") ||
+    !/^src\/public\/custom-elements\/[^/]+\.js$/.test(plan.target)
+  ) throw new Error("The target is not a safe custom element source path");
 
   const root = path.resolve(repoPath);
   const full = path.resolve(root, plan.target);
   const relative = path.relative(root, full);
   if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
-    return { status: "skipped", target: plan.target, component: null, packets: [], reason: "the target is outside the repository" };
+    throw new Error("The target is outside the repository");
   }
-  if (!relative.startsWith(path.join("src", "public", "custom-elements"))) {
-    return { status: "skipped", target: plan.target, component: null, packets: [], reason: "the target is not a custom element source" };
+  if (relative !== plan.target) {
+    throw new Error("The target is not a custom element source");
+  }
+
+  const manifestedComponent = await componentForTarget(config.bridgeAlias, plan.target);
+  if (!manifestedComponent || manifestedComponent !== plan.component) {
+    throw new Error("The target and component do not match the site manifest");
+  }
+
+  const canonicalRoot = await realpath(root).catch(() => null);
+  const canonicalFull = await realpath(full).catch(() => null);
+  if (!canonicalRoot || !canonicalFull) {
+    throw new Error("The target file does not exist");
+  }
+  const canonicalRelative = path.relative(canonicalRoot, canonicalFull);
+  if (!canonicalRelative || canonicalRelative.startsWith("..") || path.isAbsolute(canonicalRelative)) {
+    throw new Error("The target resolves outside the repository");
+  }
+  if (canonicalFull !== path.resolve(canonicalRoot, relative)) {
+    throw new Error("The target resolves to a different repository file");
   }
 
   const current = await readFile(full, "utf8").catch(() => "");
-  if (!current) return { status: "skipped", target: plan.target, component: null, packets: [], reason: "the target file does not exist" };
-  let next: string;
+  if (!current) throw new Error("The target file does not exist");
+  return { plan, current, full, canonicalFull, hashes: value as Record<string, unknown> };
+}
+
+/** Compute both hashes locally before review; ignore any supplied by the author. */
+export async function prepareNavigationEdit(siteId: string, raw: string): Promise<string> {
+  if (!raw.trim() || raw.trim() === "null") return "null";
+  const { plan, current } = await navigationSource(siteId, raw);
+  const next = applyNavigationPlan(current, plan);
+  if (next === current) throw new Error("The navigation edits cancel each other out");
+  return JSON.stringify({ ...plan, sourceSha256: digest(current), outputSha256: digest(next) });
+}
+
+/** Only the complete reviewed output can prove a previous write succeeded. */
+export async function applyNavigationEdit(siteId: string, raw: string | null, beforeWrite: () => Promise<void>): Promise<NavigationApplyResult> {
+  const skip = (reason: string): NavigationApplyResult => ({ status: "skipped", target: null, component: null, packets: [], reason });
+  if (!raw?.trim() || raw.trim() === "null") return skip("the agent chose no repository edit");
+  let source: Awaited<ReturnType<typeof navigationSource>>;
   try {
-    next = applyNavigationPlan(current, plan);
+    source = await navigationSource(siteId, raw);
   } catch (error) {
-    return { status: "skipped", target: plan.target, component: null, packets: [], reason: error instanceof Error ? error.message : "the edit could not be applied" };
+    return skip(error instanceof Error ? error.message : "the edit could not be applied");
   }
+  const { plan, current, full, canonicalFull, hashes } = source;
+  const retry = digest(current) === hashes.outputSha256;
+  if (!retry && digest(current) !== hashes.sourceSha256) return skip("The navigation source changed or needs a new review");
+  const next = retry ? current : applyNavigationPlan(current, plan);
+  if (digest(next) !== hashes.outputSha256) return skip("The navigation output differs from the reviewed edit");
 
-  const component = plan.component || await componentNameForFile(config.bridgeAlias, path.basename(full));
-  if (!component) return { status: "skipped", target: plan.target, component: null, packets: [], reason: "the target is not a component in the site manifest" };
-
-  await writeFile(full, next, "utf8");
-  const rebuilt = await rebuildComponentPacket({ siteId: task.siteId, componentName: component, source: next });
+  await beforeWrite();
+  if (await realpath(full) !== canonicalFull || await readFile(full, "utf8") !== current) {
+    return skip("The navigation source changed during approval");
+  }
+  if (!retry) await writeFile(full, next, "utf8");
+  const rebuilt = await rebuildComponentPacket({ siteId, componentName: plan.component, source: next, beforeWrite });
   return {
     status: "applied",
     target: plan.target,
-    component,
+    component: plan.component,
     packets: rebuilt.packets,
     // A retry reports the truth: the repository already had this edit.
     ...(next === current ? { reason: "already applied" } : {}),

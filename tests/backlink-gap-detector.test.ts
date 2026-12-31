@@ -50,13 +50,13 @@ function mockDb(seed: SeedRow[]) {
     demandMapCluster: { findMany: vi.fn().mockResolvedValue([{ id: "c1", slug: "local", name: "Local" }]) },
     opportunity: {
       findMany: vi.fn(async () => [...byDedup.values()].map((row) => ({ id: row.id, status: row.status, scoreValue: 0 }))),
-      findUnique: vi.fn(async (args: { where: { projectId_dedupKey: { dedupKey: string } } }) =>
-        byDedup.get(args.where.projectId_dedupKey.dedupKey) ?? null
+      findUnique: vi.fn(async (args: { where: { projectId_siteId_dedupKey: { projectId: string; siteId: string | null; dedupKey: string } } }) =>
+        byDedup.get(`${args.where.projectId_siteId_dedupKey.projectId}:${args.where.projectId_siteId_dedupKey.siteId}:${args.where.projectId_siteId_dedupKey.dedupKey}`) ?? null
       ),
       create: vi.fn(async (args: { data: Record<string, unknown> & { dedupKey: string } }) => {
         counter += 1;
         const record = { id: `op-${counter}`, status: "detected", ...args.data };
-        byDedup.set(args.data.dedupKey, { id: record.id, status: "detected" });
+        byDedup.set(`${args.data.projectId}:${args.data.siteId}:${args.data.dedupKey}`, { id: record.id, status: "detected" });
         created.push(record);
         return record;
       }),
@@ -71,7 +71,7 @@ function mockDb(seed: SeedRow[]) {
 
 async function o9Candidates(seed: SeedRow[]) {
   const { db } = mockDb(seed);
-  const result = await runDetectors(db as never, "p1", { now: NOW, dryRun: true });
+  const result = await runDetectors(db as never, "p1", { siteId: "site-one", now: NOW, dryRun: true });
   return (result.candidates ?? []).filter((candidate) => candidate.type === "O9_backlink_gap");
 }
 
@@ -128,7 +128,7 @@ describe("CMP-007 O9 fires on a measured gap and names the domains", () => {
 
   it("keeps the how leg pointing at the profile the gap was read from", async () => {
     const { db, created } = mockDb([ownProfile(4, ["a.com", "b.com", "c.com", "d.com"])]);
-    await runDetectors(db as never, "p1", { now: NOW });
+    await runDetectors(db as never, "p1", { siteId: "site-one", now: NOW });
     const opportunity = created.find((row) => row.type === "O9_backlink_gap");
     expect(opportunity).toBeTruthy();
     expect(opportunity?.status).toBe("detected");

@@ -25,6 +25,7 @@ function card(overrides: Row = {}): Row {
   return {
     id: "card-1",
     projectId: PROJECT,
+    siteId: SITE,
     status: "detected",
     initiativeId: null,
     type: "O7_technical_defect",
@@ -74,6 +75,7 @@ function makeDb(options: { review?: Row | null; cards?: Row[] } = {}) {
         const where = args.where ?? {};
         return [...cards.values()]
           .filter((row) => (where.projectId ? row.projectId === where.projectId : true))
+          .filter((row) => (where.siteId ? row.siteId === where.siteId : true))
           .filter((row) => (where.status ? row.status === where.status : true))
           .filter((row) => ("initiativeId" in where ? row.initiativeId === where.initiativeId : true))
           .map((row) => ({ ...row }));
@@ -84,6 +86,7 @@ function makeDb(options: { review?: Row | null; cards?: Row[] } = {}) {
         const row = cards.get(where.id);
         if (!row) return { count: 0 };
         if (where.projectId && row.projectId !== where.projectId) return { count: 0 };
+        if (where.siteId && row.siteId !== where.siteId) return { count: 0 };
         if (where.status && row.status !== where.status) return { count: 0 };
         if ("initiativeId" in where && row.initiativeId !== where.initiativeId) return { count: 0 };
         Object.assign(row, args.data);
@@ -103,6 +106,12 @@ describe("attaching a weekly card to an initiative", () => {
     const result = await attachDetectedCardsToInitiatives(db as never, { siteId: SITE, projectId: PROJECT });
 
     expect(result).toEqual({ attached: 2, scanned: 2, ambiguous: 0, initiatives: 1 });
+    expect(db.opportunity.findMany.mock.calls[0][0].where).toMatchObject({
+      projectId: PROJECT,
+      siteId: SITE,
+      status: "detected",
+      initiativeId: null,
+    });
     expect(cards.get("card-guide")).toMatchObject({ initiativeId: "init-1" });
     expect(cards.get("card-buy")).toMatchObject({ initiativeId: "init-1" });
   });

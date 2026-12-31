@@ -184,9 +184,7 @@ describe("early packets", () => {
       run(packet.html);
       run(packet.html);
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-
-    expect(defined).toEqual([tag]);
+    await vi.waitFor(() => expect(defined).toEqual([tag]));
     expect(injected).toHaveLength(1);
     expect(injected[0]).toContain(`customElements.define("${tag}"`);
   });

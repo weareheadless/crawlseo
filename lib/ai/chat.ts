@@ -13,6 +13,7 @@
  * requests at once.
  */
 import { llmChainConfigs, gatewayModelName, openKodoFallback, withOutputCeiling } from "@/lib/ai/provider-chain";
+import { ChatDispatchError } from "@/lib/ai/dispatch-error";
 import { assembleSse, gatewayHeaders, isGatewayCreditExhausted, isGatewayExhausted } from "@/lib/ai/gateway";
 
 export type ChatConfig = {
@@ -25,6 +26,8 @@ export type ChatConfig = {
   gateway?: boolean;
   /** Prefix for an AI Gateway model name. */
   gatewayPrefix?: string;
+  /** Preserve a specialist's model when the conditional reserve activates. */
+  reserveModel?: string;
   /**
    * The model's own documented output ceiling, sent as `max_tokens`. Omitting
    * `max_tokens` does not mean "no limit": a provider applies its own default,
@@ -92,7 +95,7 @@ export type ChatJsonInput = {
    * queue. Throw to stop before dispatch; the caller uses this to charge a shared
    * budget per actual request.
    */
-  beforeAttempt?: () => void;
+  beforeAttempt?: () => void | Promise<void>;
   /** Observes every transport attempt, including failures and malformed output. */
   onAttempt?: (record: ChatAttemptRecord) => void;
   /**
@@ -231,7 +234,14 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
         if (deadlineAt != null && Date.now() >= deadlineAt) {
           throw new ChatError("The analysis deadline was exceeded before the request could be dispatched");
         }
-        input.beforeAttempt?.();
+        try {
+          await input.beforeAttempt?.();
+        } catch (error) {
+          throw new ChatDispatchError(error);
+        }
+        if (deadlineAt != null && Date.now() >= deadlineAt) {
+          throw new ChatDispatchError("The analysis deadline was exceeded before dispatch");
+        }
         const remaining = deadlineAt != null ? Math.max(1, deadlineAt - Date.now()) : (input.timeoutMs ?? 120_000);
         const timeoutMs = Math.max(1, Math.min(input.timeoutMs ?? 120_000, remaining));
         const messages = input.messages ?? [
@@ -486,13 +496,14 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
           usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: { total_cost?: number } };
         };
         const directReasoning = reasoningTokensFromUsage(body.usage);
+        const directCost = costMicrosFromUsage(body.usage);
         input.onUsage?.({
           model: config.model,
           ...(config.provider ? { provider: config.provider } : {}),
           promptTokens: typeof body.usage?.prompt_tokens === "number" ? body.usage.prompt_tokens : 0,
           completionTokens: typeof body.usage?.completion_tokens === "number" ? body.usage.completion_tokens : 0,
           ...(directReasoning !== undefined ? { reasoningTokens: directReasoning } : {}),
-          ...(typeof body.usage?.cost?.total_cost === "number" ? { costMicros: Math.round(body.usage.cost.total_cost * 1_000_000) } : {}),
+          ...(directCost !== undefined ? { costMicros: directCost } : {}),
         });
         const content = body.choices?.[0]?.message?.content;
         const finish = body.choices?.[0]?.finish_reason;
@@ -536,6 +547,7 @@ async function chatJsonOnce(input: ChatJsonInput, config: ChatConfig): Promise<u
         }
       }, deadlineAt);
     } catch (error) {
+      if (error instanceof ChatDispatchError) throw error;
       const failure = error instanceof Error ? error : new ChatError(String(error));
       if (!attemptRecorded) {
         record({ attempt: attempt + 1, status: "error", error: failure.message });

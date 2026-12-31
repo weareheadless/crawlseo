@@ -246,7 +246,7 @@ describe("evidence registry declares what its writers store", () => {
       opaque: opaque.map((finding) => `${finding.file} (${finding.kind})`).sort(),
     }).toMatchInlineSnapshot(`
       {
-        "checked": 32,
+        "checked": 34,
         "opaque": [
           "lib/dataforseo/collection.ts (backlink_profile)",
           "lib/dataforseo/collection.ts (competitor_rank)",
@@ -256,7 +256,6 @@ describe("evidence registry declares what its writers store", () => {
           "lib/funnel/link-gap-pass.ts (backlink_profile)",
           "lib/funnel/tracked-grid.ts (keyword_universe_membership)",
           "lib/recommendation/run.ts (research_finding)",
-          "lib/research/finding-evidence.ts (research_finding)",
           "lib/research/finding-evidence.ts (research_finding)",
         ],
       }

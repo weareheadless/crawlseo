@@ -1,6 +1,7 @@
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 
 import type { FirstPartyVoice } from "@/lib/research/first-party-voice";
+import { searchCoverageNote, type PlanSearchObservations } from "@/lib/research/search-observations";
 
 /**
  * Demand trend deltas from keyword evidence the system already bought.
@@ -41,16 +42,10 @@ export const DEMAND_TREND_COMPARE_MONTHS = 3;
 export const DEMAND_TREND_THRESHOLD_PCT = 10;
 /** Two measurements closer than a week cannot show a direction. */
 export const DEMAND_TREND_MIN_GAP_DAYS = 7;
-/** Hard caps on what reaches the plan prompt, per direction. */
+/** Hard caps on overview trends, per direction. */
 export const DEMAND_TREND_CAPS = { rising: 12, falling: 12, flat: 8 } as const;
 export const DEMAND_TREND_FORM_LIMIT =
   DEMAND_TREND_CAPS.rising + DEMAND_TREND_CAPS.falling + DEMAND_TREND_CAPS.flat;
-/**
- * Lines per direction in the plan prompt. Named so the prompt cannot quietly
- * show one direction and hide the other when a site has many rising forms.
- */
-export const DEMAND_TREND_PROMPT_PER_DIRECTION = 4;
-
 const DAY_MS = 86_400_000;
 
 export type DemandTrendDirection = "rising" | "flat" | "falling";
@@ -80,7 +75,21 @@ export type DemandTrendForm = {
   basis: "monthly_series" | "measurement_delta";
 };
 
+export type DemandMeasurement = {
+  query: string;
+  locale: string | null;
+  volume: number;
+  evidenceId: string;
+  rawResponseId: string | null;
+  observedAt: string;
+  producer: string;
+  product: string | null;
+};
+
 export type DemandTrends = {
+  /** Individual measurements for the planner. Keep the monthly overview compact. */
+  observations?: DemandMeasurement[];
+  unmeasuredRows?: number;
   rising: DemandTrendForm[];
   flat: DemandTrendForm[];
   falling: DemandTrendForm[];
@@ -90,6 +99,8 @@ export type DemandTrends = {
   withoutHistory: number;
   /** Comparable forms the per-direction caps left out, counted rather than dropped. */
   omitted: number;
+  /** Evidence rows beyond the named evidence-read limit, counted when present. */
+  evidenceRowsOmitted: number | null;
   notes: string[];
 };
 
@@ -168,7 +179,7 @@ function readTrendMonths(value: unknown): TrendMonth[] {
  * series. A payload that is not a keyword list, or that predates `trendMonths`,
  * yields no months; the caller then falls back to measurement deltas.
  */
-function monthsForQuery(payload: unknown, query: string): TrendMonth[] {
+export function monthsForQuery(payload: unknown, query: string): TrendMonth[] {
   if (!Array.isArray(payload)) return [];
   const key = normalizeQuery(query);
   for (const raw of payload) {
@@ -269,19 +280,40 @@ function errorMessage(error: unknown): string {
 }
 
 function emptyTrends(notes: string[]): DemandTrends {
-  return { rising: [], flat: [], falling: [], measured: 0, withoutHistory: 0, omitted: 0, notes };
+  return { rising: [], flat: [], falling: [], measured: 0, withoutHistory: 0, omitted: 0, evidenceRowsOmitted: 0, notes };
 }
 
-/**
- * Read the site's keyword evidence and compare each form with its own history.
- *
- * Scope to the current project and site. A historical review has an inclusive cutoff.
- */
+type TrendScope = { siteId: string; projectId: string | null; cutoff?: Date; includeAll?: boolean };
+
+export function keywordEvidenceWhere(input: TrendScope): Prisma.EvidenceRecordWhereInput {
+  return {
+    kind: "keyword_metrics",
+    siteId: input.siteId,
+    ...(input.projectId ? { projectId: input.projectId } : {}),
+    ...(input.includeAll && input.projectId ? {
+      site: { projectId: input.projectId, retiredAt: null }, project: { retiredAt: null },
+    } : {}),
+    ...(input.cutoff ? {
+      observedAt: { lte: input.cutoff },
+      createdAt: { lte: input.cutoff },
+      AND: [{ OR: [{ rawResponseId: null }, { rawResponse: {
+        deliveredAt: { lte: input.cutoff }, createdAt: { lte: input.cutoff },
+      } }] }],
+      OR: [{ supersededById: null }, { supersededBy: { createdAt: { gt: input.cutoff } } }],
+    } : { supersededById: null }),
+  };
+}
+
+/** Compare each form with its own history, through the inclusive cutoff. */
 export async function readDemandTrends(
   db: TrendDb,
-  input: { siteId: string; projectId: string | null; limit?: number; cutoff?: Date },
+  input: TrendScope & { limit?: number },
 ): Promise<DemandTrends> {
   const evidenceLimit = Math.max(1, input.limit ?? DEMAND_TREND_EVIDENCE_LIMIT);
+  if (input.includeAll && !input.projectId) {
+    return emptyTrends(["Demand measurements unavailable: no project scope."]);
+  }
+  const where = keywordEvidenceWhere(input);
 
   let records: Array<{
     id: string;
@@ -296,18 +328,7 @@ export async function readDemandTrends(
   }>;
   try {
     records = await db.evidenceRecord.findMany({
-      where: {
-        kind: "keyword_metrics", siteId: input.siteId,
-        ...(input.projectId ? { projectId: input.projectId } : {}),
-        ...(input.cutoff ? {
-          observedAt: { lte: input.cutoff },
-          createdAt: { lte: input.cutoff },
-          AND: [{ OR: [{ rawResponseId: null }, { rawResponse: {
-            deliveredAt: { lte: input.cutoff }, createdAt: { lte: input.cutoff },
-          } }] }],
-          OR: [{ supersededById: null }, { supersededBy: { createdAt: { gt: input.cutoff } } }],
-        } : { supersededById: null }),
-      },
+      where,
       orderBy: [{ observedAt: "desc" }, { id: "asc" }],
       take: evidenceLimit + 1,
       select: { id: true, siteId: true, projectId: true, producer: true, observedAt: true, rawResponseId: true, dimensions: true, metrics: true, rawResponse: { select: { locale: true, deliveredAt: true } } },
@@ -321,8 +342,19 @@ export async function readDemandTrends(
   }
 
   const groups = new Map<string, Observation[]>();
+  const measurements: DemandMeasurement[] = [];
   const notes: string[] = [];
-  if (records.length > evidenceLimit) notes.push(`Demand trend: only the latest ${evidenceLimit} evidence rows were examined.`);
+  let evidenceRowsOmitted: number | null = 0;
+  if (records.length > evidenceLimit) {
+    try {
+      const matchingRows = await db.evidenceRecord.count({ where });
+      evidenceRowsOmitted = Math.max(0, matchingRows - evidenceLimit);
+      notes.push(`Demand trend: ${evidenceRowsOmitted} evidence row(s) were omitted by the ${evidenceLimit}-row evidence limit.`);
+    } catch (error) {
+      evidenceRowsOmitted = null;
+      notes.push(`Demand trend: evidence rows exceeded the ${evidenceLimit}-row evidence limit; exact omission count unavailable (${errorMessage(error)}).`);
+    }
+  }
   for (const record of records.slice(0, evidenceLimit)) {
     if (record.siteId !== undefined && record.siteId !== input.siteId) continue;
     if (input.projectId && record.projectId !== undefined && record.projectId !== input.projectId) continue;
@@ -352,6 +384,13 @@ export async function readDemandTrends(
       volume: volume !== null && volume >= 0 ? volume : null,
       rawResponseId: typeof record.rawResponseId === "string" ? record.rawResponseId : null,
     };
+    if (input.includeAll && observation.volume !== null) {
+      measurements.push({
+        query, locale: observation.locale, volume: observation.volume, evidenceId: observation.id,
+        rawResponseId: observation.rawResponseId, observedAt: observedAt.toISOString(),
+        producer: observation.producer, product: observation.product,
+      });
+    }
     const key = JSON.stringify([normalizeQuery(query), observation.locale, observation.producer, observation.product]);
     const existing = groups.get(key);
     if (existing) existing.push(observation);
@@ -393,8 +432,28 @@ export async function readDemandTrends(
 
   const buckets: Record<DemandTrendDirection, DemandTrendForm[]> = { rising: [], flat: [], falling: [] };
   for (const form of forms) buckets[form.direction].push(form);
-  // Largest movement first: a plan reads the few forms it can act on, and the
-  // count of the rest is reported below.
+  if (input.includeAll) {
+    const unmeasuredRows = Math.min(records.length, evidenceLimit) - measurements.length;
+    if (unmeasuredRows) notes.push(`${unmeasuredRows} keyword row(s) lacked a usable volume or valid attribution.`);
+    const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+    const byQueryAndLocale = (a: DemandTrendForm, b: DemandTrendForm) =>
+      compareText(a.query, b.query) ||
+      compareText(a.locale ?? "", b.locale ?? "") ||
+      compareText(a.producer ?? "", b.producer ?? "") ||
+      compareText(a.product ?? "", b.product ?? "");
+    for (const direction of Object.keys(buckets) as DemandTrendDirection[]) buckets[direction].sort(byQueryAndLocale);
+    return {
+      ...buckets,
+      observations: measurements,
+      unmeasuredRows,
+      measured: groups.size,
+      withoutHistory,
+      omitted: 0,
+      evidenceRowsOmitted,
+      notes,
+    };
+  }
+  // The overview retains its existing largest-movement ranking and per-direction caps.
   const byMagnitude = (a: DemandTrendForm, b: DemandTrendForm) =>
     Math.abs(b.changePct ?? 0) - Math.abs(a.changePct ?? 0) || a.query.localeCompare(b.query);
   for (const direction of Object.keys(buckets) as DemandTrendDirection[]) buckets[direction].sort(byMagnitude);
@@ -428,6 +487,7 @@ export async function readDemandTrends(
     measured: groups.size,
     withoutHistory,
     omitted,
+    evidenceRowsOmitted,
     notes,
   };
 }
@@ -439,6 +499,7 @@ export async function readDemandTrends(
 export function summarisePlanSignals(signals: {
   demandTrends?: DemandTrends;
   firstPartyVoice?: FirstPartyVoice;
+  searchObservations?: PlanSearchObservations;
 }): string[] {
   const notes: string[] = [];
   const trends = signals.demandTrends;
@@ -446,7 +507,10 @@ export function summarisePlanSignals(signals: {
     notes.push(
       `plan: ${trends.measured} demand forms examined, ${trends.rising.length} rising, ${trends.falling.length} falling, ${trends.withoutHistory} with no history`,
     );
+    if (trends.observations) notes.push(`plan: ${trends.observations.length} individual keyword measurements`);
+    notes.push(...trends.notes);
   }
+  if (signals.searchObservations) notes.push(`plan: ${searchCoverageNote(signals.searchObservations)}`);
   const voice = signals.firstPartyVoice;
   if (voice) {
     notes.push(
@@ -454,6 +518,7 @@ export function summarisePlanSignals(signals: {
         ? `plan: ${voice.passages.length} first-party voice passage(s) from ${voice.pagesScanned} crawled page(s)`
         : "plan: no testimonial or review passage in the site's own pages; the plan was told not to invent one",
     );
+    notes.push(...voice.notes);
   }
   return notes;
 }

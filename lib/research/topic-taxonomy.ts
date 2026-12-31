@@ -512,7 +512,11 @@ export function projectTopicTaxonomy(jobMap: JobMap): TopicTaxonomy {
 
 export async function loadTopicTaxonomy(db: TopicTaxonomyDb, siteId: string): Promise<TopicTaxonomy | null> {
   const profile = await db.siteProfile.findUnique({ where: { siteId }, select: { constraints: true } });
-  const raw = asRecord(profile?.constraints).topicTaxonomy;
+  return taxonomyFromConstraints(profile?.constraints);
+}
+
+export function taxonomyFromConstraints(constraints: unknown): TopicTaxonomy | null {
+  const raw = asRecord(constraints).topicTaxonomy;
   if (!raw) return null;
   const { taxonomy } = parseTopicTaxonomy(raw, {
     proposedBy: asRecord(raw).proposedBy === "human" ? "human" : "ai",

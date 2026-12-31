@@ -92,6 +92,8 @@ const jobMap = {
 };
 
 const map = {
+  siteId: "s1",
+  projectId: "p1",
   domain: "example.test",
   month: "2026-11",
   clusters: [],
@@ -100,10 +102,20 @@ const map = {
   business: {},
 };
 
-function db() {
+function db(profile: { projectId: string | null } | null = null) {
   return {
+    $transaction<T>(fn: (tx: unknown) => Promise<T>) { return fn(this); },
+    $executeRaw: vi.fn(),
+    $queryRaw: vi.fn(async (sql: TemplateStringsArray): Promise<unknown[]> =>
+      sql.join("").includes('FROM "Project" p JOIN "Site" s') ? [{ id: "s1" }] : []),
     site: {
-      findUnique: vi.fn(async () => ({ id: "s1", domain: "example.test", projectId: "p1", retiredAt: null })),
+      findUnique: vi.fn(async () => ({
+        id: "s1",
+        domain: "example.test",
+        projectId: "p1",
+        retiredAt: null,
+        siteProfile: profile,
+      })),
     },
     evidenceRecord: {
       // Research already named demand, even though nothing is measured.
@@ -112,7 +124,7 @@ function db() {
       ]),
     },
     researchRun: {
-      findFirst: vi.fn(async (): Promise<{ id: string; status: string; report?: unknown } | null> => null),
+      findFirst: vi.fn(async (): Promise<{ id: string; projectId: string; status: string; report?: unknown } | null> => null),
       create: vi.fn(async () => ({ id: "run-1" })),
       update: vi.fn(async () => ({ id: "run-1" })),
     },
@@ -162,6 +174,113 @@ beforeEach(() => {
 });
 
 describe("automatic topic map", () => {
+  const bundle = { runId: "receipt", completedAt: new Date("2026-11-18T11:00:00Z") };
+  const input = {
+    siteId: "s1", month: "2026-11", mode: "execute", ai: true,
+    approval: "scheduled:site-cycle:2026-11", refresh: true,
+  } as const;
+
+  function expectUnchanged(database: ReturnType<typeof db>) {
+    expect(mocks.saveJobMap).not.toHaveBeenCalled();
+    expect(mocks.saveTopicTaxonomy).not.toHaveBeenCalled();
+    expect(mocks.storeTopicMap).not.toHaveBeenCalled();
+    expect(mocks.recordTaxonomyApproval).not.toHaveBeenCalled();
+    expect(database.researchRun.create).not.toHaveBeenCalled();
+    expect(database.researchRun.update).not.toHaveBeenCalled();
+  }
+
+  it("does not reuse an old judgment after acquisition when the new verdict is refused", async () => {
+    const database = db();
+    const data = await mocks.loadTopicMapData();
+    mocks.loadTopicMapData.mockResolvedValue({ ...data, bundle });
+    mocks.proposeJobMap.mockResolvedValue({ jobMap: null, rejected: [], unassigned: [], error: "verdict refused" });
+    await expect(runTopicMap(database as never, input)).rejects.toThrow(/refresh refused/);
+    expect(mocks.proposeJobMap).toHaveBeenCalledOnce();
+    expectUnchanged(database);
+  });
+
+  it("rejects a profile explicitly owned by another project before loading or proposing a job map", async () => {
+    const database = db({ projectId: "p2" });
+    await expect(runTopicMap(database as never, input)).rejects.toThrow(/site profile belongs to another project/);
+    expect(mocks.loadJobMap).not.toHaveBeenCalled();
+    expect(mocks.proposeJobMap).not.toHaveBeenCalled();
+    expectUnchanged(database);
+  });
+
+  it("rechecks profile ownership under the row lock after inference and before saving", async () => {
+    const database = db({ projectId: "p1" });
+    const data = await mocks.loadTopicMapData();
+    mocks.loadTopicMapData.mockResolvedValue({ ...data, bundle });
+    database.$queryRaw
+      .mockResolvedValueOnce([{
+        id: bundle.runId, projectId: "p1", status: "COMPLETED", completedAt: bundle.completedAt,
+      }])
+      .mockResolvedValueOnce([{ id: "s1" }])
+      .mockResolvedValueOnce([{ id: "profile-1", projectId: "p2" }]);
+    await expect(runTopicMap(database as never, input)).rejects.toThrow(/profile ownership changed/);
+    expect(mocks.synthesizeTopicMap).toHaveBeenCalledOnce();
+    expectUnchanged(database);
+  });
+
+  it("writes nothing when a resume completes during judgment, even under the same receipt id", async () => {
+    const database = db();
+    const data = await mocks.loadTopicMapData();
+    mocks.loadTopicMapData.mockResolvedValueOnce({ ...data, bundle }).mockResolvedValueOnce({
+      ...data, bundle: { ...bundle, completedAt: new Date("2026-11-19T09:00:00Z") },
+    });
+    await expect(runTopicMap(database as never, input)).rejects.toThrow(/bundle changed/);
+    expect(mocks.synthesizeTopicMap).not.toHaveBeenCalled();
+    expectUnchanged(database);
+  });
+
+  it.each(["RUNNING", "COMPLETED"])("checks the locked receipt after synthesis: %s", async (status) => {
+    const database = db();
+    const data = await mocks.loadTopicMapData();
+    mocks.loadTopicMapData.mockResolvedValue({ ...data, bundle });
+    database.$queryRaw.mockResolvedValueOnce([{
+      id: bundle.runId, projectId: "p1", status,
+      completedAt: status === "RUNNING" ? null : new Date("2026-11-19T09:00:00Z"),
+    }]);
+    await expect(runTopicMap(database as never, input)).rejects.toThrow(/bundle changed/);
+    expect(mocks.synthesizeTopicMap).toHaveBeenCalledOnce();
+    expectUnchanged(database);
+  });
+
+  it.each([
+    ["report.bundle.domain", { report: { bundle: { domain: "other.test" } }, brief: { domain: "example.test" } }],
+    ["brief.domain", { report: { bundle: { domain: "example.test" } }, brief: { domain: "other.test" } }],
+  ])("modelling rejects a locked receipt with conflicting %s", async (_label, domains) => {
+    const database = db();
+    const data = await mocks.loadTopicMapData();
+    mocks.loadTopicMapData.mockResolvedValue({ ...data, bundle });
+    database.$queryRaw
+      .mockResolvedValueOnce([{
+        id: bundle.runId,
+        projectId: "p1",
+        status: "COMPLETED",
+        completedAt: bundle.completedAt,
+        ...domains,
+      }])
+      .mockResolvedValueOnce([{ id: "s1" }]);
+    await expect(runTopicMap(database as never, input)).rejects.toThrow(/bundle changed/);
+    expect(mocks.synthesizeTopicMap).toHaveBeenCalledOnce();
+    expectUnchanged(database);
+  });
+
+  it("records scheduled acquisition as automatic and saves only the locked revision", async () => {
+    const database = db();
+    const data = await mocks.loadTopicMapData();
+    mocks.loadTopicMapData.mockResolvedValue({ ...data, bundle });
+    database.$queryRaw.mockResolvedValueOnce([{
+      id: bundle.runId, projectId: "p1", status: "COMPLETED", completedAt: bundle.completedAt,
+    }]);
+    await runTopicMap(database as never, input);
+    expect(database.researchRun.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ trigger: "SCHEDULED", requestedBy: "site-cycle" }),
+    }));
+    expect(mocks.saveJobMap).toHaveBeenCalledOnce();
+  });
+
   it("stores the taxonomy and records an automatic approval with a review marker", async () => {
     const result = await runTopicMap(db() as never, {
       siteId: "s1",
@@ -221,12 +340,22 @@ describe("automatic topic map", () => {
 
   it("reuses a completed map instead of paying for a second one", async () => {
     const database = db();
-    database.researchRun.findFirst.mockResolvedValue({ id: "run-existing", status: "COMPLETED", report: { version: 1 } });
+    database.researchRun.findFirst.mockResolvedValue({ id: "run-existing", projectId: "p1", status: "COMPLETED", report: { version: 1, map } });
     const result = await runTopicMap(database as never, {
       siteId: "s1", month: "2026-11", mode: "execute", approval: "auto:site-cycle:2026-11",
     });
     expect(result.status).toBe("existing");
     expect(mocks.loadJobMap).not.toHaveBeenCalled();
+  });
+
+  it("refuses a completed map from a previous domain without invoking inference", async () => {
+    const database = db();
+    database.researchRun.findFirst.mockResolvedValue({
+      id: "old", projectId: "p1", status: "COMPLETED", report: { map: { ...map, domain: "old.test" } },
+    });
+    await expect(runTopicMap(database as never, { ...input, refresh: false })).rejects.toThrow(/active site/);
+    expect(mocks.loadJobMap).not.toHaveBeenCalled();
+    expectUnchanged(database);
   });
 
   it("attaches each measured query's top landing page for the verdict batch", async () => {

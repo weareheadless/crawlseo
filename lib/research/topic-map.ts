@@ -9,6 +9,8 @@ import { contentWriterConfig } from "@/lib/ai-seo/writer";
 import { storeEvidenceRecord, type MetricValue } from "@/lib/funnel/evidence";
 import { businessKnowledgeFields, providerCountry, resolveSiteContext } from "@/lib/site/context";
 import { distinctVolume } from "@/lib/research/keyword-identity";
+import { bundleKey, matchesBundleDomain } from "@/lib/research/schedule";
+import type { SiteOwner } from "@/lib/projects/site-ownership";
 import {
   isIndexableAuditPage,
   jobVerdictIndex,
@@ -49,6 +51,7 @@ import {
  */
 
 export type TopicMapDb = PrismaClient;
+type MapStoreDb = Pick<PrismaClient, "demandMapCluster" | "evidenceRecord" | "rawProviderResponse">;
 
 /**
  * How many unmapped queries the markdown report lists. The map data keeps all
@@ -743,10 +746,11 @@ export async function loadTopicMapData(
   db: TopicMapDb,
   siteId: string,
   month: string,
-  taxonomy: TopicTaxonomy | null = null
+  taxonomy: TopicTaxonomy | null = null,
+  expectedSite?: SiteOwner,
 ): Promise<TopicMapData> {
   const site = await db.site.findUnique({
-    where: { id: siteId },
+    where: { ...expectedSite, id: siteId, retiredAt: null, project: { is: { retiredAt: null } } },
     select: { id: true, domain: true, projectId: true },
   });
   if (!site?.projectId) throw new Error("site is not attached to a project");
@@ -754,7 +758,17 @@ export async function loadTopicMapData(
   const context = await resolveSiteContext(db, siteId);
   const fields = await businessKnowledgeFields(db, projectId);
 
-  const [rankRows, metricRows, crawl, bundleRun, aeoRows, profile] = await Promise.all([
+  // Read the revision before any measured rows. A completion during this read
+  // must invalidate the judgment, never label older measurements as current.
+  const bundleRun = await db.researchRun.findFirst({
+    where: { siteId, projectId, kind: "SEO", idempotencyKey: bundleKey(siteId, month), status: { in: ["COMPLETED", "PARTIAL"] } },
+    orderBy: { createdAt: "desc" },
+    select: { id: true, completedAt: true, report: true, brief: true },
+  });
+  if (bundleRun && !matchesBundleDomain(bundleRun, site.domain)) {
+    throw new Error("monthly bundle belongs to another domain");
+  }
+  const [rankRows, metricRows, crawl, aeoRows, profile] = await Promise.all([
     db.evidenceRecord.findMany({
       where: { projectId, siteId, kind: "keyword_rank", supersededById: null },
       select: { dimensions: true, metrics: true, observedAt: true },
@@ -768,13 +782,6 @@ export async function loadTopicMapData(
       where: { siteId, status: "COMPLETED" },
       orderBy: { finishedAt: "desc" },
       select: { id: true },
-    }),
-    db.researchRun.findFirst({
-      where: { siteId, idempotencyKey: `monthly:${siteId}:${month}:bundle` },
-      orderBy: { createdAt: "desc" },
-      // `completedAt` is read, not just the id: staleness compares the bundle a
-      // map consumed against the latest completed one.
-      select: { id: true, completedAt: true },
     }),
     db.evidenceRecord.findMany({
       where: {
@@ -1488,15 +1495,16 @@ export async function synthesizeTopicMap(
 }
 
 export async function storeTopicMap(
-  db: TopicMapDb,
+  db: MapStoreDb,
   map: TopicMap,
   opts: { now?: Date } = {}
 ): Promise<{ created: number; updated: number; superseded: number; memberships: number }> {
+  if (!map.projectId || !map.siteId) throw new Error("Topic map writes require a project and site");
   const now = opts.now ?? new Date();
-  // Slugs are unique per project, including superseded rows: a topic that comes
+  // Slugs are unique per site, including superseded rows: a topic that comes
   // back after being superseded must reuse its row, not collide with it.
   const allRows = await db.demandMapCluster.findMany({
-    where: { projectId: map.projectId },
+    where: { projectId: map.projectId, siteId: map.siteId },
     select: { id: true, slug: true, identityKey: true, tracked: true, proposedBy: true, supersededAt: true },
     orderBy: { supersededAt: "desc" },
   });
@@ -1510,7 +1518,7 @@ export async function storeTopicMap(
   const declaredGrid = new Set<string>();
   {
     const rows = await db.evidenceRecord.findMany({
-      where: { projectId: map.projectId, kind: "keyword_universe_membership", supersededById: null },
+      where: { projectId: map.projectId, siteId: map.siteId, kind: "keyword_universe_membership", supersededById: null },
       select: { dimensions: true },
     });
     for (const row of rows) {
@@ -1552,12 +1560,15 @@ export async function storeTopicMap(
     };
     let clusterId: string;
     if (current) {
-      await db.demandMapCluster.update({ where: { id: current.id }, data: { ...data, supersededAt: null } });
+      await db.demandMapCluster.update({
+        where: { id: current.id, projectId: map.projectId, siteId: map.siteId },
+        data: { ...data, supersededAt: null, supersededById: null },
+      });
       clusterId = current.id;
       updated += 1;
     } else {
       const createdRow = await db.demandMapCluster.create({
-        data: { projectId: map.projectId, ...data },
+        data: { projectId: map.projectId, siteId: map.siteId, ...data },
         select: { id: true },
       });
       clusterId = createdRow.id;
@@ -1591,7 +1602,7 @@ export async function storeTopicMap(
         dimensions: dimensions as never,
         metrics,
       });
-      await supersedeMembership(db, map.projectId, cluster.slug, cleanedQuery, stored.id);
+      await supersedeMembership(db, map.projectId, map.siteId, cluster.slug, cleanedQuery, stored.id);
       memberships += 1;
     }
   }
@@ -1600,12 +1611,15 @@ export async function storeTopicMap(
   const newMembersBySlug = new Map(map.clusters.map((cluster) => [cluster.slug, cluster.queries.flatMap((query) => { const cleaned = cleanQuery(query.query); return cleaned ? [cleaned] : []; })]));
   for (const row of existing) {
     if (newSlugs.has(row.slug) || row.tracked) continue;
-    const oldMembers = await membershipQueries(db, map.projectId, row.slug);
+    const oldMembers = await membershipQueries(db, map.projectId, map.siteId, row.slug);
     if (oldMembers.length === 0) {
       // A model topic that is no longer in the map and never had members is
       // stale, not curated: retire it. A row a person owns is left alone.
       if (row.proposedBy === "topic-map-v1") {
-        await db.demandMapCluster.update({ where: { id: row.id }, data: { supersededAt: now } });
+        await db.demandMapCluster.update({
+          where: { id: row.id, projectId: map.projectId, siteId: map.siteId, tracked: false },
+          data: { supersededAt: now },
+        });
         superseded += 1;
       }
       continue;
@@ -1617,7 +1631,7 @@ export async function storeTopicMap(
     }
     const successor = best && best.score >= 0.2 ? activeBySlug.get(best.slug) : null;
     await db.demandMapCluster.update({
-      where: { id: row.id },
+      where: { id: row.id, projectId: map.projectId, siteId: map.siteId, tracked: false },
       data: { supersededAt: now, supersededById: successor?.id ?? null },
     });
     superseded += 1;
@@ -1627,8 +1641,9 @@ export async function storeTopicMap(
 }
 
 async function supersedeMembership(
-  db: TopicMapDb,
+  db: MapStoreDb,
   projectId: string,
+  siteId: string,
   slug: string,
   query: string,
   replacementId: string
@@ -1636,6 +1651,7 @@ async function supersedeMembership(
   const rows = await db.evidenceRecord.findMany({
     where: {
       projectId,
+      siteId,
       kind: "keyword_universe_membership",
       supersededById: null,
       dimensions: { path: ["cluster"], equals: slug },
@@ -1646,14 +1662,18 @@ async function supersedeMembership(
     if (row.id === replacementId) continue;
     const dims = asRecord(row.dimensions);
     if (dims.query !== query) continue;
-    await db.evidenceRecord.update({ where: { id: row.id }, data: { supersededById: replacementId } });
+    await db.evidenceRecord.update({
+      where: { id: row.id, projectId, siteId, supersededById: null },
+      data: { supersededById: replacementId },
+    });
   }
 }
 
-async function membershipQueries(db: TopicMapDb, projectId: string, slug: string): Promise<string[]> {
+async function membershipQueries(db: MapStoreDb, projectId: string, siteId: string, slug: string): Promise<string[]> {
   const rows = await db.evidenceRecord.findMany({
     where: {
       projectId,
+      siteId,
       kind: "keyword_universe_membership",
       supersededById: null,
       dimensions: { path: ["cluster"], equals: slug },

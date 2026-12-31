@@ -39,7 +39,7 @@ export type FollowUpResult =
  * The dedup key for one task's follow-up.
  *
  * The task id makes it stable across re-runs and unique per delivered change, which is the
- * behaviour the board's elsewhere-unique `(projectId, dedupKey)` constraint needs.
+ * behaviour the board's `(projectId, siteId, dedupKey)` constraint needs.
  */
 export function followUpDedupKey(taskId: string): string {
   return `${FOLLOW_UP_TYPE}:${taskId}`;
@@ -103,29 +103,37 @@ function buildSummary(measurement: OutcomeMeasurement, taskTitle: string): strin
  * rather than hypotheses, and it leaves the decision to a person.
  */
 export async function openOutcomeFollowUp(
-  db: Pick<PrismaClient, "opportunity" | "task" | "demandMapCluster">,
-  input: { projectId: string; taskId: string; measurement: OutcomeMeasurement }
+  db: Pick<PrismaClient, "opportunity" | "task">,
+  input: { projectId: string; siteId: string; taskId: string; measurement: OutcomeMeasurement }
 ): Promise<FollowUpResult> {
+  const { projectId, siteId } = input;
+  if (!projectId?.trim() || !siteId?.trim() || input.taskId !== input.measurement.taskId) {
+    return { created: false, reason: "missing owner or mismatched measurement" };
+  }
   if (!shouldOpenFollowUp(input.measurement)) {
     return { created: false, reason: "this outcome does not warrant follow-up work" };
   }
 
   const task = await db.task.findUnique({
-    where: { id: input.taskId },
+    where: {
+      id: input.taskId, status: "delivered",
+      opportunity: { projectId, siteId, site: { projectId, retiredAt: null } },
+    },
     select: { title: true, opportunity: { select: { clusterId: true } } },
   });
-  if (!task) return { created: false, reason: "task not found" };
+  if (!task) return { created: false, reason: "delivery not found on this active site" };
 
   const dedupKey = followUpDedupKey(input.taskId);
   const existing = await db.opportunity.findUnique({
-    where: { projectId_dedupKey: { projectId: input.projectId, dedupKey } },
+    where: { projectId_siteId_dedupKey: { projectId, siteId, dedupKey } },
     select: { id: true },
   });
   if (existing) return { created: false, reason: "a follow-up already exists for this delivery" };
 
   const created = await db.opportunity.create({
     data: {
-      projectId: input.projectId,
+      projectId,
+      siteId,
       type: "O3_content_gap",
       status: "detected",
       dimension: "seo",

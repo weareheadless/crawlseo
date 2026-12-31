@@ -6,12 +6,18 @@ page.
 
 ## What it does
 
-CrawlSEO is the SEO service behind the weareheadless platform (WAH) tenants:
-site-agent sites and Wix sites. For every site it:
+CrawlSEO is the SEO service behind WeAreHeadless (WAH). The current
+implementation uses one monthly analyst. It has competitor rankings, a
+leaderboard and page comparisons for existing opportunities. The market
+planner gets the site's declared competitors. Independent investigation of
+customer alternatives and changes in competing offers ([#311](https://github.com/weareheadless/crawlseo/issues/311)),
+continuous opportunity development and strategic review are planned in
+[SPEC.md](SPEC.md). For connected sites the service:
 
-1. collects first-party evidence: Search Console, GA4, a crawl, Core Web Vitals;
-2. buys one capped monthly bundle of DataForSEO market data (rankings, SERPs,
-   volumes, competitors, AI surfaces) and runs research providers;
+1. collects Search Console, GA4 and crawl evidence, and stores Core Web Vitals
+   separately in `VitalsReport`;
+2. runs research providers and a capped monthly DataForSEO bundle (rankings,
+   SERPs, volumes, competitors, AI surfaces);
 3. turns evidence into scored **opportunities** (`O1`–`O14`, `OpportunityType` in
    `prisma/schema.prisma`) on a board;
 4. once a month, has one analyst model write a **monthly site review** with
@@ -58,18 +64,395 @@ credentials and mappings.
 | `GSC_SYNC`, `GA4_SYNC`, `VITALS_SYNC` | First-party syncs |
 | `CRAWL` | Whole-site crawl, then evidence backfill |
 | `SEO_RESEARCH`, `ARTICLE_KEYWORD_RESEARCH` | DataForSEO keyword and SERP research |
-| `RESEARCH_RUN` | One research run (the `pipeline: "monthly"` form is never queued) |
-| `BUNDLE` | Monthly paid bundle (`research/monthly-bundle.ts`) |
+| `RESEARCH_RUN` | One research run with a policy and ownership check at dispatch. Legacy `pipeline: "monthly"` jobs can only reuse a receipt. |
+| `BUNDLE` | Monthly acquisition, mapping and detector refresh (`research/pipeline.ts`) |
 | `MONTHLY_REVIEW` | Monthly review (`reports/monthly-review-run.ts`) |
 | `AGENT_TASK`, `WIX_DELIVERY`, `EDITORIAL_ARTICLE` | Delivery lanes |
 
-The **site cycle** (`lib/jobs/site-cycle.ts`) is the only scheduler; the worker runs
-it every `MONTHLY_CYCLE_INTERVAL_MS` (6 h):
+The **site cycle** (`lib/jobs/site-cycle.ts`) is the cadence scheduler; the worker
+ticks it every `MONTHLY_CYCLE_INTERVAL_MS` (6 h). It selects active sites and
+keys work by site and period. The queue worker claims and executes jobs; retries
+are not a second scheduler:
 
 - daily: knowledge, crawl, crawl history;
-- weekly: Search Console, weekly sweep, outcomes, research;
-- monthly: topic map, then the bundle (the bundle waits for the map, one retry);
-  the monthly review on or after the 2nd, for the previous month.
+- weekly: Search Console, GA4 for sites with an eligible Google Analytics grant,
+  weekly sweep and outcomes;
+- per research policy: market research;
+- monthly: topic map / paid bundle pipeline, and a monthly review independently
+  from the second local day for the previous month (first review month
+  2026-12).
+
+Fresh research plans can inspect stored evidence before choosing questions.
+The investigator gets 40 last-known URLs and 20 unresolved leads, with totals,
+and can request up to four more reads, including page text, source excerpts,
+competitor observations, dated GSC and GA4 rows, owner decisions, accepted
+tasks and measured outcomes. `work` records task status and the plan target
+separately from opportunity status. It excludes task or opportunity versions
+edited after the cutoff and saves the fields shown in the receipt.
+GSC investigation reads check both report date and stored version time.
+Repeated imports of identical values preserve that time. Untouched legacy
+rows remain visible with `recordedAt: null` (availability unknown). Corrections
+after the cutoff leave gaps unless a prior receipt retained the old values.
+GA4 also checks capture time and both period bounds. Investigation
+receipts retain the analytics rows and excerpt text actually shown. A visible
+open question can retrieve its cited observations via `priorAnalytics` even
+after a sync replaces them. Older receipts without snapshots stay unknown. Unseen
+versions come first, then least recently presented URLs. The run records
+presentations separately from inspections, omissions, model attempts and
+reported usage. Failed planning attempts retain usage separately and cannot
+advance coverage or resolve leads. A resolution needs a visible lead and inspected evidence.
+History replays completed and partial receipts in batches of 64. The current
+URL inventory and open questions still occupy memory. Daily investigation
+uses a daily research policy and the ordinary task allowance; there is no
+additional background model call for sites on other cadences.
+
+For private evaluation, `scripts/opportunity-evidence.ts <new-directory>`
+captures a read-only repeatable snapshot outside the checkout for every active
+site with a completed crawl: business brief, latest two distinct completed crawl times where available, 56 complete
+UTC days of GSC query rows and stored GA4 periods. New captures include exact
+query/page totals with observed days, impression-weighted position and links
+to every contributing row. Version 2 includes stored organic, local and AI
+observations, dedicated competitive snapshots where available, research
+sources, site-attributable opportunities (including detected and parked),
+recorded task targets and dated outcomes. Legacy ownership conflicts are
+withheld and counted per project. Treat these files as customer
+data. `scripts/opportunity-review.ts <directory> check` checks Luna submissions
+against each site's source IDs. `corrections` validates one separate submission
+after a reference defect. After independent Sol review, `report` verifies
+unchanged inputs and collects selected original proposals. Append `astra`
+to each stage for strategic discovery, or `astra-next` for a repeat on the
+same evidence with the first Astra submission and review visible.
+A citation check establishes identity only.
+
+`scripts/opportunity-cycle.ts <private-directory> start` captures one fleet per
+UTC day or resumes unfinished work. Run `check astra` on the dated directory
+after discovery. After independent review, `finish` on the parent records all
+decisions, including holds and declined proposals. Missing reviews leave a
+failure receipt and can be retried. Later captures carry prior reviews by
+project and site. For a separate private Gateway ledger, `run` combines
+capture, independent Luna investigations (competition, market, analytics,
+search, website, brand/SB7, copywriting and social media), Astra discovery,
+Sol review and validation. This Gateway
+command still requires the separate reviewer. The current signed-in tests
+use Luna investigators and one Astra synthesis, reserving independent review
+for comparisons. The Gateway command records
+attempts, reported usage and optional evidence reads (12 per session,
+12,000 UTF-16 units per read with remaining counts). Analysts can request
+selected fields plus the original ID after a literal search across full records.
+An optional list of exact IDs retrieves originals together. The receipt lists
+IDs missing from that collection separately from records excluded by search.
+Large inventories can still exceed one session. Failed sites leave
+the cycle open. `opportunityChain` pins each role across Gateway accounts.
+These commands do not register a schedule, write to the application or
+establish owner approval. Existing monthly jobs are unchanged.
+
+`marketing-cycle.ts` is a separate private evaluation path. `reviewCycle`
+checks a director decision for every active recommendation, preserves the
+previous proposal and records holds. `reconsider` persists an owner event
+before invoking inference and restricts the result to affected recommendations.
+Competing local reviewers can both incur inference costs; only one can commit
+against a version. `commercialObservation` checks supplied approval, receipt
+and measurement records. It trusts their source and cannot establish causality.
+No production worker, authenticated WAH endpoint or delivery is connected here.
+
+`node --import tsx scripts/marketing-runtime.ts ROOT MAPPING` takes one JSON
+operation on stdin. Use a private directory and a separately trusted scope
+file outside the checkout (0700 and 0600). `initialize` seeds the current
+plan revision and recommendation references. `run` takes a stable key and
+private v2 capture directory. `request` records an explicit dependency;
+`reply` stores an event and reviews affected items. Both `run` and `reply`
+can incur Gateway costs. Retry a failed reply with the original key and
+payload. `read` exposes dated current proposals, holds, questions, review
+state, accepted plan records and observations. Pending and failed reviews
+hide affected proposals. A projected plan marks its current item `accepted`
+and other items from the previous plan revision `stale`. Neither is offered
+for fresh acceptance. An open question follows a changed recommendation
+only if its immediate successor explicitly retains the same fact dependency.
+`evidence` takes `opportunity`, `revision` and
+`capture`. It returns the historical decision, proposal and cited originals
+only if the full capture matches the stored digest. Preserve the original
+capture outside the repository; a later crawl cannot substitute for it.
+Use the item's `objective` for a plan: a partial review can differ from
+the last full strategy. `plan` checks the supplied scope, objective,
+proposal index and revisions. `measure` requires an accepted plan with a
+matching metric and unit. The caller authenticates WAH and supplies the
+effective permission and delivery records. No operation creates a Job.
+Keep stdout and attempt logs private.
+
+Specialists start from the same pre-cycle history. Each can bookmark a
+current page; the next session resumes by URL even if crawl IDs rotate.
+Bookmarks record a starting point only. The local history contains whole
+versions and is intended for disposable evaluation, with no production
+retention or concurrent inference cost controls.
+
+For the synthetic [#315 exchange](https://github.com/weareheadless/platform/issues/41#issuecomment-8208425588)
+run from CrawlSEO with the platform checkout beside it:
+
+```sh
+node ../coord-owner-question-42/scripts/marketing-question.mjs < docs/fixtures/marketing-question-v1.json | node --import tsx scripts/marketing-question.ts
+```
+
+This compares serialized event checkpoints. Passing the adapter path as
+the verifier's first argument instead takes raw fixture bytes on stdin,
+submits the two requests, reads the resulting answers and sends pending
+references back in reverse order, including retries. Neither mode issues
+an approval or invokes a model.
+
+Both [two-way runners](https://github.com/weareheadless/platform/issues/41#issuecomment-8208557902)
+passed locally at CrawlSEO `cc4e86a` and platform `fed1a3c8`:
+
+```sh
+node --import tsx scripts/marketing-question.ts ../coord-owner-question-42/scripts/marketing-question-adapter.mjs < docs/fixtures/marketing-question-v1.json
+node --import tsx ../coord-owner-question-42/scripts/marketing-question-roundtrip.mjs
+```
+
+WAH began empty, stored one question for two roles, and recorded two pending
+review references. Serialized SQLite writes do not test concurrent WAH writers.
+The separate synthetic observation test exercises a verified receipt, repeated
+measurement, conflict refusal and feedback to eight specialists and the
+director. The next evidence cutoff must include the observation window.
+
+The [signed-in capacity replay](https://github.com/weareheadless/crawlseo/issues/315#issuecomment-8208723898)
+used synthetic owner facts and local storage separately from the WAH adapter.
+The director continued the invitation, then held it after an unsolicited
+update. A late answer did not reopen it. Reviews reject inputs dated beyond
+their cutoff. When two partial reviews concern different work, the next
+brief includes the matching earlier decision and proposal for the item
+under review. This does not imply an accepted plan revision.
+
+Directors can now attach an optional fact request to a new recommendation
+revision. In a separate signed-in replay with frozen specialist reports,
+three directors supplied nine links to seven open questions. Two questions
+each covered two proposals. Synthetic answers on isolated copies queued
+only the linked reviews. No owner was contacted. One director changed a
+proposal, so the earlier independent assessment does not cover this branch.
+
+The [17-site signed-in comparison](https://github.com/weareheadless/crawlseo/issues/302#issuecomment-8209471995)
+used 136 Luna reports with 166 findings. Three citation corrections and
+one historical count correction are separate from the originals. Astra
+proposed six actions and held eleven. Reviewing unchanged evidence with
+the previous strategy retained those decisions and fourteen open question
+identities. This tests continuity with prior decisions visible. All fifteen
+initial proposal citations resolved across process restarts. Independent
+inspection found conditional booking and offer ambiguities; neither proves
+customer loss. Two proposals test acquisition. A separate analyst proposed
+more acquisition experiments but had a different brief. No owner answers,
+partner commitments or commercial outcomes were observed in this test.
+
+With the same director brief and access to the same originals, withholding
+specialist reports and their linked search rows yielded eight proposals,
+ten holds and seventeen questions. One site had two proposals. Independent
+commercial review preferred the solo director's acquisition tests and found
+useful conversion checks in the team's proposals. The SEO/SB7 review of the
+team and analyst found gaps in live indexing, AI citations, customer language
+and proof of transformation. These comparisons cannot establish an outcome
+advantage or separate model variability from the effect of specialist advice.
+
+The same solo director then received the specialist reports, with its own
+first investigation as private notes. It returned eight proposals, ten holds
+and seventeen questions again. The actions changed. A separate commercial
+review preferred this set for test design. All 21 proposal citations point
+to pages or recent Search Console rows. Across the original 136 specialist
+reports, 239 of 317 citations were current pages, one was GA4 and none were
+keyword records. Citation counts cannot establish which evidence was read.
+The experiment does not prove a repeatable SEO, SB7 or sales advantage.
+
+The branch serves dashboard-only GETs at
+`/api/internal/platform/projects/{projectRef}/strategy` and `/strategy/scope`
+with the sole query parameter `siteId=platform:<business>:<site>`. Both
+require a unique non-retired project and site. WAH checks native identity
+before and after the read. The response omits the scope's owner ID.
+`MARKETING_DASHBOARD_ROOT` is one optional absolute server path to a trusted
+read-only mount. `bindings.json` must be an array of exact
+`{business, project, site, owner, version}` records referencing immutable
+history files from `historyPath`. Missing, ambiguous, changed or superseded
+bindings cannot return a proposal. Never point this at evaluation data.
+WAH must supply verified identities and keep the selected version current;
+no production binding, refresh process or deployment is established.
+
+Platform `4a125f50` promoted the first open `board.thisMonth` item, which
+`bf7e7d9` picked by plan order. The companion fix removes this dependency.
+The initial HTTP replay with disposable registry, viewer and bindings rendered
+71 views (four 17-site experiments and three new director reviews), 35
+proposals and 42 holds. All original fields checked in the owner view
+survived rendering. No unsent question became a conversation link.
+The new reviews used 24 recorded specialist reports and fresh signed-in
+OpenAI synthesis. A separate review matched all seven titles and citation
+lists and found no material factual error. Six ideas depended on answers.
+Search activity does not establish demand for an outreach campaign. Neither
+owner comprehension nor commercial impact has been measured.
+
+New director proposals require `observation` and `ownerRole` in addition to
+the case, change, uncertainty, measure, title and original references. WAH
+withholds incomplete historical proposals individually. A repeat with the
+same 24 reports produced four proposals, three holds and six unsent questions.
+The 74-view replay (222 HTTP reads) checked historical suppression and current
+rendering. Chromium exercised the three new server-rendered pages at 390 and
+1280 pixels, including keyboard access to measurement. Eighteen simulated
+reply branches preserved the plan. These runs used disposable identities.
+
+The briefing exposes each specialist’s findings from the last full review,
+excluding working notes and question drafts. Each idea lists roles sharing
+an original from its own review, including partial reviews. Overlap does
+not establish agreement. Business-wide jobs remain separate from site results.
+
+[WAH's current references](https://github.com/weareheadless/platform/issues/41#issuecomment-8209658944)
+identify a business and site. They establish neither individual approval nor
+a durable link between an accepted CrawlSEO brief and a WAH Job.
+
+For the disposable platform #43 simulation, run:
+
+```sh
+node ../coord-plan-43/scripts/marketing-plan.mjs | node --import tsx scripts/marketing-plan.ts
+```
+
+The verifier checks the pinned counts, per-assignment transitions and times,
+then supplies simulated model responses with the accepted plan revision
+projected locally. Measured and missing observations take separate histories.
+This trusts the supplied receipt and does not exercise live Jobs.
+
+[Joint replay](https://github.com/weareheadless/platform/issues/41#issuecomment-8209041604)
+passed at platform `9a4d223` and CrawlSEO `f8f4e7b`: 14 ordered transitions,
+one verified article, an isolated website failure and no social job. All eight
+specialists and the director received the respective synthetic outcomes
+(12 to 15 qualified leads or missing) in two separate follow-up cycles.
+Attribution remains unestablished. [Platform `b1a5e749`](https://github.com/weareheadless/platform/issues/41#issuecomment-8209347195)
+added the missing cutoff to the standalone verifier. It passed with CrawlSEO
+`288786c` and the unchanged producer. The linked inventory identifies
+scheduled drafts, manual and chat commissions, feed actions, Autopilot and
+delivery recovery. Reconcile occurrence, run, commission and operation IDs
+before retrying work. Live timers and direct social dispatch remain unverified.
+
+**Existing CrawlSEO producers to preserve (#43).** `jobs/site-cycle.ts`
+owns crawl, GSC, GA4, research, bundle and monthly review cadence. Manual
+and provisioning syncs also enqueue work. `agent-tasks/opportunity-task.ts`
+routes accepted cards and monthly initiatives into preparation. Editorial
+article polling and parked Wix deliveries resume existing tasks; the agent
+task run and message routes can also enqueue work. A future Jobs adapter
+must reconcile existing task and accepted brief identities before dispatch.
+The [disposable comparison](https://github.com/weareheadless/platform/issues/43#issuecomment-8209524805)
+found a simulated platform job can coexist with a synthetic running task
+for the same opportunity. Per-assignment replay did not reconcile the
+existing brief. Discarding the SQLite copy left the original unchanged.
+Keep existing ownership until the two systems can match explicit identities.
+
+Keep completed cycles with their original numbered site directories. Later
+captures compare the latest reviewed snapshot for the same project and site.
+`changes.json` points to added or changed records; pages match by exact URL
+across crawl IDs. Absent counts can reflect coverage or rolling windows.
+`crawlChanges.json` compares adjacent completed crawls independently of review
+dates. `previousPages` contains the earlier originals for comparison and citation.
+New adjacent comparisons link changed URLs to both page IDs and name the fields
+that differ. Absent URLs point to their earlier records; limited crawl coverage
+can explain an absence.
+Incompatible work schemas are reported separately. Work includes dated
+before/after search metrics where available. Observed movement alone does
+not establish attribution. Prior reviews are readable in full by pagination.
+New automated captures retain all eight validated specialist reports in that
+history. The opening brief lists their names; older observations cited in a
+report remain historical context and do not extend current citation access.
+
+Private captures expose `findings` (original research findings, including
+proposed forms and source IDs) and `keywords` (all eligible keyword evidence
+at cutoff, including missing values, locale conflicts and dated provider
+months). Both support exact-ID reads and citations, fingerprints and change
+tracking. `queryMatches` links phrases to keyword and competition records
+by case and whitespace only. Check dates, locale and intent separately.
+Links can change without the underlying finding changing. A prior capture
+without these collections is incomparable. Legacy undated arrays cannot
+establish chronology. The monthly pack remains a separate selection.
+Specialists may bookmark a current page ID. Reviewed histories resolve it to
+an exact URL for that specialist and site. The next inventory starts after
+the URL and wraps. A bookmark records a place, never proof of inspection.
+
+The private capture now carries the project's SB7 story with its trust label.
+`monthly` holds dated site reviews with the original packs for valid reviews;
+`fields` can select paths such as `pack.trends.site` or `review.diagnosis`.
+`earlierSearch` contains stored query rows before the recent 56-day window.
+`keywords.searchRows` counts matching recent and earlier rows across countries
+after case and whitespace normalization. Missing query text gives `null`.
+Zero only indicates absence from the captured rows. Window changes do not
+count as new provider measurements.
+The automated discovery and review prompts include cited Search Console
+rows beside specialist and proposal claims (`citedSearch`, one excerpt
+budget, with an omitted count). Full originals remain available by ID.
+Reference validation alone cannot verify a claim's arithmetic.
+Recent totals and change comparisons retain their original scope. Query-row
+sums can differ from the site totals in a monthly pack. Historical reviews
+may include an incomplete month. Check dates, source and coverage before
+comparing. An absent review or story remains absent.
+The session supplies click minima and maxima from the latest valid site's
+monthly series, retaining ties and excluding partial calendar boundaries.
+Calendar boundaries alone cannot establish that every day was observed.
+In private replay, distinguish a citation used for background from evidence
+that changed the proposed action. The signed-in assessment is separate from
+the unattended Gateway path.
+In a three-site signed-in replay with six public competitor captures, two
+acquisition proposals cited measured queries absent from both captured search
+windows. Two others depended on unverified referrals. A repeat with the same
+evidence and the previous decisions in history suggested three different
+referrals. This tests duplication; it cannot establish stable priorities,
+new demand, or the effect of the competitor captures alone.
+For captures with adjacent crawl support, history retains the original measure,
+uncertainty and review order. Earlier decisions keep their original fields.
+
+The platform plan endpoint returns open and finished inventory separately
+from the latest valid site review. Legacy `thisMonth` stays empty. A customer
+reference alone cannot select between multiple active sites for reads or decisions.
+Writes check the original item version, decision state, active project and
+site ownership together. A competing decision returns a conflict.
+Private evaluation outputs never populate the owner board.
+
+The scheduler refreshes the taxonomy before purchase. Only the first claim of
+`cycle:<month>:bundle` can buy evidence automatically. The pipeline checks the
+receipt's site, project, month, status and completion time. It refreshes the map
+against that exact bundle revision before running detectors. Retries and one
+repair job per completed receipt revision can only reuse evidence.
+
+With an enabled policy the cycle schedules `MARKET` once per project-local
+day, Monday–Sunday week or calendar month. It requires usable knowledge and
+current profile topics, and rechecks active site, project, domain and policy.
+Manual cadence only looks for a manual run in the current UTC month. The
+monthly bundle requires the latest matching `MARKET` run for the site, project,
+trigger, window and current policy revision to be `COMPLETED` or `PARTIAL`.
+Missing and disabled policies both skip scheduling research. A missing policy
+blocks the bundle; an explicitly disabled policy bypasses the `MARKET` gate.
+
+Dispatch is fenced by the queued job's canonical idempotency key, worker lease
+identity and attempt. The explicitly scheduled retry has its own `:retry` key
+and is accepted only as attempt 1; an old or direct invocation cannot take over
+a run with a bound dispatch key. Source collection and synthesis each persist an
+atomic checkpoint with their output, including a completed synthesis with zero
+findings. Resume reuses those saved results. Provider work before the collection
+checkpoint commits, and synthesis before its checkpoint transaction commits, can
+repeat after lease loss. The evidence bridge and reassessment can be retried;
+their failures are saved to the run report as they occur so that a later worker
+preserves incomplete coverage.
+The serializable run-claim transaction retries only PostgreSQL `P2034`, at most
+three total attempts, before provider I/O; other errors are propagated.
+
+The four monthly CLIs are `research-bundle.ts` (paid acquisition),
+`research-topic-map.ts` (map), `research-opportunities.ts` (proposals), and
+`research-pipeline.ts` (sequence with model proposals). The scheduled worker
+uses the same pipeline with detectors as its opportunity producer.
+Each CLI requires exactly one of `--dry-run` or
+`--execute`. Execution requires `--approval <ref>` for all four.
+Continuing a partial or failed purchase also requires `--resume` (bundle) or
+`--refresh-bundle` (pipeline), within the original cumulative cap and remaining
+monthly allowance. Completed receipts are reused. `--refresh` rebuilds the map
+and proposals; `--allow-partial` separately permits work on partial evidence.
+
+Keyword metrics are sent in bounded batches and missing
+queries can be continued on resume within the original cap. A monthly
+investigator may explicitly request no additional measurements; that is a valid
+no-action result, not a failed request. Incomplete monthly bundle sections
+produce a `PARTIAL` receipt. The worker stops there; the pipeline CLI can
+continue only with `--allow-partial`. The separate
+`research-weekly.ts` refresh can execute without an approval reference. It
+reports input gaps separately; its `partial` status
+means drafting/evidence truncation, errors, rejected or undecided proposals, or
+dropped proposals. It is not the monthly bundle's partial state. An empty weekly
+timely-proposal set is reported as none, not as an error.
 
 ## Crawl
 
@@ -108,7 +491,8 @@ it every `MONTHLY_CYCLE_INTERVAL_MS` (6 h):
 ## Data flow
 
 ```
-GSC / GA4 / crawl / vitals ─┐
+Core Web Vitals ─► VitalsReport
+GSC / GA4 / crawl ──────────┐
 DataForSEO bundle ──────────┼─► EvidenceRecord (+ RawProviderResponse) ─► detectors ─► Opportunity ─► board
 research findings ──────────┘                                                │
                                                                               ▼
@@ -122,9 +506,36 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
 
 - **Plan contract.** A run carries `research-plan/1` on `ResearchRun.plan`; findings
   carry `lens`, `questionId` and `implication`. Providers include buyer voice, trend
-  delta (from the bundle) and first-party voice. Smoke charters:
+  delta (from the bundle) and first-party voice. The planner receives individually
+  stored keyword-volume measurements, including zero, separately from history-based
+  comparisons; a lone measurement has no direction. It also receives attributed
+  People Also Ask questions and Google AI Overview answers/citations from successful,
+  scoped stored SERPs or AI-visibility evidence. Per-surface prompt bytes are bounded
+  and omitted, invalid and excluded evidence are counted. The planner can choose
+  one focused question without mandatory lenses. The two-question demand limit
+  counts requested sources. Stored organic, local pack, Maps, ranked keyword and
+  relevant page observations each have a separate 12 KiB prompt allowance,
+  newest first. The scoped history reader retains results outside the prompt.
+  Planning makes no provider
+  purchase; these are stored observations, not fresh answers. Smoke charters:
   `npm run research:smoke` (`scripts/research-smoke.ts`).
 - **Recovery.** `lib/research/recovery.ts` reaps stuck runs every 10 minutes.
+- **Competitive evidence.** After SERPs and AEO, an investigator can select
+  Maps, ranked-keyword or relevant-page measurements, each citing current scoped
+  source evidence; it may choose none. Maps requires a currently accepted,
+  site-specific point. On resume, only measurements in the original competitive
+  receipt are reconsidered (including an empty list); choices are revalidated
+  against current sources, locale and geography, and invalidations are reported.
+  Choices are processed sequentially against the remaining bundle cap; current
+  exact-scope snapshots can be reused. Dispatch still uses connector reservations
+  and rechecks bundle/Maps authority. The receipt reports choices, reuse,
+  omissions and failures. `competitive_observations` validates request, raw
+  response and source chain against site and cutoff before filtering by query,
+  domain, URL, locale or device; it separates local packs from Maps, retains
+  source item indices and distinguishes empty, missing and malformed results.
+  Pages include counts, a continuation cursor and numbered fragments.
+  Live provider verification remains open in
+  [#313](https://github.com/weareheadless/crawlseo/issues/313).
 - **Job map** (`lib/research/job-map.ts`, stored in
   `SiteProfile.constraints.jobMap`): the model proposes jobs (who, stage `research` /
   `compare` / `buy` / `after_sale`, market, business fit, one topic per job, the
@@ -279,10 +690,26 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   classifies money pages from the job map's page types and no longer writes
   `searchStages`; old stored stories carrying it read without them. An automatic
   review marker is kept in `lib/research/taxonomy-review.ts`.
-- **Monthly bundle.** One per site per month, idempotent. `demandQueries` come from
-  the map; 20 % of the budget is held for research candidates
-  (`lib/research/monthly-bundle.ts`). SERP is estimated at 4,000 micros a query. A
-  site without an audience market is refused (`BUNDLE_REFUSED_2`).
+- **Monthly bundle.** One per site per month, idempotent. Paid keyword inputs
+  combine ranked queries and stored keyword forms with recently observed demand
+  forms claimed by the approved taxonomy; the map review can veto them. Claimed
+  research forms reserve 20% of the keyword-query cap, with omitted/unclaimed
+  and attribution-excluded counts reported. `researchDeferred` in the plan
+  and stored report lists each unclaimed or scope/provenance-excluded phrase
+  with its reason. Compact receipts count omitted phrases and point to the
+  full report. A phrase may still have measurements from another channel.
+  SERPs use eligible in-market ranked
+  queries; paid AEO uses attributed, verbatim PAA questions from scoped SERPs,
+  not generated coverage templates. Keyword discovery seeds are model-proposed
+  from business facts, page titles and known queries, then capped. Seed inference
+  needs no market, but paid discovery and other location-priced sections are
+  skipped when market resolution fails. SERP is estimated at 4,000 micros per query.
+  Reuse is locale-scoped; monthly SERP/AEO reuse is month-bounded, while valid
+  historical keyword volumes inform rotation. Resume requires explicit approval
+  and `--resume`, the original locale/selections/cap, and reconciled outstanding
+  reservations; it can only narrow the original paid selections and spend within
+  the remaining cumulative cap and monthly allowance. Competition resumes only
+  original receipt choices, not fresh investigation.
 - **Demand clusters.** `DemandMapCluster` rows keep an `identityKey`; a new cluster
   supersedes an old one at Jaccard ≥ 0.2.
 - **Runs.** `ResearchRun` holds the unified columns; article research dual-writes
@@ -301,13 +728,57 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   Research ideas are ordered by `comparePriority` (`lib/research/priority.ts`:
   money, content and foundation tracks; foundations lead while `foundationsGate`
   says the site is too invisible).
-- Scores are recomputed at the end of a pipeline run and nightly
+- Priority version 5 retains hundredths on the existing 0–100 scale. Eligible
+  scores are recomputed at the end of a pipeline run and nightly
   (`scripts/rescore-nightly.ts`). `lib/funnel/legacy-freeze.ts` blocks writes to the
   legacy tables, `researchRun` included.
 - Who may produce or change each opportunity type:
   [`architecture/opportunity-capability-ownership.md`](architecture/opportunity-capability-ownership.md).
+  Producer eligibility is declared per type; per site, only a currently detected
+  `phase3:topic-map` draft transfers its eligible type. Clusters alone do not.
+  Refresh parks detector-produced detected rows of transferred types, then runs
+  detectors for the remaining types; lifecycle sweeps and canonical-decision
+  suppression are site- and detector-owned-type scoped. Missing detector inputs
+  are reported by type. Historical observation: on 2026-11-25, the former
+  whole-board takeover had left nine detector capabilities without a producer
+  and parked 109 rows the map could not express. Evidence refresh is idempotent;
+  human decisions and independent producer rows are preserved.
+- Positive business-schema comparisons are stored on audit pages separately
+  from issues. A detected O6 mismatch needs strictly newer matching evidence
+  for its supporting URL, field and representation to close as corrected.
+  Missing comparisons and conflicting observations cannot establish a fix.
+- Recommendation reuse requires the archived packet and dependency manifest to
+  match the current scoped packet and versioned dependencies. Monthly-review
+  replay reads only stored evidence at or before its cutoff and writes to a
+  database clone. Shadow comparison requires a valid, matching current decision
+  archive. Task acceptance captures a site-scoped evidence baseline in the
+  transaction, recording an explicit unobserved reason when evidence is
+  unavailable; later refreshes preserve accepted work and newer human decisions.
+- Volume measurement is for the site's explicitly tracked query grid and exact
+  requested locale. Reuse requires a finite, nonnegative provider volume recorded
+  in the requested month (zero is valid); absent/null values, other months or
+  locales are measured again. Query identity uses shared canonical keyword
+  normalization. Share-of-voice and competitor page-gap reads and profile cache
+  reuse require the active site's scope.
+- `scripts/reanalyse-all.ts` reanalyses active sites independently. `--apply`
+  takes a board snapshot first: each site’s opportunity state and research-finding
+  evidence selection are recorded, scoped to `--site <id>` or explicitly to all
+  sites. Restore requires `--site <id>` or `--all`; site restore leaves other
+  snapshot sites untouched. It restores opportunity projections and research
+  evidence activation, not evidence contents or accepted work. Newer human
+  decisions/progress are preserved; post-snapshot detected opportunities are
+  parked and post-snapshot evidence is deactivated where safe. Concurrent changes,
+  missing rows and evidence used by preserved work are reported as rollback
+  conflicts rather than overwritten.
 - Owners decide in the UI (`components/funnel/decision-bar.tsx`) or over MCP
   (`seo_decide_opportunity`).
+- Weekly outcome sweeps run independently for each active site. They check
+  delivered tasks against their acceptance baselines after at least 28 days
+  from the task's last update. Unjudged results remain eligible for retry.
+  Follow-ups enter the board for review; only a person can confirm a win.
+  The separate `measure-delivery-outcomes.ts` cron still scans published
+  `Delivery` rows across projects, up to 100 at a time. It writes a descriptive
+  comparison of two 28-day GSC windows to the delivery itself.
 - The Overview page renders the board (`components/funnel/plan-board.tsx`,
   `lib/plan/board.ts`): one card per job (plus segment-level items and pages with
   no job) in the plan read's order, never re-ranked. Each card shows the first
@@ -318,16 +789,16 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   crawl ids, role labels) sit behind one collapsed "Details for agents" per card.
   Open Opportunity cards sit
   under their job, duplicates fold under their keeper, flags show, "This month"
-  takes the first 3–5 open jobs in board order (phase 3's monthly review pick
-  plugs in at `selectThisMonthJobs`), and the rest, finished cards, and "Outside
+  takes the first 3–5 open jobs in board order (`selectThisMonthJobs`),
+  and the rest, finished cards, and "Outside
   the plan" are folded. A site without a trusted story shows the no-story prompt.
   `seo_get_plan_queue` returns only accepted cards in board order with action
   type, target and done check.
 
 ## Plan
 
-- `PlanItem` (per site, unique `(siteId, key)`) holds hole items and, from phase
-  3, review items. `lib/plan/` loads the trusted story (`readBrandscriptStory`),
+- `PlanItem` (per site, unique `(siteId, key)`) holds plan items. `lib/plan/`
+  loads the trusted story (`readBrandscriptStory`),
   the stored job map, the latest completed crawl's indexable pages and internal
   followed `AuditLink` rows, `attributeStoryPages` over 90 days of Search Console
   and 28-day Page/Keyword data; `--no-search-console` reads no Search Console
@@ -447,18 +918,19 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
   "Outside the plan" and their attribution reason, job-attached open cards in a
   collapsed list with their flags and collapsed duplicate count, and outside
   cards under "Outside the plan" with their reason. Accept / dismiss records
-  `decidedBy`/`decidedAt`; accepting creates no task. Done is code-only.
-  Phase 3 adds the plan to the review pack and ties initiatives by `planItemId`;
-  phase 4 puts the board on the Overview page (the opportunities page keeps this
-  Plan section as a detail view).
+  `decidedBy`/`decidedAt`; accepting an individual opportunity card creates no
+  task. Monthly initiative acceptance has its separate transaction-and-dispatch
+  flow above. Done is code-only.
+  The Overview page hosts the board; the opportunities page keeps this Plan
+  section as a detail view.
 
 ## Monthly review
 
 - **Run.** `MONTHLY_REVIEW` builds the pack (`reports/monthly-site-review-pack.ts`),
   the site brief and the open cards, drafts a brandscript first when the site has
   none (unconfirmed), then makes one analyst call (`ANALYST_LLM_*`; Flash first,
-  temperature 0). The analyst may call read-only tools: at most 40 calls, 6 of them
-  paid.
+  temperature 0). The analyst has up to 40 read-only tool calls. It cannot
+  purchase provider measurements.
 - **Checks.** Every cited number is checked against the pack; a failed review is
   stored as failed and never published. Each card gets a disposition with a
   `target_check` quote; implementing needs a quoted defect on the stored copy, and
@@ -483,9 +955,16 @@ owner record (WAH) ─► business knowledge + brandscript ─► site brief ─
 - **Schedule.** On or after the 2nd; the first reviewed month is 2026-12. Only a
   valid review whose cutoff is on or after the month's last day stands as that
   month's review. The save runs in one transaction with a 120 s ceiling.
-- **After.** Accepting an initiative dispatches its task
-  (`funnel/monthly-initiative-accept.ts`); the weekly sweep attaches new cards to
-  accepted initiatives (`funnel/monthly-initiative-attach.ts`).
+- **After.** Acceptance persists the owner decision, eligible card decisions,
+  task baseline and idempotency state in a serializable transaction before
+  external preparation/dispatch (`funnel/monthly-initiative-accept.ts`). A
+  preparation refusal leaves accepted work visible for recovery; it does not
+  roll back the human decision. The weekly sweep attaches new cards to accepted
+  initiatives (`funnel/monthly-initiative-attach.ts`).
+- **Task preparation.** Local preparation claims are revision- and lease-bound;
+  action/site/executor are rechecked before saving a prepared task
+  (`research/local-preparation.ts`). If a site is externally managed, work is
+  handed off rather than locally dispatched. Preparation is not delivery.
 - **Replay.** `scripts/monthly-review-replay.ts` runs a review without saving.
 
 ## Business knowledge
@@ -504,7 +983,7 @@ status, evidenceUri, … }, publicationUse, locale? }`, validated by the strict
 `businessKnowledgeFieldsSchema` (`lib/projects/business-knowledge.ts`). The published
 contract is `contracts/business-knowledge-v1.schema.json`; it matches the code.
 
-### Fields (17)
+### Fields (18)
 
 | Field | Written by | Read by |
 | --- | --- | --- |
@@ -514,6 +993,7 @@ contract is `contracts/business-knowledge-v1.schema.json`; it matches the code.
 | conversionGoals, prohibitedClaims | extraction, proposal, API | site brief, initiative brief |
 | voice | extraction, proposal, API | editorial brief (before `EDITORIAL_VOICE`) |
 | market, audienceMarket, audienceMarkets, audienceLanguages | API, business page (`components/business/audience-editor.tsx`) | site context (`site/context.ts`), research policy and plan, job map; the bundle needs a market |
+| mapsPoints | API, confirmed by owner or workspace administrator | `approvedMapsPoints` reads the accepted revision for the specified site only. Generic knowledge prompts omit coordinates. |
 | ownerStatements | WAH Settings (owner) | site brief, brandscript drafter (proof) |
 | brandscript | drafter (unconfirmed); WAH Settings on accept (owner) | `readBrandscriptStory`: analyst, interventions, editor briefs, the read-only business page |
 
@@ -535,6 +1015,36 @@ contract is `contracts/business-knowledge-v1.schema.json`; it matches the code.
 `SiteProfile.topics`, `.audience` and `.constraints` are research targeting, written
 by `research/policy.ts` and `connectors/service.ts`, not business facts.
 `ConnectorContextSnapshot.businessFacts` is an observed crawl snapshot.
+
+### Bootstrap and readiness
+
+`lib/tenants/analysis.ts` inspects site records, context, topics, knowledge, crawl,
+policy-window research and open work, then reports each gap and an overall `ready`
+result. A ready knowledge step means usable trusted facts **or** usable
+unconfirmed observations; it does not mean those observations are trusted. Only
+owner input/confirmation and accepted-revision facts enter the trusted split
+(`site/context.ts`); crawl extraction writes `ai_observation` / `assumed` facts
+for internal use. Research seeds prefer trusted services, then observed queries,
+then trusted differentiators.
+
+Extraction reads the site's own completed crawl pages, falling back to site pages
+it fetches, and reports coverage and attribution. It preserves fields already in
+the current document; an unchanged extraction or language-only pass does not
+write a knowledge revision. Profile bootstrap fills only missing language/topics:
+it locks the active site/project and compares the profile snapshot before updating,
+or uses duplicate-safe creation when no profile existed. A concurrent owner edit
+is preserved and reported as pending. Context identity is rechecked before any
+write; missing language can be bootstrapped from page language, but unresolved
+language remains a gap.
+
+Scheduled research uses the enabled policy's cadence, the project's time zone and
+the current policy revision. Bootstrap reads the profile again before queueing so
+the run receives current topics; the research service rechecks active ownership,
+policy and schedule-key scope under transaction locks. `scripts/sync-research.ts`
+is an operator backfill: it skips inactive/mismatched sites, external-authority
+sites, manual cadence and profiles without topics, and reports each result.
+Missing research and completed runs with zero sources and findings are not
+evidence of readiness; a completed run needs at least one source or finding.
 
 ### Trust
 
@@ -568,7 +1078,7 @@ treat unconfirmed facts as leads only. The brandscript reads as `trusted`
    atomic swap, reload `crawlseo-mcp`. systemd takes the slot on its next timer and
    derives the expected SHA from the `current` link.
 4. **Smoke**: `CRAWLSEO_WORKER_RELEASE_DIR=/SEO/.releases/worker/current
-   /SEO/scripts/start-worker-production.sh --smoke` (a no-site `SEO_RESEARCH` job must
+   /SEO/scripts/start-worker-production.sh --smoke` (a site-less `AGENT_TASK` job must
    end `FAILED / AGENT_SITE_REQUIRED`), then `curl
    https://crawlseo.helloada.app/crawlseo/api/health`.
 5. Write `/SEO/.releases/ROLLBACK-<date>.txt` before the swap. Rollback points
@@ -586,12 +1096,13 @@ slot. The worker refuses a slot whose generated client does not match its schema
   live page re-delivered.
 - The research proposal fills `audienceMotivations` with queries and `concerns`
   with analyst notes; the trust split keeps them out of `facts`.
-- The brandscript is not re-offered when evidence contradicts it, and drafts are
-  not scored on the SB7 checklist (SPEC phase 5).
+- The brandscript is not re-offered when evidence contradicts it.
 - Research jobs expire after about 21 days queued; the weekly AEO evaluation fails
   about half its questions (`~/.local/share/crawlseo-aeo-evaluation.log`); the
   outcomes cron logs only `[]`.
-- `research/pipeline.ts` and `research/topic-map-stage.ts` are unreachable.
+- The site ownership migration leaves ambiguous legacy clusters and
+  opportunities unassigned. It counts retired sites when checking for a sole
+  owner. Production rollout and verification are pending.
 - `normalizeSiteDomain` exists three times (`dataforseo/serp-attribution.ts`,
   `dataforseo/serp-competitors.ts`, `research/execution-authority.ts`).
 - `ConnectorBindingTransfer`, `LegacyBudgetImportReceipt` and
@@ -599,3 +1110,8 @@ slot. The worker refuses a slot whose generated client does not match its schema
 - `deploy/ecosystem.config.cjs` declares an unused `crawlseo-worker` PM2 app.
 - The production database lists two migrations not in the repository
   (`20261111140000_agenda_snapshot` and its `_meta`); `migrate deploy` works.
+- Paid bundle/provider behavior, including billing, provider response attribution,
+  and competitive resume against live changing sources/geography, has unit/fixture
+  coverage but has not been verified against live provider calls or production
+  receipts. Discovery quality and whether the selected seeds/queries represent
+  actual customer demand remain unproven without outcome evidence.

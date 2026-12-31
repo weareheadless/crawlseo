@@ -7,6 +7,7 @@ import {
   type OutcomeEvidence,
 } from "@/lib/funnel/outcome-judgement";
 import { openOutcomeFollowUp } from "@/lib/funnel/outcome-followup";
+import { canonicalTarget, taskTarget } from "@/lib/opportunities/decision-view";
 
 /** The judgement call, injectable so a test can pin the contract without a provider. */
 export type JudgeFn = (input: {
@@ -124,6 +125,13 @@ export type OutcomeMeasurement = {
 
 export type OutcomeDb = Pick<PrismaClient, "task" | "opportunity" | "evidenceRecord" | "outcomeObservation">;
 
+type OutcomeOwner = { projectId: string; siteId: string };
+
+function activeOwner({ projectId, siteId }: OutcomeOwner) {
+  if (!projectId?.trim() || !siteId?.trim()) throw new Error("Outcome measurement requires a project and site");
+  return { projectId, siteId, site: { projectId, retiredAt: null } };
+}
+
 const LIMITATION =
   "A position change between two samples is not proof this work caused it: algorithm updates, " +
   "seasonality and competitor action are not excluded.";
@@ -145,35 +153,6 @@ const LIMITATION =
  */
 function queryOf(dedupKey: string): string | null {
   return queryFromDedupKey(dedupKey);
-}
-
-/**
- * The page a task is about.
- *
- * Twelve of fourteen delivered tasks on the live board name a target URL and no query,
- * because content and technical work is proposed against a page. Measuring only queries
- * therefore left most real work unmeasurable for a reason that was not about the work:
- * the evidence existed as a page aggregate and nothing read it.
- *
- * The URL comes from the task's plan, which is built from the same proposal the board
- * showed, so this is reading a decision that was already recorded — not inferring a
- * target from a path.
- */
-function pageUrlOf(plan: unknown): string | null {
-  const record = plan && typeof plan === "object" && !Array.isArray(plan) ? (plan as Record<string, unknown>) : null;
-  if (!record) return null;
-  const target = record.target;
-  if (target && typeof target === "object" && !Array.isArray(target)) {
-    const url = (target as Record<string, unknown>).url;
-    if (typeof url === "string" && url.trim()) return url.trim();
-  }
-  // A plan that only carries `targetPages` names the same page.
-  const pages = record.targetPages;
-  if (Array.isArray(pages)) {
-    const first = pages.find((value): value is string => typeof value === "string" && value.trim() !== "");
-    if (first) return first.trim();
-  }
-  return null;
 }
 
 /**
@@ -352,8 +331,9 @@ export function normalizePageUrl(raw: string): string {
  */
 export async function readBaseline(
   db: OutcomeDb,
-  input: { projectId: string; dedupKey: string; siteDomain: string; at?: Date; pageUrl?: string | null }
+  input: OutcomeOwner & { dedupKey: string; siteDomain: string; at?: Date; pageUrl?: string | null }
 ): Promise<BaselineSnapshot> {
+  const owner = activeOwner(input);
   const query = queryOf(input.dedupKey);
   const empty = (reason: string): BaselineSnapshot => ({
     position: null,
@@ -383,7 +363,7 @@ export async function readBaseline(
     }
     const rows = await db.evidenceRecord.findMany({
       where: {
-        projectId: input.projectId,
+        ...owner,
         kind: "gsc_page",
         supersededById: null,
         ...(input.at ? { observedAt: { lte: input.at } } : {}),
@@ -427,11 +407,11 @@ export async function readBaseline(
   const observedAtFilter = input.at ? { lte: input.at } : undefined;
   const [ranks, competitors] = await Promise.all([
     db.evidenceRecord.findMany({
-      where: { projectId: input.projectId, kind: "keyword_rank", supersededById: null, observedAt: observedAtFilter },
+      where: { ...owner, kind: "keyword_rank", supersededById: null, observedAt: observedAtFilter },
       select: { dimensions: true, metrics: true, observedAt: true },
     }),
     db.evidenceRecord.findMany({
-      where: { projectId: input.projectId, kind: "competitor_rank", supersededById: null, observedAt: observedAtFilter },
+      where: { ...owner, kind: "competitor_rank", supersededById: null, observedAt: observedAtFilter },
       select: { dimensions: true, metrics: true, observedAt: true },
     }),
   ]);
@@ -510,9 +490,8 @@ export async function readBaseline(
  */
 export async function measureOutcome(
   db: OutcomeDb,
-  input: {
+  input: OutcomeOwner & {
     taskId: string;
-    projectId: string;
     /** When the work was delivered. */
     deliveredAt: Date;
     now?: Date;
@@ -523,8 +502,9 @@ export async function measureOutcome(
   }
 ): Promise<OutcomeMeasurement> {
   const now = input.now ?? new Date();
+  const owner = activeOwner(input);
   const task = await db.task.findUnique({
-    where: { id: input.taskId },
+    where: { id: input.taskId, status: "delivered", updatedAt: input.deliveredAt, opportunity: owner },
     select: {
       id: true,
       plan: true,
@@ -535,17 +515,19 @@ export async function measureOutcome(
           title: true,
           summary: true,
           recommendationDecision: true,
-          project: { select: { sites: { select: { domain: true }, take: 1 } } },
+          siteId: true,
+          site: { select: { domain: true } },
         },
       },
       baselines: { orderBy: { observedAt: "asc" }, select: { metrics: true, observedAt: true }, take: 1 },
     },
   });
-  if (!task || !task.opportunity) throw new Error("task not found");
+  if (!task?.opportunity.site || task.opportunity.projectId !== input.projectId ||
+    task.opportunity.siteId !== input.siteId) throw new Error("delivered task not found for this site");
   const dedupKey = task.opportunity.dedupKey;
   const query = queryOf(dedupKey);
-  const pageUrl = pageUrlOf(task.plan);
-  const siteDomain = task.opportunity.project?.sites?.[0]?.domain ?? "";
+  const pageUrl = taskTarget(task.plan).pageUrl ?? canonicalTarget(task.opportunity.recommendationDecision).pageUrl;
+  const siteDomain = task.opportunity.site.domain;
 
   const stored = (task.baselines[0]?.metrics ?? null) as {
     unobserved?: boolean;
@@ -592,7 +574,8 @@ export async function measureOutcome(
     scope = baseline.scope;
   } else {
     const reconstructed = await readBaseline(db, {
-      projectId: task.opportunity.projectId ?? input.projectId,
+      projectId: input.projectId,
+      siteId: input.siteId,
       dedupKey,
       siteDomain,
       at: input.deliveredAt,
@@ -653,7 +636,6 @@ export async function measureOutcome(
     };
   }
 
-  const projectId = task.opportunity.projectId ?? input.projectId;
   const since = new Date(input.deliveredAt.getTime() + OUTCOME_MIN_DAYS * 86_400_000);
   /**
    * The after-sample must be **newer than the baseline's own observation**, not merely
@@ -666,8 +648,8 @@ export async function measureOutcome(
    * because nothing was measured, which is `unmeasurable`, not `unchanged`.
    */
   const baselineObservedAt = baseline.observedAt;
-  const floor: { gte: Date } | { gt: Date } =
-    baselineObservedAt && baselineObservedAt > since ? { gt: baselineObservedAt } : { gte: since };
+  const floor = baselineObservedAt && baselineObservedAt >= since
+    ? { gt: baselineObservedAt, lte: now } : { gte: since, lte: now };
 
   const measuredOnPage = scope === "page";
   // A relative target is resolved against this site so it can match stored evidence; an
@@ -690,18 +672,18 @@ export async function measureOutcome(
       };
     }
     const pages = await db.evidenceRecord.findMany({
-      where: { projectId, kind: "gsc_page", supersededById: null, observedAt: floor },
+      where: { ...owner, kind: "gsc_page", supersededById: null, observedAt: floor },
       select: { dimensions: true, metrics: true, observedAt: true },
     });
     after = currentPage(pages, targetUrl);
   } else {
     const [ranks, competitorRows] = await Promise.all([
       db.evidenceRecord.findMany({
-        where: { projectId, kind: "keyword_rank", supersededById: null, observedAt: floor },
+        where: { ...owner, kind: "keyword_rank", supersededById: null, observedAt: floor },
         select: { dimensions: true, metrics: true, observedAt: true },
       }),
       db.evidenceRecord.findMany({
-        where: { projectId, kind: "competitor_rank", supersededById: null, observedAt: floor },
+        where: { ...owner, kind: "competitor_rank", supersededById: null, observedAt: floor },
         select: { dimensions: true, metrics: true, observedAt: true },
       }),
     ]);
@@ -843,7 +825,7 @@ export async function measureOutcome(
  */
 export async function storeOutcome(
   db: Pick<PrismaClient, "outcomeObservation">,
-  input: { measurement: OutcomeMeasurement; deliveredAt: Date }
+  input: OutcomeOwner & { measurement: OutcomeMeasurement; deliveredAt: Date }
 ): Promise<{ id: string; created: boolean }> {
   const m = input.measurement;
   // Unmeasurable work is not written as an observation: a row with no before/after would
@@ -863,8 +845,10 @@ export async function storeOutcome(
   if (m.judgement?.unjudged) {
     return { id: "", created: false };
   }
+  // The task can change while the model is judging. Recheck its owner and delivery on write.
+  const task = { id: m.taskId, status: "delivered" as const, updatedAt: input.deliveredAt, opportunity: activeOwner(input) };
   const existing = await db.outcomeObservation.findFirst({
-    where: { taskId: m.taskId, afterObservedAt: m.afterObservedAt },
+    where: { task, afterObservedAt: m.afterObservedAt },
     select: { id: true },
   });
   if (existing) return { id: existing.id, created: false };
@@ -888,7 +872,7 @@ export async function storeOutcome(
           : "inconclusive";
   const created = await db.outcomeObservation.create({
     data: {
-      taskId: m.taskId,
+      task: { connect: task },
       baselineMetrics: {
         position: m.baseline.position,
         impressions: m.baseline.impressions,
@@ -945,14 +929,15 @@ export async function storeOutcome(
  */
 export async function confirmOutcomeWin(
   db: Pick<PrismaClient, "outcomeObservation" | "task">,
-  input: { taskId: string; confirmedBy: string; now?: Date }
+  input: OutcomeOwner & { taskId: string; confirmedBy: string; now?: Date }
 ): Promise<{ id: string }> {
   if (!input.confirmedBy || input.confirmedBy.trim() === "") {
     throw new Error("confirming a win requires the person who verified it");
   }
   const now = input.now ?? new Date();
+  const task = { id: input.taskId, opportunity: activeOwner(input) };
   const existing = await db.outcomeObservation.findFirst({
-    where: { taskId: input.taskId },
+    where: { task },
     orderBy: { createdAt: "desc" },
     select: { id: true, verdict: true, afterMetrics: true },
   });
@@ -961,7 +946,7 @@ export async function confirmOutcomeWin(
   }
   if (existing.verdict === "verified_win") return { id: existing.id };
   await db.outcomeObservation.update({
-    where: { id: existing.id },
+    where: { id: existing.id, task, verdict: existing.verdict },
     data: {
       verdict: "verified_win",
       afterMetrics: {
@@ -1013,13 +998,13 @@ export type OutcomePreview = {
 
 export async function previewDeliveredOutcomes(
   db: OutcomeDb,
-  input: { projectId: string; now?: Date; limit?: number }
+  input: OutcomeOwner & { now?: Date; limit?: number }
 ): Promise<OutcomePreview> {
   const now = input.now ?? new Date();
   const tasks = await db.task.findMany({
     where: {
       status: "delivered",
-      opportunity: { projectId: input.projectId },
+      opportunity: activeOwner(input),
     },
     select: {
       id: true,
@@ -1048,7 +1033,7 @@ export async function previewDeliveredOutcomes(
 }
 
 /**
- * Sweep every delivered task in one project.
+ * Sweep every delivered task for one active site.
  *
  * The counters are deliberately separate. "Waiting" is not "unchanged": a task inside its
  * 28-day window has not been measured, and counting it as no-effect would make the board
@@ -1062,13 +1047,13 @@ export async function previewDeliveredOutcomes(
 
 export async function sweepDeliveredOutcomes(
   db: OutcomeDb,
-  input: { projectId: string; now?: Date; limit?: number; judge?: JudgeFn }
+  input: OutcomeOwner & { now?: Date; limit?: number; judge?: JudgeFn }
 ): Promise<OutcomeSweep> {
   const now = input.now ?? new Date();
   const tasks = await db.task.findMany({
     where: {
       status: "delivered",
-      opportunity: { projectId: input.projectId },
+      opportunity: activeOwner(input),
     },
     select: {
       id: true,
@@ -1092,6 +1077,7 @@ export async function sweepDeliveredOutcomes(
   };
 
   for (const task of tasks) {
+    const siteId = input.siteId;
     // A task with an observation already has its answer for this window.
     if (task.outcomeObservations.length > 0) {
       sweep.alreadyMeasured += 1;
@@ -1100,6 +1086,7 @@ export async function sweepDeliveredOutcomes(
     const measurement = await measureOutcome(db, {
       taskId: task.id,
       projectId: input.projectId,
+      siteId,
       // `updatedAt` is when the task last moved, which is its delivery for a delivered
       // task with no later edit. The window is measured from that.
       deliveredAt: task.updatedAt,
@@ -1129,9 +1116,11 @@ export async function sweepDeliveredOutcomes(
       continue;
     }
 
-    const stored = await storeOutcome(db, { measurement, deliveredAt: task.updatedAt });
+    const stored = await storeOutcome(db, {
+      projectId: input.projectId, siteId, measurement, deliveredAt: task.updatedAt,
+    });
     if (stored.created) sweep.measured += 1;
-    else sweep.alreadyMeasured += 1;
+    else if (!measurement.judgement?.unjudged) sweep.alreadyMeasured += 1;
     // Reported apart so an operator can see the difference between "the model said it
     // could not tell" and "no model was configured".
     if (measurement.verdict === "inconclusive") {
@@ -1142,8 +1131,9 @@ export async function sweepDeliveredOutcomes(
     // follow-up the next cycle proposes the same thing again with no memory of having
     // tried it. The follow-up is `detected`, so a person still decides.
     if (stored.created) {
-      const followUp = await openOutcomeFollowUp(db as never, {
+      const followUp = await openOutcomeFollowUp(db, {
         projectId: input.projectId,
+        siteId,
         taskId: task.id,
         measurement,
       }).catch(() => ({ created: false as const, reason: "follow-up failed" }));

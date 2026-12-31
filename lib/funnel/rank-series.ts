@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 
 /**
  * CMP-004: the rank trend we already own, read as a weekly series.
@@ -222,7 +223,7 @@ export async function weeklyRankSeries(
  */
 export async function sampledRankSeries(
   db: RankSeriesDb,
-  input: { projectId: string; queries: string[]; weeks?: number; now?: Date }
+  input: { projectId: string; siteId: string; queries: string[]; weeks?: number; now?: Date }
 ): Promise<SampledRankPoint[]> {
   if (input.queries.length === 0) return [];
   const weeks = input.weeks ?? 26;
@@ -232,10 +233,9 @@ export async function sampledRankSeries(
 
   const rows = await db.evidenceRecord.findMany({
     where: {
-      projectId: input.projectId,
+      ...activeSiteEvidence(input.projectId, input.siteId),
       kind: "serp_snapshot",
-      supersededById: null,
-      observedAt: { gte: since },
+      observedAt: { gte: since, lte: now },
     },
     select: { observedAt: true, dimensions: true, metrics: true },
     orderBy: { observedAt: "asc" },

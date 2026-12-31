@@ -517,22 +517,9 @@ export function PlanBoard({
         {board.linkCoverage.linksNotStored} missing link records · {board.linkCoverage.linksOutsideCrawl} links to pages outside the check
       </p>
 
-      <Section id="board-this-month" title="This month" count={board.thisMonth.length} defaultOpen>
-        <p className="mt-1 break-words text-[11px] text-muted-foreground">
-          The 3–5 jobs to work on now, taken in CrawlSEO&apos;s board order until the monthly review picks them.
-        </p>
-        {board.thisMonth.length === 0 ? (
-          <p className="mt-2 text-sm text-muted-foreground">No open job in the plan.</p>
-        ) : (
-          <ul className="mt-2 space-y-2">
-            {board.thisMonth.map((card) => (
-              <BoardCard key={card.key} card={card} siteId={siteId} />
-            ))}
-          </ul>
-        )}
-      </Section>
+      <a href={`/sites/${siteId}/opportunities`}>This month: see the monthly review in Opportunities</a>
 
-      <Section id="board-rest" title="Rest of the board" count={board.rest.length}>
+      <Section id="board-rest" title="Open jobs" count={board.rest.length} defaultOpen>
         {board.rest.length === 0 ? (
           <p className="mt-2 text-sm text-muted-foreground">Nothing else is open.</p>
         ) : (

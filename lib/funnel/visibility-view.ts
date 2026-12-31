@@ -1,6 +1,7 @@
 import type { PrismaClient } from "@prisma/client";
 
 import { visibilityCohorts, type VisibilityCohort } from "@/lib/dataforseo/ai-visibility-adapter";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 
 /**
  * DS-06 read projection: a safe view over stored AI-visibility evidence.
@@ -68,15 +69,11 @@ function readObservation(row: StoredObservation) {
 
 export async function getVisibilityProjection(
   db: VisibilityDb,
-  opts: { projectId: string; siteId?: string | null }
+  opts: { projectId: string; siteId: string }
 ): Promise<VisibilityProjection> {
+  const scope = activeSiteEvidence(opts.projectId, opts.siteId);
   const rows = await db.evidenceRecord.findMany({
-    where: {
-      projectId: opts.projectId,
-      siteId: opts.siteId ?? undefined,
-      kind: "ai_visibility_observation",
-      supersededById: null,
-    },
+    where: { ...scope, kind: "ai_visibility_observation" },
     orderBy: { observedAt: "desc" },
     select: { dimensions: true, metrics: true, observedAt: true },
   });
@@ -114,7 +111,7 @@ export async function getVisibilityProjection(
   // Questions the project tracks but has never asked come from the coverage
   // contract, not from this evidence, so they are reported as a count only.
   const coverageRows = await db.evidenceRecord.findMany({
-    where: { projectId: opts.projectId, kind: "question_coverage", supersededById: null },
+    where: { ...scope, kind: "question_coverage" },
     select: { dimensions: true },
   });
   const trackedQuestions = new Set(

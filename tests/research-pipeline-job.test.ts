@@ -24,9 +24,10 @@ import type { PipelineResult, PipelineStageResult } from "@/lib/research/pipelin
 function stage(
   name: PipelineStageResult["stage"],
   status: PipelineStageResult["status"],
-  detail = ""
+  detail = "",
+  terminal?: boolean
 ): PipelineStageResult {
-  return { stage: name, status, runId: null, detail };
+  return { stage: name, status, runId: null, detail, ...(terminal === undefined ? {} : { terminal }) };
 }
 
 function pipelineResult(stages: PipelineStageResult[], blockedBy: PipelineResult["blockedBy"] = null): PipelineResult {
@@ -70,6 +71,43 @@ beforeEach(() => {
 
 
 describe("the pipeline job", () => {
+  it("maps purchase permission to reuseOnly and forwards the explicit approval", async () => {
+    store.pipeline.mockResolvedValue(pipelineResult([
+      stage("bundle", "completed"),
+      stage("topic-map", "completed"),
+      stage("opportunities", "skipped"),
+    ]));
+
+    await runPipelineJob(cycleDb(), {
+      siteId: "s1",
+      projectId: "p1",
+      domain: "example.test",
+      month: "2026-11",
+      approval: "approved-receipt",
+      purchaseAllowed: true,
+      checkScheduledPurchase: async () => true,
+    });
+    expect(store.pipeline).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        siteId: "s1",
+        projectId: "p1",
+        domain: "example.test",
+        month: "2026-11",
+        mode: "execute",
+        approval: "approved-receipt",
+        reuseOnly: false,
+        checkScheduledPurchase: expect.any(Function),
+      }),
+    );
+
+    await runPipelineJob(cycleDb(), { siteId: "s1", purchaseAllowed: false });
+    expect(store.pipeline).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ reuseOnly: true }),
+    );
+  });
+
   it("treats a blocked stage as terminal: no retry can supply an approval reference", async () => {
     store.pipeline.mockResolvedValue(
       pipelineResult(
@@ -87,6 +125,26 @@ describe("the pipeline job", () => {
     expect(outcome.detail).toContain("bundle=blocked");
   });
 
+  it("preserves an incomplete or refused stage reason as terminal", async () => {
+    const reason = "stored receipt is partial; owner approval is required";
+    store.pipeline.mockResolvedValue(
+      pipelineResult(
+        [
+          stage("bundle", "partial", reason, true),
+          stage("topic-map", "blocked"),
+          stage("opportunities", "blocked"),
+        ],
+        "bundle",
+      ),
+    );
+
+    const outcome = await runPipelineJob(cycleDb(), { siteId: "s1", month: "2026-11" });
+
+    expect(outcome).toMatchObject({ status: "partial", terminal: true });
+    expect(outcome.detail).toContain(`bundle: ${reason}`);
+    expect(outcome.detail).toContain("bundle=partial topic-map=blocked opportunities=blocked");
+  });
+
   it("treats a failed stage as a job failure, so the worker retries it", async () => {
     store.pipeline.mockResolvedValue(
       pipelineResult([stage("bundle", "failed", "no credentials"), stage("topic-map", "blocked"), stage("opportunities", "blocked")], "bundle")
@@ -95,6 +153,26 @@ describe("the pipeline job", () => {
     expect(outcome.status).toBe("failed");
     expect(outcome.terminal).toBe(false);
     expect(outcome.detail).toContain("no credentials");
+  });
+
+  it("keeps a downstream transient failure retryable and preserves its reason ahead of blocked stages", async () => {
+    const reason = "topic-map provider timed out after bundle completed";
+    store.pipeline.mockResolvedValue(
+      pipelineResult(
+        [
+          stage("bundle", "completed"),
+          stage("topic-map", "failed", reason, false),
+          stage("opportunities", "blocked", "topic-map gate unsatisfied"),
+        ],
+        "topic-map",
+      ),
+    );
+
+    const outcome = await runPipelineJob(cycleDb(), { siteId: "s1", month: "2026-11" });
+
+    expect(outcome).toMatchObject({ status: "failed", terminal: false });
+    expect(outcome.detail).toContain(`topic-map: ${reason}`);
+    expect(outcome.detail).toContain("bundle=completed topic-map=failed opportunities=blocked");
   });
 
   it("reports completed when all three stages satisfy the gate", async () => {

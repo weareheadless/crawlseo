@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { PrismaClient } from "@prisma/client";
+import type { Prisma, PrismaClient } from "@prisma/client";
 
 import { backfillSiteEvidence, type BackfillResult } from "@/lib/funnel/backfill";
 import {
@@ -7,6 +7,7 @@ import {
   type MonthlyInitiativeAttachResult,
 } from "@/lib/funnel/monthly-initiative-attach";
 import { parseOpportunityProposal } from "@/lib/funnel/proposal";
+import { activeSiteEvidence } from "@/lib/funnel/evidence";
 import {
   bridgeBusinessKnowledgeToEvidence,
   type BusinessKnowledgeBridgeResult,
@@ -17,11 +18,13 @@ import {
 } from "@/lib/research/question-coverage-evidence";
 import { normalizeResearchSourceUrl } from "@/lib/research/evidence";
 import { buildNewsQueriesForSite } from "@/lib/research/monthly-bundle";
+import { usableTopicMap } from "@/lib/research/map-staleness";
 import { storeProposals, type Proposal } from "@/lib/research/opportunity-generation";
 import { buildClusterEvidenceCatalogue, selectClusterEvidence } from "@/lib/research/opportunity-evidence";
 import {
   draftTimelyProposals,
   TIMELY_WINDOW_DAYS,
+  type DraftResult,
   type DraftMarketFinding,
 } from "@/lib/research/opportunity-drafting";
 import { fetchGoogleNewsRssSearch } from "@/lib/research/providers/google-news-rss";
@@ -123,7 +126,7 @@ export type WeeklyMarketEvidence = {
 };
 
 export type WeeklyRefreshResult = {
-  status: "planned" | "completed" | "existing";
+  status: "planned" | "completed" | "existing" | "partial";
   runId: string | null;
   week: string;
   queries: string[];
@@ -142,12 +145,17 @@ export type WeeklyRefreshResult = {
   market: WeeklyMarketEvidence;
   /** Explicit input gaps (for example a missing or failed weekly market feed). */
   gaps: string[];
+  evidenceSelection: { notes: string[]; truncations: string[] };
   timely: {
     proposals: WeeklyTimelyProposal[];
     stored: number;
     dropped: Array<{ title: string; reason: string }>;
     rejected: Array<{ title: string; reason: string }>;
+    errors: string[];
+    truncations: string[];
+    undecided: string[];
     expired: number;
+    superseded: number;
     reason: string | null;
   };
   /** New cards filed under an open initiative of the latest monthly review. */
@@ -491,6 +499,7 @@ export async function runWeeklyRefresh(
   },
   deps: WeeklyDeps = defaultWeeklyDeps
 ): Promise<WeeklyRefreshResult> {
+  const startedAt = new Date();
   const now = input.now ?? new Date();
   const week = input.week?.trim() || isoWeekKey(now);
   if (!/^\d{4}-W\d{2}$/.test(week)) throw new Error("--week must be YYYY-Www");
@@ -502,7 +511,7 @@ export async function runWeeklyRefresh(
       projectId: true,
       retiredAt: true,
       siteRef: true,
-      project: { select: { externalProjectId: true } },
+      project: { select: { externalProjectId: true, retiredAt: true } },
     },
   });
   if (!site) throw new Error(`site ${input.siteId} not found`);
@@ -512,10 +521,26 @@ export async function runWeeklyRefresh(
   const platformRef = external.startsWith("platform:")
     ? site.siteRef?.trim() ? `${external}:${site.siteRef.trim()}` : external
     : null;
-  if (site.retiredAt) throw new Error(`site ${site.domain} is retired`);
+  if (site.retiredAt || site.project?.retiredAt) throw new Error(`site ${site.domain} or its project is retired`);
   if (!site.projectId) throw new Error(`site ${site.domain} is not attached to a project`);
+  const activeOwner = {
+    projectId: site.projectId,
+    siteId: site.id,
+    site: {
+      is: {
+        id: site.id,
+        projectId: site.projectId,
+        domain: site.domain,
+        retiredAt: null,
+        project: { is: { retiredAt: null } },
+      },
+    },
+  };
 
   const context = await resolveSiteContext(db, site.id);
+  if (context.siteId !== site.id || context.projectId !== site.projectId) {
+    throw new Error(`site context ownership does not match site ${site.id}`);
+  }
   const fields = await businessKnowledgeFields(db, site.projectId);
   const taxonomy = await loadTopicTaxonomy(db, site.id);
   const queries = buildNewsQueriesForSite({
@@ -528,36 +553,68 @@ export async function runWeeklyRefresh(
   });
 
   const existing = await db.researchRun.findFirst({
-    where: { siteId: site.id, idempotencyKey: weeklyKey(site.id, week) },
+    where: { projectId: site.projectId, siteId: site.id, kind: "SEO", idempotencyKey: weeklyKey(site.id, week) },
     orderBy: { createdAt: "desc" },
   });
   let prefetchedMarket: WeeklyMarketFeedResult | null = null;
-  if (existing?.status === "COMPLETED" && !input.refresh) {
-    const report = existing.report as {
-      evidence?: WeeklyRefreshResult["evidence"];
-      news?: Partial<WeeklyRefreshResult["news"]>;
-      market?: WeeklyMarketEvidence;
-      gaps?: string[];
-      timely?: WeeklyRefreshResult["timely"];
-      initiatives?: WeeklyRefreshResult["initiatives"];
-    } | null;
-    const existingResult = (): WeeklyRefreshResult => ({
-      status: "existing",
-      runId: existing.id,
-      week,
-      queries,
-      evidence: report?.evidence ?? { crawl: 0, gsc: 0, knowledge: 0, questionCoverage: 0 },
-      news: {
-        fetched: report?.news?.fetched ?? 0,
-        stored: report?.news?.stored ?? 0,
-        omitted: report?.news?.omitted ?? 0,
-        items: report?.news?.items ?? [],
-      },
-      market: report?.market ?? emptyMarketEvidence(),
-      gaps: report?.gaps ?? [],
-      timely: report?.timely ?? { proposals: [], stored: 0, dropped: [], rejected: [], expired: 0, reason: "existing run" },
-      initiatives: report?.initiatives ?? { attached: 0, ambiguous: 0 },
-    });
+  const report = existing?.report as {
+    projectId?: string;
+    site?: { id?: string; domain?: string };
+    week?: string;
+    evidence?: WeeklyRefreshResult["evidence"];
+    evidenceSelection?: WeeklyRefreshResult["evidenceSelection"];
+    news?: Partial<WeeklyRefreshResult["news"]>;
+    market?: WeeklyMarketEvidence;
+    gaps?: string[];
+    timely?: WeeklyRefreshResult["timely"];
+    initiatives?: WeeklyRefreshResult["initiatives"];
+  } | null;
+  const reportMatchesScope = Boolean(
+    report?.projectId === site.projectId
+    && report.site?.id === site.id
+    && report.site?.domain === site.domain
+    && report.week === week
+  );
+  const cachedTimely = report?.timely;
+  const cachedResult = (status: "existing" | "partial"): WeeklyRefreshResult => ({
+    status,
+    runId: existing?.id ?? null,
+    week,
+    queries,
+    evidence: report?.evidence ?? { crawl: 0, gsc: 0, knowledge: 0, questionCoverage: 0 },
+    news: {
+      fetched: report?.news?.fetched ?? 0,
+      stored: report?.news?.stored ?? 0,
+      omitted: report?.news?.omitted ?? 0,
+      items: Array.isArray(report?.news?.items) ? report.news.items : [],
+    },
+    market: report?.market ?? emptyMarketEvidence(),
+    gaps: Array.isArray(report?.gaps) ? report.gaps : [],
+    evidenceSelection: {
+      notes: Array.isArray(report?.evidenceSelection?.notes) ? report.evidenceSelection.notes : [],
+      truncations: Array.isArray(report?.evidenceSelection?.truncations) ? report.evidenceSelection.truncations : [],
+    },
+    timely: {
+      proposals: Array.isArray(cachedTimely?.proposals) ? cachedTimely.proposals : [],
+      stored: typeof cachedTimely?.stored === "number" ? cachedTimely.stored : 0,
+      dropped: Array.isArray(cachedTimely?.dropped) ? cachedTimely.dropped : [],
+      rejected: Array.isArray(cachedTimely?.rejected) ? cachedTimely.rejected : [],
+      errors: Array.isArray(cachedTimely?.errors) ? cachedTimely.errors : [],
+      truncations: Array.isArray(cachedTimely?.truncations) ? cachedTimely.truncations : [],
+      undecided: Array.isArray(cachedTimely?.undecided) ? cachedTimely.undecided : [],
+      expired: typeof cachedTimely?.expired === "number" ? cachedTimely.expired : 0,
+      superseded: typeof cachedTimely?.superseded === "number" ? cachedTimely.superseded : 0,
+      reason: typeof cachedTimely?.reason === "string"
+        ? cachedTimely.reason
+        : status === "partial" ? "partial run" : "existing run",
+    },
+    initiatives: report?.initiatives ?? { attached: 0, ambiguous: 0 },
+  });
+  if (existing?.status === "PARTIAL" && reportMatchesScope && !input.refresh) {
+    return cachedResult("partial");
+  }
+  if (existing?.status === "COMPLETED" && reportMatchesScope && !input.refresh) {
+    const existingResult = () => cachedResult("existing");
 
     const currentWeek = isoWeekKey(now);
     const existingMarket = report?.market;
@@ -610,16 +667,33 @@ export async function runWeeklyRefresh(
       news: { fetched: 0, stored: 0, omitted: 0, items: [] },
       market: emptyMarketEvidence(),
       gaps: [],
-      timely: { proposals: [], stored: 0, dropped: [], rejected: [], expired: 0, reason: "dry run" },
+      evidenceSelection: { notes: [], truncations: [] },
+      timely: { proposals: [], stored: 0, dropped: [], rejected: [], errors: [], truncations: [], undecided: [], expired: 0, superseded: 0, reason: "dry run" },
       initiatives: { attached: 0, ambiguous: 0 },
     };
   }
 
   const run = existing
-    ? await db.researchRun.update({
-        where: { id: existing.id },
-        data: { status: "RUNNING", completedAt: null, errorCode: null },
-      })
+    ? await (async () => {
+        if (existing.status === "RUNNING") {
+          throw new Error("weekly run is already running; refusing concurrent refresh claim");
+        }
+        const data = { status: "RUNNING" as const, completedAt: null, errorCode: null };
+        const claimed = await db.researchRun.updateMany({
+          where: {
+            id: existing.id,
+            projectId: site.projectId,
+            siteId: site.id,
+            kind: "SEO",
+            idempotencyKey: weeklyKey(site.id, week),
+            status: existing.status,
+            updatedAt: existing.updatedAt,
+          },
+          data,
+        });
+        if (claimed.count !== 1) throw new Error("weekly run ownership or status changed before refresh");
+        return { ...existing, ...data };
+      })()
     : await db.researchRun.create({
         data: {
           siteId: site.id,
@@ -634,7 +708,7 @@ export async function runWeeklyRefresh(
             queries,
             cadence: "weekly",
           } as never,
-          topics: queries.slice(0, 12) as never,
+          topics: queries as never,
           recencyDays: 14,
           promptVersion: "weekly-refresh-v1",
           idempotencyKey: weeklyKey(site.id, week),
@@ -666,6 +740,9 @@ export async function runWeeklyRefresh(
         gaps.push(result.gap);
       } else {
         feed = result.feed;
+        if (feed.status === "completed_with_gaps") {
+          gaps.push("weekly market research feed completed with gaps; some collection inputs may be missing");
+        }
         market = {
           status: feed.status,
           runId: feed.runId,
@@ -715,6 +792,7 @@ export async function runWeeklyRefresh(
     }
 
     const rssFetched: ResearchProviderSource[] = [];
+    let failedNewsQueries = 0;
     for (const query of queries) {
       try {
         const items = await deps.fetchNews({
@@ -734,8 +812,11 @@ export async function runWeeklyRefresh(
           rssFetched.push({ ...item, metadata: { ...(item.metadata ?? {}), query } });
         }
       } catch {
-        // A single failed feed is a partial sweep, not a failed run.
+        failedNewsQueries += 1;
       }
+    }
+    if (failedNewsQueries > 0) {
+      gaps.push(`${failedNewsQueries} of ${queries.length} weekly news queries failed; source coverage is incomplete`);
     }
     for (const item of rssFetched) addSelected(item);
 
@@ -801,70 +882,112 @@ export async function runWeeklyRefresh(
       contentHash: entry.source.contentHash ?? null,
     }));
 
+    const month = now.toISOString().slice(0, 7);
     const topicRun = await db.researchRun.findFirst({
-      where: { siteId: site.id, idempotencyKey: topicMapKey(site.id, now.toISOString().slice(0, 7)) },
+      where: {
+        projectId: site.projectId,
+        siteId: site.id,
+        kind: "SEO",
+        status: "COMPLETED",
+        idempotencyKey: topicMapKey(site.id, month),
+      },
       orderBy: { createdAt: "desc" },
     });
     const topicReport = topicRun?.report as { map?: TopicMap } | null;
-    const map = topicReport?.map;
+    const candidateMap = topicReport?.map;
+    const map = usableTopicMap(candidateMap, { siteId: site.id, projectId: site.projectId, domain: site.domain, month })
+      ? candidateMap
+      : null;
+    const checkRevision = map && topicRun
+      ? async (tx: Prisma.TransactionClient): Promise<void> => {
+          const current = await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT m.id FROM "ResearchRun" m
+            JOIN "Site" s ON s.id = m."siteId" AND s."projectId" = m."projectId"
+            JOIN "Project" p ON p.id = s."projectId"
+            WHERE m.id = ${topicRun.id}
+              AND m."updatedAt" = ${topicRun.updatedAt}
+              AND m."projectId" = ${site.projectId}
+              AND m."siteId" = ${site.id}
+              AND m.kind = 'SEO'
+              AND m.status = 'COMPLETED'
+              AND m."idempotencyKey" = ${topicMapKey(site.id, month)}
+              AND s.domain = ${site.domain}
+              AND s."retiredAt" IS NULL
+              AND p."retiredAt" IS NULL
+            FOR SHARE OF m, s, p`;
+          if (current.length !== 1) {
+            throw new Error("site scope or monthly topic map changed during weekly drafting");
+          }
+        }
+      : undefined;
     const clusters = map
       ? await db.demandMapCluster.findMany({
-          where: { projectId: site.projectId, slug: { in: map.clusters.map((cluster) => cluster.slug) }, supersededAt: null },
+          where: {
+            projectId: site.projectId,
+            siteId: site.id,
+            slug: { in: map.clusters.map((cluster) => cluster.slug) },
+            supersededAt: null,
+          },
           select: { id: true, slug: true },
         })
       : [];
     const knowledgeEvidence = await db.evidenceRecord.findMany({
-      where: { projectId: site.projectId, siteId: site.id, kind: "knowledge_fact", supersededById: null },
+      where: { ...activeSiteEvidence(site.projectId, site.id), kind: "knowledge_fact" },
       select: { id: true },
-      take: 4,
     });
     const clusterEvidenceRows = map
       ? await db.evidenceRecord.findMany({
           where: {
-            projectId: site.projectId,
-            siteId: site.id,
-            // CMP-003: `competitor_rank` belongs here. A cluster whose queries were sampled
-          // but whose competitors are not sent cannot produce a competitive proposal.
-          kind: {
-            in: [
-              "keyword_rank",
-              "keyword_metrics",
-              "serp_snapshot",
-              "competitor_rank",
-              "keyword_universe_membership",
-            ],
-          },
-            supersededById: null,
+            ...activeSiteEvidence(site.projectId, site.id),
+            kind: {
+              in: [
+                "keyword_rank",
+                "keyword_metrics",
+                "serp_snapshot",
+                "competitor_rank",
+                "keyword_universe_membership",
+              ],
+            },
           },
           select: { id: true, kind: true, dimensions: true, metrics: true, observedAt: true },
         })
       : [];
-    const clusterEvidence = map ? selectClusterEvidence(map.clusters, clusterEvidenceRows).idsByCluster : new Map<string, string[]>();
+    const clusterEvidenceSelection = map
+      ? selectClusterEvidence(map.clusters, clusterEvidenceRows)
+      : { idsByCluster: new Map<string, string[]>(), notes: [], truncations: [], unfiled: [] };
+    const clusterEvidence = clusterEvidenceSelection.idsByCluster;
 
     // Expire timely items that were detected but never accepted. Expiry is a
     // park, not a delete: the row and its evidence stay for audit.
     const expiring = await db.opportunity.findMany({
       where: {
         projectId: site.projectId,
+        siteId: site.id,
         status: "detected",
         detectedBy: { in: ["phase3:topic-map", "phase5:weekly"] },
       },
-      select: { id: true, recommendationDecision: true },
+      select: { id: true, detectedBy: true, status: true, recommendationDecision: true, updatedAt: true },
     });
-    const expiredIds = expiring
+    let expiredCount = 0;
+    for (const row of expiring
       .filter((row) => {
         const proposal = parseOpportunityProposal(row.recommendationDecision);
         return Boolean(proposal?.expiresAt && Date.parse(proposal.expiresAt) <= now.getTime());
-      })
-      .map((row) => row.id);
-    if (expiredIds.length > 0) {
-      await db.opportunity.updateMany({
-        where: { id: { in: expiredIds } },
+      })) {
+      const result = await db.opportunity.updateMany({
+        where: {
+          ...activeOwner,
+          id: row.id,
+          detectedBy: row.detectedBy,
+          status: "detected",
+          updatedAt: { equals: row.updatedAt, lt: startedAt },
+        },
         data: { status: "parked", parkReason: "timely item expired" },
       });
+      expiredCount += result.count;
     }
 
-    const timely = map
+    const timely: DraftResult = map
       ? await deps.draftTimely({
           map,
           marketScope: map.marketScope,
@@ -881,39 +1004,85 @@ export async function runWeeklyRefresh(
           knowledgeEvidenceIds: knowledgeEvidence.map((row) => row.id),
           now,
         })
-      : { proposals: [], errors: ["no topic map for this month"], rejected: [], summary: null, model: null };
+      : {
+          proposals: [],
+          errors: ["no topic map for this month"],
+          rejected: [],
+          truncations: [],
+          summary: null,
+          model: null,
+          pageDecisions: [],
+          undecided: [],
+      };
 
+    const draftTruncations = timely.truncations;
     let stored = 0;
     let dropped: Array<{ title: string; reason: string }> = [];
-    if (map && timely.proposals.length > 0) {
-      const evidenceRows = await db.evidenceRecord.findMany({
-        where: { projectId: site.projectId, siteId: site.id },
-        select: { id: true },
-      });
-      const result = await deps.storeProposals(db, {
-        projectId: site.projectId,
-        siteId: site.id,
-        domain: site.domain,
-        map,
-        topicMapRunId: topicRun?.id ?? "",
-        proposals: timely.proposals,
-        detectedBy: "phase5:weekly",
-        evidenceIds: new Set(evidenceRows.map((row) => row.id)),
-        knowledgeEvidenceIds: knowledgeEvidence.map((row) => row.id),
-        clusters,
-      });
-      stored = result.stored.length;
-      dropped = result.dropped;
+    let supersededCount = 0;
+    if (map) {
+      if (timely.proposals.length > 0) {
+        const result = await deps.storeProposals(db, {
+          projectId: site.projectId,
+          siteId: site.id,
+          domain: site.domain,
+          map,
+          topicMapRunId: topicRun?.id ?? "",
+          checkRevision,
+          startedAt,
+          proposals: timely.proposals,
+          detectedBy: "phase5:weekly",
+          evidenceIds: new Set([
+            ...[...clusterEvidence.values()].flat(),
+            ...knowledgeEvidence.map((row) => row.id),
+          ]),
+          knowledgeEvidenceIds: knowledgeEvidence.map((row) => row.id),
+          clusters,
+        });
+        stored = result.stored.length;
+        dropped = result.dropped;
+      }
+      const fullySuccessfulDraft = timely.errors.length === 0
+        && timely.rejected.length === 0
+        && draftTruncations.length === 0
+        && clusterEvidenceSelection.truncations.length === 0
+        && timely.undecided.length === 0
+        && gaps.length === 0
+        && marketNotes.length === 0
+        && omitted === 0
+        && omittedFindings === 0
+        && boundFeedFindings.length === boundedFindings.length
+        && dropped.length === 0;
       const currentKeys = new Set(timely.proposals.map((proposal) => proposal.dedupKey));
-      const existingTimely = await db.opportunity.findMany({
-        where: { projectId: site.projectId, detectedBy: "phase5:weekly", status: "detected" },
-        select: { id: true, dedupKey: true },
-      });
-      const stale = existingTimely.filter((row) => !currentKeys.has(row.dedupKey));
-      if (stale.length > 0) {
-        await db.opportunity.updateMany({
-          where: { id: { in: stale.map((row) => row.id) } },
-          data: { status: "closed", parkReason: "superseded by refreshed timely sweep" },
+      if (fullySuccessfulDraft && checkRevision) {
+        supersededCount = await db.$transaction(async (tx) => {
+          await checkRevision(tx);
+          const existingTimely = await tx.opportunity.findMany({
+            where: {
+              ...activeOwner,
+              detectedBy: "phase5:weekly",
+              status: "detected",
+              updatedAt: { lt: startedAt },
+            },
+            select: { id: true, dedupKey: true, updatedAt: true },
+          });
+          const stale = existingTimely.filter((row) => !currentKeys.has(row.dedupKey));
+          if (stale.length === 0) return 0;
+          const superseded = await tx.opportunity.updateMany({
+            where: {
+              ...activeOwner,
+              detectedBy: "phase5:weekly",
+              status: "detected",
+              updatedAt: { lt: startedAt },
+              id: { in: stale.map((row) => row.id) },
+              OR: stale.map((row) => ({
+                id: row.id,
+                dedupKey: row.dedupKey,
+                updatedAt: row.updatedAt,
+              })),
+            },
+            data: { status: "parked", parkReason: "superseded by refreshed timely sweep" },
+          });
+          return superseded.count;
         });
       }
     } else if (!map) {
@@ -935,20 +1104,35 @@ export async function runWeeklyRefresh(
       knowledge: knowledge.stored,
       questionCoverage: coverage.stored,
     };
+    const draftIncomplete = draftTruncations.length > 0
+      || clusterEvidenceSelection.truncations.length > 0
+      || timely.errors.length > 0
+      || timely.rejected.length > 0
+      || timely.undecided.length > 0
+      || dropped.length > 0;
     const report = {
       version: 1,
       week,
       site: { id: site.id, domain: site.domain },
+      projectId: site.projectId,
       evidence,
       news: { fetched: fetchedCount, stored: saved.length, omitted, items: newsItems },
       market,
       gaps,
+      evidenceSelection: {
+        notes: clusterEvidenceSelection.notes,
+        truncations: clusterEvidenceSelection.truncations,
+      },
       timely: {
         proposals: timely.proposals,
         stored,
         dropped,
         rejected: timely.rejected,
-        expired: expiredIds.length,
+        errors: timely.errors,
+        truncations: draftTruncations,
+        undecided: timely.undecided,
+        expired: expiredCount,
+        superseded: supersededCount,
         reason: timely.errors.length > 0 ? timely.errors.join("; ") : timely.summary,
       },
       initiatives: { attached: attachment.attached, ambiguous: attachment.ambiguous },
@@ -967,10 +1151,16 @@ export async function runWeeklyRefresh(
         initiativeAmbiguous: attachment.ambiguous,
       },
     };
-    await db.researchRun.update({
-      where: { id: run.id },
+    const completedRun = await db.researchRun.updateMany({
+      where: {
+        id: run.id,
+        ...activeOwner,
+        kind: "SEO",
+        idempotencyKey: weeklyKey(site.id, week),
+        status: "RUNNING",
+      },
       data: {
-        status: "COMPLETED",
+        status: draftIncomplete ? "PARTIAL" : "COMPLETED",
         report: report as never,
         completedAt: new Date(),
         sourceCount: saved.length,
@@ -979,8 +1169,9 @@ export async function runWeeklyRefresh(
         costMicros: 0,
       },
     });
+    if (completedRun.count !== 1) throw new Error("weekly run ownership or status changed before completion");
     return {
-      status: "completed",
+      status: draftIncomplete ? "partial" : "completed",
       runId: run.id,
       week,
       queries,
@@ -988,12 +1179,33 @@ export async function runWeeklyRefresh(
       news: { fetched: fetchedCount, stored: saved.length, omitted, items: newsItems },
       market,
       gaps,
-      timely: { proposals: timely.proposals, stored, dropped, rejected: timely.rejected, expired: expiredIds.length, reason: timely.errors.length > 0 ? timely.errors.join("; ") : timely.summary },
+      evidenceSelection: {
+        notes: clusterEvidenceSelection.notes,
+        truncations: clusterEvidenceSelection.truncations,
+      },
+      timely: {
+        proposals: timely.proposals,
+        stored,
+        dropped,
+        rejected: timely.rejected,
+        errors: timely.errors,
+        truncations: draftTruncations,
+        undecided: timely.undecided,
+        expired: expiredCount,
+        superseded: supersededCount,
+        reason: timely.errors.length > 0 ? timely.errors.join("; ") : timely.summary,
+      },
       initiatives: { attached: attachment.attached, ambiguous: attachment.ambiguous },
     };
   } catch (error) {
-    await db.researchRun.update({
-      where: { id: run.id },
+    await db.researchRun.updateMany({
+      where: {
+        id: run.id,
+        ...activeOwner,
+        kind: "SEO",
+        idempotencyKey: weeklyKey(site.id, week),
+        status: "RUNNING",
+      },
       data: {
         status: "FAILED",
         completedAt: new Date(),
@@ -1009,7 +1221,7 @@ export function renderWeeklyReport(result: WeeklyRefreshResult, domain: string):
   const lines: string[] = [];
   lines.push(`# Weekly refresh — ${domain} — ${result.week}`);
   lines.push("");
-  lines.push(`Run ${result.runId ?? "not stored"}. Free weekly work: first-party evidence and news, no DataForSEO.`);
+  lines.push(`Run ${result.runId ?? "not stored"} · status ${result.status}. Free weekly work: first-party evidence and news, no DataForSEO.`);
   lines.push("");
   lines.push("## Evidence refreshed");
   lines.push("");
@@ -1026,13 +1238,14 @@ export function renderWeeklyReport(result: WeeklyRefreshResult, domain: string):
   if (result.news.items.length > 0) {
     lines.push("| Published | Source |");
     lines.push("|---|---|");
-    for (const item of result.news.items.slice(0, 15)) {
+    for (const item of result.news.items) {
       lines.push(`| ${item.publishedAt?.slice(0, 10) ?? "—"} | ${item.title.replace(/\|/g, "\\|")} |`);
     }
     lines.push("");
   }
   lines.push("## Weekly market evidence");
   lines.push("");
+  for (const gap of result.gaps) lines.push(`- Input gap: ${gap}`);
   if (result.market.gap) {
     lines.push(`- Gap: ${result.market.gap}`);
   } else if (result.market.status === "skipped") {
@@ -1042,9 +1255,25 @@ export function renderWeeklyReport(result: WeeklyRefreshResult, domain: string):
     lines.push(`- Sources used: ${result.market.usedSourceCount} of ${result.market.sourceCount}; findings used: ${result.market.usedFindingCount} of ${result.market.findingCount}`);
   }
   for (const note of result.market.notes ?? []) lines.push(`- Note: ${note}`);
+  if (result.evidenceSelection.notes.length > 0 || result.evidenceSelection.truncations.length > 0) {
+    lines.push("");
+    lines.push("## Evidence selection");
+    lines.push("");
+    for (const note of result.evidenceSelection.notes) lines.push(`- Note: ${note}`);
+    for (const omission of result.evidenceSelection.truncations) lines.push(`- Omitted: ${omission}`);
+  }
   lines.push("");
   lines.push("## Timely proposals");
   lines.push("");
+  for (const error of result.timely.errors) lines.push(`- Draft error: ${error}`);
+  for (const omission of result.timely.truncations) lines.push(`- Draft omission: ${omission}`);
+  for (const slug of result.timely.undecided) lines.push(`- Undecided topic: ${slug}`);
+  for (const item of result.timely.rejected) lines.push(`- Rejected: ${item.title} — ${item.reason}`);
+  for (const item of result.timely.dropped) lines.push(`- Not stored: ${item.title} — ${item.reason}`);
+  if (result.timely.errors.length > 0 || result.timely.truncations.length > 0
+    || result.timely.undecided.length > 0 || result.timely.rejected.length > 0 || result.timely.dropped.length > 0) {
+    lines.push("");
+  }
   if (result.timely.expired > 0) lines.push(`- Expired timely items parked: ${result.timely.expired}`);
   if (result.initiatives.attached > 0) {
     lines.push(`- Cards filed under an open monthly initiative: ${result.initiatives.attached}`);
@@ -1052,6 +1281,7 @@ export function renderWeeklyReport(result: WeeklyRefreshResult, domain: string):
   if (result.initiatives.ambiguous > 0) {
     lines.push(`- Cards left standalone because two open initiatives name their page: ${result.initiatives.ambiguous}`);
   }
+  lines.push(`- Stored proposals: ${result.timely.stored}`);
   if (result.timely.proposals.length === 0) {
     lines.push(`No timely proposal. ${result.timely.reason ?? ""}`);
   } else {
@@ -1060,7 +1290,6 @@ export function renderWeeklyReport(result: WeeklyRefreshResult, domain: string):
       lines.push(`  - Action: ${proposal.action}`);
       lines.push(`  - Target: ${proposal.target.url ?? (proposal.target.newAsset ? "new asset" : "none")}`);
       lines.push(`  - Expires: ${proposal.expiresAt?.slice(0, 10) ?? "—"}`);
-      lines.push(`  - Stored: ${result.timely.stored > 0 ? "yes" : "no"}`);
     }
   }
   lines.push("");

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockDb = vi.hoisted(() => ({
   project: { findUnique: vi.fn() },
-  site: { findFirst: vi.fn() },
+  site: { findFirst: vi.fn(), findMany: vi.fn() },
   monthlyInitiative: { findMany: vi.fn(), findFirst: vi.fn() },
   opportunity: { findMany: vi.fn(), findFirst: vi.fn() },
   opportunityExecution: { findMany: vi.fn() },
@@ -62,6 +62,7 @@ function auth(token = TOKEN): Request {
 function fillDb() {
   mockDb.project.findUnique.mockResolvedValue({ id: PROJECT });
   mockDb.site.findFirst.mockResolvedValue(site);
+  mockDb.site.findMany.mockResolvedValue([site]);
   mockDb.monthlyInitiative.findMany.mockResolvedValue([initiativeRow]);
   mockDb.monthlyInitiative.findFirst.mockResolvedValue(initiativeRow);
   mockDb.opportunity.findFirst.mockResolvedValue(null);
@@ -109,6 +110,15 @@ describe("a monthly review lists its cards on the platform endpoints", () => {
   afterEach(() => {
     if (original === undefined) delete process.env.PLATFORM_INTERNAL_TOKEN;
     else process.env.PLATFORM_INTERNAL_TOKEN = original;
+  });
+
+  it("requires siteId for both lists and briefs when two live sites share the project", async () => {
+    mockDb.site.findMany.mockResolvedValue([site, { id: "second" }]);
+    const params = Promise.resolve({ projectId: PROJECT, opportunityId: INITIATIVE });
+    expect((await opportunities(auth(), { params })).status).toBe(409);
+    expect((await brief(auth(), { params })).status).toBe(409);
+    expect(mockDb.opportunity.findMany).not.toHaveBeenCalled();
+    expect(mockDb.opportunity.findFirst).not.toHaveBeenCalled();
   });
 
   it("maps review cards to their initiative in review order, not initiatives as items", async () => {
@@ -242,7 +252,7 @@ describe("a monthly review lists its cards on the platform endpoints", () => {
       params: Promise.resolve({ projectId: PROJECT, opportunityId: "missing" }),
     });
     expect(response.status).toBe(404);
-    expect(await readInitiativeWorkBrief(mockDb as never, PROJECT, "missing")).toBeNull();
+    expect(await readInitiativeWorkBrief(mockDb as never, PROJECT, SITE, "missing")).toBeNull();
   });
 });
 

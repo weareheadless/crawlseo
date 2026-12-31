@@ -13,9 +13,10 @@ import { resolveRankedResult, type ResolvedResult } from "@/lib/dataforseo/serp-
 import { extractSerpCompetitors } from "@/lib/dataforseo/serp-competitors";
 import { storeEvidenceRecord, type EvidenceDimensions } from "@/lib/funnel/evidence";
 import { decryptCredential } from "@/lib/encryption";
-import { projectConnectorBudget, reserveProjectConnectorBudget, settleConnectorBudget, ConnectorError } from "@/lib/connectors/service";
+import { claimConnectorBudget, projectConnectorBudget, reserveProjectConnectorBudget, settleConnectorBudget, ConnectorError } from "@/lib/connectors/service";
 import type { ServicePrincipalContext } from "@/lib/auth/service-credentials";
 import { createHash } from "node:crypto";
+import { canonicalKeyword } from "@/lib/research/keyword-identity";
 
 /**
  * Paid collection primitives (plan §2.2, Wave 0.5).
@@ -25,6 +26,19 @@ import { createHash } from "node:crypto";
  * provenance. Every provider call stores a RawProviderResponse first; provider
  * metrics are refused without one.
  */
+
+export type BundleCollectionContext = {
+  siteId: string;
+  runId: string;
+  expectedMicros: number;
+  /** Only an explicit resume can replace a claim released before dispatch. */
+  retryReleased?: boolean;
+  beforeDispatch: (estimateMicros: number) => Promise<void>;
+  recordCharge: (micros: number, uncertain?: boolean) => void;
+};
+
+export const DISCOVERY_PRODUCTS = ["keyword_related", "keyword_suggestions"] as const;
+export type DiscoveryProduct = typeof DISCOVERY_PRODUCTS[number];
 
 export type CollectionInput = {
   projectId: string;
@@ -36,11 +50,12 @@ export type CollectionInput = {
   /** SERP device; rankings differ between desktop and mobile. */
   device?: "desktop" | "mobile";
   /**
-   * Distinguishes an explicit retry from the first attempt. A released budget
-   * reservation is terminal, so a retry of the same query needs its own key;
-   * the token is recorded in the reservation detail for audit.
+   * Recorded for audit. Bundle purchases are identified by the run and
+   * provider targets, independently of the attempt that claimed them.
    */
   attempt?: string;
+  /** A bundle plans and reserves each source independently. Other callers collect both. */
+  discoveryProduct?: DiscoveryProduct;
   /**
    * The cluster each query belongs to, when the caller already resolved it.
    *
@@ -50,6 +65,7 @@ export type CollectionInput = {
    * this map is stored unclustered, never guessed.
    */
   clusterByQuery?: Map<string, string>;
+  bundle?: BundleCollectionContext;
 };
 
 export type CollectedEvidence = {
@@ -66,6 +82,14 @@ export type CollectionDb = Pick<PrismaClient, "rawProviderResponse" | "evidenceR
   Parameters<typeof storeEvidenceRecord>[0];
 
 const microsOf = (value: number | null | undefined) => (value == null ? 0 : value);
+
+function collectionTargets(detail: Record<string, unknown>): string[] {
+  // Discovery, SERP and AI Overview dispatch one target per call, even when
+  // the collector was given a longer list. Only keyword metrics buy a batch.
+  const single = detail.seed ?? detail.query ?? detail.question;
+  const values = typeof single === "string" ? [single] : Array.isArray(detail.queries) ? detail.queries : [];
+  return values.filter((value): value is string => typeof value === "string").map(canonicalKeyword).sort();
+}
 
 /**
  * Every paid call reserves against the project's DS-08 allowance before it runs
@@ -89,9 +113,91 @@ export async function withResearchBudget<T>(
      * collection fail silently near the end of the monthly allowance.
      */
     expectedMicros?: number;
+    bundle?: BundleCollectionContext;
+    costKnown?: (result: T) => boolean;
+    beforeDispatch?: () => Promise<void>;
   }
-): Promise<{ result: T; spentMicros: number; skippedSettle: boolean }> {
+): Promise<{ result: T; spentMicros: number; actualMicros: number | null; skippedSettle: boolean }> {
   const principal = { projectId } as ServicePrincipalContext;
+  if (input.bundle) {
+    const budget = await projectConnectorBudget(principal);
+    if (!budget.configured || !budget.allowanceMicros || budget.currency !== "USD") {
+      throw new ConnectorError("A USD research allowance is required before paid collection", 409);
+    }
+    const detail = {
+      ...input.detail,
+      siteId: input.bundle.siteId,
+      runId: input.bundle.runId,
+    };
+    const { locale, device } = input.detail;
+    const targets = collectionTargets(detail);
+    const keyHash = createHash("sha256").update(JSON.stringify({ locale, device, targets })).digest("hex").slice(0, 32);
+    const expectedMicros = input.bundle.expectedMicros;
+    if (!Number.isSafeInteger(expectedMicros) || expectedMicros <= 0) {
+      throw new ConnectorError("Bundle collection estimate must be a positive safe integer", 400);
+    }
+    const { reservation, created } = await claimConnectorBudget(principal, {
+      siteId: input.bundle.siteId,
+      period: budget.period,
+      policyRevision: budget.policyRevision,
+      idempotencyKey: `bundle-collect:${input.operation}:${input.bundle.runId}:${input.bundle.siteId}:${keyHash}`,
+      amountMicros: String(expectedMicros),
+      currency: "USD",
+      operation: input.operation,
+      detail,
+    }, {
+      retryReleased: input.bundle.retryReleased === true,
+      bundle: {
+        runId: input.bundle.runId,
+        overlaps: (prior) => {
+          if (!prior || typeof prior !== "object" || Array.isArray(prior)) return true;
+          const previous = collectionTargets(prior);
+          return !previous.length || (prior.locale === locale && prior.device === device &&
+            previous.some(target => targets.includes(target)));
+        },
+      },
+    });
+    if (!created) throw new ConnectorError("Bundle collection reservation already exists; refusing duplicate dispatch", 409);
+    try {
+      await input.bundle.beforeDispatch(expectedMicros);
+    } catch (error) {
+      await settleConnectorBudget(principal, reservation.id, { status: "released" });
+      throw error;
+    }
+
+    let charged = false;
+    try {
+      const result = await input.run();
+      const candidateCost = input.costOf(result);
+      const known = (input.costKnown?.(result) ?? true)
+        && Number.isSafeInteger(candidateCost)
+        && candidateCost >= 0;
+      const spentMicros = known ? candidateCost : expectedMicros;
+      input.bundle.recordCharge(spentMicros, !known);
+      charged = true;
+      try {
+        await settleConnectorBudget(principal, reservation.id, known
+          ? { status: "settled", actualCostMicros: String(spentMicros) }
+          : { status: "uncertain" });
+      } catch (error) {
+        try {
+          await settleConnectorBudget(principal, reservation.id, { status: "uncertain" });
+        } catch { /* Keep the original settlement error. */ }
+        throw error;
+      }
+      return { result, spentMicros, actualMicros: known ? candidateCost : null, skippedSettle: false };
+    } catch (error) {
+      if (!charged) {
+        // A provider throw is ambiguous once dispatch has begun; retain the estimate.
+        const estimate = expectedMicros;
+        input.bundle.recordCharge(estimate, true);
+        try {
+          await settleConnectorBudget(principal, reservation.id, { status: "uncertain" });
+        } catch { /* The charge was recorded; preserve the original failure. */ }
+      }
+      throw error;
+    }
+  }
   const budget = await projectConnectorBudget(principal);
   if (!budget.configured || !budget.allowanceMicros || budget.currency !== "USD") {
     throw new ConnectorError("A USD research allowance is required before paid collection", 409);
@@ -106,32 +212,55 @@ export async function withResearchBudget<T>(
     currency: "USD",
     operation: input.operation,
     detail: input.detail,
-  });
-  const alreadySettled = reservation.status !== "RESERVED";
+  }, { requireNew: true });
+  const reservedMicros = Math.min(
+    input.expectedMicros ?? Number(budget.maxOperationMicros ?? 0),
+    Number(budget.maxOperationMicros ?? 0),
+  );
+  let dispatched = false;
   try {
-    const result = await input.run();
-    const spentMicros = input.costOf(result);
-    if (!alreadySettled) {
-      await settleConnectorBudget(principal, reservation.id, { status: "settled", actualCostMicros: String(spentMicros) });
+    try {
+      await input.beforeDispatch?.();
+    } catch (error) {
+      try {
+        await settleConnectorBudget(principal, reservation.id, { status: "released", detail: { reason: "before_dispatch_failed" } });
+      } catch { /* Keep the reservation if release could not be confirmed. */ }
+      throw error;
     }
-    return { result, spentMicros, skippedSettle: alreadySettled };
+    dispatched = true;
+    const result = await input.run();
+    const candidateCost = input.costOf(result);
+    const known = (input.costKnown?.(result) ?? true)
+      && Number.isSafeInteger(candidateCost)
+      && candidateCost >= 0;
+    if (known) {
+      const spentMicros = candidateCost;
+      await settleConnectorBudget(principal, reservation.id, { status: "settled", actualCostMicros: String(spentMicros) });
+      return { result, spentMicros, actualMicros: spentMicros, skippedSettle: false };
+    }
+    await settleConnectorBudget(principal, reservation.id, { status: "uncertain" });
+    return { result, spentMicros: reservedMicros, actualMicros: null, skippedSettle: false };
   } catch (error) {
-    if (!alreadySettled) {
-      await settleConnectorBudget(principal, reservation.id, { status: "released", detail: { reason: "provider_failure" } });
+    if (dispatched) {
+      try {
+        await settleConnectorBudget(principal, reservation.id, { status: "uncertain" });
+      } catch { /* The reservation remains committed if uncertainty cannot be recorded. */ }
     }
     throw error;
   }
 }
 
 export async function collectKeywordMetrics(db: CollectionDb, input: CollectionInput): Promise<CollectionOutput> {
-  const { result: overview, spentMicros: spent } = await withResearchBudget(input.projectId, {
+  if (input.bundle && input.siteId !== input.bundle.siteId) throw new ConnectorError("Bundle site does not match collection site", 409);
+  const { result: overview, spentMicros: spent, actualMicros } = await withResearchBudget(input.projectId, {
     operation: "dataforseo:keyword_metrics",
     detail: {
-      queries: input.queries.slice(0, 20),
+      queries: input.bundle ? input.queries : input.queries.slice(0, 20),
       locale: `${input.languageCode}:${input.locationCode}`,
       attempt: input.attempt ?? null,
     },
     expectedMicros: 20_000,
+    bundle: input.bundle,
     run: () =>
       executeDataForSeoKeywordOverview({
         projectId: input.projectId,
@@ -140,6 +269,7 @@ export async function collectKeywordMetrics(db: CollectionDb, input: CollectionI
         locationCode: input.locationCode,
       }),
     costOf: (result) => microsOf(result.costMicros),
+    costKnown: (result) => result.costMicros != null,
   });
   const raw = await db.rawProviderResponse.create({
     data: {
@@ -150,7 +280,7 @@ export async function collectKeywordMetrics(db: CollectionDb, input: CollectionI
       locale: `${input.languageCode}:${input.locationCode}`,
       requestedAt: new Date(),
       deliveredAt: new Date(),
-      costMicros: BigInt(spent),
+      costMicros: actualMicros === null ? null : BigInt(actualMicros),
       status: "succeeded",
       payload: overview.result as never,
     },
@@ -204,6 +334,7 @@ export async function collectKeywordDiscovery(
   db: CollectionDb,
   input: CollectionInput
 ): Promise<CollectionOutput> {
+  if (input.bundle && input.siteId !== input.bundle.siteId) throw new ConnectorError("Bundle site does not match collection site", 409);
   const evidence: CollectedEvidence[] = [];
   let spent = 0;
   const locale = `${input.languageCode}:${input.locationCode}`;
@@ -235,12 +366,15 @@ export async function collectKeywordDiscovery(
 
   for (const seed of input.queries) {
     for (const source of sources) {
-      const { result, spentMicros } = await withResearchBudget(input.projectId, {
+      if (input.discoveryProduct && input.discoveryProduct !== source.product) continue;
+      const { result, spentMicros, actualMicros } = await withResearchBudget(input.projectId, {
         operation: `dataforseo:${source.product}`,
-        detail: { seed, locale, attempt: input.attempt ?? null },
+        detail: { ...(input.bundle ? { queries: input.queries } : {}), seed, locale, attempt: input.attempt ?? null },
         expectedMicros: 12_000,
+        bundle: input.bundle,
         run: () => source.run(seed),
         costOf: (value) => microsOf(value.costMicros),
+        costKnown: (value) => value.costMicros != null,
       });
       spent += spentMicros;
       const raw = await db.rawProviderResponse.create({
@@ -252,7 +386,7 @@ export async function collectKeywordDiscovery(
           locale,
           requestedAt: new Date(),
           deliveredAt: new Date(),
-          costMicros: BigInt(spentMicros),
+          costMicros: actualMicros === null ? null : BigInt(actualMicros),
           status: "succeeded",
           payload: result.result as never,
         },
@@ -285,20 +419,23 @@ export async function collectKeywordDiscovery(
 }
 
 export async function collectSerpSnapshots(db: CollectionDb, input: CollectionInput): Promise<CollectionOutput> {
+  if (input.bundle && input.siteId !== input.bundle.siteId) throw new ConnectorError("Bundle site does not match collection site", 409);
   const evidence: CollectedEvidence[] = [];
   let spent = 0;
   const domain = (input.domain ?? "").replace(/^www\./, "");
 
   for (const query of input.queries) {
-    const { result: serp, spentMicros: callSpent } = await withResearchBudget(input.projectId, {
+    const { result: serp, spentMicros: callSpent, actualMicros } = await withResearchBudget(input.projectId, {
       operation: "dataforseo:serp_snapshot",
       detail: {
+        ...(input.bundle ? { queries: input.queries } : {}),
         query,
         locale: `${input.languageCode}:${input.locationCode}`,
         device: input.device ?? "desktop",
         attempt: input.attempt ?? null,
       },
       expectedMicros: 5_000,
+      bundle: input.bundle,
       run: () =>
         executeDataForSeoOrganicSerp({
           projectId: input.projectId,
@@ -308,6 +445,7 @@ export async function collectSerpSnapshots(db: CollectionDb, input: CollectionIn
           device: input.device,
         }),
       costOf: (result) => microsOf(result.costMicros),
+      costKnown: (result) => result.costMicros != null,
     });
     spent += callSpent;
     const raw = await db.rawProviderResponse.create({
@@ -319,7 +457,7 @@ export async function collectSerpSnapshots(db: CollectionDb, input: CollectionIn
         locale: `${input.languageCode}:${input.locationCode}`,
         requestedAt: new Date(),
         deliveredAt: new Date(),
-        costMicros: BigInt(microsOf(serp.costMicros)),
+        costMicros: actualMicros === null ? null : BigInt(actualMicros),
         status: "succeeded",
         payload: serp.result as never,
       },

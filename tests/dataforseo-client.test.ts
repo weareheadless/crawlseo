@@ -18,6 +18,7 @@ import {
   executeDataForSeoOrganicSerp,
   executeDataForSeoRelatedKeywords,
   getDataForSeoLocaleCatalog,
+  resolveDataForSeoLocale,
   parseDataForSeoLocaleCatalog,
 } from "@/lib/dataforseo/client";
 
@@ -210,6 +211,48 @@ describe("DataForSEO grant resolution", () => {
     expect(mockDb.projectApiKeyGrant.update).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: "grant-1" } })
     );
+  });
+
+  it("awaits beforeDispatch immediately before the locale catalog request", async () => {
+    mockDb.projectApiKeyGrant.findFirst.mockResolvedValue({
+      id: "grant-dispatch-check",
+      apiKey: null,
+      providerCredential: {
+        status: "ACTIVE",
+        encryptedLogin: "platform-login-ciphertext",
+        encryptedPassword: "platform-password-ciphertext",
+      },
+    });
+    const order: string[] = [];
+    const fetchMock = vi.fn().mockImplementation(async () => {
+      order.push("fetch");
+      return {
+        ok: true,
+        json: async () => ({
+          status_code: 20000,
+          tasks: [{
+            status_code: 20000,
+            result: [{
+              location_code: 2840,
+              location_type: "Country",
+              country_iso_code: "US",
+              available_languages: [{ language_code: "en", available_sources: ["google"] }],
+            }],
+          }],
+        }),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const beforeDispatch = vi.fn(async () => {
+      await Promise.resolve();
+      order.push("guard");
+    });
+
+    await expect(resolveDataForSeoLocale("project-1", "en", "US", beforeDispatch))
+      .resolves.toMatchObject({ languageCode: "en", country: "US", locationCode: 2840 });
+
+    expect(order).toEqual(["guard", "fetch"]);
+    expect(beforeDispatch).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a task-level provider error even when the envelope is successful", async () => {
@@ -434,6 +477,77 @@ describe("DataForSEO organic SERP contract", () => {
       device: "desktop",
       os: "windows",
       depth: 20,
+    }]);
+  });
+
+  it("retains complete organic feature evidence, including flat and grouped local packs and AI Overview citations", async () => {
+    const longUrl = `https://rank.example/${"full-path-".repeat(300)}`;
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        status_code: 20000,
+        tasks: [{
+          id: "provider-serp-full",
+          status_code: 20000,
+          cost: 0.001,
+          result: [{
+            keyword: `complete query ${"word ".repeat(40)}`,
+            datetime: "2026-08-29 10:00:00 +00:00",
+            item_types: ["organic", "people_also_ask", "related_searches", "local_pack", "ai_overview"],
+            items: [
+              ...Array.from({ length: 22 }, (_, index) => ({
+                type: "organic", rank_group: index + 1, rank_absolute: index + 1,
+                domain: "rank.example", title: `Result ${index + 1}`, url: longUrl, description: "full description",
+              })),
+              { type: "people_also_ask", items: Array.from({ length: 12 }, (_, index) => ({
+                title: `Question ${index + 1}`, url: `https://answers.example/${index + 1}`,
+              })) },
+              { type: "related_searches", items: Array.from({ length: 14 }, (_, index) => ({ title: `Related ${index + 1}` })) },
+              {
+                type: "local_pack", title: "Flat place", url: "https://place.example/flat",
+                rating: { value: 4.6, votes_count: 93 }, rank_group: 2, rank_absolute: 4, place_id: "place-flat",
+                items: [
+                  { title: "Flat place", url: "https://place.example/flat", rating: { value: 4.6, votes_count: 93 }, place_id: "place-flat" },
+                  { title: "Nested place", url: "https://place.example/nested", rating: 4.2, rank_absolute: 5, place_id: "place-nested" },
+                ],
+              },
+              { type: "ai_overview", text: "Answer with [a citation](https://citation.example/path).", references: [
+                { url: "https://reference.example/one", items: [{ source_url: "https://reference.example/two" }] },
+              ] },
+            ],
+          }],
+        }],
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { result } = await executeDataForSeoOrganicSerp({
+      projectId: "project-1", keyword: "complete query", languageCode: "en", locationCode: 2840,
+    });
+
+    expect(result.query).toBe(`complete query ${"word ".repeat(40)}`);
+    expect(result.organic).toHaveLength(22);
+    expect(result.organic[0].url).toBe(longUrl);
+    expect(result.peopleAlsoAsk).toHaveLength(12);
+    expect(result.peopleAlsoAsk[11]).toEqual({ question: "Question 12", url: "https://answers.example/12" });
+    expect(result.relatedSearches).toHaveLength(14);
+    expect(result.localPack).toEqual([
+      {
+        title: "Flat place", url: "https://place.example/flat", rating: 4.6,
+        rank: 2, rankAbsolute: 4, reviewCount: 93, placeId: "place-flat",
+      },
+      {
+        title: "Nested place", url: "https://place.example/nested", rating: 4.2,
+        rankAbsolute: 5, placeId: "place-nested",
+      },
+    ]);
+    expect(result.aiOverviews).toEqual([{
+      text: "Answer with [a citation](https://citation.example/path).",
+      citations: [
+        "https://reference.example/one",
+        "https://reference.example/two",
+        "https://citation.example/path",
+      ],
     }]);
   });
 

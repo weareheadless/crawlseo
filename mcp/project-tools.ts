@@ -690,7 +690,7 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
         status: z
           .enum(["detected", "accepted", "in_progress", "delivered", "parked", "rejected", "closed"])
           .optional()
-          .describe("Restrict to one workflow state; counts stay whole-project."),
+          .describe("Restrict to one workflow state; counts cover the whole site."),
         evidence_class: z
           .enum(["measured", "estimated", "technical", "hypothesis"])
           .optional()
@@ -755,11 +755,12 @@ export function createProjectMcpServer(principal: ServicePrincipalContext): McpS
     async ({ opportunity_id }) => {
       try {
         requireProjectScope(principal, "connector:read");
+        const site = await projectSite(projectId);
         try {
-          return success(await readWorkBrief(db as never, projectId, opportunity_id));
+          return success(await readWorkBrief(db as never, projectId, site.id, opportunity_id));
         } catch (error) {
           if (!(error instanceof ExecutionError) || error.status !== 404) throw error;
-          const initiative = await readInitiativeWorkBrief(db as never, projectId, opportunity_id);
+          const initiative = await readInitiativeWorkBrief(db as never, projectId, site.id, opportunity_id);
           if (!initiative) throw error;
           return success(initiative);
         }

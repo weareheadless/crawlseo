@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import type { ResearchCadence } from "@/lib/research/policy";
 
 export type LocalDate = { year: number; month: number; day: number };
@@ -56,6 +57,29 @@ export function researchCadenceWindow(cadence: ResearchCadence, now: Date, timeZ
   return { key: `${cadence}:${formatDate(start)}`, start: localMidnightUtc(start, timeZone), end: localMidnightUtc(end, timeZone) };
 }
 
+export function researchMonthBounds(now: Date, timeZone: string) {
+  const { start, end } = researchCadenceWindow("monthly", now, timeZone);
+  return { start, end };
+}
+
+// Only ordinary research tasks occupy these slots. The same table also holds
+// derived reports, provider receipts and article lookups with separate limits.
+export function researchTaskBudgetWhere(
+  siteId: string, projectId: string | null, createdAt: Date, timeZone: string, throughRunId?: string,
+): Prisma.ResearchRunWhereInput {
+  const { start, end } = researchMonthBounds(createdAt, timeZone);
+  return {
+    projectId, siteId, promptVersion: "research-v1", kind: { in: ["MARKET", "MIXED", "SEO"] },
+    createdAt: { gte: start, lt: end },
+    // Dispatch checks this run's position, including itself. A later request
+    // cannot displace a previously admitted task, even in a legacy backlog.
+    ...(throughRunId && { OR: [
+      { createdAt: { lt: createdAt } },
+      { createdAt, id: { lte: throughRunId } },
+    ] }),
+  };
+}
+
 /**
  * The idempotency key of one site's monthly evidence bundle.
  *
@@ -64,4 +88,11 @@ export function researchCadenceWindow(cadence: ResearchCadence, now: Date, timeZ
  */
 export function bundleKey(siteId: string, month: string): string {
   return `monthly:${siteId}:${month}:bundle`;
+}
+
+/** Older receipts predate domain recording. Any recorded domain must agree. */
+export function matchesBundleDomain(run: { report: unknown; brief: unknown }, domain: string): boolean {
+  const report = run.report as { bundle?: { domain?: unknown } } | null;
+  const brief = run.brief as { domain?: unknown } | null;
+  return [report?.bundle?.domain, brief?.domain].every((value) => value === undefined || value === domain);
 }

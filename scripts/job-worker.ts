@@ -23,6 +23,7 @@ import { runPrelaunchResearch } from "@/lib/dataforseo/prelaunch-runner";
 import { runArticleKeywordResearch } from "@/lib/dataforseo/article-research";
 import { runResearchRun } from "@/lib/research/runner";
 import { runPipelineJob } from "@/lib/jobs/research-pipeline-job";
+import { bundleStillEligible } from "@/lib/jobs/bundle-eligibility";
 import { runAgentTask } from "@/lib/agent-tasks/runner";
 import { resumeWixPageDelivery, runWixPageTask } from "@/lib/agent-tasks/wix-page";
 import { reconcileEditorialArticleTask } from "@/lib/editorial-service/article-task";
@@ -31,9 +32,7 @@ import { bridgeKeywordRunToEvidence, releaseBridgedRunResult } from "@/lib/dataf
 import { syncArticleRunToResearchRun } from "@/lib/dataforseo/run-shadow";
 import { bridgePrelaunchRunToEvidence, bridgeSeoResearchRunToEvidence } from "@/lib/dataforseo/seo-research-evidence";
 import { runJoinFollowUps } from "@/lib/funnel/join-runner";
-import { ensureTenantAnalysis } from "@/lib/tenants/analysis";
 import { runSiteCycle } from "@/lib/jobs/site-cycle";
-import { BundleError, runMonthlyBundle } from "@/lib/research/monthly-bundle";
 import { runMonthlySiteReview } from "@/lib/reports/monthly-review-run";
 import { reapStaleResearchRuns } from "@/lib/research/recovery";
 import { formatPlanCollision, refreshPlanForSite } from "@/lib/plan/refresh";
@@ -98,7 +97,7 @@ class JobExecutionError extends Error {
   readonly code: string;
   readonly defer: boolean;
 
-  constructor(code: string, defer = false) {
+  constructor(code: string, defer = false, readonly terminal = false) {
     super(code);
     this.code = code;
     this.defer = defer;
@@ -221,89 +220,49 @@ async function executeJob(
       }
       return;
     }
-    case JobKind.RESEARCH_RUN: {
-      if (!job.siteId) throw new JobExecutionError("RESEARCH_SITE_REQUIRED");
-      // The monthly cycle queues the ordered research pipeline on the same job
-      // kind, so no schema change is needed. It carries `pipeline: "monthly"`
-      // and no research run id, because there is no single run to execute.
-      if (text(payload.pipeline, "") === "monthly") {
-        const outcome = await runPipelineJob(db, {
+    case JobKind.RESEARCH_RUN:
+    case JobKind.BUNDLE: {
+      if (!job.siteId) throw new JobExecutionError(`${job.kind}_SITE_REQUIRED`);
+      if (job.kind === JobKind.RESEARCH_RUN && payload.pipeline !== "monthly") {
+        const researchRunId = text(payload.researchRunId, "");
+        if (!researchRunId) throw new JobExecutionError("RESEARCH_RUN_ID_REQUIRED");
+        await runResearchRun(researchRunId, {
           siteId: job.siteId,
-          month: typeof payload.month === "string" ? payload.month : undefined,
-          approval: typeof payload.approval === "string" ? payload.approval : null,
+          ...(projectId ? { projectId } : {}),
+          lease: { jobId: job.id, workerId, attempt: job.attempts },
         });
-        console.log(
-          `[CrawlSEO worker] research pipeline for site ${job.siteId}: ${outcome.status} — ${outcome.detail}`
-        );
-        // A blocked stage needs an approval reference, which no retry supplies.
-        // A failed stage is a real fault and is retried; a partial is reported.
-        if (outcome.status === "failed" && !outcome.terminal) {
-          throw new JobExecutionError("RESEARCH_PIPELINE_FAILED");
-        }
         return;
       }
-      const researchRunId = text(payload.researchRunId, "");
-      if (!researchRunId) throw new JobExecutionError("RESEARCH_RUN_ID_REQUIRED");
-      await runResearchRun(researchRunId);
-      // A scheduled run is the monthly one: collect the how leg for the gaps it
-      // found, inside a bounded share of the monthly allowance. Manual runs stay
-      // free so a test does not spend.
-      const scheduled = await db.researchRun.findUnique({
-        where: { id: researchRunId },
-        select: { trigger: true, projectId: true, siteId: true, brief: true },
-      });
-      // The scheduled pass runs the same tenant pipeline every other entry point
-      // runs, so a monthly run and a manual one cannot diverge.
-      if (scheduled?.siteId) {
-        try {
-          const analysis = await ensureTenantAnalysis(db as never, scheduled.siteId, {
-            apply: true,
-            maxJoinSpendMicros: 300_000,
-            maxAcquisitionSpendMicros: 300_000,
-          });
-          const joins = analysis.steps.find((step) => step.step === "joins");
-          const acquisition = analysis.steps.find((step) => step.step === "acquisition");
-          console.log(
-            `[CrawlSEO worker] tenant analysis after scheduled run: acquisition ${acquisition?.detail ?? "not run"}; ${joins?.detail ?? "no join step"}`
-          );
-        } catch (error) {
-          console.error("[CrawlSEO worker] scheduled tenant analysis failed", error);
-        }
-      }
-      return;
-    }
-    case JobKind.BUNDLE: {
-      if (!job.siteId) throw new JobExecutionError("BUNDLE_SITE_REQUIRED");
+      // Older RESEARCH_RUN pipeline jobs and all retries can only repair
+      // downstream work. An incomplete receipt requires a separate decision.
       const month = text(payload.month, "");
-      if (!month) throw new JobExecutionError("BUNDLE_MONTH_REQUIRED");
-      let result: Awaited<ReturnType<typeof runMonthlyBundle>>;
-      try {
-        result = await runMonthlyBundle(db, {
-          siteId: job.siteId,
-          month,
-          mode: "execute",
-          approval: text(payload.approval, `scheduled:site-cycle:${month}`),
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new JobExecutionError("BUNDLE_MONTH_REQUIRED", false, true);
+      if (!projectId) throw new JobExecutionError("BUNDLE_PROJECT_REQUIRED", false, true);
+      const siteId = job.siteId;
+      const checkScheduledPurchase = async () => {
+        if (job.kind !== JobKind.BUNDLE || job.attempts !== 1 ||
+            job.idempotencyKey !== `cycle:${month}:bundle` || payload.approval !== `scheduled:site-cycle:${month}` ||
+            (payload.reuseOnly !== undefined && payload.reuseOnly !== false)) return false;
+        if (!await bundleStillEligible(db, siteId, projectId, payload)) return false;
+        // Planning, inference and prior calls can outlast the original claim.
+        return !!await db.job.findUnique({
+          where: {
+            id: job.id, siteId, projectId, kind: JobKind.BUNDLE, idempotencyKey: job.idempotencyKey,
+            status: "RUNNING", attempts: 1, leaseOwner: workerId, leaseExpiresAt: { gt: new Date() },
+            payload: { equals: job.payload! },
+          },
+          select: { id: true },
         });
-      } catch (error) {
-        // A refusal is a fact about the tenant (no market, no credentials, over
-        // cap), not a transient crash. Reporting it as JOB_EXECUTION_FAILED hid
-        // the reason from the cycle and from the owner; the message is the point.
-        if (error instanceof BundleError) {
-          throw new JobExecutionError(`BUNDLE_REFUSED_${error.exitCode}: ${error.message.slice(0, 200)}`);
-        }
-        throw error;
-      }
-      if (result.status === "failed" || result.status === "refused") {
-        // A refused bundle (budget, credentials, plan) is not retried blindly:
-        // the plan is rebuilt on the next cycle with the current facts.
-        throw new JobExecutionError(`BUNDLE_${result.error?.slice(0, 80) || result.status.toUpperCase()}`);
-      }
-      if (result.runId) {
-        try {
-          await refreshFunnelForSite(db, job.siteId, { detectedBy: "bundle-job" });
-        } catch (error) {
-          console.error("[CrawlSEO worker] funnel refresh after bundle failed", error);
-        }
+      };
+      const purchaseAllowed = await checkScheduledPurchase();
+      const outcome = await runPipelineJob(db, {
+        siteId, projectId, month, domain: text(payload.domain, "") || undefined,
+        approval: text(payload.approval, ""),
+        purchaseAllowed, checkScheduledPurchase: purchaseAllowed ? checkScheduledPurchase : undefined,
+      });
+      console.log(`[CrawlSEO worker] monthly pipeline for ${job.siteId}: ${outcome.detail}`);
+      if (outcome.status !== "completed") {
+        throw new JobExecutionError(`PIPELINE_${outcome.status.toUpperCase()}: ${outcome.detail}`, false, outcome.terminal);
       }
       return;
     }
@@ -348,7 +307,9 @@ async function executeJob(
     case JobKind.EDITORIAL_ARTICLE: {
       const agentTaskId = text(payload.agentTaskId, "");
       if (!agentTaskId) throw new JobExecutionError("AGENT_TASK_ID_REQUIRED");
-      const outcome = await reconcileEditorialArticleTask(agentTaskId);
+      const postId = text(payload.postId, "");
+      if (!postId || !job.siteId) throw new JobExecutionError("EDITORIAL_SCOPE_REQUIRED");
+      const outcome = await reconcileEditorialArticleTask(agentTaskId, { siteId: job.siteId, postId });
       // Editorial is slow on purpose: it fetches, writes and verifies. Polling
       // is not a failed attempt, so it is deferred rather than retried.
       if (outcome === "waiting") throw new JobExecutionError("EDITORIAL_STILL_WRITING", true);
@@ -358,7 +319,8 @@ async function executeJob(
       if (!job.siteId) throw new JobExecutionError("AGENT_SITE_REQUIRED");
       const agentTaskId = text(payload.agentTaskId, "");
       if (!agentTaskId) throw new JobExecutionError("AGENT_TASK_ID_REQUIRED");
-      await resumeWixPageDelivery(agentTaskId);
+      const result = await resumeWixPageDelivery(agentTaskId, job.siteId, text(payload.claimId, "") || undefined);
+      if (result.status === "failed") throw new JobExecutionError("WIX_DELIVERY_FAILED");
       return;
     }
     case JobKind.ARTICLE_KEYWORD_RESEARCH: {
@@ -440,7 +402,11 @@ export async function processNextJob(options: { jobId?: string } = {}): Promise<
       await deferJob(job, workerId, code, job.kind === JobKind.EDITORIAL_ARTICLE ? 30 : 120);
     } else {
       if (syncRun.id) await failSyncRun(syncRun.id, code, code).catch(() => undefined);
-      await failJob(job, workerId, code);
+      if (error instanceof JobExecutionError && error.terminal) {
+        await failJob(job, workerId, code, { terminal: true });
+      } else {
+        await failJob(job, workerId, code);
+      }
     }
   } finally {
     clearInterval(heartbeat);
@@ -478,8 +444,9 @@ export async function main(): Promise<void> {
       const results = await runSiteCycle(db);
       const queued = results.flatMap((site) => site.stages.filter((stage) => stage.status === "queued").map((stage) => `${site.domain}:${stage.stage}`));
       const failed = results.flatMap((site) => site.stages.filter((stage) => stage.status === "failed").map((stage) => `${site.domain}:${stage.stage}=${stage.detail}`));
-      if (queued.length || failed.length) {
-        console.log(`[CrawlSEO worker] site cycle: ${queued.length} queued, ${failed.length} failed`, JSON.stringify({ queued, failed }));
+      const partial = results.flatMap((site) => site.stages.filter((stage) => stage.status === "partial").map((stage) => `${site.domain}:${stage.stage}=${stage.detail}`));
+      if (queued.length || failed.length || partial.length) {
+        console.log(`[CrawlSEO worker] site cycle: ${queued.length} queued, ${failed.length} failed, ${partial.length} partial`, JSON.stringify({ queued, failed, partial }));
       }
     } catch (error) {
       console.error("[CrawlSEO worker] site cycle failed", error instanceof Error ? error.message : "unknown");

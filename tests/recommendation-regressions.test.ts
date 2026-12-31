@@ -333,18 +333,22 @@ describe("structural recommendation regressions", () => {
   });
 
   it("refuses a stale decision at acceptance and accepts the current one", async () => {
-    const decision = decide(packet(), model());
+    const archived = packet();
+    const decision = decide(archived, model());
     const store = new Map<string, Record<string, unknown>>([
       [
         "op1",
         {
           id: "op1",
           projectId: "p1",
+          siteId: "s1",
           status: "detected",
           type: "O13_user_pain_point",
           title: "Fitted wardrobe cost",
           summary: "Customers ask what a fitted wardrobe costs.",
           scoreInputs: {},
+          dedupKey: decision.dedupKey,
+          recommendationEvidenceId: "e1",
           recommendationDecision: decision,
           recommendationFingerprint: "fp-1",
         },
@@ -352,6 +356,13 @@ describe("structural recommendation regressions", () => {
     ]);
     const tasks: Array<Record<string, unknown>> = [];
     const db = {
+      evidenceRecord: {
+        findUnique: vi.fn(async () => ({ dimensions: {
+          findingId: decision.candidateId,
+          recommendationDecisionJson: JSON.stringify(decision),
+          recommendationFinalPacketJson: JSON.stringify(archived),
+        } })),
+      },
       opportunity: {
         findUnique: vi.fn(async () => store.get("op1") ?? null),
         updateMany: vi.fn(async (args: { data: Record<string, unknown> }) => {
@@ -373,6 +384,7 @@ describe("structural recommendation regressions", () => {
         assignedTo: "dana",
         expectedDecisionId: decision.decisionId,
         expectedProjectId: "p1",
+        expectedSiteId: "s1",
         recommendationDecision: { ...decision, decisionId: "decision-stale" },
       })
     ).rejects.toThrow(/changed since this page was loaded/);
@@ -380,8 +392,9 @@ describe("structural recommendation regressions", () => {
     const taskId = await acceptOpportunityIntoTask(db as never, "op1", {
       title: "Update the page",
       assignedTo: "dana",
-      expectedDecisionId: decision.decisionId,
       expectedProjectId: "p1",
+      expectedSiteId: "s1",
+      expectedDecisionId: decision.decisionId,
       recommendationDecision: decision,
     });
     expect(taskId).toBe("task-1");

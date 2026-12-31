@@ -201,12 +201,6 @@ export type BusinessKnowledgeSplit = {
   unconfirmedFields: Record<string, unknown>;
 };
 
-function fieldRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-}
-
 function sameFact(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
@@ -246,22 +240,23 @@ export async function readBusinessKnowledgeSplit(
     },
   });
   if (!document) return null;
-  const revisions = Array.isArray(document.revisions) ? document.revisions : [];
-  const latest = revisions.find((row) => row.revision === document.revision) ?? revisions[0] ?? null;
-  const acceptedMatch = document.acceptedRevision == null
-    ? null
-    : revisions.find((row) => row.revision === document.acceptedRevision) ?? null;
-  // Some lightweight callers hand back one snapshot without revision numbers;
-  // when it is also the accepted pin, that snapshot is the accepted revision.
-  const accepted = acceptedMatch
-    ?? (document.acceptedRevision != null && document.acceptedRevision === document.revision ? latest : null);
-  const latestFields = fieldRecord(latest?.fields);
-  const acceptedFields = fieldRecord(accepted?.fields);
-  const acceptedIsLatest = Boolean(accepted && latest && (accepted === latest || accepted.revision === latest.revision));
+  const snapshot = (revision: number, kind: string): Record<string, unknown> => {
+    const fields = document.revisions?.find((row) => row.revision === revision)?.fields;
+    if (!Number.isInteger(revision) || revision < 1 || revision > document.revision ||
+      !fields || typeof fields !== "object" || Array.isArray(fields)) {
+      throw new Error(`The ${kind} business knowledge revision is missing or malformed`);
+    }
+    return fields;
+  };
+  const latestFields = snapshot(document.revision, "working");
+  const acceptedFields = document.acceptedRevision == null ? {} : snapshot(document.acceptedRevision, "accepted");
+  const acceptedIsLatest = document.acceptedRevision === document.revision;
   const trustedFields: Record<string, unknown> = {};
   const unconfirmedFields: Record<string, unknown> = {};
 
   for (const [field, value] of Object.entries(latestFields)) {
+    // Measurement coordinates have their own site-scoped, accepted-only reader.
+    if (field === "mapsPoints") continue;
     const acceptedValue = field in acceptedFields ? acceptedFields[field] : undefined;
     if (acceptedIsLatest || (acceptedValue !== undefined && sameFact(acceptedValue, value))) {
       trustedFields[field] = value;
@@ -277,6 +272,7 @@ export async function readBusinessKnowledgeSplit(
     }
   }
   for (const [field, value] of Object.entries(acceptedFields)) {
+    if (field === "mapsPoints") continue;
     if (!(field in latestFields)) trustedFields[field] = value;
   }
 
@@ -312,11 +308,11 @@ export async function businessKnowledgeFields(
  */
 async function measuredAudienceCountries(
   keyword: Pick<PrismaClient, "keyword">["keyword"],
-  siteId: string
+  site: { id: string; projectId: string | null; domain: string }
 ): Promise<string[]> {
   try {
     const rows = await keyword.findMany({
-      where: { siteId, country: { not: "" } },
+      where: { siteId: site.id, site: { projectId: site.projectId, domain: site.domain, retiredAt: null }, country: { not: "" } },
       select: { country: true, impressions: true },
     });
     // Both helpers live in the research layer; imported lazily here so the site-context
@@ -333,18 +329,24 @@ async function measuredAudienceCountries(
 
 export async function resolveSiteContext(db: ContextDb, siteId: string): Promise<SiteContext> {
   const site = await db.site.findUnique({
-    where: { id: siteId },
+    where: { id: siteId, retiredAt: null, OR: [{ projectId: null }, { project: { retiredAt: null } }] },
     select: { id: true, projectId: true, domain: true },
   });
   if (!site) throw new Error(`Site ${siteId} not found`);
 
   const [profile, fields] = await Promise.all([
     db.siteProfile.findUnique({
-      where: { siteId },
-      select: { language: true, topics: true, audience: true, constraints: true },
+      where: {
+        siteId, OR: [{ projectId: null }, { projectId: site.projectId }],
+        site: { projectId: site.projectId, domain: site.domain, retiredAt: null },
+      },
+      select: { projectId: true, language: true, topics: true, audience: true, constraints: true },
     }),
     businessKnowledgeFields(db, site.projectId),
   ]);
+  if (profile?.projectId != null && profile.projectId !== site.projectId) {
+    throw new Error("Site profile belongs to a different project");
+  }
 
   const constraints = profile?.constraints && typeof profile.constraints === "object" && !Array.isArray(profile.constraints)
     ? profile.constraints as Record<string, unknown>
@@ -423,7 +425,7 @@ export async function resolveSiteContext(db: ContextDb, siteId: string): Promise
   //
   // Additive and best-effort: a stated country still leads, and a read failure leaves the
   // declared set exactly as it was.
-  const measuredCountries = db.keyword ? await measuredAudienceCountries(db.keyword, site.id) : [];
+  const measuredCountries = db.keyword ? await measuredAudienceCountries(db.keyword, site) : [];
   const audienceCountries = [
     ...new Set([audienceCountry, ...declaredMarkets, ...measuredCountries].filter((code): code is string => Boolean(code))),
   ];

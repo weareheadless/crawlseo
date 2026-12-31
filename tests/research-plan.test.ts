@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   buildResearchPlanPrompt,
   parseResearchPlan,
+  readStoredResearchPlan,
+  planSignalTruncations,
   RESEARCH_LENS_CATALOG,
   ResearchPlanError,
   type ResearchQuestion,
@@ -124,30 +126,22 @@ describe("research plan parsing", () => {
     expect(result.dropped).toHaveLength(2);
   });
 
-  it("requires at least three usable questions", () => {
-    expect(() => parseResearchPlan(rawPlan([question(), question({ id: "q2", lens: "voice" })]), meta())).toThrow(ResearchPlanError);
+  it("rejects an empty investigation", () => {
+    expect(() => parseResearchPlan(rawPlan([]), meta())).toThrow(ResearchPlanError);
   });
 
-  it("requires a buyer-voice question", () => {
-    expect(() =>
-      parseResearchPlan(
-        rawPlan([
-          question({ id: "q1", lens: "demand" }),
-          question({ id: "q2", lens: "competitor" }),
-          question({ id: "q3", lens: "market" }),
-        ]),
-        meta(),
-      ),
-    ).toThrow(/buyer-voice/);
+  it("round trips a single investigator-selected lens without requiring unrelated questions", () => {
+    const { plan } = parseResearchPlan(rawPlan([question({ lens: "competitor", sources: ["competitor"] })]), meta());
+    expect(readStoredResearchPlan(plan)?.questions).toMatchObject([{ lens: "competitor" }]);
   });
 
   it("refuses more than two paid demand questions", () => {
     expect(() =>
       parseResearchPlan(
         rawPlan([
-          question({ id: "q1", lens: "demand" }),
-          question({ id: "q2", lens: "demand" }),
-          question({ id: "q3", lens: "demand" }),
+          question({ id: "q1", lens: "market", sources: ["demand"] }),
+          question({ id: "q2", lens: "competitor", sources: ["demand"] }),
+          question({ id: "q3", lens: "local", sources: ["demand"] }),
           question({ id: "q4", lens: "voice" }),
         ]),
         meta(),
@@ -317,6 +311,7 @@ describe("research plan prompt", () => {
         measured: 4,
         withoutHistory: 2,
         omitted: 1,
+        evidenceRowsOmitted: 0,
         notes: ["Demand trend: 1 comparable form(s) were left out; at most 12 rising, 12 falling and 8 flat are shown."],
       },
       firstPartyVoice: {
@@ -330,17 +325,16 @@ describe("research plan prompt", () => {
     }));
 
     expect(prompt).toContain("## Demand trend (paid keyword measurements)");
-    expect(prompt).toContain('rising +50.0% · "lampe artisanale" · unknown locale · monthly estimate · 2026-10..2026-12 · 100 → 150 searches/month');
-    expect(prompt).toContain('falling -20.0% · "abat jour sur mesure" · unknown locale · estimate revision · 2026-09-01..2026-12-01');
-    expect(prompt).toContain("Demand forms compared: 4; with no comparable history: 2.");
-    expect(prompt).toContain("at most 12 rising, 12 falling and 8 flat are shown");
+    expect(prompt).toContain('rising · "lampe artisanale" · locale unknown · source unknown · observed unknown · monthly_series · 2026-10..2026-12 · 100 → 150 searches/month · +50.0%');
+    expect(prompt).toContain('falling · "abat jour sur mesure" · locale unknown · source unknown · observed unknown · measurement_delta · 2026-09-01..2026-12-01 · 100 → 80 searches/month · -20.0%');
+    expect(prompt).toContain("Demand forms compared: 4; with no comparable history: 2; omitted by overview caps: 1; evidence rows omitted by the evidence limit: 0.");
     expect(prompt).toContain("## First-party voice");
     expect(prompt).toContain("They fixed the burst pipe in two hours");
     expect(prompt).toContain("https://example.com/reviews");
     expect(prompt).toContain("never attribute a business statement to a customer");
   });
 
-  it("shows both directions when one side would fill the prompt on its own", () => {
+  it("shows every returned form, including flat, without ranking or truncation", () => {
     const rising = Array.from({ length: 6 }, (_, index) => ({
       query: `rising form ${index + 1}`,
       direction: "rising" as const,
@@ -353,7 +347,15 @@ describe("research plan prompt", () => {
     const prompt = promptFor(promptSignals({
       demandTrends: {
         rising,
-        flat: [],
+        flat: [{
+          query: "flat form",
+          direction: "flat" as const,
+          changePct: 4,
+          recentVolume: 104,
+          priorVolume: 100,
+          period: "2026-10..2026-12",
+          basis: "monthly_series" as const,
+        }],
         falling: [{
           query: "falling form",
           direction: "falling",
@@ -363,25 +365,25 @@ describe("research plan prompt", () => {
           period: "2026-10..2026-12",
           basis: "monthly_series",
         }],
-        measured: 7,
+        measured: 8,
         withoutHistory: 0,
         omitted: 0,
+        evidenceRowsOmitted: 0,
         notes: [],
       },
     }));
 
-    expect(prompt).toContain("Showing the 4 largest movements in each direction");
-    // The falling side must survive a site with more rising forms than the cap.
-    expect(prompt).toContain('falling -30.0% · "falling form"');
-    expect(prompt).toContain('rising +40.0% · "rising form 1"');
-    expect(prompt).not.toContain('"rising form 5"');
+    expect(prompt).not.toContain("Showing the");
+    expect(prompt).toContain('falling · "falling form"');
+    expect(prompt).toContain('"rising form 6"');
+    expect(prompt).toContain('"flat form"');
   });
 
   it("forbids claiming a trend or a quote when the signals carry none", () => {
     const prompt = promptFor(promptSignals());
 
     expect(prompt).toContain("## Demand trend (paid keyword measurements)");
-    expect(prompt).toContain("No comparable trend yet; do not claim a trend.");
+    expect(prompt).toContain("No comparable demand forms were returned.");
     expect(prompt).toContain("## First-party voice");
     expect(prompt).toContain("No testimonial or review passage was found in the site's own pages. Do not invent one.");
   });
@@ -403,12 +405,167 @@ describe("research plan prompt", () => {
         measured: 1,
         withoutHistory: 0,
         omitted: 0,
+        evidenceRowsOmitted: 0,
         notes: [],
       },
     }));
 
-    expect(prompt).toContain("moved within ±10%");
-    expect(prompt).toContain("do not claim a trend");
+    expect(prompt).toContain('"lampe artisanale"');
     expect(prompt).not.toContain("No comparable trend yet");
+  });
+
+  it("renders a zero baseline and comparable demand provenance as facts", () => {
+    const prompt = promptFor(promptSignals({
+      demandTrends: {
+        rising: [{
+          query: "new buyer phrase",
+          locale: "fr-FR",
+          producer: "provider-x",
+          product: "keyword_metrics",
+          observedAt: "2026-12-20T00:00:00.000Z",
+          evidenceIds: ["evidence-a", "evidence-b"],
+          priorPeriod: "2026-07..2026-09",
+          yearAgo: { period: "2025-07..2025-09", volume: 0, changePct: null },
+          direction: "rising",
+          changePct: null,
+          recentVolume: 60,
+          priorVolume: 0,
+          period: "2026-10..2026-12",
+          basis: "monthly_series",
+        }],
+        flat: [],
+        falling: [],
+        measured: 1,
+        withoutHistory: 0,
+        omitted: 0,
+        evidenceRowsOmitted: 0,
+        notes: [],
+      },
+    }));
+
+    expect(prompt).toContain('"new buyer phrase" · locale fr-FR · source provider-x/keyword_metrics');
+    expect(prompt).toContain("0 → 60 searches/month · change unknown");
+    expect(prompt).toContain("2025-07..2025-09: 0 searches/month (change unknown)");
+    expect(prompt).toContain("evidence evidence-a, evidence-b");
+  });
+
+  it("renders PAA and AI Overview evidence, citations, and exact individual measurement lines", () => {
+    const observation = {
+      query: "emergency plumber austin",
+      locale: "en:2840",
+      volume: 0,
+      evidenceId: "measurement-evidence",
+      rawResponseId: "measurement-response",
+      observedAt: "2026-12-20T00:00:00.000Z",
+      producer: "dataforseo",
+      product: "keyword_overview",
+    };
+    const paa = {
+      evidenceId: "paa-evidence",
+      rawResponseId: "paa-response",
+      observedAt: "2026-12-19T00:00:00.000Z",
+      locale: "en:2840",
+      device: "desktop",
+      query: "emergency plumber austin",
+      surface: "people_also_ask" as const,
+      question: "How quickly can an emergency plumber arrive?",
+      url: "https://example.com/faq",
+    };
+    const overview = {
+      evidenceId: "overview-evidence",
+      rawResponseId: "overview-response",
+      observedAt: "2026-12-18T00:00:00.000Z",
+      locale: "en:2840",
+      device: "desktop",
+      query: "emergency plumber austin",
+      surface: "google_ai_overview" as const,
+      searchedKeyword: "emergency plumber",
+      answer: "Availability depends on location and time.",
+      citations: ["https://example.com/emergency", "https://source.example/article"],
+    };
+    const signals = promptSignals({
+      demandTrends: {
+        rising: [], flat: [], falling: [], measured: 1, withoutHistory: 0,
+        omitted: 0, evidenceRowsOmitted: 0, notes: [], observations: [observation],
+      },
+      searchObservations: {
+        items: [paa, overview],
+        coverage: {
+          rows: 2, excludedRows: 0, invalidItems: 0,
+          omitted: { people_also_ask: 0, google_ai_overview: 0 },
+          unavailable: false,
+        },
+      },
+    });
+    const prompt = promptFor(signals);
+
+    expect(prompt.split(/\r?\n/)).toContain(JSON.stringify(observation));
+    expect(prompt.split(/\r?\n/)).toContain(JSON.stringify(paa));
+    expect(prompt.split(/\r?\n/)).toContain(JSON.stringify(overview));
+    expect(prompt).toContain("https://example.com/faq");
+    expect(prompt).toContain("https://example.com/emergency");
+    expect(prompt).toContain("https://source.example/article");
+  });
+
+  it("does not clip long business facts or first-party passages", () => {
+    const factValue = `Verified detail ${"owner-confirmed term ".repeat(100)}last fact marker.`;
+    const passageText = `"I can recommend this service because ${"the team explained every step ".repeat(100)}we knew what to expect."`;
+    const longBrief: SiteBrief = {
+      ...brief,
+      facts: [{ ...brief.facts[0], value: factValue }],
+    };
+    const prompt = buildResearchPlanPrompt({
+      brief: longBrief,
+      context: { location: "Austin", audienceCountries: ["US"], audienceLanguages: ["en"] },
+      policy: { cadence: "weekly", goals: [], exclusions: [], recencyDays: 90, monthlyBudget: 9 },
+      signals: promptSignals({
+        firstPartyVoice: {
+          passages: [{ text: passageText, url: "https://example.com/reviews" }],
+          pagesScanned: 1, pagesOmitted: 0, passagesOmitted: 0, notes: [],
+        },
+      }),
+    }).user;
+
+    expect(prompt).toContain(factValue);
+    expect(prompt).toContain(`- "${passageText}" — https://example.com/reviews`);
+  });
+
+  it("reports every omitted planner input under its matching truncation key", () => {
+    const truncations = planSignalTruncations(promptSignals({
+      topQueries: [{ query: "kept", clicks: 1, impressions: 2, position: 1 }],
+      topQueryCount: 4,
+      topPages: [{ url: "/kept", clicks: 1, impressions: 2 }],
+      topPageCount: 3,
+      priorFindings: [{ type: "NOTE", theme: "kept", summary: "one", createdAt: "2026-12-01" }],
+      priorFindingCount: 5,
+      demandTrends: {
+        rising: [], flat: [], falling: [], measured: 3, withoutHistory: 0,
+        omitted: 2, evidenceRowsOmitted: 6, notes: [],
+      },
+      firstPartyVoice: {
+        passages: [{ text: "kept", url: "https://example.com" }],
+        pagesScanned: 2, pagesOmitted: 4, passagesOmitted: 3, notes: [],
+      },
+      searchObservations: {
+        items: [],
+        coverage: {
+          rows: 4, excludedRows: 0, invalidItems: 0,
+          omitted: { people_also_ask: 7, google_ai_overview: 8 },
+          unavailable: false,
+        },
+      },
+    }));
+
+    expect(truncations).toEqual({
+      plan_queries: 3,
+      plan_pages: 2,
+      plan_findings: 4,
+      plan_keyword_rows: 6,
+      plan_trends: 2,
+      plan_voice_pages: 4,
+      plan_voice_passages: 3,
+      plan_people_also_ask: 7,
+      plan_ai_overviews: 8,
+    });
   });
 });

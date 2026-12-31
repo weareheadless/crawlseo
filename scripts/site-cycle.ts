@@ -41,7 +41,8 @@ async function main() {
   }
   const queued = results.flatMap((site) => site.stages).filter((stage) => stage.status === "queued").length;
   const failed = results.flatMap((site) => site.stages).filter((stage) => stage.status === "failed").length;
-  process.stdout.write(`\n${results.length} site(s), ${queued} queued, ${failed} failed${dryRun ? " (dry run)" : ""}\n`);
+  const partial = results.flatMap((site) => site.stages).filter((stage) => stage.status === "partial").length;
+  process.stdout.write(`\n${results.length} site(s), ${queued} queued, ${failed} failed, ${partial} partial${dryRun ? " (dry run)" : ""}\n`);
   await db.$disconnect();
 }
 

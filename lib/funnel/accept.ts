@@ -25,21 +25,23 @@ export async function acceptOpportunityForSite(
   }
 ): Promise<string> {
   const site = await db.site.findUnique({
-    where: { id: input.siteId },
+    where: { id: input.siteId, retiredAt: null, project: { retiredAt: null } },
     select: { projectId: true },
   });
-  if (!site) throw new Error("site not found");
+  if (!site?.projectId) throw new Error("site not found");
   const opportunity = await db.opportunity.findUnique({
-    where: { id: input.opportunityId },
+    where: { id: input.opportunityId, projectId: site.projectId, siteId: input.siteId },
     select: {
       projectId: true,
+      siteId: true,
       title: true,
       summary: true,
       scoreInputs: true,
       recommendationDecision: true,
     },
   });
-  if (!opportunity || opportunity.projectId !== site.projectId) {
+  if (!opportunity || opportunity.projectId !== site.projectId ||
+      opportunity.siteId !== input.siteId) {
     throw new Error("opportunity does not belong to the site's project");
   }
   return acceptOpportunityIntoTask(db, input.opportunityId, {
@@ -50,5 +52,6 @@ export async function acceptOpportunityForSite(
     recommendationDecision: opportunity.recommendationDecision,
     expectedDecisionId: input.expectedDecisionId ?? null,
     expectedProjectId: site.projectId,
+    expectedSiteId: input.siteId,
   });
 }
