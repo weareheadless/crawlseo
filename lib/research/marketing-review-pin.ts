@@ -20,16 +20,20 @@ const historyVersion = revision.min(1);
 const context = z.strictObject({ contextRevision: revision, storyRevision: revision });
 const scope = z.strictObject({ business: wahId, project: id, site: id });
 const owner = z.strictObject({ actorId: wahId, organizationId: wahId, designationId: wahId });
-const producerRequest = context.extend({
-  scope, owner, historyVersion, planRevision: revision, opportunity: id, unit: text,
+export const marketingReviewSelectorSchema = z.strictObject({ scope, historyVersion, planRevision: revision, opportunity: id });
+export const marketingReviewAuthoritySchema = context.extend({ scope, owner, planRevision: revision });
+const reviewSubject = marketingReviewAuthoritySchema.extend({
+  historyVersion, opportunity: id,
 });
+const producerRequest = reviewSubject.extend({ unit: text });
 
-const item = z.strictObject({
+const proposedItem = z.strictObject({
   id, revision: revision.min(1), cycle: id, proposalIndex: revision, status: z.literal("proposed"),
   dependsOn: z.array(id), reasoning: text, cutoff: z.string().datetime({ offset: true }), contributors: z.array(id),
   planRevision: revision, objective: text, proposal: marketingProposalPinSchema.shape.proposal,
-  measure: text, unit: text,
+  measure: text,
 });
+const item = proposedItem.extend({ unit: text });
 const evidence = z.strictObject({
   source: id, label: text, cycle: id, date: text.optional(),
   url: z.string().refine(value => {
@@ -116,25 +120,43 @@ function createPin(root: string, target: string, record: PinRecord) {
   }
 }
 
-function snapshot(historyRoot: string, request: MarketingReviewPinRequest): PinRecord {
-  const { scope, owner, contextRevision, storyRevision, opportunity, unit, historyVersion, planRevision } = request;
+/** Read the same unit-free proposal and original evidence used for the persisted pin. */
+export function readMarketingReviewSelection(historyRoot: string, request: z.infer<typeof reviewSubject>) {
+  const { scope, owner, contextRevision, storyRevision, opportunity, historyVersion, planRevision } = request;
   const mapping = { ...scope, owner: owner.actorId };
   const { version, history } = historyStore(historyRoot, mapping).load();
   if (!history || version !== historyVersion || history.team.planRevision !== planRevision)
     throw Error("Expected review head moved");
-  const { selected, item, evidence } = reviewedMarketingSelection(history, mapping, version, opportunity, unit);
+  const { selected, item, evidence: cycleEvidence } = reviewedMarketingSelection(history, mapping, version, opportunity);
   // Only the selected item's display evidence, not raw history, context, or other items.
   const required = new Set(selected.proposal.sources.filter(source => source !== "context"));
-  const originals = evidence.filter(entry => required.has(entry.source));
+  const originals = cycleEvidence.filter(entry => required.has(entry.source));
   if (new Set(originals.map(entry => entry.source)).size !== originals.length)
     throw Error("Ambiguous original evidence");
   if (originals.length !== required.size) throw Error("Missing original evidence");
+  return {
+    selected,
+    snapshot: {
+      scope, owner, contextRevision, storyRevision, historyVersion, planRevision, opportunity,
+      item: proposedItem.parse({ ...item, proposal: selected.proposal, measure: selected.metric }),
+      evidence: z.array(evidence).parse(originals.map(entry => ({ ...entry, cycle: selected.cycle }))),
+    },
+  };
+}
+
+export type MarketingReviewSnapshot = ReturnType<typeof readMarketingReviewSelection>["snapshot"];
+
+function snapshot(historyRoot: string, request: MarketingReviewPinRequest, expected?: MarketingReviewSnapshot): PinRecord {
+  const { selected, snapshot: current } = readMarketingReviewSelection(historyRoot, request);
+  if (expected && !isDeepStrictEqual(current, expected)) throw Error("Measurement review no longer matches original proposal");
+  const { scope, owner, contextRevision, storyRevision, historyVersion, planRevision, item, evidence } = current;
+  const { unit } = request;
   return pinRecord.parse({
-    pin: { ...selected, scope: mapping, designationId: owner.designationId, contextRevision, storyRevision },
+    pin: { ...selected, unit, scope: { ...scope, owner: owner.actorId }, designationId: owner.designationId, contextRevision, storyRevision },
     review: {
       scope, owner, contextRevision, storyRevision, historyVersion, planRevision, status: "reviewed",
-      items: [{ ...item, proposal: selected.proposal, measure: selected.metric, unit }],
-      evidence: originals.map(entry => ({ ...entry, cycle: selected.cycle })),
+      items: [{ ...item, unit }],
+      evidence,
     },
   });
 }
@@ -146,11 +168,11 @@ export function marketingReviewPins(historyRoot: string, pinRoot: string) {
   const root = resolve(pinRoot);
   const history = resolve(historyRoot);
   return {
-    issue(rawProducerRequest: unknown): MarketingOwnerReview {
+    issue(rawProducerRequest: unknown, reviewedSnapshot?: MarketingReviewSnapshot): MarketingOwnerReview {
       const request = producerRequest.parse(rawProducerRequest);
       const target = keyPath(root, request.scope, request.historyVersion, request.opportunity);
       return withPrivateDirectory(root, dir => {
-        const expected = snapshot(history, request);
+        const expected = snapshot(history, request, reviewedSnapshot);
         let saved = readPin(target);
         if (!saved) {
           createPin(root, target, expected);
@@ -159,7 +181,7 @@ export function marketingReviewPins(historyRoot: string, pinRoot: string) {
         if (!saved) throw Error("Missing review pin after publication");
         if (!isDeepStrictEqual(saved, expected)) throw Error("Conflicting review pin");
         fsyncSync(dir);
-        if (!isDeepStrictEqual(saved, snapshot(history, request))) throw Error("Review changed during pin publication");
+        if (!isDeepStrictEqual(saved, snapshot(history, request, reviewedSnapshot))) throw Error("Review changed during pin publication");
         return saved.review;
       });
     },

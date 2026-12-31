@@ -9,6 +9,7 @@ import { historyPath, historyStore, type History } from "@/lib/research/marketin
 import { newTeam } from "@/lib/research/marketing-team";
 import { strategyView } from "@/lib/research/marketing-runtime";
 import { confirmMarketingPlan, pinMarketingProposal } from "@/lib/research/marketing-confirmation";
+import { marketingMeasurementReviews } from "@/lib/research/marketing-measurement-review";
 import { marketingReviewPins } from "@/lib/research/marketing-review-pin";
 
 vi.mock("node:fs", async importOriginal => {
@@ -256,4 +257,203 @@ it("refuses issuance if any cited original other than context is missing", () =>
   writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(incomplete));
   expect(() => adapter().issue(request)).toThrow("Missing original evidence");
   expect(pinFiles()).toHaveLength(0);
+});
+
+const selector = { scope, opportunity: request.opportunity, historyVersion: 1, planRevision: 0 };
+const reviewAuthority = { scope, owner, contextRevision: 7, storyRevision: 2, planRevision: 0 };
+type ReviewSources = Parameters<typeof marketingMeasurementReviews>[2];
+const approved = (snapshot: Parameters<ReviewSources["reviewMeasurement"]>[0], snapshotBinding: string) => ({
+  status: "reviewed", snapshotBinding, measure: snapshot.item.proposal.measure, unit: request.unit,
+});
+
+function measurementIssuer(overrides: Partial<ReviewSources> = {}) {
+  return marketingMeasurementReviews(historyRoot, pinRoot, {
+    loadCurrentAuthority: () => reviewAuthority,
+    reviewMeasurement: approved,
+    ...overrides,
+  });
+}
+
+it("binds the exact proposal and originals without exposing a unit, then uses the existing pin shape", async () => {
+  const readAuthority = vi.fn(() => reviewAuthority);
+  const reviewMeasurement = vi.fn<ReviewSources["reviewMeasurement"]>((snapshot, binding) => {
+    expect(snapshot).toEqual({
+      ...reviewAuthority, historyVersion: 1, opportunity: "offer",
+      item: {
+        ...recommendation, cycle: "cycle-1", proposalIndex: 0, status: "proposed", cutoff,
+        contributors: ["search"], planRevision: 0, objective, proposal, measure: proposal.measure,
+      },
+      evidence: [{ ...evidence, cycle: "cycle-1" }],
+    });
+    expect(pinFiles()).toHaveLength(0);
+    return approved(snapshot, binding);
+  });
+  const result = await measurementIssuer({ loadCurrentAuthority: readAuthority, reviewMeasurement }).issue(selector);
+  expect(result).toEqual(adapter().issue(request));
+  expect(readAuthority.mock.calls).toEqual([[scope], [scope]]);
+  expect(reviewMeasurement).toHaveBeenCalledOnce();
+  const original = readFileSync(pinPath());
+  expect(await measurementIssuer().issue(selector)).toEqual(result);
+  await expect(measurementIssuer({ reviewMeasurement: (snapshot, binding) => ({
+    ...approved(snapshot, binding), unit: "percentage",
+  }) }).issue(selector)).rejects.toThrow("Conflicting review pin");
+  expect(pinFiles()).toHaveLength(1);
+  expect(readFileSync(pinPath())).toEqual(original);
+  expect(store().load().version).toBe(1);
+});
+
+it("accepts only selectors and resolves complete independent authority before reviewing", async () => {
+  const loadCurrentAuthority = vi.fn(() => reviewAuthority);
+  const reviewMeasurement = vi.fn(approved);
+  const issuer = measurementIssuer({ loadCurrentAuthority, reviewMeasurement });
+  for (const extra of [{ unit: request.unit }, { measure: proposal.measure }, { owner }, { storyRevision: 2 }, { command }, { text: "issue it" }])
+    await expect(issuer.issue({ ...selector, ...extra })).rejects.toThrow();
+  await expect(issuer.issue({ ...selector, scope: { ...scope, owner: owner.actorId } })).rejects.toThrow();
+  expect(loadCurrentAuthority).not.toHaveBeenCalled();
+
+  for (const authority of [undefined, { ...reviewAuthority, storyRevision: 0 }, { ...reviewAuthority, owner: { ...owner, organizationId: "" } },
+    { ...reviewAuthority, scope: { ...scope, site: "sibling" } }, { ...reviewAuthority, planRevision: 1 }]) {
+    await expect(measurementIssuer({ loadCurrentAuthority: () => authority, reviewMeasurement }).issue(selector)).rejects.toThrow();
+  }
+  await expect(measurementIssuer({ reviewMeasurement }).issue({ ...selector, historyVersion: 2 })).rejects.toThrow("Expected review head moved");
+  expect(reviewMeasurement).not.toHaveBeenCalled();
+  expect(pinFiles()).toHaveLength(0);
+});
+
+it.each([
+  { owner: { ...owner, actorId: "another-owner" } },
+  { owner: { ...owner, organizationId: "another-org" } },
+  { owner: { ...owner, designationId: "another-designation" } },
+  { contextRevision: 8 }, { storyRevision: 3 }, { planRevision: 1 },
+])("rejects an independent authority change during review: %j", async change => {
+  const current = structuredClone(reviewAuthority);
+  const issuer = measurementIssuer({
+    loadCurrentAuthority: async () => current,
+    reviewMeasurement: async (snapshot, binding) => {
+      // Mutate the authority source's original object, not the parsed snapshot.
+      Object.assign(current, change);
+      return approved(snapshot, binding);
+    },
+  });
+  await expect(issuer.issue(selector)).rejects.toThrow(/authority/);
+  expect(pinFiles()).toHaveLength(0);
+});
+
+it.each(["proposal", "objective", "measure", "evidence", "head", "duplicate", "missing evidence"] as const)(
+  "rejects changed or unusable history after review: %s", async changed => {
+    const replacement = reviewed();
+    const issuer = measurementIssuer({
+      reviewMeasurement: async (snapshot, binding) => {
+        const [cycle] = replacement.cycles;
+        if (changed === "head") {
+          store().commit(1, replacement);
+        } else {
+          if (changed === "proposal" || changed === "measure") {
+            const output = cycle.output as { opportunities: (typeof proposal)[] };
+            output.opportunities = [{ ...proposal, [changed === "measure" ? "measure" : "title"]: "Changed" }];
+          }
+          if (changed === "objective") cycle.decision.objective = "Changed objective";
+          if (changed === "evidence") cycle.evidence = [{ ...evidence, label: "Changed original" }];
+          if (changed === "missing evidence") cycle.evidence = [];
+          if (changed === "duplicate") replacement.cycles.push(cycle);
+          writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(replacement));
+        }
+        return approved(snapshot, binding);
+      },
+    });
+    await expect(issuer.issue(selector)).rejects.toThrow();
+    expect(pinFiles()).toHaveLength(0);
+  },
+);
+
+it("rejects a selection change during the second authority lookup", async () => {
+  const readAuthority = vi.fn().mockResolvedValueOnce(reviewAuthority).mockImplementationOnce(async () => {
+    const replacement = reviewed();
+    replacement.cycles[0].evidence = [{ ...evidence, label: "Changed after review" }];
+    writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(replacement));
+    return reviewAuthority;
+  });
+  await expect(measurementIssuer({ loadCurrentAuthority: readAuthority }).issue(selector)).rejects.toThrow("no longer matches");
+  expect(pinFiles()).toHaveLength(0);
+});
+
+it("does not return a review if the selected evidence changes during pin publication", async () => {
+  const realLink = (await vi.importActual<typeof import("node:fs")>("node:fs")).linkSync;
+  vi.mocked(linkSync).mockImplementationOnce((source, target) => {
+    const replacement = reviewed();
+    replacement.cycles[0].evidence = [{ ...evidence, label: "Changed during publication" }];
+    writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(replacement));
+    realLink(source, target);
+  });
+  await expect(measurementIssuer().issue(selector)).rejects.toThrow("no longer matches");
+  await expect(measurementIssuer().issue(selector)).rejects.toThrow("Conflicting review pin");
+  expect(() => adapter().confirm(authority, command)).toThrow("Review no longer matches original pin");
+  expect(store().load().version).toBe(1);
+});
+
+it("exposes an immutable reviewer snapshot, including the proposal and its original evidence", async () => {
+  await expect(measurementIssuer({ reviewMeasurement(snapshot) {
+    expect(Reflect.set(snapshot.owner, "actorId", "another-owner")).toBe(false);
+    expect(Reflect.set(snapshot.item.proposal.sources, 0, "pages:foreign")).toBe(false);
+    expect(Reflect.set(snapshot.evidence[0], "label", "New evidence")).toBe(false);
+    Object.assign(snapshot.item.proposal, { measure: "Invented measure" });
+  } }).issue(selector)).rejects.toThrow(TypeError);
+  expect(pinFiles()).toHaveLength(0);
+});
+
+it("returns a trusted reason for holding but never creates a pin from a hold or unavailable review", async () => {
+  const hold = { status: "hold", reason: "No agreed conversion definition" };
+  await expect(measurementIssuer({ reviewMeasurement: async () => hold }).issue(selector)).resolves.toEqual(hold);
+  for (const result of [undefined, { status: "hold", reason: " " }, { ...hold, unit: request.unit }])
+    await expect(measurementIssuer({ reviewMeasurement: async () => result }).issue(selector)).rejects.toThrow();
+  await expect(measurementIssuer({ reviewMeasurement: async () => { throw Error("Reviewer unavailable"); } })
+    .issue(selector)).rejects.toThrow("Reviewer unavailable");
+  expect(pinFiles()).toHaveLength(0);
+});
+
+it("requires a reviewed unit, unchanged measure and binding to this exact snapshot", async () => {
+  let foreignBinding: string | undefined;
+  await measurementIssuer({
+    loadCurrentAuthority: () => ({ ...reviewAuthority, storyRevision: 3 }),
+    reviewMeasurement: (_, binding) => {
+      foreignBinding = binding;
+      return { status: "hold", reason: "Different story" };
+    },
+  }).issue(selector);
+  expect(foreignBinding).toMatch(/^[0-9a-f]{64}$/);
+
+  for (const change of [{ unit: "" }, { unit: " \t" }, { measure: "Different measure" }, { snapshotBinding: foreignBinding },
+    { snapshotBinding: undefined }, { evidence: [evidence] }]) {
+    await expect(measurementIssuer({ reviewMeasurement: (snapshot, binding) => ({ ...approved(snapshot, binding), ...change }) })
+      .issue(selector)).rejects.toThrow();
+  }
+  expect(pinFiles()).toHaveLength(0);
+});
+
+it("rejects a stale hold when evidence changes during the final authority read", async () => {
+  const loadCurrentAuthority = vi.fn().mockResolvedValueOnce(reviewAuthority).mockImplementationOnce(() => {
+    const changed = reviewed();
+    changed.cycles[0].evidence = [{ ...evidence, label: "Later evidence" }];
+    writeFileSync(historyPath(historyRoot, mapping, 1), JSON.stringify(changed));
+    return reviewAuthority;
+  });
+  await expect(measurementIssuer({
+    loadCurrentAuthority, reviewMeasurement: () => ({ status: "hold", reason: "No suitable unit" }),
+  }).issue(selector)).rejects.toThrow("no longer matches");
+  expect(pinFiles()).toHaveLength(0);
+});
+
+it("keeps one unit under competing reviews and confirms only the winning proposal", async () => {
+  const units = [request.unit, "percentage"];
+  const results = await Promise.allSettled(units.map(unit => measurementIssuer({
+    reviewMeasurement: async (snapshot, binding) => ({ ...approved(snapshot, binding), unit }),
+  }).issue(selector)));
+  const winner = results.findIndex(result => result.status === "fulfilled");
+  expect(winner).toBeGreaterThanOrEqual(0);
+  expect(results[1 - winner]).toMatchObject({ status: "rejected", reason: new Error("Conflicting review pin") });
+  expect(pinFiles()).toHaveLength(1);
+  expect(() => adapter().confirm(authority, { ...command, unit: units[1 - winner] })).toThrow();
+  expect(store().load().version).toBe(1);
+  expect(adapter().confirm(authority, { ...command, unit: units[winner] })).toEqual({ state: "recorded", receipt });
+  expect(store().load().version).toBe(2);
 });
