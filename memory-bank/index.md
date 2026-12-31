@@ -7,7 +7,7 @@ passed the simulated director replay; live delivery remains open.
 
 **Phase 1 · [#299](https://github.com/weareheadless/crawlseo/issues/299):** unify scheduled SEO and verify an unattended cycle.
 **[Draft #314](https://github.com/weareheadless/crawlseo/pull/314):** local strategy and revision evidence reads. [17-site comparison](https://github.com/weareheadless/crawlseo/issues/302#issuecomment-8209471995): six proposals, eleven holds, fourteen unsent questions.
-[#303](https://github.com/weareheadless/crawlseo/issues/303): [#318](https://github.com/weareheadless/crawlseo/pull/318) schedules read-only assessments and serves page comparisons. Follow [platform #50](https://github.com/weareheadless/platform/issues/50) for owner acceptance and #54 for scope and authority.
+[#303](https://github.com/weareheadless/crawlseo/issues/303): [#318](https://github.com/weareheadless/crawlseo/pull/318) schedules read-only assessments and serves page comparisons. [#319](https://github.com/weareheadless/crawlseo/pull/319) corrects director feedback. Follow [platform #50](https://github.com/weareheadless/platform/issues/50) for acceptance of #54 authority and #55 handoffs.
 The director investigating first produced eight proposals and ten holds.
 [Platform mapping](https://github.com/weareheadless/platform/issues/41#issuecomment-8209658944) lacks a durable accepted brief → Job link.
 **[#301](https://github.com/weareheadless/crawlseo/issues/301):** three-business director review produced seven proposals and one hold. Seven owner questions remain unsent. Keep private outputs outside git.

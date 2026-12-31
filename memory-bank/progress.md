@@ -10,6 +10,7 @@ Checked items describe local work. Record CI and live proof separately.
 - [x] Replace the first-open-job fallback; verify 222 local HTTP reads for 74 views, including older incomplete ideas and three new reviews (#303).
 - [x] Verify the live #317 dashboard against one exact history and all 14 mapped scopes. Preserve missing-history responses elsewhere.
 - [x] Release #318 web and worker/MCP, check the protected dashboard and enable the weekly timer. Three captured sites still lack exact references.
+- [x] Deploy #319, verify worker smoke and resume the same capture with precise correction feedback. Platform #55 handoffs passed simulated desktop and mobile journeys.
 - [ ] Verify recurring refresh, human designation and accepted plan delivery with the owner interface.
 
 - [x] Compare 17 same-capture OpenAI reviews, prior-strategy continuity and an independent analyst; audit cited proposal originals (#302). Commercial superiority remains unproven.
