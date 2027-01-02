@@ -90,6 +90,21 @@ PostgreSQL; a change after the last check can leave a historical association
 that a later current read withholds. A current association is not permission
 to prepare, dispatch or publish.
 
+The private commission reservation for platform #78 pins the exact accepted
+task under the same native locks, plus the issuing system, operation, WAH
+draft permission and frozen Job occurrence. Native PostgreSQL admits one
+reservation per association and occurrence. Only the exact independent
+durable WAH claim can advance it from version 1 to version 2 before expiry.
+Exact retries are historical receipts. Expiry does not release the reservation
+or permit a substitute while the outcome is uncertain.
+
+Disposable PostgreSQL verified both migrations, concurrent reserve and
+acknowledgement, rejection of competing identity and same-revision action
+changes, and expiry or revocation withholding new writes. The WAH sources
+were simulated. WAH and file-history reads remain outside the transaction;
+WAH must independently fence its own claim and any later dispatch. The
+reservation does not wire any producer, execute a Job or allow publication.
+
 ## Processes
 
 | Process | What | How it runs |

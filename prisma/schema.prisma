@@ -669,8 +669,32 @@ model MarketingAcceptedTask {
   opportunity Opportunity    @relation(fields: [opportunityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   task        Task           @relation(fields: [taskId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   action      ResearchAction @relation(fields: [actionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  reservation MarketingCommissionReservation?
 
   @@unique([actionId, actionRevision])
+}
+
+/// Private commission history. No replacement, handback, or dispatch state.
+model MarketingCommissionReservation {
+  operationId   String   @id
+  issuer        String
+  commissionId  String
+  acceptanceId  String   @unique
+  grantId       String   @unique
+  occurrenceId  String   @unique
+  jobId         String
+  definitionRevision Int
+  occurrenceKey String
+  expiresAt     DateTime @db.Timestamptz(3)
+  command       Json
+  association   Json
+  version       Int      @default(1)
+  claimId       String?  @unique
+
+  acceptance MarketingAcceptedTask @relation(fields: [acceptanceId], references: [acceptanceId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([issuer, commissionId])
+  @@unique([jobId, definitionRevision, occurrenceKey], map: "MarketingCommissionReservation_occurrence_key")
 }
 
 /// Pre-delivery measurement for the task's success metric (plan §3).
