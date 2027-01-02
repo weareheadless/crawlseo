@@ -41,9 +41,12 @@ export async function resolveMarketingOwnerContext(load: MarketingOwnerContextSo
   // so a source may return the same effective records in a different order.
   facts.sort((a, b) => a.scope < b.scope ? -1 : a.scope > b.scope ? 1 :
     a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0);
+  // An accepted decision advances only the plan revision. Recompute its earlier
+  // review binding from the current, independently validated records.
+  const digestAtPlanRevision = (planRevision: number) => createHash("sha256")
+    .update(JSON.stringify(["marketing-owner-context/1", { ...authority, planRevision }, storyJson, facts])).digest("hex");
   return {
-    authority,
-    digest: createHash("sha256").update(JSON.stringify(["marketing-owner-context/1", authority, storyJson, facts])).digest("hex"),
+    authority, digest: digestAtPlanRevision(authority.planRevision), digestAtPlanRevision,
     // Retain the exact WAH serialization (no numeric or whitespace normalization).
     prompt: { storyJson, facts: facts.map(({ scope, factId, value, kind }) => ({ scope, factId, value, kind })) },
   };

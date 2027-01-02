@@ -93,7 +93,7 @@ function projection(command: MarketingConfirmationCommand) {
   return { revision, previousRevision, opportunity, recommendationRevision, proposalIndex, objective, metric, unit };
 }
 
-function replay(history: History, version: number, record: MarketingConfirmationRecord) {
+export function hasExactMarketingConfirmation(history: History, version: number, record: MarketingConfirmationRecord) {
   // A business plan revision can belong to only one decision, even if the
   // projected fields happen to be identical for two different decisions.
   const matches = history.privateConfirmations?.filter(r => r.command.decisionId === record.command.decisionId ||
@@ -128,7 +128,7 @@ export function confirmMarketingPlan(root: string, rawAuthority: unknown, rawCom
   if (!history) throw Error("Missing team");
   const record = { command, authority };
   const receipt = { decisionId, planRevision: revision, historyVersion: command.historyVersion + 1 };
-  if (replay(history, version, record)) return { state: "replay" as const, receipt };
+  if (hasExactMarketingConfirmation(history, version, record)) return { state: "replay" as const, receipt };
 
   const { scope: pinnedScope, contextRevision: pinnedContext, storyRevision: pinnedStory,
     designationId: pinnedDesignation, ...pinnedSelection } = marketingProposalPinSchema.parse(originalPin);
@@ -149,7 +149,7 @@ export function confirmMarketingPlan(root: string, rawAuthority: unknown, rawCom
     // A concurrent success can be acknowledged only from its durable private
     // receipt. Do not re-project on the new head or turn legacy rows into receipts.
     const latest = store.load();
-    if (latest.version > version && latest.history && replay(latest.history, latest.version, record))
+    if (latest.version > version && latest.history && hasExactMarketingConfirmation(latest.history, latest.version, record))
       return { state: "replay" as const, receipt };
     throw error;
   }

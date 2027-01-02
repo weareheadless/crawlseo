@@ -93,13 +93,18 @@ export function historyPath(root: string, mapping: Scope, version: number) {
  * replace the same head. Directories are supplied by the trusted local runner. */
 export function historyStore(root: string, mapping: Scope) {
   const path = (n: number) => historyPath(root, mapping, n);
+  function readVersion(version: number): History {
+    if (!Number.isSafeInteger(version) || version < 1) throw Error("Invalid history version");
+    const history = JSON.parse(readFileSync(path(version), "utf8")) as History;
+    if (!isDeepStrictEqual(history.team.scope, mapping)) throw Error("Wrong mapping");
+    return history;
+  }
   function load() {
     let version = 0;
     let history: History | undefined;
     for (;;) {
       try {
-        history = JSON.parse(readFileSync(path(version + 1), "utf8")) as History;
-        if (!isDeepStrictEqual(history.team.scope, mapping)) throw Error("Wrong mapping");
+        history = readVersion(version + 1);
         version++;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -113,7 +118,7 @@ export function historyStore(root: string, mapping: Scope) {
     writeFileSync(temp, JSON.stringify(history), { flag: "wx", mode: 0o600 });
     try { linkSync(temp, path(version + 1)); } finally { unlinkSync(temp); }
   }
-  return { load, commit };
+  return { load, commit, readVersion };
 }
 
 function successors(direction: z.infer<typeof strategy>) {

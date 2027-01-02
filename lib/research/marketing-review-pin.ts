@@ -10,7 +10,7 @@ import {
   confirmMarketingPlan, marketingConfirmationAuthoritySchema, marketingConfirmationCommandSchema,
   marketingProposalPinSchema, reviewedMarketingSelection,
 } from "./marketing-confirmation";
-import { historyStore } from "./marketing-cycle";
+import { historyStore, type History } from "./marketing-cycle";
 import { marketingReviewAuthoritySchema } from "./marketing-owner-context";
 
 export { marketingReviewAuthoritySchema } from "./marketing-owner-context";
@@ -127,13 +127,20 @@ function createPin(root: string, target: string, record: PinRecord) {
 export function readMarketingReviewSelection(historyRoot: string, request: z.infer<typeof reviewSubject>,
   expectedOwnerContextDigest: string) {
   binding.parse(expectedOwnerContextDigest);
-  const { scope, owner, contextRevision, storyRevision, opportunity, historyVersion, planRevision } = request;
+  const { scope, owner, historyVersion, planRevision } = request;
   const mapping = { ...scope, owner: owner.actorId };
   const { version, history } = historyStore(historyRoot, mapping).load();
   if (!history || version !== historyVersion || history.team.planRevision !== planRevision)
     throw Error("Expected review head moved");
+  return originalMarketingReview(history, request, expectedOwnerContextDigest);
+}
+
+export function originalMarketingReview(history: History, request: z.infer<typeof reviewSubject>, expectedOwnerContextDigest: string) {
+  const { scope, owner, contextRevision, storyRevision, opportunity, historyVersion, planRevision } = request;
+  if (history.team.planRevision !== planRevision) throw Error("Wrong original plan revision");
+  const mapping = { ...scope, owner: owner.actorId };
   const { selected, item, evidence: cycleEvidence } =
-    reviewedMarketingSelection(history, mapping, version, opportunity, expectedOwnerContextDigest);
+    reviewedMarketingSelection(history, mapping, historyVersion, opportunity, expectedOwnerContextDigest);
   // Only the selected item's display evidence, not raw history, context, or other items.
   const required = new Set(selected.proposal.sources.filter(source => source !== "context"));
   const originals = cycleEvidence.filter(entry => required.has(entry.source));

@@ -69,6 +69,27 @@ without a pin. The earlier in-memory helper cannot select a bound cycle.
 Platform #75 supplied disposable D1 inputs in a simulated nine-role run. No
 live WAH source is wired to this workflow.
 
+The private accepted-task adapter (`lib/research/marketing-accepted-task.ts`)
+requires an independently read, acknowledged WAH decision and a separate
+trusted task-acceptance record linking the director item to a relational
+Opportunity, Task and exact ResearchAction revision. It rechecks the durable
+confirmation and unique plan projection, the original bound proposal and
+evidence, and the current scoped authority. PostgreSQL locks the native joins
+and compares both accepted content snapshots before a create-only insert.
+Unique decision, task and action-revision keys prevent duplicate associations.
+Native records linked to an acceptance cannot be deleted or rekeyed underneath
+it; retirement and supersession withhold it from current reads.
+
+Disposable PostgreSQL verified the actual migration, concurrent replay, a
+conflicting acceptance, and refusal after changes to the original context,
+authority or an action destination at the same revision. The WAH decision and
+explicit task-acceptance sources were simulated. Existing task producers lack
+that explicit relationship and cannot serve as those sources. Their state is
+unchanged. External reads and local file history share no transaction with
+PostgreSQL; a change after the last check can leave a historical association
+that a later current read withholds. A current association is not permission
+to prepare, dispatch or publish.
+
 ## Processes
 
 | Process | What | How it runs |
