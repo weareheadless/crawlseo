@@ -43,7 +43,7 @@ export class MarketingAcceptedTaskError extends Error {
 }
 
 type SqlClient = { $queryRaw<T>(statement: Prisma.Sql): Promise<T> };
-type StoreClient = SqlClient & {
+export type MarketingAcceptedTaskStoreClient = SqlClient & {
   $transaction<T>(work: (tx: SqlClient) => Promise<T>, options: { isolationLevel: "Serializable" }): Promise<T>;
 };
 type Row = Omit<MarketingAcceptedTaskInput, "scope" | "acceptedAt"> & {
@@ -116,15 +116,24 @@ const current = Prisma.sql`
 const columns = Prisma.sql`"acceptanceId", "decisionId", "businessId", "workspaceId", "projectId", "siteId",
   "siteRef", "opportunityId", "taskId", "actionId", "actionRevision", "acceptedBy", "acceptedAt", "binding"`;
 
-function retryable(error: unknown) {
+export function retryableMarketingTransaction(error: unknown) {
   return error instanceof Prisma.PrismaClientKnownRequestError &&
     (error.code === "P2034" ||
       (error.code === "P2010" && ["40001", "40P01"].includes(String(error.meta?.code))));
 }
 
+/** Recheck the exact persisted association and the same native joins/content as
+ * the #340 read. Use only within the caller's serializable write transaction. */
+export async function lockExactMarketingAcceptedTask(tx: SqlClient, expected: MarketingAcceptedTaskInput) {
+  const rows = await tx.$queryRaw<Row[]>(Prisma.sql`
+    SELECT m.* FROM "MarketingAcceptedTask" m ${current}
+      AND m."acceptanceId" = ${expected.acceptanceId} FOR SHARE OF m, t, o, a, s, p, w`);
+  return rows.length === 1 && isDeepStrictEqual(inputFromRow(rows[0]), expected);
+}
+
 /** Private persistence only. This does not validate WAH, review, or history
  * authority, and a successful read never authorizes downstream execution. */
-export function marketingAcceptedTaskStore(db: StoreClient) {
+export function marketingAcceptedTaskStore(db: MarketingAcceptedTaskStoreClient) {
   return {
     async record(trusted: MarketingAcceptedTaskInput): Promise<{ state: "recorded" | "replay" }> {
       // Freeze the caller's exact input before yielding to any database work.
@@ -161,7 +170,7 @@ export function marketingAcceptedTaskStore(db: StoreClient) {
         } catch (error) {
           // A unique-index contender can invalidate a serializable snapshot.
           // Rerun the entire guarded operation, not just the INSERT.
-          if (attempt >= 2 || !retryable(error)) throw error;
+          if (attempt >= 2 || !retryableMarketingTransaction(error)) throw error;
         }
       }
     },
