@@ -14,7 +14,7 @@ type Report = ReturnType<typeof checkInvestigation>;
 type Reports = Record<keyof typeof specialistJobs, Report>;
 type Cycle = {
   key: string; cutoff: string; planRevision: number; reports: Reports;
-  affectedOnly: boolean; inputDigest?: string;
+  affectedOnly: boolean; inputDigest?: string; ownerContextDigest?: string;
   evidence?: ReturnType<typeof citedSources>;
   bookmarks?: Partial<Record<keyof Reports, string>>;
   output: unknown; decision: z.infer<typeof strategy>; reviewedEvents: string[];
@@ -23,7 +23,7 @@ export type History = {
   team: Team; cycles: Cycle[]; outcomes: ReturnType<typeof commercialObservation>[];
   acceptedPlans?: z.infer<typeof planRecord>[];
   privateConfirmations?: MarketingConfirmationRecord[];
-  reviewAttempt?: { key: string; cutoff: string; inputDigest: string; state: "running" | "failed" };
+  reviewAttempt?: { key: string; cutoff: string; inputDigest: string; ownerContextDigest?: string; state: "running" | "failed" };
 };
 
 const planRecord = z.object({
@@ -187,12 +187,25 @@ export async function reviewCycle(history: History, snapshot: Snapshot, key: str
     return [{ key: cycle.key, cutoff: cycle.cutoff, decision,
       proposal: decision.proposalIndex === null ? null : opportunities[decision.proposalIndex] }];
   }) : [];
-  const input = (roster = team) => ({ ...snapshot, context: { ...snapshot.context, team: roster, unrelated,
+  // On a bound review WAH is the only source for current fact values. Keep question
+  // history and revisions, without exposing actors, old answers or approval credentials.
+  const bound = !affectedOnly && history.reviewAttempt?.ownerContextDigest !== undefined;
+  const promptTeam = (roster: Team) => {
+    if (!bound) return roster;
+    const { business, project, site } = roster.scope;
+    return { ...roster, scope: { business, project, site },
+      events: roster.events.map(({ revision, result, payload: { kind, fact, at, baseRevision, question, questionRevision } }) =>
+        ({ revision, result, payload: { kind, fact, at, baseRevision, question, questionRevision } })) };
+  };
+  const outcomes = bound ? history.outcomes.map(({ baseline, observation, difference, causalAttribution, delivery }) =>
+    ({ baseline, observation, difference, causalAttribution, deliveredAt: delivery.data.deliveredAt,
+      verifiedAt: delivery.data.verifiedAt })) : history.outcomes;
+  const input = (roster = team) => ({ ...snapshot, context: { ...snapshot.context, team: promptTeam(roster), unrelated,
     ...(earlierDecisions.length && { earlierDecisions }),
     reviewScope: affectedOnly ? "Reconsider only the listed affected recommendations. Leave unrelated work unchanged." : "Full cycle",
     previousStrategy: previous?.decision, previousProposal: previous?.output,
     previousFullStrategy: cycles.findLast(c => !c.affectedOnly)?.decision,
-    ...(history.acceptedPlans && { acceptedPlans: history.acceptedPlans }), outcomes: history.outcomes } });
+    ...(history.acceptedPlans && { acceptedPlans: history.acceptedPlans }), outcomes } });
   const bookmarks: NonNullable<Cycle["bookmarks"]> = {};
   const independent = input(structuredClone(team));
   for (const role of Object.keys(specialistJobs) as (keyof Reports)[]) {

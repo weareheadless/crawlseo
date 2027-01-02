@@ -11,6 +11,9 @@ import {
   marketingProposalPinSchema, reviewedMarketingSelection,
 } from "./marketing-confirmation";
 import { historyStore } from "./marketing-cycle";
+import { marketingReviewAuthoritySchema } from "./marketing-owner-context";
+
+export { marketingReviewAuthoritySchema } from "./marketing-owner-context";
 
 const text = z.string().regex(/\S/);
 const id = text.refine(value => value === value.trim());
@@ -21,7 +24,6 @@ const context = z.strictObject({ contextRevision: revision, storyRevision: revis
 const scope = z.strictObject({ business: wahId, project: id, site: id });
 const owner = z.strictObject({ actorId: wahId, organizationId: wahId, designationId: wahId });
 export const marketingReviewSelectorSchema = z.strictObject({ scope, historyVersion, planRevision: revision, opportunity: id });
-export const marketingReviewAuthoritySchema = context.extend({ scope, owner, planRevision: revision });
 const reviewSubject = marketingReviewAuthoritySchema.extend({
   historyVersion, opportunity: id,
 });
@@ -46,9 +48,10 @@ const ownerReview = context.extend({
   scope, owner, historyVersion, planRevision: revision, status: z.literal("reviewed"),
   items: z.tuple([item]), evidence: z.array(evidence),
 });
-const pinRecord = z.strictObject({ review: ownerReview, pin: marketingProposalPinSchema });
+const binding = z.string().regex(/^[0-9a-f]{64}$/);
+const pinRecord = z.strictObject({ review: ownerReview, pin: marketingProposalPinSchema, binding });
 const fileId = z.strictObject({ device: z.string().regex(/^\d+$/), inode: z.string().regex(/^\d+$/) });
-const fileBody = z.strictObject({ format: z.literal("marketing-review-pin/1"), file: fileId, record: pinRecord });
+const fileBody = z.strictObject({ format: z.literal("marketing-review-pin/2"), file: fileId, record: pinRecord });
 const envelope = fileBody.extend({ checksum: z.string().regex(/^[0-9a-f]{64}$/) });
 const localAuthority = marketingConfirmationAuthoritySchema.extend({ organizationId: wahId });
 
@@ -107,7 +110,7 @@ function createPin(root: string, target: string, record: PinRecord) {
   const temp = join(root, `.review-pin-${randomUUID()}`);
   const fd = openSync(temp, "wx", 0o600);
   try {
-    const body = fileBody.parse({ format: "marketing-review-pin/1", file: fileIdentity(fstatSync(fd, { bigint: true })), record });
+    const body = fileBody.parse({ format: "marketing-review-pin/2", file: fileIdentity(fstatSync(fd, { bigint: true })), record });
     writeFileSync(fd, JSON.stringify({ ...body, checksum: digest(body) }));
     fsyncSync(fd);
     try {
@@ -121,13 +124,16 @@ function createPin(root: string, target: string, record: PinRecord) {
 }
 
 /** Read the same unit-free proposal and original evidence used for the persisted pin. */
-export function readMarketingReviewSelection(historyRoot: string, request: z.infer<typeof reviewSubject>) {
+export function readMarketingReviewSelection(historyRoot: string, request: z.infer<typeof reviewSubject>,
+  expectedOwnerContextDigest: string) {
+  binding.parse(expectedOwnerContextDigest);
   const { scope, owner, contextRevision, storyRevision, opportunity, historyVersion, planRevision } = request;
   const mapping = { ...scope, owner: owner.actorId };
   const { version, history } = historyStore(historyRoot, mapping).load();
   if (!history || version !== historyVersion || history.team.planRevision !== planRevision)
     throw Error("Expected review head moved");
-  const { selected, item, evidence: cycleEvidence } = reviewedMarketingSelection(history, mapping, version, opportunity);
+  const { selected, item, evidence: cycleEvidence } =
+    reviewedMarketingSelection(history, mapping, version, opportunity, expectedOwnerContextDigest);
   // Only the selected item's display evidence, not raw history, context, or other items.
   const required = new Set(selected.proposal.sources.filter(source => source !== "context"));
   const originals = cycleEvidence.filter(entry => required.has(entry.source));
@@ -146,12 +152,14 @@ export function readMarketingReviewSelection(historyRoot: string, request: z.inf
 
 export type MarketingReviewSnapshot = ReturnType<typeof readMarketingReviewSelection>["snapshot"];
 
-function snapshot(historyRoot: string, request: MarketingReviewPinRequest, expected?: MarketingReviewSnapshot): PinRecord {
-  const { selected, snapshot: current } = readMarketingReviewSelection(historyRoot, request);
+function snapshot(historyRoot: string, request: MarketingReviewPinRequest, expected: MarketingReviewSnapshot | undefined,
+  expectedOwnerContextDigest: string): PinRecord {
+  const { selected, snapshot: current } = readMarketingReviewSelection(historyRoot, request, expectedOwnerContextDigest);
   if (expected && !isDeepStrictEqual(current, expected)) throw Error("Measurement review no longer matches original proposal");
   const { scope, owner, contextRevision, storyRevision, historyVersion, planRevision, item, evidence } = current;
   const { unit } = request;
   return pinRecord.parse({
+    binding: expectedOwnerContextDigest,
     pin: { ...selected, unit, scope: { ...scope, owner: owner.actorId }, designationId: owner.designationId, contextRevision, storyRevision },
     review: {
       scope, owner, contextRevision, storyRevision, historyVersion, planRevision, status: "reviewed",
@@ -168,11 +176,11 @@ export function marketingReviewPins(historyRoot: string, pinRoot: string) {
   const root = resolve(pinRoot);
   const history = resolve(historyRoot);
   return {
-    issue(rawProducerRequest: unknown, reviewedSnapshot?: MarketingReviewSnapshot): MarketingOwnerReview {
+    issue(rawProducerRequest: unknown, reviewedSnapshot: MarketingReviewSnapshot | undefined, expectedOwnerContextDigest: string): MarketingOwnerReview {
       const request = producerRequest.parse(rawProducerRequest);
       const target = keyPath(root, request.scope, request.historyVersion, request.opportunity);
       return withPrivateDirectory(root, dir => {
-        const expected = snapshot(history, request, reviewedSnapshot);
+        const expected = snapshot(history, request, reviewedSnapshot, expectedOwnerContextDigest);
         let saved = readPin(target);
         if (!saved) {
           createPin(root, target, expected);
@@ -181,7 +189,8 @@ export function marketingReviewPins(historyRoot: string, pinRoot: string) {
         if (!saved) throw Error("Missing review pin after publication");
         if (!isDeepStrictEqual(saved, expected)) throw Error("Conflicting review pin");
         fsyncSync(dir);
-        if (!isDeepStrictEqual(saved, snapshot(history, request, reviewedSnapshot))) throw Error("Review changed during pin publication");
+        if (!isDeepStrictEqual(saved, snapshot(history, request, reviewedSnapshot, expectedOwnerContextDigest)))
+          throw Error("Review changed during pin publication");
         return saved.review;
       });
     },
@@ -214,9 +223,9 @@ export function marketingReviewPins(historyRoot: string, pinRoot: string) {
           scope: review.scope, owner: review.owner, contextRevision: review.contextRevision,
           storyRevision: review.storyRevision, historyVersion: review.historyVersion, planRevision: review.planRevision,
           opportunity: review.items[0].id, unit: review.items[0].unit,
-        });
+        }, undefined, saved.binding);
         if (!isDeepStrictEqual(saved, expected)) throw Error("Review no longer matches original pin");
-        return confirmMarketingPlan(history, authority, command, pin);
+        return confirmMarketingPlan(history, authority, command, pin, saved.binding);
       });
     },
   };
