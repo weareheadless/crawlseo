@@ -100,6 +100,7 @@ model Project {
   aeoEvaluationRuns          AeoEvaluationRun[]
   evidenceRecords            EvidenceRecord[]
   opportunities              Opportunity[]
+  marketingAcceptedTasks     MarketingAcceptedTask[]
   demandMapClusters          DemandMapCluster[]
   monthlySiteReviews         MonthlySiteReview[]
   planItems                  PlanItem[]
@@ -344,6 +345,7 @@ model Opportunity {
   cluster               DemandMapCluster?      @relation(fields: [clusterId], references: [id], onDelete: SetNull)
   initiative            MonthlyInitiative?     @relation(fields: [initiativeId], references: [id], onDelete: SetNull)
   tasks                 Task[]
+  marketingAcceptedTasks MarketingAcceptedTask[]
   socialPost            SocialPost?
   opportunityExecutions OpportunityExecution[]
 
@@ -628,6 +630,7 @@ model Task {
   updatedAt         DateTime   @updatedAt
 
   opportunity         Opportunity          @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+  marketingAcceptance MarketingAcceptedTask?
   baselines           Baseline[]
   outcomeObservations OutcomeObservation[]
 
@@ -641,6 +644,33 @@ enum TaskStatus {
   awaiting_human
   delivered
   verified_outcome
+}
+
+/// Private, create-only record of the trusted acceptance of existing work.
+model MarketingAcceptedTask {
+  acceptanceId    String   @id
+  decisionId      String   @unique
+  businessId      String
+  workspaceId     String
+  projectId       String
+  siteId          String
+  siteRef         String
+  opportunityId   String
+  taskId          String   @unique
+  actionId        String
+  actionRevision  Int
+  acceptedBy      String
+  acceptedAt      DateTime
+  /// Original confirmation/history binding and exact task and action content.
+  binding         Json
+
+  project     Project        @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  site        Site           @relation(fields: [siteId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  opportunity Opportunity    @relation(fields: [opportunityId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  task        Task           @relation(fields: [taskId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  action      ResearchAction @relation(fields: [actionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([actionId, actionRevision])
 }
 
 /// Pre-delivery measurement for the task's success metric (plan §3).
@@ -1529,6 +1559,7 @@ model ResearchAction {
   drafts            ContentDraft[]
   deliveries        Delivery[]
   agentTasks        AgentTask[]
+  marketingAcceptedTasks MarketingAcceptedTask[]
 
   @@unique([siteId, dedupeKey])
   @@index([siteId, status, priority])
@@ -2002,6 +2033,7 @@ model Site {
   legacyBudgetFreezesTo      LegacyBudgetSourceFreezeReceipt[] @relation("LegacyBudgetFreezeTargetSite")
   aeoEvaluationRuns          AeoEvaluationRun[]
   opportunityExecutions      OpportunityExecution[]
+  marketingAcceptedTasks     MarketingAcceptedTask[]
   monthlySiteReviews         MonthlySiteReview[]
   planItems                  PlanItem[]
 
